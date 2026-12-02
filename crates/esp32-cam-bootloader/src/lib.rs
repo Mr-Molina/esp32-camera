@@ -18,7 +18,7 @@ pub use boot::{prepare_boot_image, BootError};
 #[cfg(target_arch = "xtensa")]
 pub use clock_spi_psram::{attach_flash_4mb_dio, XtensaClockMmio};
 pub use clock_spi_psram::{configure_ticks, uart0_clkdiv_for_115200, ClockMmio};
-pub use gpio16::{init_gpio16_psram_cs, release_psram_cs_hold, GpioMmio};
+pub use gpio16::{init_gpio16_psram_cs, release_psram_cs_hold, Gpio16Reg, GpioMmio};
 #[cfg(target_arch = "xtensa")]
 pub use gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 pub use image_verify::{

@@ -2237,7 +2237,8 @@ mod tests {
         assert!(drv.lmac().is_sta_hw_crypto_enabled());
         assert_eq!(drv.take_last_sta_error(), None);
 
-        // Slot 5: Hardware-decrypted Protected=1 FromDS=1 Data MPDU (`rx_state == 0`).
+        // Slot 5: Forged unencrypted Protected=1 FromDS=1 Data MPDU (`rx_state == 0`)
+        // with LLC/SNAP prefix and zero MIC MUST be rejected (LOGIC-002).
         // 24B HDR + 8B CCMP IV (PN=1, ExtIV=1, KeyID=0) + 8B LLC/SNAP + 6B payload + 8B MIC = 54B.
         let mut hw_mpdu = [0u8; 54 + 4];
         hw_mpdu[0] = 0x08;
@@ -2252,6 +2253,39 @@ mod tests {
         sim_hw_rx_slot(
             drv,
             5,
+            0xC4,
+            0x00,
+            hw_mpdu.len() as u16,
+            hw_mpdu.len(),
+            &hw_mpdu,
+        );
+        now_ms += 10;
+        drv.poll(now_ms).expect("forged data poll");
+        assert_eq!(
+            drv.take_last_sta_error(),
+            Some(crate::sta_fsm::StaError::Frame(
+                crate::frames_80211::FrameError::CryptoError
+            ))
+        );
+        assert_eq!(drv.rx_queue_len(), 0);
+
+        // Slot 6: Hardware-decrypted Protected=1 FromDS=1 Data MPDU (`rx_state == 0`)
+        // with a genuine CCMP-128 MIC over AAD + plaintext MUST be accepted.
+        let mut enc_tmp = [0u8; 64];
+        let enc_len = esp32_cam_wpa2::crypto::ccm::ccmp_encrypt_mpdu(
+            &ptk.tk,
+            0,
+            1,
+            &hw_mpdu[..24],
+            &hw_mpdu[32..46],
+            &mut enc_tmp,
+        )
+        .expect("compute CCMP MIC");
+        assert_eq!(enc_len, 54);
+        hw_mpdu[46..54].copy_from_slice(&enc_tmp[enc_len - 8..enc_len]);
+        sim_hw_rx_slot(
+            drv,
+            6,
             0xC4,
             0x00,
             hw_mpdu.len() as u16,

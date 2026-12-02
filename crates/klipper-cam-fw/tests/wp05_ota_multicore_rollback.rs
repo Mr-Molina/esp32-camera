@@ -367,8 +367,8 @@ fn seq_7_8_commits_to_seq_9_in_sector_0_and_inconsistent_otadata_returns_500() {
     );
     assert_eq!(
         s0_after.state(),
-        OtaImgState::PendingVerify,
-        "newly written sector must be in PendingVerify state"
+        OtaImgState::New,
+        "newly written sector must be in New state for bootloader first-boot transition"
     );
     assert!(s0_after.is_crc_valid(), "sector 0 CRC must be valid");
 

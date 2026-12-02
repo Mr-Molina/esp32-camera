@@ -2226,7 +2226,8 @@ impl OtaDataManager {
     }
 
     /// Updates `otadata` to boot into `target_slot` on the next restart, setting
-    /// its state to [`OtaImgState::PendingVerify`] with a newly calculated
+    /// its state to [`OtaImgState::New`] (which the bootloader transitions to
+    /// [`OtaImgState::PendingVerify`] on first boot) with a newly calculated
     /// ESP-IDF `otadata` CRC-32.
     ///
     /// Enforces:
@@ -2268,8 +2269,8 @@ impl OtaDataManager {
             }
         }
 
-        let entry = OtaDataSelect::try_new(next_seq, OtaImgState::PendingVerify)
-            .ok_or(OtaError::SequenceOverflow)?;
+        let entry =
+            OtaDataSelect::try_new(next_seq, OtaImgState::New).ok_or(OtaError::SequenceOverflow)?;
         let inactive_sector = self.select_inactive_sector();
         match inactive_sector {
             OtaDataSector::Sector0 => self.sector_0 = entry,
@@ -3135,14 +3136,14 @@ mod tests {
 
         assert_eq!(entry.ota_seq, 3);
         assert_eq!(entry.slot(), Some(OtaSlot::Ota0));
-        assert_eq!(entry.state(), OtaImgState::PendingVerify);
+        assert_eq!(entry.state(), OtaImgState::New);
 
         // Verify sector_1 was updated with seq=3, while sector_0 remains
         // untouched at seq=2
         assert_eq!(mgr.sector_0.ota_seq, 2);
         assert_eq!(mgr.sector_0.state(), OtaImgState::Valid);
         assert_eq!(mgr.sector_1.ota_seq, 3);
-        assert_eq!(mgr.sector_1.state(), OtaImgState::PendingVerify);
+        assert_eq!(mgr.sector_1.state(), OtaImgState::New);
 
         // M-004: After commit, next-boot active_slot is Ota0, while running_slot
         // stays Ota1, select_inactive_slot stays Ota0 (never XIP self-erase),
@@ -3176,7 +3177,7 @@ mod tests {
         assert_eq!(mgr.active_slot(), OtaSlot::Ota1);
         assert_eq!(mgr.running_slot(), OtaSlot::Ota0);
         assert_eq!(mgr.next_update_slot(), OtaSlot::Ota1);
-        assert_eq!(mgr.sector_1.state(), OtaImgState::PendingVerify);
+        assert_eq!(mgr.sector_1.state(), OtaImgState::New);
 
         // Cannot validate unbooted Ota1 before reboot (M-004)
         assert_eq!(
@@ -3184,10 +3185,14 @@ mod tests {
             Err(OtaError::RollbackStateInvalid)
         );
 
-        // Simulate reboot into Ota1
-        let mut booted = OtaDataManager::from_sectors(mgr.sector_0, mgr.sector_1);
+        // Simulate bootloader first-boot New -> PendingVerify transition into Ota1
+        let mut booted_s1 = mgr.sector_1;
+        assert_eq!(booted_s1.state(), OtaImgState::New);
+        booted_s1.ota_state = OtaImgState::PendingVerify as u32;
+        let mut booted = OtaDataManager::from_sectors(mgr.sector_0, booted_s1);
         assert_eq!(booted.running_slot(), OtaSlot::Ota1);
         assert_eq!(booted.next_update_slot(), OtaSlot::Ota0);
+        assert_eq!(booted.sector_1.state(), OtaImgState::PendingVerify);
 
         // Confirm valid after Wi-Fi GOT_IP + HTTP
         assert_eq!(booted.mark_app_valid_cancel_rollback(), Ok(true));
@@ -3198,7 +3203,32 @@ mod tests {
         assert!(e2.is_ok());
         assert_eq!(booted.active_slot(), OtaSlot::Ota0);
         assert_eq!(booted.sector_0.ota_seq, 3);
-        assert_eq!(booted.sector_0.state(), OtaImgState::PendingVerify);
+        assert_eq!(booted.sector_0.state(), OtaImgState::New);
+    }
+
+    #[test]
+    fn test_logic003_set_boot_slot_commits_new_for_bootloader_transition() {
+        let mut mgr = OtaDataManager::new_booted_ota0();
+        let committed = mgr
+            .set_boot_slot(OtaSlot::Ota1)
+            .expect("set_boot_slot commits OtaImgState::New");
+        assert_eq!(committed.ota_seq, 2);
+        assert_eq!(committed.ota_state, OtaImgState::New as u32);
+        assert_eq!(committed.state(), OtaImgState::New);
+        assert!(committed.is_crc_valid());
+        assert!(mgr.has_pending_rollback());
+        assert_eq!(mgr.sector_1, committed);
+
+        // Bootloader first boot transitions New -> PendingVerify; runtime then
+        // confirms PendingVerify -> Valid.
+        let mut s1_after_boot = mgr.sector_1;
+        s1_after_boot.ota_state = OtaImgState::PendingVerify as u32;
+        let mut booted = OtaDataManager::from_sectors(mgr.sector_0, s1_after_boot);
+        assert_eq!(booted.sector_1.state(), OtaImgState::PendingVerify);
+        assert!(booted.has_pending_rollback());
+        assert_eq!(booted.mark_app_valid_cancel_rollback(), Ok(true));
+        assert_eq!(booted.sector_1.state(), OtaImgState::Valid);
+        assert!(!booted.has_pending_rollback());
     }
 
     #[test]
@@ -3390,13 +3420,22 @@ mod tests {
             .expect("write OTA image to ota_1");
         assert_eq!(slot, OtaSlot::Ota1);
         assert_eq!(mgr.active_slot(), OtaSlot::Ota1);
-        assert_eq!(mgr.sector_1.state(), OtaImgState::PendingVerify);
+        assert_eq!(mgr.sector_1.state(), OtaImgState::New);
 
         // Verify ota_1 flash contents
         assert_eq!(&flash.ota_1[..img_len], &image[..]);
 
-        // 3. Simulate reboot: reload OtaDataManager from flash and verify
-        //    PendingVerify state on ota_1
+        // 3. Simulate reboot: verify New was persisted to flash, then model the
+        //    bootloader's first-boot New -> PendingVerify transition on ota_1
+        let pre_boot_mgr =
+            OtaDataManager::load_from_flash(&mut flash).expect("reload otadata before boot");
+        assert_eq!(pre_boot_mgr.active_slot(), OtaSlot::Ota1);
+        assert_eq!(pre_boot_mgr.sector_1.ota_seq, 2);
+        assert_eq!(pre_boot_mgr.sector_1.state(), OtaImgState::New);
+
+        let pv_s1 = OtaDataSelect::new(pre_boot_mgr.sector_1.ota_seq, OtaImgState::PendingVerify);
+        flash.otadata_s1[..32].copy_from_slice(&pv_s1.to_bytes());
+
         let mut booted_mgr =
             OtaDataManager::load_from_flash(&mut flash).expect("reload otadata after reboot");
         assert_eq!(booted_mgr.active_slot(), OtaSlot::Ota1);
@@ -3625,7 +3664,7 @@ mod tests {
             mgr.sector_1.ota_seq, 4,
             "next_seq must advance above aborted seq 2"
         );
-        assert_eq!(mgr.sector_1.state(), OtaImgState::PendingVerify);
+        assert_eq!(mgr.sector_1.state(), OtaImgState::New);
 
         let mut raw0 = [0u8; 32];
         raw0.copy_from_slice(&flash.otadata_s0[..32]);

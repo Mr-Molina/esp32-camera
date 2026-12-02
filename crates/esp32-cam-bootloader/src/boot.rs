@@ -181,8 +181,7 @@ pub fn run_xtensa_boot() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpio16::GPIO_ENABLE_W1TS_REG;
-    use crate::gpio16::IO_MUX_GPIO16_REG;
+    use crate::gpio16::Gpio16Reg;
     use crate::image_verify::Sha256;
     use crate::image_verify::ESP_CHECKSUM_MAGIC;
     use crate::image_verify::ESP_IMAGE_HEADER_MAGIC;
@@ -231,16 +230,16 @@ mod tests {
     }
 
     impl GpioMmio for MockGpio {
-        fn read_u32(&self, _addr: u32) -> u32 {
+        fn read_u32(&self, _reg: Gpio16Reg) -> u32 {
             0
         }
 
-        fn write_u32(&mut self, addr: u32, val: u32) {
+        fn write_u32(&mut self, reg: Gpio16Reg, val: u32) {
             self.writes += 1;
-            if addr == IO_MUX_GPIO16_REG && val == 0x2B00 {
+            if reg == Gpio16Reg::IoMuxGpio16 && val == 0x2B00 {
                 self.saw_pullup = true;
             }
-            if addr == GPIO_ENABLE_W1TS_REG && val == (1 << 16) {
+            if reg == Gpio16Reg::GpioEnableW1ts && val == (1 << 16) {
                 self.saw_enable = true;
             }
         }

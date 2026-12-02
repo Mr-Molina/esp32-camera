@@ -8,6 +8,9 @@
 use core::fmt;
 use core::sync::atomic::compiler_fence;
 use core::sync::atomic::Ordering;
+use esp32_cam_wpa2::crypto::ccm::aes_ccm_ae;
+use esp32_cam_wpa2::crypto::ccm::ccmp_build_aad;
+use esp32_cam_wpa2::crypto::ccm::ccmp_build_nonce;
 use esp32_cam_wpa2::crypto::ccm::ccmp_decrypt_mpdu;
 use esp32_cam_wpa2::crypto::ccm::ccmp_encrypt_mpdu;
 use esp32_cam_wpa2::ie::parse_wpa_or_rsn_ie;
@@ -963,11 +966,13 @@ pub fn rx_80211_data_to_eth_ext(
             (ptk.ok_or(FrameError::MissingKey)?, 0u8)
         };
 
-        if hw_ccmp_decrypted
-            && raw_mpdu.len() >= hdr_len + 16
-            && raw_mpdu[hdr_len + 8..].len() >= 8
-            && raw_mpdu[hdr_len + 8..hdr_len + 14] == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]
-        {
+        // Minimum CCMP-128 Data MPDU: MAC header + 8B CCMP IV + 8B LLC/SNAP + 8B MIC.
+        let min_ccmp_len = hdr_len.checked_add(24).ok_or(FrameError::MalformedHeader)?;
+        if raw_mpdu.len() < min_ccmp_len {
+            return Err(FrameError::CryptoError);
+        }
+
+        if hw_ccmp_decrypted {
             let iv = &raw_mpdu[hdr_len..hdr_len + 8];
             if iv[2] != 0 || (iv[3] & 0x20) == 0 || (iv[3] & 0x1F) != 0 {
                 return Err(FrameError::CryptoError);
@@ -985,8 +990,56 @@ pub fn rx_80211_data_to_eth_ext(
             if pn == 0 || pn > MAX_CCMP_PN {
                 return Err(FrameError::InvalidPacketNumber);
             }
+
             let pt_src = &raw_mpdu[hdr_len + 8..raw_mpdu.len() - 8];
+            let wire_mic = &raw_mpdu[raw_mpdu.len() - 8..];
             let pt_len = pt_src.len();
+            if scratch_plain.len() < pt_len {
+                return Err(FrameError::BufferTooSmall);
+            }
+
+            // Cryptographically bind the hardware-decrypted payload to the
+            // installed PTK/GTK by recomputing the 8-byte CCMP-128 MIC over
+            // AAD + plaintext and comparing it in constant time against the
+            // trailing MIC bytes. Never skip MIC authentication on an
+            // untrusted LLC/SNAP prefix heuristic or silently fall back to
+            // software decryption when `hw_ccmp_decrypted` is asserted.
+            let mut ta = [0u8; 6];
+            ta.copy_from_slice(&raw_mpdu[10..16]);
+            let priority = qos_tid.unwrap_or(0);
+            let mut nonce = ccmp_build_nonce(&ta, pn, priority);
+            let mut aad = [0u8; 30];
+            let aad_len = ccmp_build_aad(&raw_mpdu[..hdr_len], &mut aad)
+                .map_err(|_| FrameError::CryptoError)?;
+            let mut expected_mic = [0u8; 8];
+            let ccm_res = aes_ccm_ae(
+                key,
+                &nonce,
+                8,
+                pt_src,
+                &aad[..aad_len],
+                &mut scratch_plain[..pt_len],
+                &mut expected_mic,
+            );
+            volatile_zeroize(&mut scratch_plain[..pt_len]);
+            volatile_zeroize(&mut ta);
+            volatile_zeroize(&mut nonce);
+            volatile_zeroize(&mut aad);
+
+            if ccm_res.is_err() {
+                volatile_zeroize(&mut expected_mic);
+                return Err(FrameError::CryptoError);
+            }
+
+            let mut diff = 0u8;
+            for (&a, &b) in expected_mic.iter().zip(wire_mic.iter()) {
+                diff |= a ^ b;
+            }
+            volatile_zeroize(&mut expected_mic);
+            if diff != 0 {
+                return Err(FrameError::CryptoError);
+            }
+
             let pt_dst = scratch_plain
                 .get_mut(..pt_len)
                 .ok_or(FrameError::BufferTooSmall)?;
@@ -2546,41 +2599,60 @@ mod tests {
         let mut scratch = [0u8; 256];
         let mut out = [0u8; 256];
 
-        // Helper closure-like builder for a Protected=1 FromDS=1 MPDU with
-        // plaintext LLC/SNAP (simulating ESP32 hardware CCMP decryption).
-        let build_hw_decrypted_mpdu =
-            |da: [u8; 6], qos_tid: Option<u8>, key_id: u8, pn: u64, ext_iv: bool| {
-                let hdr_len = if qos_tid.is_some() { 26 } else { 24 };
-                let mut mpdu = [0u8; 64];
-                mpdu[0] = if qos_tid.is_some() { 0x88 } else { 0x08 };
-                mpdu[1] = 0x42; // FromDS=1, Protected=1
-                mpdu[4..10].copy_from_slice(&da);
-                mpdu[10..16].copy_from_slice(&bssid);
-                mpdu[16..22].copy_from_slice(&sa);
-                if let Some(tid) = qos_tid {
-                    mpdu[24] = tid & 0x0F;
-                }
-                // CCMP 8-byte IV
-                mpdu[hdr_len] = (pn & 0xFF) as u8;
-                mpdu[hdr_len + 1] = ((pn >> 8) & 0xFF) as u8;
-                mpdu[hdr_len + 2] = 0;
-                mpdu[hdr_len + 3] = ((key_id & 0x03) << 6) | if ext_iv { 0x20 } else { 0x00 };
-                mpdu[hdr_len + 4] = ((pn >> 16) & 0xFF) as u8;
-                mpdu[hdr_len + 5] = ((pn >> 24) & 0xFF) as u8;
-                mpdu[hdr_len + 6] = ((pn >> 32) & 0xFF) as u8;
-                mpdu[hdr_len + 7] = ((pn >> 40) & 0xFF) as u8;
-                // Decrypted LLC/SNAP + EtherType 0x0800 + 6-byte payload + 8-byte trailing MIC
-                let snap_off = hdr_len + 8;
-                mpdu[snap_off..snap_off + 8]
-                    .copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
-                mpdu[snap_off + 8..snap_off + 14].copy_from_slice(b"HWCCMP");
-                let total_len = snap_off + 14 + 8;
-                (mpdu, total_len)
-            };
+        // Helper builder for a Protected=1 FromDS=1 MPDU with plaintext LLC/SNAP
+        // and a genuine trailing CCMP-128 MIC (simulating ESP32 hardware CCMP
+        // in-place decryption leaving IV + authenticated MIC intact).
+        let build_hw_decrypted_mpdu = |key: &[u8; 16],
+                                       da: [u8; 6],
+                                       qos_tid: Option<u8>,
+                                       key_id: u8,
+                                       pn: u64,
+                                       ext_iv: bool| {
+            let hdr_len = if qos_tid.is_some() { 26 } else { 24 };
+            let mut mpdu = [0u8; 64];
+            mpdu[0] = if qos_tid.is_some() { 0x88 } else { 0x08 };
+            mpdu[1] = 0x42; // FromDS=1, Protected=1
+            mpdu[4..10].copy_from_slice(&da);
+            mpdu[10..16].copy_from_slice(&bssid);
+            mpdu[16..22].copy_from_slice(&sa);
+            if let Some(tid) = qos_tid {
+                mpdu[24] = tid & 0x0F;
+            }
+            // CCMP 8-byte IV
+            mpdu[hdr_len] = (pn & 0xFF) as u8;
+            mpdu[hdr_len + 1] = ((pn >> 8) & 0xFF) as u8;
+            mpdu[hdr_len + 2] = 0;
+            mpdu[hdr_len + 3] = ((key_id & 0x03) << 6) | if ext_iv { 0x20 } else { 0x00 };
+            mpdu[hdr_len + 4] = ((pn >> 16) & 0xFF) as u8;
+            mpdu[hdr_len + 5] = ((pn >> 24) & 0xFF) as u8;
+            mpdu[hdr_len + 6] = ((pn >> 32) & 0xFF) as u8;
+            mpdu[hdr_len + 7] = ((pn >> 40) & 0xFF) as u8;
+            // Decrypted LLC/SNAP + EtherType 0x0800 + 6-byte payload + 8-byte trailing MIC
+            let snap_off = hdr_len + 8;
+            mpdu[snap_off..snap_off + 8]
+                .copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
+            mpdu[snap_off + 8..snap_off + 14].copy_from_slice(b"HWCCMP");
+            let total_len = snap_off + 14 + 8;
+            if ext_iv && pn != 0 && pn <= MAX_CCMP_PN {
+                let mut enc = [0u8; 64];
+                let enc_len = ccmp_encrypt_mpdu(
+                    key,
+                    key_id,
+                    pn,
+                    &mpdu[..hdr_len],
+                    &mpdu[snap_off..snap_off + 14],
+                    &mut enc,
+                )
+                .expect("compute valid CCMP MIC");
+                assert_eq!(enc_len, total_len);
+                mpdu[total_len - 8..total_len].copy_from_slice(&enc[enc_len - 8..enc_len]);
+            }
+            (mpdu, total_len)
+        };
 
         // 1. Valid unicast QoS decap with hw_ccmp_decrypted = true
         let pn_uni = 0x0001_0203_0405u64;
-        let (uni_mpdu, uni_len) = build_hw_decrypted_mpdu(sta_mac, Some(3), 0, pn_uni, true);
+        let (uni_mpdu, uni_len) = build_hw_decrypted_mpdu(&tk, sta_mac, Some(3), 0, pn_uni, true);
         assert_eq!(
             rx_80211_data_to_eth_ext(
                 &uni_mpdu[..uni_len],
@@ -2608,7 +2680,7 @@ mod tests {
         assert_eq!(&out[14..20], b"HWCCMP");
 
         // 2. Valid group (GTK key_id = 1) decap with hw_ccmp_decrypted = true
-        let (grp_mpdu, grp_len) = build_hw_decrypted_mpdu([0xFF; 6], None, 1, 42, true);
+        let (grp_mpdu, grp_len) = build_hw_decrypted_mpdu(&gtk, [0xFF; 6], None, 1, 42, true);
         assert_eq!(
             rx_80211_data_to_eth_ext(
                 &grp_mpdu[..grp_len],
@@ -2632,7 +2704,8 @@ mod tests {
         );
 
         // 3. Bad KeyID rejected
-        let (bad_kid_mpdu, bad_kid_len) = build_hw_decrypted_mpdu([0xFF; 6], None, 2, 42, true);
+        let (bad_kid_mpdu, bad_kid_len) =
+            build_hw_decrypted_mpdu(&gtk, [0xFF; 6], None, 2, 42, true);
         assert_eq!(
             rx_80211_data_to_eth_ext(
                 &bad_kid_mpdu[..bad_kid_len],
@@ -2649,7 +2722,7 @@ mod tests {
         );
 
         // 4. pn == 0 rejected
-        let (zero_pn_mpdu, zero_pn_len) = build_hw_decrypted_mpdu(sta_mac, None, 0, 0, true);
+        let (zero_pn_mpdu, zero_pn_len) = build_hw_decrypted_mpdu(&tk, sta_mac, None, 0, 0, true);
         assert_eq!(
             rx_80211_data_to_eth_ext(
                 &zero_pn_mpdu[..zero_pn_len],
@@ -2666,7 +2739,8 @@ mod tests {
         );
 
         // 5. Missing ExtIV bit rejected
-        let (no_extiv_mpdu, no_extiv_len) = build_hw_decrypted_mpdu(sta_mac, None, 0, 7, false);
+        let (no_extiv_mpdu, no_extiv_len) =
+            build_hw_decrypted_mpdu(&tk, sta_mac, None, 0, 7, false);
         assert_eq!(
             rx_80211_data_to_eth_ext(
                 &no_extiv_mpdu[..no_extiv_len],
@@ -2696,6 +2770,239 @@ mod tests {
                 false,
             ),
             Err(FrameError::CryptoError)
+        );
+    }
+
+    #[test]
+    fn test_rx_80211_data_to_eth_ext_rejects_forged_unencrypted_protected_and_underlength() {
+        let bssid = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let sta_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let sa = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        let tk = [0x11u8; 16];
+        let gtk = [0x77u8; 16];
+        let mut scratch = [0u8; 256];
+        let mut out = [0u8; 256];
+
+        // 1. Forged unencrypted Protected=1 unicast Data MPDU with literal LLC/SNAP
+        // prefix and zero/arbitrary trailing MIC MUST be rejected for both
+        // hw_ccmp_decrypted = true and false (LOGIC-002 / W3A-MAC-01).
+        let mut forged = [0u8; 24 + 8 + 14 + 8];
+        forged[0] = 0x08;
+        forged[1] = 0x42; // FromDS=1 | Protected=1
+        forged[4..10].copy_from_slice(&sta_mac);
+        forged[10..16].copy_from_slice(&bssid);
+        forged[16..22].copy_from_slice(&sa);
+        forged[24] = 1; // PN = 1
+        forged[27] = 0x20; // ExtIV=1, KeyID=0
+        forged[32..40].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
+        forged[40..46].copy_from_slice(b"FORGED");
+        for hw_flag in [true, false] {
+            assert_eq!(
+                rx_80211_data_to_eth_ext(
+                    &forged,
+                    &mut scratch,
+                    &mut out,
+                    Some(&tk),
+                    Some((1, &gtk)),
+                    &bssid,
+                    &sta_mac,
+                    true,
+                    hw_flag,
+                ),
+                Err(FrameError::CryptoError)
+            );
+        }
+
+        // 2. Forged unencrypted Protected=1 EAPOL and broadcast GTK frames with
+        // literal LLC/SNAP prefix MUST be rejected even with hw_ccmp_decrypted = true.
+        let mut forged_eapol = forged;
+        forged_eapol[38..40].copy_from_slice(&[0x88, 0x8E]);
+        assert_eq!(
+            rx_80211_data_to_eth_ext(
+                &forged_eapol,
+                &mut scratch,
+                &mut out,
+                Some(&tk),
+                Some((1, &gtk)),
+                &bssid,
+                &sta_mac,
+                true,
+                true,
+            ),
+            Err(FrameError::CryptoError)
+        );
+        let mut forged_gtk = forged;
+        forged_gtk[4..10].fill(0xFF);
+        forged_gtk[27] = 0x60; // ExtIV=1, KeyID=1
+        assert_eq!(
+            rx_80211_data_to_eth_ext(
+                &forged_gtk,
+                &mut scratch,
+                &mut out,
+                Some(&tk),
+                Some((1, &gtk)),
+                &bssid,
+                &sta_mac,
+                true,
+                true,
+            ),
+            Err(FrameError::CryptoError)
+        );
+
+        // 3. Valid HW-decrypted frame rejects 1-bit tamper in payload, header AAD, or MIC.
+        let mut valid_hw = forged;
+        let mut enc = [0u8; 64];
+        let enc_len = ccmp_encrypt_mpdu(&tk, 0, 1, &valid_hw[..24], &valid_hw[32..46], &mut enc)
+            .expect("encrypt valid frame");
+        valid_hw[46..54].copy_from_slice(&enc[enc_len - 8..enc_len]);
+
+        let mut bad_payload = valid_hw;
+        bad_payload[40] ^= 0x01;
+        assert_eq!(
+            rx_80211_data_to_eth_ext(
+                &bad_payload,
+                &mut scratch,
+                &mut out,
+                Some(&tk),
+                None,
+                &bssid,
+                &sta_mac,
+                true,
+                true,
+            ),
+            Err(FrameError::CryptoError)
+        );
+
+        let mut bad_aad = valid_hw;
+        bad_aad[16] ^= 0x01; // Flip SA byte covered by CCMP AAD
+        assert_eq!(
+            rx_80211_data_to_eth_ext(
+                &bad_aad,
+                &mut scratch,
+                &mut out,
+                Some(&tk),
+                None,
+                &bssid,
+                &sta_mac,
+                true,
+                true,
+            ),
+            Err(FrameError::CryptoError)
+        );
+
+        let mut bad_mic = valid_hw;
+        bad_mic[53] ^= 0x01;
+        assert_eq!(
+            rx_80211_data_to_eth_ext(
+                &bad_mic,
+                &mut scratch,
+                &mut out,
+                Some(&tk),
+                None,
+                &bssid,
+                &sta_mac,
+                true,
+                true,
+            ),
+            Err(FrameError::CryptoError)
+        );
+
+        // 4. Genuine ciphertext MPDU passed with hw_ccmp_decrypted = true MUST NOT
+        // silently fall back to software decryption.
+        assert_eq!(
+            rx_80211_data_to_eth_ext(
+                &enc[..enc_len],
+                &mut scratch,
+                &mut out,
+                Some(&tk),
+                None,
+                &bssid,
+                &sta_mac,
+                true,
+                true,
+            ),
+            Err(FrameError::CryptoError)
+        );
+
+        // 5. Enforce minimum CCMP data MPDU length `hdr_len + 24` (8B IV + 8B LLC/SNAP + 8B MIC).
+        // Under-length frames `hdr_len + 16..=hdr_len + 23` MUST be rejected even if
+        // bytes `hdr_len + 8..hdr_len + 14` contain the LLC/SNAP prefix.
+        for total_len in (24 + 16)..(24 + 24) {
+            for hw_flag in [true, false] {
+                assert_eq!(
+                    rx_80211_data_to_eth_ext(
+                        &forged[..total_len],
+                        &mut scratch,
+                        &mut out,
+                        Some(&tk),
+                        None,
+                        &bssid,
+                        &sta_mac,
+                        true,
+                        hw_flag,
+                    ),
+                    Err(FrameError::CryptoError)
+                );
+            }
+        }
+
+        // Exact boundary `hdr_len + 24` (8B IV + 8B LLC/SNAP + 0B body + 8B valid MIC) succeeds.
+        let mut min_hdr = [0u8; 24];
+        min_hdr[0] = 0x08;
+        min_hdr[1] = 0x42;
+        min_hdr[4..10].copy_from_slice(&sta_mac);
+        min_hdr[10..16].copy_from_slice(&bssid);
+        min_hdr[16..22].copy_from_slice(&sa);
+        let min_pt = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+        let mut min_enc = [0u8; 64];
+        let min_enc_len = ccmp_encrypt_mpdu(&tk, 0, 9, &min_hdr, &min_pt, &mut min_enc)
+            .expect("encrypt min-len frame");
+        assert_eq!(min_enc_len, 24 + 24);
+        assert_eq!(
+            rx_80211_data_to_eth_ext(
+                &min_enc[..min_enc_len],
+                &mut scratch,
+                &mut out,
+                Some(&tk),
+                None,
+                &bssid,
+                &sta_mac,
+                true,
+                false,
+            ),
+            Ok(RxDataOutcome::Ethernet {
+                len: 14,
+                ccmp: Some(CcmpRxMeta {
+                    pn: 9,
+                    key_id: 0,
+                    qos_tid: None,
+                }),
+            })
+        );
+        let mut min_hw = [0u8; 24 + 24];
+        min_hw[..32].copy_from_slice(&min_enc[..32]);
+        min_hw[32..40].copy_from_slice(&min_pt);
+        min_hw[40..48].copy_from_slice(&min_enc[40..48]);
+        assert_eq!(
+            rx_80211_data_to_eth_ext(
+                &min_hw,
+                &mut scratch,
+                &mut out,
+                Some(&tk),
+                None,
+                &bssid,
+                &sta_mac,
+                true,
+                true,
+            ),
+            Ok(RxDataOutcome::Ethernet {
+                len: 14,
+                ccmp: Some(CcmpRxMeta {
+                    pn: 9,
+                    key_id: 0,
+                    qos_tid: None,
+                }),
+            })
         );
     }
 }

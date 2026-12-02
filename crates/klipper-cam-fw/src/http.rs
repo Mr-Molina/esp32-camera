@@ -4115,15 +4115,18 @@ X-OTA-Token: wrong-token\r\nContent-Length: 24\r\n\r\n\
         assert_eq!(server.last_ota_bytes_written(), valid_img.len());
         assert_eq!(server.last_ota_target_slot(), Some(OtaSlot::Ota1));
         assert_eq!(server.ota_manager.active_slot(), OtaSlot::Ota1);
+        assert_eq!(server.ota_manager.sector_1.state(), OtaImgState::New);
+        assert!(server.ota_manager.sector_1.is_crc_valid());
+
+        // 6. Simulate bootloader first-boot New -> PendingVerify transition +
+        //    Wi-Fi IP acquisition cancelling rollback
+        let mut booted_s1 = server.ota_manager.sector_1;
+        booted_s1.ota_state = OtaImgState::PendingVerify as u32;
+        server.ota_manager = OtaDataManager::from_sectors(server.ota_manager.sector_0, booted_s1);
         assert_eq!(
             server.ota_manager.sector_1.state(),
             OtaImgState::PendingVerify
         );
-        assert!(server.ota_manager.sector_1.is_crc_valid());
-
-        // 6. Simulate reboot + Wi-Fi IP acquisition cancelling rollback
-        server.ota_manager =
-            OtaDataManager::from_sectors(server.ota_manager.sector_0, server.ota_manager.sector_1);
         assert_eq!(server.on_wifi_got_ip_cancel_rollback(), Ok(true));
         assert_eq!(server.ota_manager.sector_1.state(), OtaImgState::Valid);
     }
@@ -4189,9 +4192,18 @@ X-OTA-Token: wrong-token\r\nContent-Length: 24\r\n\r\n\
         assert_eq!(ota_view.status_code, 200);
         assert_eq!(&flash.ota_1[..fw_img.len()], &fw_img[..]);
 
-        // Confirm otadata sector 1 in flash has PendingVerify, simulate reboot
-        // reload, then cancel rollback with flash
-        let loaded = OtaDataManager::load_from_flash(&mut flash).expect("load from flash");
+        // Confirm otadata sector 1 in flash has New, simulate bootloader
+        // first-boot New -> PendingVerify transition + reload, then cancel
+        // rollback with flash
+        let pre_boot = OtaDataManager::load_from_flash(&mut flash).expect("load from flash");
+        assert_eq!(pre_boot.active_slot(), OtaSlot::Ota1);
+        assert_eq!(pre_boot.sector_1.state(), OtaImgState::New);
+
+        let pv_s1 =
+            crate::ota::OtaDataSelect::new(pre_boot.sector_1.ota_seq, OtaImgState::PendingVerify);
+        flash.otadata_s1[..32].copy_from_slice(&pv_s1.to_bytes());
+
+        let loaded = OtaDataManager::load_from_flash(&mut flash).expect("load after boot");
         assert_eq!(loaded.active_slot(), OtaSlot::Ota1);
         assert_eq!(loaded.sector_1.state(), OtaImgState::PendingVerify);
 

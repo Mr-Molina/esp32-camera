@@ -714,9 +714,6 @@ mod tests {
         assert!(!rt_ota.rollback_cancelled);
         let mut raw_s1 = [0u8; 32];
         raw_s1.copy_from_slice(&flash_ota.otadata_s1[..32]);
-        assert_eq!(
-            OtaDataSelect::from_bytes(&raw_s1).state(),
-            OtaImgState::PendingVerify
-        );
+        assert_eq!(OtaDataSelect::from_bytes(&raw_s1).state(), OtaImgState::New);
     }
 }
