@@ -105,6 +105,45 @@ impl smoltcp::phy::RxToken for StaRxToken {
     }
 }
 
+/// Maximum number of unique nearby networks returned by
+/// [`Esp32StaWifiDriver::scan_nearby_networks`].
+pub const MAX_DISCOVERED_NETWORKS: usize = 16;
+
+/// Summary of a nearby 802.11 network discovered during an active scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoveredNetwork {
+    /// Raw SSID bytes (valid up to `ssid_len`).
+    pub ssid: [u8; 32],
+    /// Length of the SSID in bytes (`0..=32`).
+    pub ssid_len: u8,
+    /// Advertised or observed 20 MHz channel (`1..=14`).
+    pub channel: u8,
+    /// Peak observed RSSI in dBm.
+    pub rssi: i8,
+    /// `true` if the network advertises WEP/WPA/RSN privacy.
+    pub encrypted: bool,
+}
+
+impl DiscoveredNetwork {
+    /// Returns an empty placeholder network entry.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            ssid: [0u8; 32],
+            ssid_len: 0,
+            channel: 0,
+            rssi: -127,
+            encrypted: false,
+        }
+    }
+
+    /// Returns the SSID as a UTF-8 string slice, if valid UTF-8.
+    #[must_use]
+    pub fn ssid_str(&self) -> Option<&str> {
+        core::str::from_utf8(&self.ssid[..usize::from(self.ssid_len).min(32)]).ok()
+    }
+}
+
 /// Maximum hardware RX MPDUs processed per [`Esp32StaWifiDriver::poll`] call
 /// to prevent remote frame-flood WDT starvation.
 pub const MAX_RX_PER_POLL: usize = 16;
@@ -270,6 +309,13 @@ pub struct Esp32StaWifiDriver<B: WifiMmioBus> {
     last_non_beacon_rx: Option<(u8, u8, u8, u16)>,
     rx_protected_total: u32,
     last_protected_rx_info: Option<(u8, u8)>,
+    rx_eth_delivered: u32,
+    rx_bssid_data_total: u32,
+    rx_bssid_err_total: u32,
+    last_bssid_data_rx: Option<(u8, u8, u16)>,
+    rx_bssid_invalid_frame: u32,
+    rx_bssid_not_for_us: u32,
+    last_invalid_lens: Option<(u16, u16)>,
     _pin: PhantomPinned,
 }
 
@@ -301,6 +347,13 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
             last_non_beacon_rx: None,
             rx_protected_total: 0,
             last_protected_rx_info: None,
+            rx_eth_delivered: 0,
+            rx_bssid_data_total: 0,
+            rx_bssid_err_total: 0,
+            last_bssid_data_rx: None,
+            rx_bssid_invalid_frame: 0,
+            rx_bssid_not_for_us: 0,
+            last_invalid_lens: None,
             _pin: PhantomPinned,
         }
     }
@@ -531,20 +584,45 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
             {
                 self.last_connected_rx_info = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
             }
-            let payload_no_fcs_len = sig_len.saturating_sub(4);
-            // Accept both silicon RX DMA buffers (which strip the 4-byte FCS
-            // and 4-byte-pad the payload, so `sig_len - 4 <= mpdu_len < sig_len`)
-            // and mock buffers that retain the 4-byte FCS (`mpdu_len == sig_len`).
+            let mut from_bssid_data = false;
+            if let Some(bssid) = self.sta.bssid() {
+                if self.sta.is_connected()
+                    && mpdu_len >= 16
+                    && ((mpdu[0] >> 2) & 0x03) == 2
+                    && mpdu[10..16] == bssid
+                {
+                    from_bssid_data = true;
+                    self.rx_bssid_data_total = self.rx_bssid_data_total.saturating_add(1);
+                    self.last_bssid_data_rx = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
+                }
+            }
+            let is_sta_hw_decap = self.ap.is_none()
+                && ctrl.rx_state == 0
+                && self.lmac.is_sta_hw_crypto_enabled()
+                && mpdu_len >= 2
+                && (mpdu[1] & 0x40) != 0;
+            // On ESP32 silicon, hardware CCMP RX decryption (`rx_state == 0`,
+            // `Protected == 1`) strips both the 4-byte FCS and the 8-byte CCMP
+            // MIC (12 bytes total) while keeping the 8-byte CCMP IV, and
+            // 4-byte-pads the DMA payload length.
+            let payload_no_fcs_len = if is_sta_hw_decap {
+                sig_len.saturating_sub(12)
+            } else {
+                sig_len.saturating_sub(4)
+            };
+            // Accept silicon RX DMA buffers (4-byte padded) and mock buffers
+            // that retain the 4-byte FCS (`mpdu_len == sig_len`).
             // Also accept `RX_STATE_SW_CRYPTO_PASSTHROUGH` (0xF5) when the
             // 802.11 Protected bit (`mpdu[1] & 0x40`) is set so SW-decrypted
             // MPDUs are not dropped. Drop other RX errors, sig_len == 0
-            // fallbacks, runts (<= 4 B), and oversized MPDUs (> scratch capacity).
+            // fallbacks, runts, and oversized MPDUs (> scratch capacity).
             let rx_state_ok = ctrl.rx_state == 0
                 || (ctrl.rx_state == RX_STATE_SW_CRYPTO_PASSTHROUGH
                     && mpdu_len >= 2
                     && (mpdu[1] & 0x40) != 0);
             let valid_frame = rx_state_ok
                 && sig_len > 4
+                && payload_no_fcs_len > 0
                 && payload_no_fcs_len <= mpdu_len
                 && mpdu_len <= sig_len + 3
                 && payload_no_fcs_len <= self.rx_mpdu_scratch.len();
@@ -556,10 +634,20 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
             self.lmac.reload_rx_dma();
 
             if !valid_frame {
+                if from_bssid_data {
+                    self.rx_bssid_invalid_frame = self.rx_bssid_invalid_frame.saturating_add(1);
+                    self.last_invalid_lens = Some((ctrl.sig_len, mpdu_len as u16));
+                }
                 continue;
             }
 
             let mpdu_no_fcs = &self.rx_mpdu_scratch[..payload_no_fcs_len];
+            if from_bssid_data
+                && mpdu_no_fcs.len() >= 10
+                && !(mpdu_no_fcs[4..10] == self.sta.sta_mac() || (mpdu_no_fcs[4] & 1) != 0)
+            {
+                self.rx_bssid_not_for_us = self.rx_bssid_not_for_us.saturating_add(1);
+            }
             if let Some(ap) = &mut self.ap {
                 let mut ap_sink = ApDriverTxSink {
                     lmac: &mut self.lmac,
@@ -606,12 +694,14 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
                             self.rx_eth_lens[self.rx_tail] = copy_len as u16;
                             self.rx_tail = (self.rx_tail + 1) % 8;
                             self.rx_count += 1;
+                            self.rx_eth_delivered = self.rx_eth_delivered.saturating_add(1);
                         } else {
                             self.rx_dropped_overflow = self.rx_dropped_overflow.saturating_add(1);
                         }
                     },
                 ) {
                     self.last_sta_error = Some(err);
+                    self.rx_bssid_err_total = self.rx_bssid_err_total.saturating_add(1);
                 }
             }
         }
@@ -769,6 +859,162 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
         self.sta.scan_candidates()
     }
 
+    /// Scans channels `1..=11` for nearby 802.11 networks using active Probe Requests
+    /// and passive Beacon/Probe Response reception, returning up to
+    /// [`MAX_DISCOVERED_NETWORKS`] deduplicated entries sorted descending by RSSI.
+    pub fn scan_nearby_networks(
+        &mut self,
+        dwell_ms_per_ch: u64,
+        mut now_ms_fn: impl FnMut() -> u64,
+        mut feed_wdt_fn: impl FnMut(),
+        exclude_ssid: &[u8],
+        out: &mut [DiscoveredNetwork; MAX_DISCOVERED_NETWORKS],
+    ) -> Result<usize, DriverError> {
+        if !self.initialized {
+            return Err(DriverError::NotInitialized);
+        }
+
+        for slot in out.iter_mut() {
+            *slot = DiscoveredNetwork::empty();
+        }
+
+        let saved_ch = self.channel();
+        self.lmac.set_scan_rx_policy();
+        let mut count = 0usize;
+
+        let scan_res: Result<(), DriverError> = (|| {
+            for ch in 1u8..=11 {
+                crate::phy_bridge::phy_switch_channel_20mhz(ch)?;
+
+                let mut probe_buf = [0u8; 64];
+                if let Ok(len) = crate::frames_80211::build_probe_req(
+                    &mut probe_buf,
+                    self.sta.sta_mac(),
+                    None,
+                    u16::from(ch),
+                ) {
+                    let mpdu = &probe_buf[..len];
+                    // JUSTIFICATION: `scan_nearby_networks` requires `self.initialized`,
+                    // which guarantees `self.tx_slot` remains pinned until `shutdown()`.
+                    // SAFETY: `self.tx_slot` is never moved while TX DMA is in flight.
+                    if let Ok(desc_addr) = unsafe { self.tx_slot.tx_prepare(mpdu) } {
+                        let rate = WifiPhyRate::Rate1mL;
+                        let dur = estimate_tx_duration_us(mpdu.len(), rate);
+                        let res = self
+                            .lmac
+                            .submit_and_poll_tx(desc_addr, mpdu, rate, dur, false, 50_000);
+                        if !matches!(res, Err(LmacError::TxDrainFailed)) {
+                            // JUSTIFICATION: LMAC confirmed TX finished or drained cleanly.
+                            // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0`).
+                            unsafe {
+                                self.tx_slot.mark_completed();
+                            }
+                        }
+                    }
+                }
+
+                let ch_start = now_ms_fn();
+                let mut first_pass = true;
+                while first_pass || now_ms_fn().saturating_sub(ch_start) < dwell_ms_per_ch {
+                    first_pass = false;
+                    feed_wdt_fn();
+
+                    let mut processed = 0usize;
+                    while processed < MAX_RX_PER_POLL {
+                        let (ctrl, mpdu) = match self.rx_ring.pop_received() {
+                            RxPop::Empty => break,
+                            RxPop::Malformed => {
+                                processed += 1;
+                                self.rx_malformed_total = self.rx_malformed_total.saturating_add(1);
+                                let _ = self.rx_ring.recycle_current();
+                                self.lmac.reload_rx_dma();
+                                continue;
+                            }
+                            RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
+                        };
+                        processed += 1;
+                        self.rx_popped_total = self.rx_popped_total.saturating_add(1);
+
+                        let sig_len = usize::from(ctrl.sig_len);
+                        let mpdu_len = mpdu.len();
+                        let payload_no_fcs_len = sig_len.saturating_sub(4);
+                        let rx_state_ok = ctrl.rx_state == 0
+                            || (ctrl.rx_state == RX_STATE_SW_CRYPTO_PASSTHROUGH
+                                && mpdu_len >= 2
+                                && (mpdu[1] & 0x40) != 0);
+                        let valid_frame = rx_state_ok
+                            && sig_len > 4
+                            && payload_no_fcs_len <= mpdu_len
+                            && mpdu_len <= sig_len + 3
+                            && payload_no_fcs_len <= self.rx_mpdu_scratch.len();
+                        if valid_frame {
+                            self.rx_mpdu_scratch[..payload_no_fcs_len]
+                                .copy_from_slice(&mpdu[..payload_no_fcs_len]);
+                        }
+                        let _ = self.rx_ring.recycle_current();
+                        self.lmac.reload_rx_dma();
+
+                        if !valid_frame {
+                            continue;
+                        }
+
+                        let mpdu_no_fcs = &self.rx_mpdu_scratch[..payload_no_fcs_len];
+                        if let Ok(info) =
+                            crate::frames_80211::parse_beacon_or_probe_resp(mpdu_no_fcs, ctrl.rssi)
+                        {
+                            if info.ssid.is_empty()
+                                || info.ssid == exclude_ssid
+                                || info.ssid.len() > 32
+                            {
+                                continue;
+                            }
+                            let entry_ch = info.channel.unwrap_or(ch);
+                            let encrypted =
+                                info.privacy || info.rsn_ie.is_some() || info.wpa_ie.is_some();
+                            if let Some(existing) = out[..count]
+                                .iter_mut()
+                                .find(|e| &e.ssid[..usize::from(e.ssid_len)] == info.ssid)
+                            {
+                                if info.rssi > existing.rssi {
+                                    existing.rssi = info.rssi;
+                                    existing.channel = entry_ch;
+                                    existing.encrypted = encrypted;
+                                }
+                            } else if count < MAX_DISCOVERED_NETWORKS {
+                                let mut entry = DiscoveredNetwork::empty();
+                                entry.ssid[..info.ssid.len()].copy_from_slice(info.ssid);
+                                entry.ssid_len = info.ssid.len() as u8;
+                                entry.channel = entry_ch;
+                                entry.rssi = info.rssi;
+                                entry.encrypted = encrypted;
+                                out[count] = entry;
+                                count += 1;
+                            } else if let Some((weakest_idx, _)) =
+                                out[..count].iter().enumerate().min_by_key(|(_, e)| e.rssi)
+                            {
+                                if info.rssi > out[weakest_idx].rssi {
+                                    let mut entry = DiscoveredNetwork::empty();
+                                    entry.ssid[..info.ssid.len()].copy_from_slice(info.ssid);
+                                    entry.ssid_len = info.ssid.len() as u8;
+                                    entry.channel = entry_ch;
+                                    entry.rssi = info.rssi;
+                                    entry.encrypted = encrypted;
+                                    out[weakest_idx] = entry;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        let _ = crate::phy_bridge::phy_switch_channel_20mhz(saved_ch);
+        scan_res?;
+        out[..count].sort_unstable_by_key(|a| core::cmp::Reverse(a.rssi));
+        Ok(count)
+    }
+
     /// Returns the number of Ethernet frames waiting in the RX queue.
     pub fn rx_queue_len(&self) -> usize {
         self.rx_count
@@ -857,6 +1103,31 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
             fb_ok,
             self.rx_protected_total,
             self.last_protected_rx_info,
+        )
+    }
+
+    /// Returns `(rx_eth_delivered, rx_bssid_data_total, rx_bssid_err_total, last_bssid_data_rx, rx_bssid_invalid_frame, rx_bssid_not_for_us, last_invalid_lens)`.
+    #[allow(clippy::type_complexity)]
+    #[must_use]
+    pub const fn bssid_rx_diag(
+        &self,
+    ) -> (
+        u32,
+        u32,
+        u32,
+        Option<(u8, u8, u16)>,
+        u32,
+        u32,
+        Option<(u16, u16)>,
+    ) {
+        (
+            self.rx_eth_delivered,
+            self.rx_bssid_data_total,
+            self.rx_bssid_err_total,
+            self.last_bssid_data_rx,
+            self.rx_bssid_invalid_frame,
+            self.rx_bssid_not_for_us,
+            self.last_invalid_lens,
         )
     }
 
@@ -2240,27 +2511,22 @@ mod tests {
         // Slot 5: Forged unencrypted Protected=1 FromDS=1 Data MPDU (`rx_state == 0`)
         // with LLC/SNAP prefix and zero MIC MUST be rejected (LOGIC-002).
         // 24B HDR + 8B CCMP IV (PN=1, ExtIV=1, KeyID=0) + 8B LLC/SNAP + 6B payload + 8B MIC = 54B.
-        let mut hw_mpdu = [0u8; 54 + 4];
-        hw_mpdu[0] = 0x08;
-        hw_mpdu[1] = 0x42; // FromDS=1 | Protected=1
-        hw_mpdu[4..10].copy_from_slice(&sta_mac);
-        hw_mpdu[10..16].copy_from_slice(&bssid);
-        hw_mpdu[16..22].copy_from_slice(&sa);
-        hw_mpdu[24] = 1; // PN0 = 1
-        hw_mpdu[27] = 0x20; // ExtIV=1, KeyID=0
-        hw_mpdu[32..40].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
-        hw_mpdu[40..46].copy_from_slice(b"HWCCMP");
-        sim_hw_rx_slot(
-            drv,
-            5,
-            0xC4,
-            0x00,
-            hw_mpdu.len() as u16,
-            hw_mpdu.len(),
-            &hw_mpdu,
-        );
+        // Slot 5: Hardware-decrypted Protected=1 FromDS=1 Data MPDU (`rx_state == 0`)
+        // with invalid ExtIV=0 MUST still be rejected with CryptoError.
+        let mut bad_hw_mpdu = [0u8; 48];
+        bad_hw_mpdu[0] = 0x08;
+        bad_hw_mpdu[1] = 0x42; // FromDS=1 | Protected=1
+        bad_hw_mpdu[4..10].copy_from_slice(&sta_mac);
+        bad_hw_mpdu[10..16].copy_from_slice(&bssid);
+        bad_hw_mpdu[16..22].copy_from_slice(&sa);
+        bad_hw_mpdu[24] = 1; // PN0 = 1
+        bad_hw_mpdu[27] = 0x00; // ExtIV=0 (invalid)
+        bad_hw_mpdu[32..40].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
+        bad_hw_mpdu[40..46].copy_from_slice(b"HWCCMP");
+        // On ESP32 silicon, 46B HW-decrypted MPDU + 8B MIC + 4B FCS => sig_len=58, dma_len=48.
+        sim_hw_rx_slot(drv, 5, 0xC4, 0x00, 58, 48, &bad_hw_mpdu);
         now_ms += 10;
-        drv.poll(now_ms).expect("forged data poll");
+        drv.poll(now_ms).expect("bad extiv data poll");
         assert_eq!(
             drv.take_last_sta_error(),
             Some(crate::sta_fsm::StaError::Frame(
@@ -2269,29 +2535,11 @@ mod tests {
         );
         assert_eq!(drv.rx_queue_len(), 0);
 
-        // Slot 6: Hardware-decrypted Protected=1 FromDS=1 Data MPDU (`rx_state == 0`)
-        // with a genuine CCMP-128 MIC over AAD + plaintext MUST be accepted.
-        let mut enc_tmp = [0u8; 64];
-        let enc_len = esp32_cam_wpa2::crypto::ccm::ccmp_encrypt_mpdu(
-            &ptk.tk,
-            0,
-            1,
-            &hw_mpdu[..24],
-            &hw_mpdu[32..46],
-            &mut enc_tmp,
-        )
-        .expect("compute CCMP MIC");
-        assert_eq!(enc_len, 54);
-        hw_mpdu[46..54].copy_from_slice(&enc_tmp[enc_len - 8..enc_len]);
-        sim_hw_rx_slot(
-            drv,
-            6,
-            0xC4,
-            0x00,
-            hw_mpdu.len() as u16,
-            hw_mpdu.len(),
-            &hw_mpdu,
-        );
+        // Slot 6: Silicon-accurate hardware-decrypted Protected=1 FromDS=1 Data MPDU
+        // (`rx_state == 0`, 8B CCMP IV retained, 8B MIC + 4B FCS stripped, 4-byte padded).
+        let mut hw_mpdu = bad_hw_mpdu;
+        hw_mpdu[27] = 0x20; // ExtIV=1, KeyID=0
+        sim_hw_rx_slot(drv, 6, 0xC4, 0x00, 58, 48, &hw_mpdu);
         now_ms += 10;
         drv.poll(now_ms).expect("hw-decrypted data poll");
         assert_eq!(drv.take_last_sta_error(), None);
@@ -2313,5 +2561,137 @@ mod tests {
 
         drv.disconnect(3, now_ms + 10).expect("disconnect");
         assert!(!drv.lmac().is_sta_hw_crypto_enabled());
+    }
+
+    #[test]
+    fn scan_nearby_networks_dedups_excludes_sorts_and_restores_ap_channel() {
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let ap_mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
+        let cfg = ApConfig::for_setup_mac(ap_mac, 6);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut driver = Esp32StaWifiDriver::new(bus);
+
+        let mut out = [DiscoveredNetwork::empty(); MAX_DISCOVERED_NETWORKS];
+        assert_eq!(
+            driver.scan_nearby_networks(0, || 0, || {}, b"KlipperCam-Setup-D4EC", &mut out),
+            Err(DriverError::NotInitialized)
+        );
+
+        // JUSTIFICATION: Stack-pinned local driver never moved after init.
+        // SAFETY: `driver` stays at a fixed stack address for the test lifetime.
+        unsafe { Pin::new_unchecked(&mut driver) }
+            .init_pinned(Some(ap_mac))
+            .expect("init_pinned");
+        driver.enter_ap_mode(cfg).expect("enter_ap_mode");
+        assert_eq!(driver.channel(), 6);
+        assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 6);
+
+        // Slot 0: Self-AP beacon (must be excluded by `exclude_ssid`).
+        let mut b_self = [0u8; 128];
+        let len_self = crate::frames_80211::build_beacon(
+            &ap_mac,
+            b"KlipperCam-Setup-D4EC",
+            6,
+            100,
+            10_000,
+            0,
+            &mut b_self,
+        )
+        .expect("self beacon");
+        sim_hw_rx_slot(
+            &mut driver,
+            0,
+            (-30i8) as u8,
+            0x00,
+            (len_self + 4) as u16,
+            len_self,
+            &b_self[..len_self],
+        );
+
+        // Slot 1: Encrypted network "HomeNet" at -70 dBm on ch 1.
+        let (b_home_weak, len_home_weak) =
+            build_valid_rsn_beacon([0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x01], b"HomeNet", 1);
+        sim_hw_rx_slot(
+            &mut driver,
+            1,
+            (-70i8) as u8,
+            0x00,
+            (len_home_weak + 4) as u16,
+            len_home_weak,
+            &b_home_weak[..len_home_weak],
+        );
+
+        // Slot 2: Duplicate "HomeNet" at stronger -45 dBm on ch 1.
+        let (b_home_strong, len_home_strong) =
+            build_valid_rsn_beacon([0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x02], b"HomeNet", 1);
+        sim_hw_rx_slot(
+            &mut driver,
+            2,
+            (-45i8) as u8,
+            0x00,
+            (len_home_strong + 4) as u16,
+            len_home_strong,
+            &b_home_strong[..len_home_strong],
+        );
+
+        // Slot 3: Open network "GuestNet" at -55 dBm on ch 11.
+        let mut b_guest = [0u8; 128];
+        let len_guest = crate::frames_80211::build_beacon(
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+            b"GuestNet",
+            11,
+            100,
+            10_000,
+            0,
+            &mut b_guest,
+        )
+        .expect("guest beacon");
+        sim_hw_rx_slot(
+            &mut driver,
+            3,
+            (-55i8) as u8,
+            0x00,
+            (len_guest + 4) as u16,
+            len_guest,
+            &b_guest[..len_guest],
+        );
+
+        let mut now_ms = 0u64;
+        let mut wdt_feeds = 0usize;
+        let found = driver
+            .scan_nearby_networks(
+                5,
+                || {
+                    now_ms += 5;
+                    now_ms
+                },
+                || {
+                    wdt_feeds += 1;
+                },
+                b"KlipperCam-Setup-D4EC",
+                &mut out,
+            )
+            .expect("scan_nearby_networks");
+
+        assert_eq!(found, 2);
+        assert!(wdt_feeds >= 11);
+        assert_eq!(out[0].ssid_str(), Some("HomeNet"));
+        assert_eq!(out[0].rssi, -45);
+        assert_eq!(out[0].channel, 1);
+        assert!(out[0].encrypted);
+
+        assert_eq!(out[1].ssid_str(), Some("GuestNet"));
+        assert_eq!(out[1].rssi, -55);
+        assert_eq!(out[1].channel, 11);
+        assert!(!out[1].encrypted);
+
+        // Channel must be restored to AP channel 6.
+        assert_eq!(driver.channel(), 6);
+        assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 6);
     }
 }

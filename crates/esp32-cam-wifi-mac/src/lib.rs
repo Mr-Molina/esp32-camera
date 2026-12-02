@@ -39,10 +39,12 @@ pub use crate::rate_ctrl::RateController;
 
 pub use crate::regs::WifiPhyRate;
 
+pub use crate::smoltcp_phy::DiscoveredNetwork;
 pub use crate::smoltcp_phy::DriverError;
 pub use crate::smoltcp_phy::Esp32StaWifiDriver;
 pub use crate::smoltcp_phy::StaRxToken;
 pub use crate::smoltcp_phy::StaTxToken;
+pub use crate::smoltcp_phy::MAX_DISCOVERED_NETWORKS;
 
 pub use crate::sta_fsm::ScanCandidate;
 pub use crate::sta_fsm::StaConnectConfig;

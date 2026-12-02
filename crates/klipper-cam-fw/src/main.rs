@@ -75,9 +75,9 @@ use esp_hal::system::{Cpu, CpuControl, Stack};
 #[cfg(target_arch = "xtensa")]
 use klipper_cam_fw::frame_buffer::PinnedFrameSlot;
 #[cfg(target_arch = "xtensa")]
-use klipper_cam_fw::http::handle_setup_http_request;
-#[cfg(target_arch = "xtensa")]
-use klipper_cam_fw::http::SetupHttpOutcome;
+use klipper_cam_fw::http::{
+    handle_setup_http_request, write_setup_scan_json, SetupHttpOutcome, WifiScanEntry,
+};
 #[cfg(target_arch = "xtensa")]
 use klipper_cam_fw::telemetry::{
     ccount, format_sha256_hex, measure_stack_hwm_volatile, paint_stack_sentinel,
@@ -2757,6 +2757,17 @@ fn connect_strongest_ap(
                 cur_state,
                 cur_ms.saturating_sub(start_ms)
             );
+            if prev_state == StaState::AuthWait && cur_state == StaState::Disconnected {
+                let (rx_pop, rx_ctrl, rx_next, head_w0, eof_mask, non_bcn, tx_ok, malf) =
+                    net_device.take_rx_diag_snapshot();
+                println!(
+                    concat!(
+                        "[KLIPPER-CAM-RS] [AUTH-TO] rx_pop={} malf={} rx_ctrl=0x{:08x} ",
+                        "rx_next=0x{:08x} head_w0=0x{:08x} eof=0x{:02x} non_bcn={:?} tx_ok={}"
+                    ),
+                    rx_pop, malf, rx_ctrl, rx_next, head_w0, eof_mask, non_bcn, tx_ok
+                );
+            }
             prev_state = cur_state;
         }
         if !candidates_logged
@@ -4383,6 +4394,17 @@ fn run_provisioning_ap_loop(
 
     let ap_cfg = ApConfig::for_setup_mac(hw_mac, 1);
     let ap_ssid = core::str::from_utf8(ap_cfg.ssid_bytes()).unwrap_or("KlipperCam-Setup");
+    let mut scan_buf = [esp32_cam_wifi_mac::DiscoveredNetwork::empty();
+        esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS];
+    let mut scan_count = net_device
+        .scan_nearby_networks(
+            30,
+            now_millis,
+            feed_rtc_wdt,
+            ap_ssid.as_bytes(),
+            &mut scan_buf,
+        )
+        .unwrap_or(0);
     if let Err(err) = net_device.enter_ap_mode(ap_cfg) {
         println!(
             "[KLIPPER-CAM-RS] [SETUP] enter_ap_mode failed ({:?}); rebooting...",
@@ -4592,6 +4614,44 @@ fn run_provisioning_ap_loop(
                                 resp_bufs[idx],
                             ) {
                                 SetupHttpOutcome::Responded(n) => n,
+                                SetupHttpOutcome::ScanRequested { refresh } => {
+                                    if refresh || scan_count == 0 {
+                                        if let Ok(n) = setup_net.driver.scan_nearby_networks(
+                                            30,
+                                            now_millis,
+                                            feed_rtc_wdt,
+                                            ap_ssid.as_bytes(),
+                                            &mut scan_buf,
+                                        ) {
+                                            scan_count = n;
+                                        }
+                                    }
+                                    let mut entries = [WifiScanEntry {
+                                        ssid: "",
+                                        rssi: -127,
+                                        channel: 0,
+                                        encrypted: false,
+                                    };
+                                        esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS];
+                                    let mut entry_count = 0usize;
+                                    for net in scan_buf.iter().take(
+                                        scan_count.min(esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS),
+                                    ) {
+                                        if let Some(ssid) = net.ssid_str() {
+                                            if !ssid.is_empty() {
+                                                entries[entry_count] = WifiScanEntry {
+                                                    ssid,
+                                                    rssi: net.rssi,
+                                                    channel: net.channel,
+                                                    encrypted: net.encrypted,
+                                                };
+                                                entry_count += 1;
+                                            }
+                                        }
+                                    }
+                                    write_setup_scan_json(&entries[..entry_count], resp_bufs[idx])
+                                        .unwrap_or(0)
+                                }
                                 SetupHttpOutcome::SavedAndReboot { resp_len, config } => {
                                     match ProvStore::save(&mut flash_adapter, &config) {
                                         Ok(seq) => {
@@ -5374,12 +5434,16 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     let (rx_pop, rx_ctrl, rx_next, head_w0, eof_mask, non_bcn, tx_ok, malf) =
                         net_device.take_rx_diag_snapshot();
                     let (pri_ok, fb_ok, rx_prot, prot_info) = net_device.extra_diag_counts();
+                    let (eth_rx, bssid_rx, bssid_err, bssid_last, bssid_inv, bssid_nfu, inv_lens) =
+                        net_device.bssid_rx_diag();
                     println!(
                         concat!(
                             "[KLIPPER-CAM-RS] [DHCP-WAIT] tx_ok={} tx_fail={} sta_err={:?} ",
                             "last_data_rx={:?} rx_pop={} malf={} rx_ctrl=0x{:08x} rx_next=0x{:08x} ",
                             "head_w0=0x{:08x} eof=0x{:02x} non_bcn={:?} ",
-                            "pri_ok={} fb_ok={} rx_prot={} prot={:?}"
+                            "pri_ok={} fb_ok={} rx_prot={} prot={:?} ",
+                            "eth_rx={} bssid_rx={} bssid_err={} bssid_last={:?} ",
+                            "bssid_inv={} bssid_nfu={} inv_lens={:?}"
                         ),
                         tx_ok,
                         net_device.pending_eth_tx_failures(),
@@ -5395,7 +5459,14 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         pri_ok,
                         fb_ok,
                         rx_prot,
-                        prot_info
+                        prot_info,
+                        eth_rx,
+                        bssid_rx,
+                        bssid_err,
+                        bssid_last,
+                        bssid_inv,
+                        bssid_nfu,
+                        inv_lens
                     );
                 }
                 if now_u64.saturating_sub(last_ip_acquired_ms) >= 90_000

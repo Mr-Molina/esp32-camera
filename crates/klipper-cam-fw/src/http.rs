@@ -2934,7 +2934,9 @@ button{margin-top:14px;background:#007acc;border:none;cursor:pointer;font-weight
 /// SoftAP `GET /setup` HTML form suffix (direct `POST /setup` submission).
 const SETUP_AP_HTML_SUFFIX: &str = "\
 <form method=\"POST\" action=\"/setup\">\
-<label>Wi-Fi SSID</label><input name=\"ssid\" maxlength=\"32\" required>\
+<button type=\"button\" onclick=\"sc(1)\">Scan Wi-Fi</button>\
+<select id=\"ss\" onchange=\"ps()\"><option value=\"\">-- Select network --</option></select>\
+<label>Wi-Fi SSID</label><input id=\"ssid\" name=\"ssid\" maxlength=\"32\" required>\
 <label>Wi-Fi Passphrase (8-63 chars)</label>\
 <input name=\"pass\" type=\"password\" maxlength=\"63\" autocomplete=\"off\">\
 <label>OTA Token (16-64 chars)</label>\
@@ -2949,7 +2951,15 @@ placeholder=\"&gt;= 16 chars\" required autocomplete=\"off\">\
 <label>Prefix Length (8-30)</label><input name=\"prefix\" value=\"24\" placeholder=\"24\">\
 </div><button type=\"submit\">Save &amp; Reboot</button></form></div>\
 <script>function tg(){document.getElementById('sip').style.display=\
-document.getElementById('im').value==='static'?'block':'none';}tg();</script>\
+document.getElementById('im').value==='static'?'block':'none';}\
+function ps(){var v=document.getElementById('ss').value;if(v)document.getElementById('ssid').value=v;}\
+function sc(r){var s=document.getElementById('ss');s.options[0].text='Scanning...';\
+fetch('/setup/scan'+(r?'?refresh=1':'')).then(function(x){return x.json();}).then(function(a){\
+s.length=1;a.forEach(function(n){var o=document.createElement('option');o.value=n.ssid;\
+o.text=n.ssid+' ('+n.rssi+'dBm'+(n.enc?',WPA':'')+')';s.add(o);});\
+s.options[0].text=a.length?'-- Select network --':'-- None found --';\
+}).catch(function(){s.options[0].text='-- Scan failed --';});}\
+tg();sc(0);</script>\
 </body></html>";
 
 /// STA-mode `GET /setup` HTML form suffix (authenticated `fetch('/setup')`
@@ -3015,12 +3025,30 @@ border:1px solid #633}a{color:#569cd6}\
 const SETUP_ERR_HTML_SUFFIX: &str =
     "</p><p><a href=\"/setup\">Back to setup</a></p></div></body></html>";
 
+/// Summary of a nearby Wi-Fi network returned by `GET /setup/scan`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WifiScanEntry<'a> {
+    /// UTF-8 SSID string.
+    pub ssid: &'a str,
+    /// Peak observed RSSI in dBm.
+    pub rssi: i8,
+    /// 20 MHz channel (`1..=14`).
+    pub channel: u8,
+    /// `true` if the network requires WEP/WPA/RSN encryption.
+    pub encrypted: bool,
+}
+
 /// Outcome of handling one SoftAP Setup Mode HTTP request via
 /// [`handle_setup_http_request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupHttpOutcome {
     /// Complete HTTP response of `usize` bytes was written to `out_buf`.
     Responded(usize),
+    /// Client requested `GET /setup/scan` (or `GET /setup/scan?refresh=1`).
+    ScanRequested {
+        /// `true` when `?refresh=1` was passed to force an active rescan.
+        refresh: bool,
+    },
     /// Valid [`ProvisionedConfig`] was parsed and a `200 OK` reboot page of
     /// `resp_len` bytes was written to `out_buf`.
     SavedAndReboot {
@@ -3406,6 +3434,85 @@ fn parse_setup_post_config(req: &HttpRequest<'_>) -> Result<ProvisionedConfig, &
 /// RFC 8908 Captive Portal API JSON payload returned by `GET /capport`.
 const CAPPORT_JSON_BODY: &str = r#"{"captive":true,"user-portal-url":"http://192.168.4.1/setup"}"#;
 
+/// Zero-allocation byte-counter implementing [`core::fmt::Write`] for
+/// computing exact `Content-Length` before serializing JSON responses.
+struct CountWriter(usize);
+
+impl core::fmt::Write for CountWriter {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0 = self.0.saturating_add(s.len());
+        Ok(())
+    }
+}
+
+/// Escapes a UTF-8 string as a JSON string value (without surrounding quotes),
+/// escaping `"`, `\`, and all ASCII control characters `< 0x20`.
+fn write_json_escaped(w: &mut impl core::fmt::Write, s: &str) -> core::fmt::Result {
+    for ch in s.chars() {
+        match ch {
+            '"' => w.write_str("\\\"")?,
+            '\\' => w.write_str("\\\\")?,
+            '\x08' => w.write_str("\\b")?,
+            '\x0c' => w.write_str("\\f")?,
+            '\n' => w.write_str("\\n")?,
+            '\r' => w.write_str("\\r")?,
+            '\t' => w.write_str("\\t")?,
+            c if (c as u32) < 0x20 => write!(w, "\\u{:04x}", c as u32)?,
+            c => w.write_char(c)?,
+        }
+    }
+    Ok(())
+}
+
+/// Writes the JSON array body for [`write_setup_scan_json`].
+fn write_setup_scan_json_body(
+    w: &mut impl core::fmt::Write,
+    entries: &[WifiScanEntry<'_>],
+) -> core::fmt::Result {
+    w.write_str("[")?;
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            w.write_str(",")?;
+        }
+        w.write_str("{\"ssid\":\"")?;
+        write_json_escaped(w, entry.ssid)?;
+        write!(
+            w,
+            "\",\"rssi\":{},\"channel\":{},\"enc\":{}}}",
+            entry.rssi, entry.channel, entry.encrypted
+        )?;
+    }
+    w.write_str("]")
+}
+
+/// Writes the SoftAP `GET /setup/scan` `200 OK` JSON response containing
+/// discovered nearby Wi-Fi networks with strict security/no-store headers.
+pub fn write_setup_scan_json(
+    entries: &[WifiScanEntry<'_>],
+    out_buf: &mut [u8],
+) -> Result<usize, HttpError> {
+    let mut counter = CountWriter(0);
+    write_setup_scan_json_body(&mut counter, entries).map_err(|_| HttpError::BufferTooSmall)?;
+    let body_len = counter.0;
+
+    let mut writer = SliceWriter::new(out_buf);
+    write!(
+        writer,
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/json\r\n\
+         X-Frame-Options: DENY\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\
+         Content-Length: {}\r\n\r\n",
+        body_len
+    )
+    .map_err(|_| HttpError::BufferTooSmall)?;
+    write_setup_scan_json_body(&mut writer, entries).map_err(|_| HttpError::BufferTooSmall)?;
+    Ok(writer.written_len())
+}
+
 /// Writes the RFC 8908 `GET /capport` JSON status response.
 fn write_capport_json(out_buf: &mut [u8]) -> Result<usize, HttpError> {
     let mut writer = SliceWriter::new(out_buf);
@@ -3573,6 +3680,12 @@ pub fn handle_setup_http_request(
         (HttpMethod::Get, "/setup") => {
             let n = write_softap_setup_get_html(mac, ap_ssid, current_ssid, out_buf).unwrap_or(0);
             SetupHttpOutcome::Responded(n)
+        }
+        (HttpMethod::Get, "/setup/scan") => {
+            let refresh = req
+                .query
+                .is_some_and(|q| q.split('&').any(|kv| kv == "refresh=1"));
+            SetupHttpOutcome::ScanRequested { refresh }
         }
         (HttpMethod::Post, "/setup") => match parse_setup_post_config(&req) {
             Ok(config) => match write_softap_setup_saved_html(out_buf) {
@@ -6250,6 +6363,65 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         ] {
             assert!(html.contains(field), "missing input {field}");
         }
+        assert!(html.contains("Scan Wi-Fi"));
+        assert!(html.contains("<select id=\"ss\" onchange=\"ps()\">"));
+        assert!(html.contains("id=\"ssid\""));
+        assert!(html.contains("sc(0);"));
+    }
+
+    #[test]
+    fn test_softap_setup_scan_endpoint_and_json_escaping() {
+        let mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
+        let mut out_buf = [0u8; 4096];
+
+        let outcome = handle_setup_http_request(
+            b"GET /setup/scan HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
+            &mac,
+            "KlipperCam-Setup-D4EC",
+            "",
+            &mut out_buf,
+        );
+        assert_eq!(outcome, SetupHttpOutcome::ScanRequested { refresh: false });
+
+        let outcome_refresh = handle_setup_http_request(
+            b"GET /setup/scan?refresh=1 HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
+            &mac,
+            "KlipperCam-Setup-D4EC",
+            "",
+            &mut out_buf,
+        );
+        assert_eq!(
+            outcome_refresh,
+            SetupHttpOutcome::ScanRequested { refresh: true }
+        );
+
+        let entries = [
+            WifiScanEntry {
+                ssid: "Lab\"Net\\1\n\x07",
+                rssi: -55,
+                channel: 6,
+                encrypted: true,
+            },
+            WifiScanEntry {
+                ssid: "GuestOpen",
+                rssi: -72,
+                channel: 11,
+                encrypted: false,
+            },
+        ];
+        let n = write_setup_scan_json(&entries, &mut out_buf).expect("valid scan JSON");
+        let view = HttpResponseView::parse(&out_buf[..n]).expect("valid 200 JSON");
+        assert_eq!(view.status_code, 200);
+        assert_eq!(view.content_type, Some("application/json"));
+        assert_eq!(view.cache_control, Some("no-store"));
+        assert!(view.headers_raw.contains("X-Frame-Options: DENY"));
+        assert!(view.headers_raw.contains("X-Content-Type-Options: nosniff"));
+        assert!(view.headers_raw.contains("Connection: close"));
+        assert_eq!(
+            core::str::from_utf8(view.body).expect("UTF-8 JSON"),
+            "[{\"ssid\":\"Lab\\\"Net\\\\1\\n\\u0007\",\"rssi\":-55,\"channel\":6,\"enc\":true},\
+             {\"ssid\":\"GuestOpen\",\"rssi\":-72,\"channel\":11,\"enc\":false}]"
+        );
     }
 
     #[test]
