@@ -55,6 +55,25 @@ impl Drop for ConsumerActiveGuard<'_> {
     }
 }
 
+/// RAII guard committing the batched consumer `tail` once and clearing
+/// `consumer_active` on batch exit or unwind.
+struct BatchConsumerGuard<'a> {
+    tail_atomic: &'a AtomicUsize,
+    consumer_active: &'a AtomicBool,
+    tail: usize,
+    consumed: bool,
+}
+
+impl Drop for BatchConsumerGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.consumed {
+            self.tail_atomic.store(self.tail, Ordering::Release);
+        }
+        self.consumer_active.store(false, Ordering::Release);
+    }
+}
+
 /// Bounded lock-free SPSC ring buffer for inter-core JPEG streaming.
 pub struct Core1JpegSpsc<const SLOTS: usize> {
     head: AtomicUsize,
@@ -147,6 +166,22 @@ impl<const SLOTS: usize> Core1JpegSpsc<SLOTS> {
         true
     }
 
+    /// Returns a clamped payload slice view and flags for the slot at `tail`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must hold `consumer_active`, ensure `tail < SLOTS`, and ensure
+    /// `tail != head` (so the producer cannot concurrently write `tail`).
+    #[inline]
+    unsafe fn slot_view(&self, tail: usize) -> (&[u8], u8) {
+        let slot_ptr = self.slots[tail].get();
+        // JUSTIFICATION: Consumer borrows immutable view of slot at `tail`.
+        // SAFETY: `consumer_active` blocks re-entrancy and `tail != head`.
+        let slot = unsafe { &*slot_ptr };
+        let clamped_len = usize::from(slot.len).min(JPEG_SPSC_CHUNK_BYTES);
+        (&slot.data[..clamped_len], slot.flags)
+    }
+
     /// Pops the next available chunk and passes its slice and flags to `f`.
     ///
     /// Returns `Some(res)` if a chunk was consumed, or `None` if empty or if
@@ -165,12 +200,18 @@ impl<const SLOTS: usize> Core1JpegSpsc<SLOTS> {
     // 3. Provenance & Initialization: Slot data was committed by producer
     //    prior to `head` store with `Ordering::Release`.
     // 4. Disjoint access & Aliasing: `consumer_active` CAS blocks concurrent
-    //    or re-entrant consumer calls (`pop_with` / `reset_consumer`), and
-    //    producer cannot overwrite `tail` until `tail` advances.
+    //    or re-entrant consumer calls (`pop_with` / `pop_batch_with` /
+    //    `reset_consumer`), and producer cannot overwrite `tail` until `tail`
+    //    advances.
     // 5. Atomic synchronization: Consumer checks `head` via `Ordering::Acquire`
-    //    before reading slot, and stores `tail` with `Ordering::Release`.
+    //    before acquiring `consumer_active` (zero CAS/barriers on empty polls),
+    //    re-verifies `tail != head` under the guard, and stores `tail` with
+    //    `Ordering::Release`.
     // 6. Panic freedom & no_std safety: `len` is clamped to chunk capacity.
     pub unsafe fn pop_with<R>(&self, f: impl FnOnce(&[u8], u8) -> R) -> Option<R> {
+        if self.tail.load(Ordering::Relaxed) == self.head.load(Ordering::Acquire) {
+            return None;
+        }
         if self
             .consumer_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -184,23 +225,95 @@ impl<const SLOTS: usize> Core1JpegSpsc<SLOTS> {
         if tail == self.head.load(Ordering::Acquire) {
             return None;
         }
-        let slot_ptr = self.slots[tail].get();
-        // JUSTIFICATION: Consumer borrows immutable view of slot at `tail`.
-        // SAFETY: `consumer_active` blocks re-entrancy and `tail != head`.
+        // JUSTIFICATION: Read validated slot payload under active consumer guard.
+        // SAFETY: `consumer_active` is held, `tail < SLOTS`, and `tail != head`.
         let res = unsafe {
-            let slot = &*slot_ptr;
-            let len = usize::from(slot.len);
-            let clamped_len = if len <= JPEG_SPSC_CHUNK_BYTES {
-                len
-            } else {
-                JPEG_SPSC_CHUNK_BYTES
-            };
-            f(&slot.data[..clamped_len], slot.flags)
+            let (data, flags) = self.slot_view(tail);
+            f(data, flags)
         };
         let mask = SLOTS - 1;
         let next_tail = (tail + 1) & mask;
         self.tail.store(next_tail, Ordering::Release);
         Some(res)
+    }
+
+    /// Pops up to `max_chunks` available chunks in FIFO order, passing each
+    /// chunk slice and flags to `f`, and returns the number of chunks popped.
+    ///
+    /// Acquires `consumer_active` at most once per non-empty batch and commits
+    /// `tail` with `Ordering::Release` once at batch end. Returns `0` with zero
+    /// CAS barriers when `max_chunks == 0` or the ring is empty, or if another
+    /// consumer call is already active.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called by the designated single consumer thread / core,
+    /// and `f` must not invoke consumer methods re-entrantly.
+    // JUSTIFICATION: Batched lock-free SPSC drain amortizes atomic barriers.
+    // SAFETY:
+    // 1. Alignment & Non-null: Every `self.slots[tail]` is inline and
+    //    4-byte aligned via `#[repr(C, align(4))]`.
+    // 2. Memory layout & Bounds: `tail` wraps with `& (SLOTS - 1)` for
+    //    power-of-two `SLOTS`, keeping `tail < SLOTS`.
+    // 3. Provenance & Initialization: Producer commits slots prior to `head`
+    //    `Release` store; consumer observes them via `head` `Acquire` load.
+    // 4. Disjoint access & Aliasing: `consumer_active` CAS blocks concurrent
+    //    or re-entrant consumer calls; keeping `self.tail` unchanged during
+    //    the batch guarantees producer cannot overwrite any slot in the batch.
+    // 5. Atomic synchronization: Empty polls exit on `head == tail` (`Acquire`)
+    //    without CAS; non-empty batches commit `tail` (`Release`) once via
+    //    `BatchConsumerGuard` before clearing `consumer_active`.
+    // 6. Panic freedom & no_std safety: `slot_view` clamps payload length.
+    pub unsafe fn pop_batch_with<F>(&self, max_chunks: usize, mut f: F) -> usize
+    where
+        F: FnMut(&[u8], u8),
+    {
+        if max_chunks == 0 {
+            return 0;
+        }
+        if self.tail.load(Ordering::Relaxed) == self.head.load(Ordering::Acquire) {
+            return 0;
+        }
+        if self
+            .consumer_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return 0;
+        }
+
+        let initial_tail = self.tail.load(Ordering::Relaxed);
+        let mut guard = BatchConsumerGuard {
+            tail_atomic: &self.tail,
+            consumer_active: &self.consumer_active,
+            tail: initial_tail,
+            consumed: false,
+        };
+
+        let mut head = self.head.load(Ordering::Acquire);
+        let mask = SLOTS - 1;
+        let mut count = 0usize;
+
+        while count < max_chunks {
+            if guard.tail == head {
+                head = self.head.load(Ordering::Acquire);
+                if guard.tail == head {
+                    break;
+                }
+            }
+            // JUSTIFICATION: Read validated slot payload under batch guard.
+            // SAFETY: `consumer_active` is held, `guard.tail < SLOTS`, and
+            // `guard.tail != head` with `head` loaded via `Ordering::Acquire`.
+            unsafe {
+                let (data, flags) = self.slot_view(guard.tail);
+                f(data, flags);
+            }
+            guard.tail = (guard.tail + 1) & mask;
+            guard.consumed = true;
+            count += 1;
+        }
+
+        count
     }
 
     /// Resets the consumer index to match current head, discarding pending
@@ -422,5 +535,90 @@ mod tests {
             assert_eq!(got, Some(expected));
         }
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn test_spsc_empty_poll_leaves_consumer_inactive() {
+        let ring = Core1JpegSpsc::<8>::new();
+        assert!(ring.is_empty());
+
+        // JUSTIFICATION: Single-threaded test consumer empty poll.
+        // SAFETY: Single consumer in test context.
+        let popped = unsafe { ring.pop_with(|_, _| 1u8) };
+        assert_eq!(popped, None);
+        assert!(!ring.consumer_active.load(Ordering::Relaxed));
+
+        // JUSTIFICATION: Single-threaded test consumer empty batch poll.
+        // SAFETY: Single consumer in test context.
+        let batch_count = unsafe { ring.pop_batch_with(8, |_, _| {}) };
+        assert_eq!(batch_count, 0);
+        assert!(!ring.consumer_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_spsc_pop_batch_with_wraparound_limit_and_reentrancy() {
+        let ring = Core1JpegSpsc::<8>::new();
+        for i in 1..=5u8 {
+            let flags = if i == 1 { SPSC_FLAG_SOF } else { 0 };
+            // JUSTIFICATION: Single-threaded test producer push.
+            // SAFETY: Single producer in test context.
+            assert!(unsafe { ring.push_chunk(&[i; 12], flags) });
+        }
+
+        // max_chunks == 0 leaves everything untouched.
+        // JUSTIFICATION: Single-threaded test consumer zero-max batch.
+        // SAFETY: Single consumer in test context.
+        let zero_popped = unsafe { ring.pop_batch_with(0, |_, _| panic!("must not run")) };
+        assert_eq!(zero_popped, 0);
+
+        let mut seen = alloc::vec::Vec::new();
+        // JUSTIFICATION: Single-threaded test consumer partial batch.
+        // SAFETY: Single consumer in test context.
+        let first_batch = unsafe {
+            ring.pop_batch_with(3, |data, flags| {
+                seen.push((data[0], data.len(), flags));
+            })
+        };
+        assert_eq!(first_batch, 3);
+        assert_eq!(
+            seen,
+            alloc::vec![(1, 12, SPSC_FLAG_SOF), (2, 12, 0), (3, 12, 0)]
+        );
+        assert!(!ring.is_empty());
+
+        // Push 4 more chunks (6..=9) wrapping around the 8-slot ring.
+        for i in 6..=9u8 {
+            let flags = if i == 9 { SPSC_FLAG_EOF } else { 0 };
+            // JUSTIFICATION: Single-threaded test producer push.
+            // SAFETY: Single producer in test context.
+            assert!(unsafe { ring.push_chunk(&[i; 8], flags) });
+        }
+
+        seen.clear();
+        // JUSTIFICATION: Single-threaded test consumer batch drain across wrap.
+        // SAFETY: Single consumer in test context.
+        let second_batch = unsafe {
+            ring.pop_batch_with(16, |data, flags| {
+                seen.push((data[0], data.len(), flags));
+                // Re-entrant consumer calls inside batch closure must be blocked.
+                ring.reset_consumer();
+                assert!(ring.pop_with(|_, _| 42u8).is_none());
+                assert_eq!(ring.pop_batch_with(4, |_, _| {}), 0);
+            })
+        };
+        assert_eq!(second_batch, 6);
+        assert_eq!(
+            seen,
+            alloc::vec![
+                (4, 12, 0),
+                (5, 12, 0),
+                (6, 8, 0),
+                (7, 8, 0),
+                (8, 8, 0),
+                (9, 8, SPSC_FLAG_EOF),
+            ]
+        );
+        assert!(ring.is_empty());
+        assert!(!ring.consumer_active.load(Ordering::Relaxed));
     }
 }

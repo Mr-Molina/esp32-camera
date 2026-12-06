@@ -95,6 +95,17 @@ impl<'a> PingPongFrameBuffer<'a> {
         }
     }
 
+    /// Returns exclusive mutable access to the currently inactive back-buffer
+    /// slot for staging or DMA writes.
+    #[inline]
+    pub fn inactive_slot_mut(&mut self) -> &mut [u8] {
+        if self.active_is_b {
+            self.slot_a
+        } else {
+            self.slot_b
+        }
+    }
+
     /// Splits the borrow across the disjoint back-buffer (`&mut [u8]`) and active
     /// front-buffer (`&[u8]`), enabling callers to stage or DMA-extract a new
     /// frame into the inactive slot while concurrently reading the active frame.
@@ -137,17 +148,11 @@ impl<'a> PingPongFrameBuffer<'a> {
             return Err(CameraError::InvalidArg);
         }
         let new_len = new_frame.len();
-        if self.active_is_b {
-            if new_len > self.slot_a.len() {
-                return Err(CameraError::BufferTooSmall);
-            }
-            self.slot_a[..new_len].copy_from_slice(new_frame);
-        } else {
-            if new_len > self.slot_b.len() {
-                return Err(CameraError::BufferTooSmall);
-            }
-            self.slot_b[..new_len].copy_from_slice(new_frame);
+        let slot = self.inactive_slot_mut();
+        if new_len > slot.len() {
+            return Err(CameraError::BufferTooSmall);
         }
+        slot[..new_len].copy_from_slice(new_frame);
         self.commit_inactive(new_len)
     }
 }
@@ -159,6 +164,7 @@ impl<'a> PingPongFrameBuffer<'a> {
 /// guaranteeing sound zero-`unsafe` scoped borrows via
 /// [`TripleFrameBuffer::slot_bytes`] (`M-018` / `C3-002`).
 #[derive(Debug, PartialEq, Eq)]
+#[must_use]
 pub struct PinnedFrameSlot {
     slot_idx: usize,
     len: usize,
@@ -363,7 +369,6 @@ impl<'a> TripleFrameBuffer<'a> {
     /// Pins the currently active read slot, returning a move-only
     /// [`PinnedFrameSlot`] token that protects the slot from promotion or
     /// write recycling until [`Self::unpin_slot`] is called (`M-018`).
-    #[must_use]
     pub fn pin_active_slot(&mut self) -> PinnedFrameSlot {
         let idx = self.read_idx;
         self.pin_counts[idx] = self.pin_counts[idx].saturating_add(1);
@@ -377,7 +382,6 @@ impl<'a> TripleFrameBuffer<'a> {
     /// Pins the latest committed snapshot slot (`ready_idx` if a newer frame is
     /// ready, else `read_idx`), protecting it from recycling until
     /// [`Self::unpin_slot`] is called (`M-018`).
-    #[must_use]
     pub fn pin_latest_snapshot_slot(&mut self) -> PinnedFrameSlot {
         let idx = if self.has_new_ready {
             self.ready_idx
@@ -425,6 +429,14 @@ impl<'a> TripleFrameBuffer<'a> {
         self.slots[self.write_idx]
     }
 
+    /// Returns `true` if neither the ready slot nor the write slot is pinned
+    /// by an active reader, allowing [`Self::commit_write_slot`] to proceed.
+    #[inline]
+    #[must_use]
+    pub const fn can_commit_write(&self) -> bool {
+        self.pin_counts[self.ready_idx] == 0 && self.pin_counts[self.write_idx] == 0
+    }
+
     /// Commits `new_len` bytes written into the staging/write slot.
     ///
     /// Swaps the write and ready slots, sets `has_new_ready = true`, and
@@ -441,7 +453,7 @@ impl<'a> TripleFrameBuffer<'a> {
         if new_len == 0 || new_len > self.slots[self.write_idx].len() {
             return Err(CameraError::InvalidArg);
         }
-        if self.pin_counts[self.ready_idx] != 0 || self.pin_counts[self.write_idx] != 0 {
+        if !self.can_commit_write() {
             return Err(CameraError::InvalidState);
         }
         let next_seq = self.latest_seq.wrapping_add(1);
@@ -773,5 +785,75 @@ mod tests {
         assert_eq!(tfb.commit_write_slot(0), Err(CameraError::InvalidArg));
         // Commit oversized length rejected
         assert_eq!(tfb.commit_write_slot(17), Err(CameraError::InvalidArg));
+    }
+
+    #[test]
+    fn test_ping_pong_inactive_slot_mut_writes_and_flips() {
+        let mut slot_a = [0u8; 32];
+        let mut slot_b = [0u8; 32];
+        let frame1 = [0xFF, 0xD8, 0x01, 0xFF, 0xD9];
+        let frame2 = [0xFF, 0xD8, 0x02, 0x03, 0xFF, 0xD9];
+        let frame3 = [0xFF, 0xD8, 0x04, 0x05, 0x06, 0xFF, 0xD9];
+
+        let mut pp = PingPongFrameBuffer::new(&mut slot_a, &mut slot_b, &frame1)
+            .expect("initialize PingPongFrameBuffer");
+        assert_eq!(pp.active_slot_index(), 0);
+
+        {
+            let back = pp.inactive_slot_mut();
+            assert_eq!(back.len(), 32);
+            back[..frame2.len()].copy_from_slice(&frame2);
+        }
+        assert_eq!(pp.active_frame(), &frame1);
+        assert_eq!(pp.commit_inactive(frame2.len()), Ok(2));
+        assert_eq!(pp.active_slot_index(), 1);
+        assert_eq!(pp.active_frame(), &frame2);
+
+        {
+            let back = pp.inactive_slot_mut();
+            assert_eq!(&back[..frame1.len()], &frame1);
+            back[..frame3.len()].copy_from_slice(&frame3);
+        }
+        assert_eq!(pp.commit_inactive(frame3.len()), Ok(3));
+        assert_eq!(pp.active_slot_index(), 0);
+        assert_eq!(pp.active_frame(), &frame3);
+    }
+
+    #[test]
+    fn test_triple_frame_buffer_can_commit_write_tracks_pins() {
+        let mut slot_a = [0u8; 32];
+        let mut slot_b = [0u8; 32];
+        let mut slot_c = [0u8; 32];
+        let init = [0xFF, 0xD8, 0x01, 0xFF, 0xD9];
+
+        let mut tfb = TripleFrameBuffer::new(&mut slot_a, &mut slot_b, &mut slot_c, &init)
+            .expect("initialize TripleFrameBuffer");
+        assert!(tfb.can_commit_write());
+
+        // Pinning active read slot must still allow write commits.
+        let active_pin = tfb.pin_active_slot();
+        assert!(tfb.can_commit_write());
+        let frame2 = [0xFF, 0xD8, 0x02, 0xFF, 0xD9];
+        tfb.write_slot_mut()[..frame2.len()].copy_from_slice(&frame2);
+        assert_eq!(tfb.commit_write_slot(frame2.len()), Ok(2));
+        assert!(tfb.can_commit_write());
+
+        // Pinning ready snapshot slot blocks recycling ready_idx into write_idx.
+        let snap_pin = tfb.pin_latest_snapshot_slot();
+        assert!(!tfb.can_commit_write());
+        let frame3 = [0xFF, 0xD8, 0x03, 0xFF, 0xD9];
+        tfb.write_slot_mut()[..frame3.len()].copy_from_slice(&frame3);
+        assert_eq!(
+            tfb.commit_write_slot(frame3.len()),
+            Err(CameraError::InvalidState)
+        );
+
+        // Unpinning snapshot slot restores write-commit eligibility.
+        tfb.unpin_slot(snap_pin);
+        assert!(tfb.can_commit_write());
+        assert_eq!(tfb.commit_write_slot(frame3.len()), Ok(3));
+
+        tfb.unpin_slot(active_pin);
+        assert!(tfb.can_commit_write());
     }
 }

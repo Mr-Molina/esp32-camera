@@ -19,6 +19,7 @@ use crate::frames_80211::parse_beacon_or_probe_resp;
 use crate::frames_80211::parse_deauth_or_disassoc;
 use crate::frames_80211::rx_80211_data_to_eth_ext;
 use crate::frames_80211::volatile_zeroize;
+use crate::frames_80211::CcmpRxMeta;
 use crate::frames_80211::FrameError;
 use crate::frames_80211::FrameType;
 use crate::frames_80211::RxDataOutcome;
@@ -350,6 +351,125 @@ impl Drop for StaMacCore {
 }
 
 impl StaMacCore {
+    /// Initializes a `StaMacCore` directly inside `slot`, avoiding a large
+    /// stack allocation when instantiating inside static or heap storage.
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>, sta_mac: [u8; 6]) -> &mut Self {
+        let ptr = slot.as_mut_ptr();
+        // Compile-time guard: fails to compile if any field is added to `Self`
+        // without updating `init_in_place`.
+        let _ = |s: &Self| {
+            let Self {
+                sta_mac: _,
+                state: _,
+                config: _,
+                rate_ctrl: _,
+                wpa: _,
+                current_channel: _,
+                seq_num: _,
+                candidates: _,
+                candidate_count: _,
+                failed_bssids: _,
+                failed_bssid_counts: _,
+                failed_bssid_len: _,
+                current_scan_channel: _,
+                channel_dwell_start_ms: _,
+                state_entered_ms: _,
+                last_tx_or_rx_ms: _,
+                backoff_ms: _,
+                reconnect_due_ms: _,
+                selected_candidate: _,
+                aid: _,
+                last_rssi: _,
+                cached_pmk: _,
+                cached_pmk_hex: _,
+                pmk_cached: _,
+                pmk_cache_ssid: _,
+                pmk_cache_ssid_len: _,
+                pmk_cache_passphrase: _,
+                pmk_cache_passphrase_len: _,
+                assoc_ie: _,
+                assoc_ie_len: _,
+                ptk: _,
+                ptk_tx_pn: _,
+                unicast_rx_pn_qos: _,
+                unicast_rx_pn_non_qos: _,
+                gtk: _,
+                gtk_rx_pn: _,
+                active_gtk_id: _,
+                tx_buf: _,
+                scratch_buf: _,
+                eth_buf: _,
+                data_tx_primary_ok: _,
+                data_tx_fallback_ok: _,
+            } = s;
+        };
+
+        // JUSTIFICATION: Initializing `StaMacCore` (~8.5 KiB) directly inside a
+        // caller-provided `MaybeUninit` slot avoids allocating an ~8.5 KiB
+        // struct temporary on the 8 KiB Xtensa task stack.
+        // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, so it is non-null,
+        // properly aligned, and uniquely borrowed for `Self`. Every field of
+        // `Self` is explicitly initialized via `addr_of_mut!` + `.write(...)`
+        // or `write_bytes` without forming intermediate references to
+        // uninitialized memory before `slot.assume_init_mut()`.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).sta_mac).write(sta_mac);
+            core::ptr::addr_of_mut!((*ptr).state).write(StaState::Idle);
+            core::ptr::addr_of_mut!((*ptr).config).write(StaConnectConfig::new());
+            core::ptr::addr_of_mut!((*ptr).rate_ctrl).write(RateController::new());
+            core::ptr::addr_of_mut!((*ptr).wpa).write(WpaStaStateMachine::new());
+            core::ptr::addr_of_mut!((*ptr).current_channel).write(1);
+            core::ptr::addr_of_mut!((*ptr).seq_num).write(0);
+            let cands_ptr = core::ptr::addr_of_mut!((*ptr).candidates).cast::<ScanCandidate>();
+            let mut i = 0;
+            while i < MAX_SCAN_CANDIDATES {
+                cands_ptr.add(i).write(EMPTY_CANDIDATE);
+                i += 1;
+            }
+            core::ptr::addr_of_mut!((*ptr).candidate_count).write(0);
+            core::ptr::addr_of_mut!((*ptr).failed_bssids).write([[0u8; 6]; MAX_FAILED_BSSIDS]);
+            core::ptr::addr_of_mut!((*ptr).failed_bssid_counts).write([0u8; MAX_FAILED_BSSIDS]);
+            core::ptr::addr_of_mut!((*ptr).failed_bssid_len).write(0);
+            core::ptr::addr_of_mut!((*ptr).current_scan_channel).write(1);
+            core::ptr::addr_of_mut!((*ptr).channel_dwell_start_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).state_entered_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_tx_or_rx_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).backoff_ms).write(INITIAL_BACKOFF_MS);
+            core::ptr::addr_of_mut!((*ptr).reconnect_due_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).selected_candidate).write(None);
+            core::ptr::addr_of_mut!((*ptr).aid).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_rssi).write(-127);
+            core::ptr::addr_of_mut!((*ptr).cached_pmk).write([0u8; 32]);
+            core::ptr::addr_of_mut!((*ptr).cached_pmk_hex).write([0u8; 64]);
+            core::ptr::addr_of_mut!((*ptr).pmk_cached).write(false);
+            core::ptr::addr_of_mut!((*ptr).pmk_cache_ssid).write([0u8; 32]);
+            core::ptr::addr_of_mut!((*ptr).pmk_cache_ssid_len).write(0);
+            core::ptr::addr_of_mut!((*ptr).pmk_cache_passphrase).write([0u8; 64]);
+            core::ptr::addr_of_mut!((*ptr).pmk_cache_passphrase_len).write(0);
+            core::ptr::addr_of_mut!((*ptr).assoc_ie).write([0u8; 128]);
+            core::ptr::addr_of_mut!((*ptr).assoc_ie_len).write(0);
+            core::ptr::addr_of_mut!((*ptr).ptk).write(None);
+            core::ptr::addr_of_mut!((*ptr).ptk_tx_pn).write(0);
+            core::ptr::addr_of_mut!((*ptr).unicast_rx_pn_qos).write([0u64; 16]);
+            core::ptr::addr_of_mut!((*ptr).unicast_rx_pn_non_qos).write(0);
+            core::ptr::addr_of_mut!((*ptr).gtk).write([None; 4]);
+            core::ptr::addr_of_mut!((*ptr).gtk_rx_pn).write([0u64; 4]);
+            core::ptr::addr_of_mut!((*ptr).active_gtk_id).write(None);
+            core::ptr::addr_of_mut!((*ptr).tx_buf)
+                .cast::<u8>()
+                .write_bytes(0, 1600);
+            core::ptr::addr_of_mut!((*ptr).scratch_buf)
+                .cast::<u8>()
+                .write_bytes(0, 1600);
+            core::ptr::addr_of_mut!((*ptr).eth_buf)
+                .cast::<u8>()
+                .write_bytes(0, 1600);
+            core::ptr::addr_of_mut!((*ptr).data_tx_primary_ok).write(0);
+            core::ptr::addr_of_mut!((*ptr).data_tx_fallback_ok).write(0);
+            slot.assume_init_mut()
+        }
+    }
+
     /// Creates a new STA MAC core with the specified hardware MAC address.
     #[must_use]
     pub const fn new(sta_mac: [u8; 6]) -> Self {
@@ -466,7 +586,7 @@ impl StaMacCore {
     /// Returns the active BSSID if connected or in an association sequence.
     #[must_use]
     pub fn bssid(&self) -> Option<[u8; 6]> {
-        self.selected_candidate.map(|c| c.bssid)
+        self.selected_candidate.as_ref().map(|c| c.bssid)
     }
 
     /// Returns the active operating RF channel.
@@ -672,18 +792,24 @@ impl StaMacCore {
         sink: &mut dyn StaTxSink,
         mut on_eth_rx: F,
     ) -> Result<(), StaError> {
+        // Fast-path Addr1 unicast/multicast filter before full header parsing
+        // and stack copy of Addr1/Addr2/Addr3 (IEEE 802.11 Addr1 is bytes 4..10
+        // for all valid Control >=10 B and Mgmt/Data >=24 B frames).
+        if raw_mpdu.len() < 10 {
+            return Ok(());
+        }
+        let addr1 = &raw_mpdu[4..10];
+        let is_broadcast = (addr1[0] & 0x01) != 0;
+        if addr1 != self.sta_mac && !is_broadcast {
+            return Ok(());
+        }
+
         let parsed = match parse_80211_header(raw_mpdu) {
             Ok(p) => p,
             Err(_) => return Ok(()),
         };
 
-        let is_broadcast = (parsed.addr1[0] & 0x01) != 0;
-        let is_for_us = parsed.addr1 == self.sta_mac || is_broadcast;
-        if !is_for_us {
-            return Ok(());
-        }
-
-        if let Some(cand) = self.selected_candidate {
+        if let Some(cand) = self.selected_candidate.as_ref() {
             if parsed.addr2 == cand.bssid {
                 self.last_rssi = rssi;
             }
@@ -905,14 +1031,14 @@ impl StaMacCore {
             11 => {
                 // Auth Response is unicast-only to our STA MAC.
                 if self.state == StaState::AuthWait && parsed.addr1 == self.sta_mac {
-                    if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid {
+                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                        if parsed.addr2 == bssid {
                             let (seq, status) = parse_auth_resp(raw_mpdu)?;
                             if seq == 2 && status == 0 {
                                 let seq = self.next_seq();
                                 let len = build_assoc_req(
                                     &mut self.tx_buf,
-                                    cand.bssid,
+                                    bssid,
                                     self.sta_mac,
                                     self.config.ssid_bytes(),
                                     &self.assoc_ie[..self.assoc_ie_len],
@@ -938,12 +1064,12 @@ impl StaMacCore {
             1 => {
                 // Assoc Response is unicast-only to our STA MAC.
                 if self.state == StaState::AssocWait && parsed.addr1 == self.sta_mac {
-                    if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid {
+                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                        if parsed.addr2 == bssid {
                             let (status, aid) = parse_assoc_resp(raw_mpdu)?;
                             if status == 0 {
                                 self.aid = aid;
-                                sink.on_associated_bssid(cand.bssid)?;
+                                sink.on_associated_bssid(bssid)?;
                                 self.state = StaState::FourWayWait;
                                 self.state_entered_ms = now_ms;
                                 self.last_tx_or_rx_ms = now_ms;
@@ -965,9 +1091,8 @@ impl StaMacCore {
                         | StaState::FourWayWait
                         | StaState::Connected
                 ) {
-                    if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid && parse_deauth_or_disassoc(raw_mpdu).is_ok()
-                        {
+                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                        if parsed.addr2 == bssid && parse_deauth_or_disassoc(raw_mpdu).is_ok() {
                             self.handle_disconnection(now_ms, sink)?;
                         }
                     }
@@ -976,12 +1101,12 @@ impl StaMacCore {
             // Action/ADDBA Request is unicast-only and valid only when Connected.
             13 if self.state == StaState::Connected && parsed.addr1 == self.sta_mac => {
                 if let Ok((dialog_token, tid_param_set, _, _)) = parse_addba_req(raw_mpdu) {
-                    if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid {
+                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                        if parsed.addr2 == bssid {
                             let seq = self.next_seq();
                             let len = build_addba_decline(
                                 &mut self.tx_buf,
-                                cand.bssid,
+                                bssid,
                                 self.sta_mac,
                                 dialog_token,
                                 tid_param_set,
@@ -1125,12 +1250,15 @@ impl StaMacCore {
         if self.state != StaState::FourWayWait && self.state != StaState::Connected {
             return Ok(());
         }
-        let cand = match self.selected_candidate {
-            Some(c) => c,
+        let bssid = match self.selected_candidate.as_ref() {
+            Some(c) => c.bssid,
             None => return Ok(()),
         };
-        if parsed.addr2 != cand.bssid {
+        if parsed.addr2 != bssid {
             return Ok(());
+        }
+        if parsed.subtype != 0x00 && parsed.subtype != 0x08 {
+            return Err(StaError::Frame(FrameError::UnsupportedSubtype));
         }
 
         // Select the GTK slot matching the wire CCMP Key ID (supports GTK
@@ -1138,14 +1266,10 @@ impl StaMacCore {
         // returned by `ccmp_decrypt_mpdu` after MIC authentication.
         let is_group = (parsed.addr1[0] & 0x01) != 0;
         let gtk_arg = if parsed.is_protected && is_group {
-            let fc = u16::from_le_bytes([raw_mpdu[0], raw_mpdu[1]]);
-            let is_qos = parsed.subtype == 0x08;
-            let has_htc = is_qos && (fc & 0x8000) != 0;
-            let hdr_len = 24 + if is_qos { 2 } else { 0 } + if has_htc { 4 } else { 0 };
-            if raw_mpdu.len() < hdr_len + 8 {
+            if parsed.payload.len() < 8 {
                 return Err(StaError::Frame(FrameError::MalformedHeader));
             }
-            let wire_key_id = (raw_mpdu[hdr_len + 3] >> 6) & 0x03;
+            let wire_key_id = (parsed.payload[3] >> 6) & 0x03;
             self.gtk[usize::from(wire_key_id)]
                 .as_ref()
                 .map(|k| (wire_key_id, k))
@@ -1164,7 +1288,7 @@ impl StaMacCore {
             &mut self.eth_buf,
             self.ptk.as_ref(),
             gtk_arg,
-            &cand.bssid,
+            &bssid,
             &self.sta_mac,
             true,
             hw_ccmp_decrypted,
@@ -1195,98 +1319,7 @@ impl StaMacCore {
 
         match outcome {
             RxDataOutcome::Eapol { len: elen, ccmp } => {
-                // EAPOL must be unicast to sta_mac; once PTK is active or
-                // Connected, EAPOL MUST be CCMP-protected (CVE-2020-26140).
-                if parsed.addr1 != self.sta_mac {
-                    return Err(StaError::Frame(FrameError::MalformedHeader));
-                }
-                if (self.state == StaState::Connected || self.ptk.is_some())
-                    && (!parsed.is_protected || ccmp.is_none())
-                {
-                    return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
-                }
-
-                let mut snonce = [0u8; 32];
-                let mut offset = 0;
-                while offset < 32 {
-                    let r = match sink.hw_random_u32() {
-                        Ok(val) => val,
-                        Err(e) => {
-                            volatile_zeroize(&mut snonce);
-                            return Err(e);
-                        }
-                    };
-                    let bytes = r.to_le_bytes();
-                    let rem = 32 - offset;
-                    let to_copy = if rem < 4 { rem } else { 4 };
-                    snonce[offset..offset + to_copy].copy_from_slice(&bytes[..to_copy]);
-                    offset += to_copy;
-                }
-
-                let act_res = self
-                    .wpa
-                    .on_rx_eapol(&cand.bssid, &self.eth_buf[..elen], &snonce);
-                volatile_zeroize(&mut snonce);
-                let act = act_res?;
-                match act {
-                    RxEapolAction::Ignore => {}
-                    RxEapolAction::SendFrame(txf) => {
-                        let mut eth = [0u8; 512];
-                        let eth_len = 14 + txf.len;
-                        if eth_len > eth.len() {
-                            return Err(StaError::BufferTooSmall);
-                        }
-                        eth[0..6].copy_from_slice(&cand.bssid);
-                        eth[6..12].copy_from_slice(&self.sta_mac);
-                        eth[12..14].copy_from_slice(&[0x88, 0x8E]);
-                        eth[14..eth_len].copy_from_slice(&txf.data[..txf.len]);
-
-                        let seq = self.next_seq();
-                        let tx_pn = if self.ptk.is_some() {
-                            Some(self.allocate_ptk_tx_pn(now_ms, sink)?)
-                        } else {
-                            None
-                        };
-                        let tx_key = match (&self.ptk, tx_pn) {
-                            (Some(ref tk), Some(pn)) => Some((tk, 0u8, pn)),
-                            _ => None,
-                        };
-                        let mpdu_len = eth_to_80211_data(
-                            &mut self.tx_buf,
-                            &eth[..eth_len],
-                            cand.bssid,
-                            seq,
-                            tx_key,
-                        )?;
-                        let send_res = sink.send_mpdu(
-                            &self.tx_buf[..mpdu_len],
-                            self.rate_ctrl.mgmt_rate(),
-                            true,
-                            now_ms,
-                        );
-                        let tx_failed = send_res.is_err();
-                        let done_act = self.wpa.on_eapol_tx_complete(tx_failed);
-                        self.handle_tx_done_action(done_act, now_ms, sink)?;
-                        send_res?;
-                    }
-                    RxEapolAction::Deauth(reason) => {
-                        let seq = self.next_seq();
-                        let len = build_deauth(
-                            &mut self.tx_buf,
-                            cand.bssid,
-                            self.sta_mac,
-                            reason as u16,
-                            seq,
-                        )?;
-                        let _ = sink.send_mpdu(
-                            &self.tx_buf[..len],
-                            self.rate_ctrl.mgmt_rate(),
-                            false,
-                            now_ms,
-                        );
-                        self.handle_disconnection(now_ms, sink)?;
-                    }
-                }
+                self.handle_rx_eapol(bssid, parsed, elen, ccmp, now_ms, sink)?;
             }
             RxDataOutcome::Ethernet {
                 len: total_eth_len,
@@ -1303,6 +1336,106 @@ impl StaMacCore {
                 }
                 self.last_tx_or_rx_ms = now_ms;
                 on_eth_rx(&self.eth_buf[..total_eth_len]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Processes a received EAPOL handshake frame out-of-line so the fast
+    /// Ethernet RX path does not reserve `snonce` / `RxEapolAction` stack space.
+    #[inline(never)]
+    fn handle_rx_eapol(
+        &mut self,
+        bssid: [u8; 6],
+        parsed: &crate::frames_80211::ParsedFrame<'_>,
+        elen: usize,
+        ccmp: Option<CcmpRxMeta>,
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<(), StaError> {
+        // EAPOL must be unicast to sta_mac; once PTK is active or
+        // Connected, EAPOL MUST be CCMP-protected (CVE-2020-26140).
+        if parsed.addr1 != self.sta_mac {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+        if (self.state == StaState::Connected || self.ptk.is_some())
+            && (!parsed.is_protected || ccmp.is_none())
+        {
+            return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
+        }
+
+        let mut snonce = [0u8; 32];
+        let mut offset = 0;
+        while offset < 32 {
+            let r = match sink.hw_random_u32() {
+                Ok(val) => val,
+                Err(e) => {
+                    volatile_zeroize(&mut snonce);
+                    return Err(e);
+                }
+            };
+            let bytes = r.to_le_bytes();
+            let rem = 32 - offset;
+            let to_copy = if rem < 4 { rem } else { 4 };
+            snonce[offset..offset + to_copy].copy_from_slice(&bytes[..to_copy]);
+            offset += to_copy;
+        }
+
+        let act_res = self.wpa.on_rx_eapol(&bssid, &self.eth_buf[..elen], &snonce);
+        volatile_zeroize(&mut snonce);
+        let act = act_res?;
+        match act {
+            RxEapolAction::Ignore => {}
+            RxEapolAction::SendFrame(txf) => {
+                let eth_len = 14usize
+                    .checked_add(txf.len)
+                    .ok_or(StaError::BufferTooSmall)?;
+                if txf.len > txf.data.len() || eth_len > self.scratch_buf.len() {
+                    return Err(StaError::BufferTooSmall);
+                }
+                self.scratch_buf[0..6].copy_from_slice(&bssid);
+                self.scratch_buf[6..12].copy_from_slice(&self.sta_mac);
+                self.scratch_buf[12..14].copy_from_slice(&[0x88, 0x8E]);
+                self.scratch_buf[14..eth_len].copy_from_slice(&txf.data[..txf.len]);
+
+                let seq = self.next_seq();
+                let tx_pn = if self.ptk.is_some() {
+                    Some(self.allocate_ptk_tx_pn(now_ms, sink)?)
+                } else {
+                    None
+                };
+                let tx_key = match (&self.ptk, tx_pn) {
+                    (Some(ref tk), Some(pn)) => Some((tk, 0u8, pn)),
+                    _ => None,
+                };
+                let mpdu_len = eth_to_80211_data(
+                    &mut self.tx_buf,
+                    &self.scratch_buf[..eth_len],
+                    bssid,
+                    seq,
+                    tx_key,
+                )?;
+                let send_res = sink.send_mpdu(
+                    &self.tx_buf[..mpdu_len],
+                    self.rate_ctrl.mgmt_rate(),
+                    true,
+                    now_ms,
+                );
+                let tx_failed = send_res.is_err();
+                let done_act = self.wpa.on_eapol_tx_complete(tx_failed);
+                self.handle_tx_done_action(done_act, now_ms, sink)?;
+                send_res?;
+            }
+            RxEapolAction::Deauth(reason) => {
+                let seq = self.next_seq();
+                let len = build_deauth(&mut self.tx_buf, bssid, self.sta_mac, reason as u16, seq)?;
+                let _ = sink.send_mpdu(
+                    &self.tx_buf[..len],
+                    self.rate_ctrl.mgmt_rate(),
+                    false,
+                    now_ms,
+                );
+                self.handle_disconnection(now_ms, sink)?;
             }
         }
         Ok(())
@@ -1350,8 +1483,8 @@ impl StaMacCore {
                         self.unicast_rx_pn_qos.fill(0);
                         self.unicast_rx_pn_non_qos = 0;
                     }
-                    if let Some(cand) = self.selected_candidate {
-                        sink.on_install_ccmp_key(4, 0, cand.bssid, &tk)?;
+                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                        sink.on_install_ccmp_key(4, 0, bssid, &tk)?;
                     }
                     volatile_zeroize(&mut tk);
                 }
@@ -1380,8 +1513,8 @@ impl StaMacCore {
                         2 | 0 => 1,
                         _ => 2,
                     };
-                    if let Some(cand) = self.selected_candidate {
-                        sink.on_install_ccmp_key(gtk_slot, gtk_kid, cand.bssid, &gtk_key)?;
+                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                        sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)?;
                     }
                     volatile_zeroize(&mut gtk_key);
                 }
@@ -1391,8 +1524,8 @@ impl StaMacCore {
                         let _ = self.handle_disconnection(now_ms, sink);
                         return Err(StaError::Handshake(HandshakeError::BadParam));
                     }
-                    if let Some(cand) = self.selected_candidate {
-                        self.clear_bssid_failure(cand.bssid);
+                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                        self.clear_bssid_failure(bssid);
                     }
                     self.wpa.on_connected();
                     self.state = StaState::Connected;
@@ -1412,8 +1545,8 @@ impl StaMacCore {
             self.state,
             StaState::AuthWait | StaState::AssocWait | StaState::FourWayWait
         ) {
-            if let Some(cand) = self.selected_candidate {
-                self.record_bssid_failure(cand.bssid);
+            if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                self.record_bssid_failure(bssid);
             }
         }
         self.selected_candidate = None;
@@ -2368,5 +2501,81 @@ mod tests {
         assert!(fsm.pmk_cached);
         assert_ne!(fsm.cached_pmk, cached_pmk);
         assert_eq!(fsm.failed_bssid_len, 0);
+    }
+
+    #[test]
+    fn test_init_in_place_matches_new_and_drops_cleanly() {
+        let sta_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut slot = core::mem::MaybeUninit::<StaMacCore>::uninit();
+        let fsm = StaMacCore::init_in_place(&mut slot, sta_mac);
+        assert_eq!(fsm.sta_mac(), sta_mac);
+        assert_eq!(fsm.state(), StaState::Idle);
+        assert!(fsm.bssid().is_none());
+        assert_eq!(fsm.channel(), 1);
+        assert_eq!(fsm.rssi(), -127);
+        assert_eq!(fsm.aid(), 0);
+        assert_eq!(fsm.data_tx_counts(), (0, 0));
+        assert_eq!(fsm.scan_candidates().len(), 0);
+        assert_eq!(
+            fsm.rate_controller().current_data_rate(),
+            WifiPhyRate::Rate24m
+        );
+        // JUSTIFICATION: Testing `MaybeUninit<StaMacCore>` in-place initialization
+        // requires explicitly dropping the initialized slot once verified.
+        // SAFETY: `StaMacCore::init_in_place` fully initialized `slot`.
+        unsafe {
+            slot.assume_init_drop();
+        }
+    }
+
+    #[test]
+    fn test_handle_rx_mpdu_ext_addr1_prefilter() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let other_sta = [0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x01];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+        fsm.state = StaState::Connected;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -50,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ap_ie: [0u8; 128],
+            ap_ie_len: 0,
+            score: 0,
+        });
+
+        // Short frames (< 10 bytes) are safely ignored.
+        assert!(fsm
+            .handle_rx_mpdu_ext(&[0x08, 0x42, 0x00, 0x00], -40, true, 10, &mut sink, |_| {})
+            .is_ok());
+        assert_eq!(fsm.rssi(), -127);
+
+        // Unicast frame for another STA is filtered before RSSI update or data handling.
+        let mut foreign = [0u8; 40];
+        foreign[0] = 0x08;
+        foreign[1] = 0x42;
+        foreign[4..10].copy_from_slice(&other_sta);
+        foreign[10..16].copy_from_slice(&bssid);
+        assert!(fsm
+            .handle_rx_mpdu_ext(&foreign, -35, true, 20, &mut sink, |_| {})
+            .is_ok());
+        assert_eq!(fsm.rssi(), -127);
+
+        // Multicast/broadcast frame passes prefilter and updates RSSI for associated BSSID.
+        let mut bcast_bcn = [0u8; 36];
+        bcast_bcn[0] = 0x80;
+        bcast_bcn[4..10].fill(0xFF);
+        bcast_bcn[10..16].copy_from_slice(&bssid);
+        bcast_bcn[16..22].copy_from_slice(&bssid);
+        assert!(fsm
+            .handle_rx_mpdu_ext(&bcast_bcn, -42, false, 30, &mut sink, |_| {})
+            .is_ok());
+        assert_eq!(fsm.rssi(), -42);
     }
 }

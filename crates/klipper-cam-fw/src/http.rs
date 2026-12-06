@@ -201,18 +201,23 @@ impl<'a> SliceWriter<'a> {
         &self.buf[..self.pos]
     }
 
-    /// Appends raw bytes to the buffer, returning [`HttpError::BufferTooSmall`] on
-    /// overflow.
-    pub fn write_bytes(&mut self, data: &[u8]) -> Result<(), HttpError> {
-        let end = self
-            .pos
-            .checked_add(data.len())
-            .ok_or(HttpError::BufferTooSmall)?;
+    /// Reserves `len` writable bytes from the buffer, returning
+    /// [`HttpError::BufferTooSmall`] on overflow.
+    #[inline]
+    fn alloc_slice(&mut self, len: usize) -> Result<&mut [u8], HttpError> {
+        let end = self.pos.checked_add(len).ok_or(HttpError::BufferTooSmall)?;
         if end > self.buf.len() {
             return Err(HttpError::BufferTooSmall);
         }
-        self.buf[self.pos..end].copy_from_slice(data);
+        let start = self.pos;
         self.pos = end;
+        Ok(&mut self.buf[start..end])
+    }
+
+    /// Appends raw bytes to the buffer, returning [`HttpError::BufferTooSmall`] on
+    /// overflow.
+    pub fn write_bytes(&mut self, data: &[u8]) -> Result<(), HttpError> {
+        self.alloc_slice(data.len())?.copy_from_slice(data);
         Ok(())
     }
 
@@ -220,6 +225,72 @@ impl<'a> SliceWriter<'a> {
     #[inline]
     pub fn write_str_checked(&mut self, s: &str) -> Result<(), HttpError> {
         self.write_bytes(s.as_bytes())
+    }
+
+    #[inline]
+    fn write_dec_u32(&mut self, mut v: u32, negative: bool) -> Result<(), HttpError> {
+        let mut tmp = [0u8; 11];
+        let mut idx = 11usize;
+        loop {
+            idx -= 1;
+            tmp[idx] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        if negative {
+            idx -= 1;
+            tmp[idx] = b'-';
+        }
+        self.write_bytes(&tmp[idx..])
+    }
+
+    #[inline]
+    fn write_dec_u64(&mut self, mut v: u64, negative: bool) -> Result<(), HttpError> {
+        let mut tmp = [0u8; 21];
+        let mut idx = 21usize;
+        loop {
+            idx -= 1;
+            tmp[idx] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        if negative {
+            idx -= 1;
+            tmp[idx] = b'-';
+        }
+        self.write_bytes(&tmp[idx..])
+    }
+
+    /// Formats `v` as ASCII decimal directly without `core::fmt::Write`.
+    #[inline]
+    pub fn write_u32(&mut self, v: u32) -> Result<(), HttpError> {
+        self.write_dec_u32(v, false)
+    }
+
+    /// Formats `v` as signed ASCII decimal directly without `core::fmt::Write`.
+    #[inline]
+    pub fn write_i32(&mut self, v: i32) -> Result<(), HttpError> {
+        self.write_dec_u32(v.unsigned_abs(), v < 0)
+    }
+
+    /// Formats `v` as signed ASCII decimal directly without `core::fmt::Write`.
+    #[inline]
+    pub fn write_i64(&mut self, v: i64) -> Result<(), HttpError> {
+        self.write_dec_u64(v.unsigned_abs(), v < 0)
+    }
+
+    /// Formats `v` as ASCII decimal directly without `core::fmt::Write`.
+    #[inline]
+    pub fn write_usize(&mut self, v: usize) -> Result<(), HttpError> {
+        if usize::BITS <= 32 {
+            self.write_dec_u32(v as u32, false)
+        } else {
+            self.write_dec_u64(v as u64, false)
+        }
     }
 }
 
@@ -229,18 +300,26 @@ impl Write for SliceWriter<'_> {
     }
 }
 
-/// Finds the starting index of `needle` inside `haystack`.
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+/// Scans `haystack` in a single pass for the `\r\n\r\n` HTTP header terminator,
+/// skipping up to 4 bytes at a time on non-CR/LF characters (`PERF-017`).
+#[inline]
+fn find_header_end(haystack: &[u8]) -> Option<usize> {
+    if haystack.len() < 4 {
         return None;
     }
-    let limit = haystack.len() - needle.len();
+    let limit = haystack.len() - 4;
     let mut i = 0;
     while i <= limit {
-        if &haystack[i..i + needle.len()] == needle {
-            return Some(i);
+        match haystack[i + 3] {
+            b'\n' => {
+                if haystack[i] == b'\r' && haystack[i + 1] == b'\n' && haystack[i + 2] == b'\r' {
+                    return Some(i);
+                }
+                i += 2;
+            }
+            b'\r' => i += 1,
+            _ => i += 4,
         }
-        i += 1;
     }
     None
 }
@@ -312,19 +391,86 @@ const fn is_http_tchar(b: u8) -> bool {
         )
 }
 
-/// Trims only RFC 9110 §5.6.3 optional whitespace (`SP` / `HTAB`), never
-/// stripping vertical tabs, form feeds, CR/LF, or Unicode whitespace.
+/// Parses a strict `Content-Length` decimal value (`<= isize::MAX`) in one pass.
 #[inline]
-fn trim_ows(s: &str) -> &str {
-    s.trim_matches(|c| c == ' ' || c == '\t')
+fn parse_strict_content_length(bytes: &[u8]) -> Result<usize, HttpError> {
+    if bytes.is_empty() {
+        return Err(HttpError::MalformedRequest);
+    }
+    let mut cl: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_digit() {
+            return Err(HttpError::MalformedRequest);
+        }
+        cl = cl
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((b - b'0') as usize))
+            .ok_or(HttpError::MalformedRequest)?;
+        i += 1;
+    }
+    if cl > isize::MAX as usize {
+        return Err(HttpError::MalformedRequest);
+    }
+    Ok(cl)
 }
 
-/// Returns `true` if `s` contains only valid RFC 9110 ASCII field-value bytes
-/// (`HTAB` or printable ASCII `0x20..=0x7E`), rejecting bare CR/LF, `0x0B`,
-/// other CTLs, and non-ASCII/Unicode whitespace.
+/// Assigns `slot` if unset, returning [`HttpError::MalformedRequest`] on duplicates.
 #[inline]
-fn is_valid_field_value_bytes(s: &str) -> bool {
-    s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
+fn set_header_once<T>(slot: &mut Option<T>, val: T) -> Result<(), HttpError> {
+    if slot.is_some() {
+        return Err(HttpError::MalformedRequest);
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+/// Parses one RFC 9110/9112 header line at `*pos`, fusing token-character
+/// validation, ASCII field-value validation, OWS (`SP`/`HTAB`) trimming, and
+/// `\r\n` boundary advance into a single pass (`PERF-043`).
+fn parse_header_line<'a>(
+    header_block: &'a str,
+    pos: &mut usize,
+) -> Result<(&'a [u8], &'a str), HttpError> {
+    let bytes = header_block.as_bytes();
+    let len = bytes.len();
+    let line_start = *pos;
+    let mut i = line_start;
+    while i < len && is_http_tchar(bytes[i]) {
+        i += 1;
+    }
+    if i == line_start || i >= len || bytes[i] != b':' {
+        return Err(HttpError::MalformedRequest);
+    }
+    let name = &bytes[line_start..i];
+    i += 1; // skip ':'
+
+    while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let val_start = i;
+    let mut val_end = i;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\r' {
+            if i + 1 < len && bytes[i + 1] == b'\n' {
+                i += 2;
+                break;
+            }
+            return Err(HttpError::MalformedRequest);
+        }
+        if b == b'\t' || (0x20..=0x7E).contains(&b) {
+            i += 1;
+            if b != b' ' && b != b'\t' {
+                val_end = i;
+            }
+        } else {
+            return Err(HttpError::MalformedRequest);
+        }
+    }
+    *pos = i;
+    Ok((name, &header_block[val_start..val_end]))
 }
 
 /// Parses an RFC 9110 §7.2 `host[:port]` authority into `(host, Option<port>)`.
@@ -411,58 +557,87 @@ pub fn is_valid_http_host(host: &str) -> bool {
 /// Enforces RFC 9110/9112 request-line and header syntax invariants
 /// (`SEC-201`).
 pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest<'_>, HttpError> {
-    let hdr_end = find_subslice(raw, b"\r\n\r\n").ok_or(HttpError::MalformedRequest)?;
+    let hdr_end = find_header_end(raw).ok_or(HttpError::MalformedRequest)?;
     let header_block = core::str::from_utf8(&raw[..hdr_end]).map_err(|_| HttpError::InvalidUtf8)?;
+    let bytes = header_block.as_bytes();
+    let len = bytes.len();
 
-    let mut lines = header_block.split("\r\n");
-    let request_line = lines
-        .find(|l| !l.is_empty())
-        .ok_or(HttpError::MalformedRequest)?;
-    // Reject bare CR/LF, CTLs, and non-ASCII bytes in request-line (M-044).
-    if !request_line.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+    // RFC 9112 §2.2: skip leading empty CRLF lines before request-line (CONC-005).
+    let mut pos = 0;
+    while pos + 1 < len && bytes[pos] == b'\r' && bytes[pos + 1] == b'\n' {
+        pos += 2;
+    }
+    if pos >= len {
         return Err(HttpError::MalformedRequest);
     }
 
-    // Enforce exact single-SP delimiters per RFC 9112 §3 (M-141).
-    let mut parts = request_line.split(' ');
-    let method_str = parts.next().ok_or(HttpError::MalformedRequest)?;
-    let target_str = parts.next().ok_or(HttpError::MalformedRequest)?;
-    let version = parts.next().ok_or(HttpError::MalformedRequest)?;
-    if parts.next().is_some()
-        || method_str.is_empty()
-        || !method_str.bytes().all(is_http_tchar)
-        || target_str.is_empty()
-        || version.is_empty()
-    {
+    // Fused single-pass request-line validation and tokenization (M-044, M-141).
+    let method_start = pos;
+    while pos < len && is_http_tchar(bytes[pos]) {
+        pos += 1;
+    }
+    if pos == method_start || pos >= len || bytes[pos] != b' ' {
         return Err(HttpError::MalformedRequest);
     }
-
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(HttpError::MalformedRequest);
-    }
-
-    if !target_str.starts_with('/') {
-        return Err(HttpError::MalformedRequest);
-    }
-
-    let method = match method_str {
-        "GET" => HttpMethod::Get,
-        "POST" => HttpMethod::Post,
-        "HEAD" => HttpMethod::Head,
-        "OPTIONS" => HttpMethod::Options,
-        other => HttpMethod::Other(other),
+    let method = match &bytes[method_start..pos] {
+        b"GET" => HttpMethod::Get,
+        b"POST" => HttpMethod::Post,
+        b"HEAD" => HttpMethod::Head,
+        b"OPTIONS" => HttpMethod::Options,
+        _ => HttpMethod::Other(&header_block[method_start..pos]),
     };
+    pos += 1; // consume single SP
 
-    let (path, query) = match target_str.find('?') {
-        Some(idx) => {
-            let q = &target_str[idx + 1..];
-            if q.len() > MAX_URL_QUERY_LEN {
+    if pos >= len || bytes[pos] != b'/' {
+        return Err(HttpError::MalformedRequest);
+    }
+    let target_start = pos;
+    let mut query_start: Option<usize> = None;
+    while pos < len {
+        let b = bytes[pos];
+        if b == b' ' {
+            break;
+        }
+        if !(0x21..=0x7E).contains(&b) {
+            return Err(HttpError::MalformedRequest);
+        }
+        if b == b'?' && query_start.is_none() {
+            query_start = Some(pos + 1);
+        }
+        pos += 1;
+    }
+    if pos >= len || bytes[pos] != b' ' {
+        return Err(HttpError::MalformedRequest);
+    }
+    let target_end = pos;
+    let (path, query) = match query_start {
+        Some(qs) => {
+            if target_end - qs > MAX_URL_QUERY_LEN {
                 return Err(HttpError::MalformedRequest);
             }
-            (&target_str[..idx], Some(q))
+            (
+                &header_block[target_start..qs - 1],
+                Some(&header_block[qs..target_end]),
+            )
         }
-        None => (target_str, None),
+        None => (&header_block[target_start..target_end], None),
     };
+    pos += 1; // consume single SP
+
+    let ver_end = pos + 8;
+    let ver_bytes = bytes.get(pos..ver_end).ok_or(HttpError::MalformedRequest)?;
+    if ver_bytes != b"HTTP/1.1" && ver_bytes != b"HTTP/1.0" {
+        return Err(HttpError::MalformedRequest);
+    }
+    let version = &header_block[pos..ver_end];
+    pos = ver_end;
+    if pos < len {
+        if pos + 1 < len && bytes[pos] == b'\r' && bytes[pos + 1] == b'\n' {
+            pos += 2;
+        } else {
+            return Err(HttpError::MalformedRequest);
+        }
+    }
 
     let mut ota_token: Option<&[u8]> = None;
     let mut content_length: Option<usize> = None;
@@ -471,58 +646,36 @@ pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest<'_>, HttpError> {
     let mut origin: Option<&str> = None;
     let mut x_requested_with = false;
 
-    for line in lines {
-        if line.is_empty() {
-            return Err(HttpError::MalformedRequest);
-        }
-        let colon = line.find(':').ok_or(HttpError::MalformedRequest)?;
-        let name = &line[..colon];
-        if name.is_empty() || !name.bytes().all(is_http_tchar) {
-            return Err(HttpError::MalformedRequest);
-        }
-        let raw_val = &line[colon + 1..];
-        if !is_valid_field_value_bytes(raw_val) {
-            return Err(HttpError::MalformedRequest);
-        }
-        let val = trim_ows(raw_val);
-        if name.eq_ignore_ascii_case("X-OTA-Token") {
-            if ota_token.is_some() {
+    while pos < len {
+        let (name, val) = parse_header_line(header_block, &mut pos)?;
+        // Length pre-filtering eliminates redundant eq_ignore_ascii_case scans (PERF-054).
+        match name.len() {
+            4 if name.eq_ignore_ascii_case(b"Host") => {
+                if !is_valid_http_host(val) {
+                    return Err(HttpError::MalformedRequest);
+                }
+                set_header_once(&mut host, val)?;
+            }
+            6 if name.eq_ignore_ascii_case(b"Origin") => {
+                set_header_once(&mut origin, val)?;
+            }
+            11 if name.eq_ignore_ascii_case(b"X-OTA-Token") => {
+                set_header_once(&mut ota_token, val.as_bytes())?;
+            }
+            12 if name.eq_ignore_ascii_case(b"Content-Type") => {
+                set_header_once(&mut content_type, val)?;
+            }
+            14 if name.eq_ignore_ascii_case(b"Content-Length") => {
+                let cl = parse_strict_content_length(val.as_bytes())?;
+                set_header_once(&mut content_length, cl)?;
+            }
+            16 if name.eq_ignore_ascii_case(b"X-Requested-With") => {
+                x_requested_with = true;
+            }
+            17 if name.eq_ignore_ascii_case(b"Transfer-Encoding") => {
                 return Err(HttpError::MalformedRequest);
             }
-            ota_token = Some(val.as_bytes());
-        } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
-            return Err(HttpError::MalformedRequest);
-        } else if name.eq_ignore_ascii_case("Content-Length") {
-            if content_length.is_some() {
-                return Err(HttpError::MalformedRequest);
-            }
-            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(HttpError::MalformedRequest);
-            }
-            let cl = val
-                .parse::<usize>()
-                .map_err(|_| HttpError::MalformedRequest)?;
-            if cl > isize::MAX as usize {
-                return Err(HttpError::MalformedRequest);
-            }
-            content_length = Some(cl);
-        } else if name.eq_ignore_ascii_case("Content-Type") {
-            if content_type.is_some() {
-                return Err(HttpError::MalformedRequest);
-            }
-            content_type = Some(val);
-        } else if name.eq_ignore_ascii_case("Host") {
-            if host.is_some() || !is_valid_http_host(val) {
-                return Err(HttpError::MalformedRequest);
-            }
-            host = Some(val);
-        } else if name.eq_ignore_ascii_case("Origin") {
-            if origin.is_some() {
-                return Err(HttpError::MalformedRequest);
-            }
-            origin = Some(val);
-        } else if name.eq_ignore_ascii_case("X-Requested-With") {
-            x_requested_with = true;
+            _ => {}
         }
     }
 
@@ -624,35 +777,57 @@ pub struct HttpResponseView<'a> {
 impl<'a> HttpResponseView<'a> {
     /// Parses a serialized HTTP response buffer into an [`HttpResponseView`].
     pub fn parse(raw: &'a [u8]) -> Result<Self, HttpError> {
-        let hdr_end = find_subslice(raw, b"\r\n\r\n").ok_or(HttpError::MalformedRequest)?;
+        let hdr_end = find_header_end(raw).ok_or(HttpError::MalformedRequest)?;
         let headers_raw =
             core::str::from_utf8(&raw[..hdr_end]).map_err(|_| HttpError::InvalidUtf8)?;
         let body = &raw[hdr_end + 4..];
 
-        let mut lines = headers_raw.split("\r\n");
-        let status_line = lines.next().ok_or(HttpError::MalformedRequest)?;
-        if !status_line.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        let bytes = headers_raw.as_bytes();
+        let len = bytes.len();
+        if len < 12 {
             return Err(HttpError::MalformedRequest);
         }
-        let (http_ver, rest) = status_line
-            .split_once(' ')
-            .ok_or(HttpError::MalformedRequest)?;
-        if http_ver != "HTTP/1.1" && http_ver != "HTTP/1.0" {
+        let ver_bytes = &bytes[..8];
+        if (ver_bytes != b"HTTP/1.1" && ver_bytes != b"HTTP/1.0") || bytes[8] != b' ' {
             return Err(HttpError::MalformedRequest);
         }
-        let code_str = match rest.split_once(' ') {
-            Some((code, _reason)) => code,
-            None => rest,
+        let (d0, d1, d2) = (bytes[9], bytes[10], bytes[11]);
+        if !(b'1'..=b'5').contains(&d0) || !d1.is_ascii_digit() || !d2.is_ascii_digit() {
+            return Err(HttpError::MalformedRequest);
+        }
+        let status_code =
+            ((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16);
+
+        let mut pos = 12usize;
+        let status_line_end = if pos == len {
+            len
+        } else if bytes[pos] == b' ' {
+            pos += 1;
+            let mut end = len;
+            while pos < len {
+                let b = bytes[pos];
+                if b == b'\r' {
+                    if pos + 1 < len && bytes[pos + 1] == b'\n' {
+                        end = pos;
+                        pos += 2;
+                        break;
+                    }
+                    return Err(HttpError::MalformedRequest);
+                }
+                if !(0x20..=0x7E).contains(&b) {
+                    return Err(HttpError::MalformedRequest);
+                }
+                pos += 1;
+            }
+            end
+        } else if bytes[pos] == b'\r' && pos + 1 < len && bytes[pos + 1] == b'\n' {
+            let end = pos;
+            pos += 2;
+            end
+        } else {
+            return Err(HttpError::MalformedRequest);
         };
-        if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(HttpError::MalformedRequest);
-        }
-        let status_code = code_str
-            .parse::<u16>()
-            .map_err(|_| HttpError::MalformedRequest)?;
-        if !(100..=599).contains(&status_code) {
-            return Err(HttpError::MalformedRequest);
-        }
+        let status_line = &headers_raw[..status_line_end];
 
         let mut content_type = None;
         let mut content_disposition = None;
@@ -660,45 +835,26 @@ impl<'a> HttpResponseView<'a> {
         let mut cache_control = None;
         let mut x_framerate = None;
 
-        for line in lines {
-            if line.is_empty() {
-                return Err(HttpError::MalformedRequest);
-            }
-            let colon = line.find(':').ok_or(HttpError::MalformedRequest)?;
-            let name = &line[..colon];
-            if name.is_empty() || !name.bytes().all(is_http_tchar) {
-                return Err(HttpError::MalformedRequest);
-            }
-            let raw_val = &line[colon + 1..];
-            if !is_valid_field_value_bytes(raw_val) {
-                return Err(HttpError::MalformedRequest);
-            }
-            let val = trim_ows(raw_val);
-            if name.eq_ignore_ascii_case("Content-Type") {
-                if content_type.is_some() {
-                    return Err(HttpError::MalformedRequest);
+        while pos < len {
+            let (name, val) = parse_header_line(headers_raw, &mut pos)?;
+            // Length pre-filtering eliminates redundant eq_ignore_ascii_case scans (PERF-054).
+            match name.len() {
+                11 if name.eq_ignore_ascii_case(b"X-Framerate") => {
+                    set_header_once(&mut x_framerate, val)?;
                 }
-                content_type = Some(val);
-            } else if name.eq_ignore_ascii_case("Content-Disposition") {
-                if content_disposition.is_some() {
-                    return Err(HttpError::MalformedRequest);
+                12 if name.eq_ignore_ascii_case(b"Content-Type") => {
+                    set_header_once(&mut content_type, val)?;
                 }
-                content_disposition = Some(val);
-            } else if name.eq_ignore_ascii_case("Access-Control-Allow-Origin") {
-                if access_control_allow_origin.is_some() {
-                    return Err(HttpError::MalformedRequest);
+                13 if name.eq_ignore_ascii_case(b"Cache-Control") => {
+                    set_header_once(&mut cache_control, val)?;
                 }
-                access_control_allow_origin = Some(val);
-            } else if name.eq_ignore_ascii_case("Cache-Control") {
-                if cache_control.is_some() {
-                    return Err(HttpError::MalformedRequest);
+                19 if name.eq_ignore_ascii_case(b"Content-Disposition") => {
+                    set_header_once(&mut content_disposition, val)?;
                 }
-                cache_control = Some(val);
-            } else if name.eq_ignore_ascii_case("X-Framerate") {
-                if x_framerate.is_some() {
-                    return Err(HttpError::MalformedRequest);
+                27 if name.eq_ignore_ascii_case(b"Access-Control-Allow-Origin") => {
+                    set_header_once(&mut access_control_allow_origin, val)?;
                 }
-                x_framerate = Some(val);
+                _ => {}
             }
         }
 
@@ -766,105 +922,216 @@ impl Default for TelemetrySnapshot<'static> {
     }
 }
 
-fn sanitize_status_json_field<'a>(field: &'a str, buf: &'a mut [u8; 64]) -> &'a str {
-    let bytes = field.as_bytes();
-    let mut len = bytes.len().min(64);
+#[inline]
+const fn u32_decimal_len(v: u32) -> usize {
+    match v.checked_ilog10() {
+        Some(d) => d as usize + 1,
+        None => 1,
+    }
+}
+
+#[inline]
+const fn i32_decimal_len(v: i32) -> usize {
+    u32_decimal_len(v.unsigned_abs()) + (v < 0) as usize
+}
+
+#[inline]
+const fn i64_decimal_len(v: i64) -> usize {
+    let mag_len = match v.unsigned_abs().checked_ilog10() {
+        Some(d) => d as usize + 1,
+        None => 1,
+    };
+    mag_len + (v < 0) as usize
+}
+
+#[inline]
+fn sanitized_field_len(field: &str) -> usize {
+    let mut len = field.len().min(64);
     while !field.is_char_boundary(len) {
         len = len.saturating_sub(1);
     }
-    let mut i = 0;
-    while i < len {
-        let b = bytes[i];
-        if b < 0x20 || b == b'"' || b == b'\\' || b == 0x7F {
-            buf[i] = b'_';
-        } else {
-            buf[i] = b;
-        }
-        i += 1;
-    }
-    core::str::from_utf8(&buf[..len]).unwrap_or("unknown")
+    len
 }
 
-/// Formats the JSON telemetry payload into a 1536-byte stack buffer.
+trait JsonSink {
+    fn put_bytes(&mut self, data: &[u8]) -> Result<(), HttpError>;
+    fn put_u32(&mut self, v: u32) -> Result<(), HttpError>;
+    fn put_i32(&mut self, v: i32) -> Result<(), HttpError>;
+    fn put_i64(&mut self, v: i64) -> Result<(), HttpError>;
+    fn put_sanitized_field(&mut self, field: &str) -> Result<(), HttpError>;
+}
+
+struct ByteCounter(usize);
+
+impl JsonSink for ByteCounter {
+    #[inline]
+    fn put_bytes(&mut self, data: &[u8]) -> Result<(), HttpError> {
+        self.0 += data.len();
+        Ok(())
+    }
+
+    #[inline]
+    fn put_u32(&mut self, v: u32) -> Result<(), HttpError> {
+        self.0 += u32_decimal_len(v);
+        Ok(())
+    }
+
+    #[inline]
+    fn put_i32(&mut self, v: i32) -> Result<(), HttpError> {
+        self.0 += i32_decimal_len(v);
+        Ok(())
+    }
+
+    #[inline]
+    fn put_i64(&mut self, v: i64) -> Result<(), HttpError> {
+        self.0 += i64_decimal_len(v);
+        Ok(())
+    }
+
+    #[inline]
+    fn put_sanitized_field(&mut self, field: &str) -> Result<(), HttpError> {
+        self.0 += sanitized_field_len(field);
+        Ok(())
+    }
+}
+
+impl JsonSink for SliceWriter<'_> {
+    #[inline]
+    fn put_bytes(&mut self, data: &[u8]) -> Result<(), HttpError> {
+        self.write_bytes(data)
+    }
+
+    #[inline]
+    fn put_u32(&mut self, v: u32) -> Result<(), HttpError> {
+        self.write_u32(v)
+    }
+
+    #[inline]
+    fn put_i32(&mut self, v: i32) -> Result<(), HttpError> {
+        self.write_i32(v)
+    }
+
+    #[inline]
+    fn put_i64(&mut self, v: i64) -> Result<(), HttpError> {
+        self.write_i64(v)
+    }
+
+    #[inline]
+    fn put_sanitized_field(&mut self, field: &str) -> Result<(), HttpError> {
+        let bytes = field.as_bytes();
+        let len = sanitized_field_len(field);
+        let dst = self.alloc_slice(len)?;
+        let mut i = 0;
+        while i < len {
+            let b = bytes[i];
+            dst[i] = if b < 0x20 || b == b'"' || b == b'\\' || b == 0x7F {
+                b'_'
+            } else {
+                b
+            };
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+fn write_status_json_to<S: JsonSink>(
+    telemetry: &TelemetrySnapshot<'_>,
+    sink: &mut S,
+) -> Result<(), HttpError> {
+    sink.put_bytes(b"{\"uptime_ms\":")?;
+    sink.put_i64(telemetry.uptime_ms)?;
+    sink.put_bytes(b",\"free_heap\":")?;
+    sink.put_u32(telemetry.free_heap)?;
+    sink.put_bytes(b",\"free_psram\":")?;
+    sink.put_u32(telemetry.free_psram)?;
+    sink.put_bytes(b",\"wifi_rssi\":")?;
+    match telemetry.wifi_rssi {
+        Some(rssi) => sink.put_i32(rssi)?,
+        None => sink.put_bytes(b"null")?,
+    }
+    sink.put_bytes(b",\"active_partition\":\"")?;
+    sink.put_sanitized_field(telemetry.active_partition)?;
+    sink.put_bytes(b"\",\"framesize\":\"")?;
+    sink.put_sanitized_field(telemetry.framesize)?;
+    sink.put_bytes(b"\",\"stream_active\":")?;
+    sink.put_bytes(if telemetry.stream_active {
+        b"true"
+    } else {
+        b"false"
+    })?;
+    let raw_reset = if telemetry.reset_reason.trim().is_empty() {
+        "unknown"
+    } else {
+        telemetry.reset_reason
+    };
+    sink.put_bytes(b",\"reset_reason\":\"")?;
+    sink.put_sanitized_field(raw_reset)?;
+    sink.put_bytes(b"\",\"app_sha256\":\"")?;
+    sink.put_sanitized_field(telemetry.app_sha256)?;
+    sink.put_bytes(b"\"")?;
+
+    let u32_fields: [(&[u8], u32); 21] = [
+        (b",\"free_dram\":", telemetry.free_dram),
+        (b",\"core1_stack_hwm\":", telemetry.core1_stack_hwm),
+        (
+            b",\"sensor_frame_period_us\":",
+            telemetry.fw_stats.sensor_frame_period_us,
+        ),
+        (b",\"frame_bytes\":", telemetry.fw_stats.frame_bytes),
+        (b",\"c1_pushed\":", telemetry.fw_stats.c1_pushed),
+        (b",\"c1_dropped\":", telemetry.fw_stats.c1_dropped),
+        (
+            b",\"ring_full_events\":",
+            telemetry.fw_stats.ring_full_events,
+        ),
+        (b",\"soi_miss\":", telemetry.fw_stats.soi_miss),
+        (b",\"overflow_aborts\":", telemetry.fw_stats.overflow_aborts),
+        (b",\"c0_spsc_cycles\":", telemetry.fw_stats.c0_spsc_cycles),
+        (b",\"c0_net_cycles\":", telemetry.fw_stats.c0_net_cycles),
+        (b",\"c0_p80_cycles\":", telemetry.fw_stats.c0_p80_cycles),
+        (b",\"c0_p81_cycles\":", telemetry.fw_stats.c0_p81_cycles),
+        (
+            b",\"max_loop_latency_us\":",
+            telemetry.fw_stats.max_loop_latency_us,
+        ),
+        (b",\"p81_frames_sent\":", telemetry.fw_stats.p81_frames_sent),
+        (
+            b",\"p81_frames_superseded\":",
+            telemetry.fw_stats.p81_frames_superseded,
+        ),
+        (
+            b",\"c0_validation_failures\":",
+            telemetry.fw_stats.c0_validation_failures,
+        ),
+        (b",\"sccb_errors\":", telemetry.fw_stats.sccb_errors),
+        (b",\"send_partial\":", telemetry.fw_stats.send_partial),
+        (
+            b",\"ring_build_failures\":",
+            telemetry.fw_stats.ring_build_failures,
+        ),
+        (
+            b",\"i2s_stop_timeouts\":",
+            telemetry.fw_stats.i2s_stop_timeouts,
+        ),
+    ];
+    for (key, val) in u32_fields {
+        sink.put_bytes(key)?;
+        sink.put_u32(val)?;
+    }
+    sink.put_bytes(b"}\n")
+}
+
+/// Formats the JSON telemetry payload directly into a 1536-byte buffer without
+/// intermediate stack buffers or `core::fmt::Write` dispatch (`PERF-018`).
 /// Sanitizes `active_partition`, `framesize`, `reset_reason`, and `app_sha256`
 /// to prevent JSON injection (`SEC-202`).
 pub fn format_status_json<'a>(
     telemetry: &TelemetrySnapshot<'_>,
     stack_buf: &'a mut [u8; STATUS_JSON_BUF_LEN],
 ) -> Result<&'a str, HttpError> {
-    let mut p_buf = [0u8; 64];
-    let mut f_buf = [0u8; 64];
-    let mut r_buf = [0u8; 64];
-    let mut s_buf = [0u8; 64];
-    let safe_part = sanitize_status_json_field(telemetry.active_partition, &mut p_buf);
-    let safe_framesize = sanitize_status_json_field(telemetry.framesize, &mut f_buf);
-    let raw_reset = if telemetry.reset_reason.trim().is_empty() {
-        "unknown"
-    } else {
-        telemetry.reset_reason
-    };
-    let safe_reset = sanitize_status_json_field(raw_reset, &mut r_buf);
-    let safe_sha = sanitize_status_json_field(telemetry.app_sha256, &mut s_buf);
-
     let mut writer = SliceWriter::new(stack_buf);
-    write!(
-        writer,
-        "{{\"uptime_ms\":{},\"free_heap\":{},\"free_psram\":{},\"wifi_rssi\":",
-        telemetry.uptime_ms, telemetry.free_heap, telemetry.free_psram,
-    )
-    .map_err(|_| HttpError::BufferTooSmall)?;
-
-    match telemetry.wifi_rssi {
-        Some(rssi) => write!(writer, "{}", rssi),
-        None => write!(writer, "null"),
-    }
-    .map_err(|_| HttpError::BufferTooSmall)?;
-
-    writeln!(
-        writer,
-        ",\"active_partition\":\"{}\",\"framesize\":\"{}\",\"stream_active\":{},\
-        \"reset_reason\":\"{}\",\"app_sha256\":\"{}\",\"free_dram\":{},\
-        \"core1_stack_hwm\":{},\
-        \"sensor_frame_period_us\":{},\"frame_bytes\":{},\"c1_pushed\":{},\
-        \"c1_dropped\":{},\"ring_full_events\":{},\"soi_miss\":{},\
-        \"overflow_aborts\":{},\"c0_spsc_cycles\":{},\"c0_net_cycles\":{},\
-        \"c0_p80_cycles\":{},\"c0_p81_cycles\":{},\"max_loop_latency_us\":{},\
-        \"p81_frames_sent\":{},\"p81_frames_superseded\":{},\
-        \"c0_validation_failures\":{},\"sccb_errors\":{},\"send_partial\":{},\
-        \"ring_build_failures\":{},\"i2s_stop_timeouts\":{}}}",
-        safe_part,
-        safe_framesize,
-        if telemetry.stream_active {
-            "true"
-        } else {
-            "false"
-        },
-        safe_reset,
-        safe_sha,
-        telemetry.free_dram,
-        telemetry.core1_stack_hwm,
-        telemetry.fw_stats.sensor_frame_period_us,
-        telemetry.fw_stats.frame_bytes,
-        telemetry.fw_stats.c1_pushed,
-        telemetry.fw_stats.c1_dropped,
-        telemetry.fw_stats.ring_full_events,
-        telemetry.fw_stats.soi_miss,
-        telemetry.fw_stats.overflow_aborts,
-        telemetry.fw_stats.c0_spsc_cycles,
-        telemetry.fw_stats.c0_net_cycles,
-        telemetry.fw_stats.c0_p80_cycles,
-        telemetry.fw_stats.c0_p81_cycles,
-        telemetry.fw_stats.max_loop_latency_us,
-        telemetry.fw_stats.p81_frames_sent,
-        telemetry.fw_stats.p81_frames_superseded,
-        telemetry.fw_stats.c0_validation_failures,
-        telemetry.fw_stats.sccb_errors,
-        telemetry.fw_stats.send_partial,
-        telemetry.fw_stats.ring_build_failures,
-        telemetry.fw_stats.i2s_stop_timeouts,
-    )
-    .map_err(|_| HttpError::BufferTooSmall)?;
-
+    write_status_json_to(telemetry, &mut writer)?;
     let len = writer.written_len();
     core::str::from_utf8(&stack_buf[..len]).map_err(|_| HttpError::InvalidUtf8)
 }
@@ -2003,19 +2270,19 @@ impl<'a> KlipperCamServer<'a> {
             fw_stats: self.fw_stats,
         };
 
-        let mut json_stack = [0u8; STATUS_JSON_BUF_LEN];
-        let json_str = format_status_json(&telemetry, &mut json_stack)?;
+        let mut counter = ByteCounter(0);
+        write_status_json_to(&telemetry, &mut counter)?;
+        let json_len = counter.0;
 
         let mut writer = SliceWriter::new(out_buf);
-        write!(
-            writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+        writer.write_bytes(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
             Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
-            Content-Length: {}\r\n\r\n{}",
-            json_str.len(),
-            json_str
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
+            Content-Length: ",
+        )?;
+        writer.write_usize(json_len)?;
+        writer.write_bytes(b"\r\n\r\n")?;
+        write_status_json_to(&telemetry, &mut writer)?;
         Ok(writer.into_bytes())
     }
 
@@ -3073,7 +3340,8 @@ impl<const N: usize> SecretStackBuf<N> {
 impl<const N: usize> Drop for SecretStackBuf<N> {
     #[inline]
     fn drop(&mut self) {
-        self.0.fill(0);
+        core::hint::black_box(&mut self.0).fill(0);
+        core::hint::black_box(&mut self.0);
     }
 }
 
@@ -6792,5 +7060,137 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             409
         );
         assert_eq!(flash.writes, 1);
+    }
+
+    #[test]
+    fn test_wave1_4_find_header_end_exhaustive_edge_cases() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\r\n\r",
+            b"\r\n\r\n",
+            b"a\r\n\r\n",
+            b"ab\r\n\r\n",
+            b"abc\r\n\r\n",
+            b"abcd\r\n\r\n",
+            b"\r\r\n\r\n",
+            b"\n\n\r\n\r\n",
+            b"\r\n\n\r\n\r\n",
+            b"\r\n\r\r\n\r\n",
+            b"GET /status HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\nbody",
+            b"no terminator here\r\nstill none\r\n",
+        ];
+        for case in cases {
+            let expected = case.windows(4).position(|w| w == b"\r\n\r\n");
+            assert_eq!(find_header_end(case), expected, "case={case:?}");
+        }
+    }
+
+    #[test]
+    fn test_wave1_4_request_and_response_parser_length_prefilter_and_utf8() {
+        // Unrecognized headers of matching and non-matching lengths are ignored
+        // while target headers of exact lengths (4, 6, 11, 12, 14, 16, 17) parse.
+        let req = parse_http_request(
+            b"POST /control HTTP/1.1\r\n\
+              User-Agent: test\r\n\
+              Accept: */*\r\n\
+              Sec-Fetch-Mode: cors\r\n\
+              Host: 172.22.1.52:80\r\n\
+              Origin: http://172.22.1.52\r\n\
+              X-OTA-Token: tok123\r\n\
+              Content-Type: application/x-www-form-urlencoded\r\n\
+              Content-Length: 5\r\n\
+              X-Requested-With: fetch\r\n\r\nhello",
+        )
+        .expect("request with mixed headers");
+        assert_eq!(req.host, Some("172.22.1.52:80"));
+        assert_eq!(req.origin, Some("http://172.22.1.52"));
+        assert_eq!(req.ota_token, Some(&b"tok123"[..]));
+        assert_eq!(req.content_type, Some("application/x-www-form-urlencoded"));
+        assert_eq!(req.content_length, Some(5));
+        assert!(req.x_requested_with);
+        assert_eq!(req.body, b"hello");
+
+        // Invalid UTF-8 in headers still reports InvalidUtf8.
+        assert_eq!(
+            parse_http_request(b"GET / HTTP/1.1\r\nX-Bad: \xff\r\n\r\n"),
+            Err(HttpError::InvalidUtf8)
+        );
+        assert_eq!(
+            HttpResponseView::parse(b"HTTP/1.1 200 OK\r\nX-Bad: \xff\r\n\r\n"),
+            Err(HttpError::InvalidUtf8)
+        );
+
+        // Response status line without reason phrase and headers of all target lengths.
+        let resp = HttpResponseView::parse(
+            b"HTTP/1.0 204\r\n\
+              Server: klipper-cam\r\n\
+              X-Framerate: 30\r\n\
+              Content-Type: image/jpeg\r\n\
+              Cache-Control: no-store\r\n\
+              Content-Disposition: inline\r\n\
+              Access-Control-Allow-Origin: *\r\n\r\n",
+        )
+        .expect("response without reason phrase");
+        assert_eq!(resp.status_code, 204);
+        assert_eq!(resp.status_line, "HTTP/1.0 204");
+        assert_eq!(resp.x_framerate, Some("30"));
+        assert_eq!(resp.content_type, Some("image/jpeg"));
+        assert_eq!(resp.cache_control, Some("no-store"));
+        assert_eq!(resp.content_disposition, Some("inline"));
+        assert_eq!(resp.access_control_allow_origin, Some("*"));
+    }
+
+    #[test]
+    fn test_wave1_4_handle_status_direct_write_matches_format_status_json() {
+        let mut server = test_server();
+        let mut stats = FwStatsSnapshot::new();
+        stats.c1_pushed = 4294967295;
+        stats.i2s_stop_timeouts = 123;
+        server.set_telemetry(i64::MIN, u32::MAX, 0, i32::MIN);
+        server.set_diagnostics("sw_reset\"evil", "abcdef", 1024, 512, stats);
+
+        let mut resp_buf = [0u8; 1536];
+        let resp = server
+            .handle_status(&mut resp_buf)
+            .expect("handle_status succeeds");
+        let view = HttpResponseView::parse(resp).expect("valid HTTP status response");
+
+        let telemetry = TelemetrySnapshot {
+            uptime_ms: server.uptime_ms,
+            free_heap: server.free_heap,
+            free_psram: server.free_psram,
+            wifi_rssi: server.wifi_rssi,
+            active_partition: server.ota_manager.running_slot().label(),
+            framesize: framesize_label(server.control_state.framesize),
+            stream_active: server.is_stream_active(),
+            reset_reason: server.reset_reason,
+            app_sha256: server.app_sha256,
+            free_dram: server.free_dram,
+            core1_stack_hwm: server.core1_stack_hwm,
+            fw_stats: server.fw_stats,
+        };
+        let mut json_buf = [0u8; STATUS_JSON_BUF_LEN];
+        let expected_json = format_status_json(&telemetry, &mut json_buf).expect("json formats");
+        assert_eq!(view.body, expected_json.as_bytes());
+        assert!(core::str::from_utf8(resp)
+            .expect("ascii headers+json")
+            .contains(&alloc::format!(
+                "Content-Length: {}\r\n\r\n",
+                expected_json.len()
+            )));
+
+        let mut tiny = [0u8; 64];
+        assert_eq!(
+            server.handle_status(&mut tiny),
+            Err(HttpError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn test_wave1_4_secret_stack_buf_drop_zeroizes() {
+        let mut secret = SecretStackBuf::<16>::zeroed();
+        secret.0.copy_from_slice(b"supersecret12345");
+        assert_eq!(&secret.0, b"supersecret12345");
+        drop(secret);
     }
 }

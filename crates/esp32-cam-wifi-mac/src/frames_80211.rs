@@ -992,20 +992,11 @@ pub fn rx_80211_data_to_eth_ext(
 
             // On ESP32 silicon (`rx_state == 0`), hardware CCMP decryption
             // verifies and strips the 8-byte trailing MIC while retaining the
-            // 8-byte CCMP IV and decrypted LLC/SNAP + payload.
+            // 8-byte CCMP IV and decrypted LLC/SNAP + payload. Borrow the
+            // decrypted payload slice directly without copying into `scratch_plain`.
             let _ = key;
-            let pt_src = &raw_mpdu[hdr_len + 8..];
-            let pt_len = pt_src.len();
-            if scratch_plain.len() < pt_len {
-                return Err(FrameError::BufferTooSmall);
-            }
-
-            let pt_dst = scratch_plain
-                .get_mut(..pt_len)
-                .ok_or(FrameError::BufferTooSmall)?;
-            pt_dst.copy_from_slice(pt_src);
             (
-                &*pt_dst,
+                &raw_mpdu[hdr_len + 8..],
                 Some(CcmpRxMeta {
                     pn,
                     key_id,
