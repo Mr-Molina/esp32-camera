@@ -642,6 +642,15 @@ const fn p80_ota_rx_expired(now_ms: u64, last_rx_ms: u64, ota_started_ms: u64) -
     idle_expired || wall_expired
 }
 
+/// Returns `true` when parsed `POST /update` HTTP headers leave less than
+/// [`klipper_cam_fw::ESP_IMAGE_HEADER_LEN`] (`24`) bytes in `hdr_buf_cap`
+/// (`LOGIC-004-R1`), avoiding a livelock spin when headers are `4073..=4096` B.
+#[cfg(any(target_arch = "xtensa", test))]
+#[inline]
+const fn ota_headers_exceed_headroom(hdr_bytes: usize, hdr_buf_cap: usize) -> bool {
+    hdr_bytes.saturating_add(klipper_cam_fw::ESP_IMAGE_HEADER_LEN) > hdr_buf_cap
+}
+
 /// Maps ESP32 DROM/IROM MMU flash page indices to an [`OtaSlot`] using the
 /// shared partition constants (`M-224` / `C3-063`).
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -6075,19 +6084,30 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     } else if parsed.body.len()
                                         < klipper_cam_fw::ESP_IMAGE_HEADER_LEN
                                     {
-                                        if st.ota_rx_started_ms == 0 {
-                                            st.ota_rx_started_ms = now_u64;
-                                        }
-                                        if matches!(sock80.state(), TcpState::CloseWait)
-                                            && !sock80.can_recv()
-                                        {
+                                        if ota_headers_exceed_headroom(
+                                            hdr_bytes,
+                                            p80_hdr_bufs[idx].len(),
+                                        ) {
                                             ota_start_err = Some((
-                                                400,
-                                                "Bad Request",
-                                                "Firmware image validation failed",
+                                                431,
+                                                "Request Header Fields Too Large",
+                                                "HTTP headers exceed OTA buffer headroom\n",
                                             ));
                                         } else {
-                                            waiting_ota_header_body = true;
+                                            if st.ota_rx_started_ms == 0 {
+                                                st.ota_rx_started_ms = now_u64;
+                                            }
+                                            if matches!(sock80.state(), TcpState::CloseWait)
+                                                && !sock80.can_recv()
+                                            {
+                                                ota_start_err = Some((
+                                                    400,
+                                                    "Bad Request",
+                                                    "Firmware image validation failed",
+                                                ));
+                                            } else {
+                                                waiting_ota_header_body = true;
+                                            }
                                         }
                                     } else if klipper_cam_fw::validate_ota_image_header(
                                         &parsed.body[..klipper_cam_fw::ESP_IMAGE_HEADER_LEN],
@@ -7452,6 +7472,16 @@ mod tests {
         assert!(p80_ota_rx_expired(121_000, 120_950, 1_000));
         // OTA RX idle timeout triggers after 30s without bytes.
         assert!(p80_ota_rx_expired(32_001, 2_000, 1_000));
+    }
+
+    #[test]
+    fn test_logic004_r1_ota_headers_exceed_headroom_prevents_livelock() {
+        // Exact boundary on 4096 B header buffer: 4072 B headers leave 24 B headroom.
+        assert!(!ota_headers_exceed_headroom(4072, 4096));
+        // 4073..=4096 B headers leave <= 23 B (< ESP_IMAGE_HEADER_LEN) -> reject with 431.
+        assert!(ota_headers_exceed_headroom(4073, 4096));
+        assert!(ota_headers_exceed_headroom(4096, 4096));
+        assert!(ota_headers_exceed_headroom(usize::MAX, 4096));
     }
 
     #[test]
