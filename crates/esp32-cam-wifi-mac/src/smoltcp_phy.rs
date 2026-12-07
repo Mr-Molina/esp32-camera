@@ -1012,6 +1012,10 @@ impl RxDiagCounters {
     }
 }
 
+/// Diagnostic snapshot of RX ring & LMAC DMA state returned by
+/// [`Esp32StaWifiDriver::take_rx_diag_snapshot`].
+pub type RxDiagSnapshot = (u32, u32, u32, u32, u8, Option<(u8, u8, u8, u16)>, u32, u32);
+
 /// High-level ESP32 802.11 STA Wi-Fi driver and smoltcp PHY device.
 ///
 /// Marked `!Unpin` (`PhantomPinned`) because its embedded RX DMA ring and TX
@@ -1797,10 +1801,7 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
     /// Returns a diagnostic snapshot of RX ring & LMAC DMA state and clears
     /// `last_non_beacon_rx`:
     /// `(rx_popped_total, rx_ctrl_reg, rx_next_dscr_reg, head_word0, eof_mask, last_non_beacon_rx, eth_tx_ok, rx_malformed_total)`.
-    #[allow(clippy::type_complexity)]
-    pub fn take_rx_diag_snapshot(
-        &mut self,
-    ) -> (u32, u32, u32, u32, u8, Option<(u8, u8, u8, u16)>, u32, u32) {
+    pub fn take_rx_diag_snapshot(&mut self) -> RxDiagSnapshot {
         let rx_ctrl_reg = self.tx.lmac.bus().read_reg(crate::regs::RX_CTRL_REG);
         let rx_next_dscr_reg = self.tx.lmac.bus().read_reg(crate::regs::RX_NEXT_DSCR_REG);
         let head_word0 = self.rx_ring.current_desc().map_or(0, |d| d.word0);
