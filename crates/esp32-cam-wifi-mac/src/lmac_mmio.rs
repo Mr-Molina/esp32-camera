@@ -1362,6 +1362,20 @@ impl<B: WifiMmioBus> LmacHal<B> {
         (self.bus.read_reg(regs::MAC_RX_REG_30A4) & 0xFF) as u8
     }
 
+    /// Checks whether the hardware TX engine is idle (`TX_ACTIVE == 0`) or
+    /// MAC clocks are gated, running [`Self::abort_and_drain_tx`] if TX is
+    /// still active, and returns `true` once TX DMA is confirmed quiescent.
+    pub fn try_reclaim_tx_drain(&mut self) -> bool {
+        let clk_stat = self.bus.read_reg(regs::MAC_CLK_RST_REG);
+        if (clk_stat & regs::MAC_CLK_RST_MASK_UNGATE) == regs::MAC_CLK_RST_MASK_UNGATE {
+            return true;
+        }
+        if (clk_stat & regs::MAC_CLK_RST_BIT_TX_ACTIVE) == 0 {
+            return true;
+        }
+        self.abort_and_drain_tx()
+    }
+
     /// Aborts TX slot 0 trigger, drains `TX_ACTIVE == 0` (pulsing the
     /// `MAC_INIT_REG_3C58` abort reset if `TX_ACTIVE` remains high after
     /// `MAX_TX_DRAIN_POLLS`), re-verifies `TX_ACTIVE == 0`, clears any late
@@ -2310,6 +2324,43 @@ mod tests {
         hal.reload_rx_dma();
         assert_eq!(hal.bus().rx_ctrl_reload_count, 1);
         assert_eq!(hal.bus().reg(regs::RX_CTRL_REG), regs::RX_CTRL_BIT_ENABLE);
+    }
+
+    #[test]
+    fn test_try_reclaim_tx_drain_states() {
+        // 1. Idle TX_ACTIVE == 0 -> immediately true without pulsing abort reset.
+        let mut mock_idle = MockWifiMmioBus::new();
+        mock_idle.set_reg(regs::MAC_CLK_RST_REG, 0);
+        let mut hal_idle = LmacHal::new(mock_idle);
+        assert!(hal_idle.try_reclaim_tx_drain());
+        assert_eq!(hal_idle.bus().write_count, 0);
+
+        // 2. MAC clocks gated (even with TX_ACTIVE bit set) -> returns true without abort.
+        let mut mock_gated = MockWifiMmioBus::new();
+        mock_gated.set_reg(
+            regs::MAC_CLK_RST_REG,
+            regs::MAC_CLK_RST_MASK_UNGATE | regs::MAC_CLK_RST_BIT_TX_ACTIVE,
+        );
+        let mut hal_gated = LmacHal::new(mock_gated);
+        assert!(hal_gated.try_reclaim_tx_drain());
+        assert_eq!(hal_gated.bus().write_count, 0);
+
+        // 3. TX_ACTIVE == 1 and abort reset clears it -> drains and returns true.
+        let mut mock_drain = MockWifiMmioBus::new();
+        mock_drain.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        mock_drain.auto_clear_tx_active_on_abort_reset = true;
+        let mut hal_drain = LmacHal::new(mock_drain);
+        assert!(hal_drain.try_reclaim_tx_drain());
+        assert_eq!(
+            hal_drain.bus().reg(regs::MAC_CLK_RST_REG) & regs::MAC_CLK_RST_BIT_TX_ACTIVE,
+            0
+        );
+
+        // 4. TX_ACTIVE == 1 and stays stuck -> returns false.
+        let mut mock_stuck = MockWifiMmioBus::new();
+        mock_stuck.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        let mut hal_stuck = LmacHal::new(mock_stuck);
+        assert!(!hal_stuck.try_reclaim_tx_drain());
     }
 
     #[test]

@@ -666,6 +666,23 @@ impl Default for AlignedFlashChunk {
     }
 }
 
+/// Internal SPI NOR flash I/O chunk size (`256` bytes, matching the ESP32
+/// flash page program size and staying within the `PM-2026-1014-003` 512-byte
+/// stack-buffer ceiling).
+const OTA_IO_BUF_LEN: usize = 256;
+
+/// 4-byte-aligned 256-byte scratch buffer for internal OTA flash reads/writes.
+#[repr(C, align(4))]
+#[derive(Clone, Copy)]
+struct AlignedFlashIoBuf([u8; OTA_IO_BUF_LEN]);
+
+impl Default for AlignedFlashIoBuf {
+    #[inline]
+    fn default() -> Self {
+        Self([0xFF; OTA_IO_BUF_LEN])
+    }
+}
+
 /// Multicore parking hooks used by [`Core1PauseGuard`] before SPI flash cache
 /// disable.
 pub trait Core1ParkControl {
@@ -1135,10 +1152,10 @@ impl OtaWriteSession {
             }
         }
 
-        let mut buf = AlignedFlashChunk::default();
+        let mut buf = AlignedFlashIoBuf::default();
         let mut off = 0usize;
         while off < chunk.len() {
-            let step = (chunk.len() - off).min(OTA_CHUNK_SIZE);
+            let step = (chunk.len() - off).min(OTA_IO_BUF_LEN);
             buf.0[..step].copy_from_slice(&chunk[off..off + step]);
             let aligned_step = (step + 3) & !3;
             let mut pad = step;
@@ -1194,7 +1211,7 @@ impl OtaWriteSession {
         }
         let written_digest = self.hasher.finalize();
         if flash.supports_readback() {
-            let mut chunk = AlignedFlashChunk::default();
+            let mut chunk = AlignedFlashIoBuf::default();
             let readback = OtaDataManager::readback_verify_image(
                 flash,
                 self.partition_offset,
@@ -1705,15 +1722,13 @@ impl OtaDataManager {
         };
         let base = partition.offset;
 
-        let mut hdr_buf = AlignedOtaBuf::default();
-        flash.read_aligned(base, &mut hdr_buf.0)?;
+        let mut chunk = AlignedFlashIoBuf::default();
+        flash.read_aligned(base, &mut chunk.0[..32])?;
         let header = validate_ota_image_header(
-            &hdr_buf.0[..ESP_IMAGE_HEADER_LEN],
+            &chunk.0[..ESP_IMAGE_HEADER_LEN],
             ESP_IMAGE_HEADER_LEN,
             max_size,
         )?;
-
-        let mut chunk = AlignedFlashChunk::default();
         let mut offset = ESP_IMAGE_HEADER_LEN;
         let mut seg_idx = 0u8;
         let mut seg_hdr = [0u8; 8];
@@ -1995,12 +2010,12 @@ impl OtaDataManager {
         flash.erase_range(partition.offset, erase_end)?;
 
         let mut written_hash = Sha256::new();
-        let mut chunk = AlignedFlashChunk::default();
+        let mut chunk = AlignedFlashIoBuf::default();
         let mut received = 0usize;
         while received < payload.len() {
             let remaining = payload.len() - received;
-            let step = if remaining > OTA_CHUNK_SIZE {
-                OTA_CHUNK_SIZE
+            let step = if remaining > OTA_IO_BUF_LEN {
+                OTA_IO_BUF_LEN
             } else {
                 remaining
             };
@@ -2032,19 +2047,19 @@ impl OtaDataManager {
         Ok(target_slot)
     }
 
-    /// Reads `len` bytes back from `base` in [`OTA_CHUNK_SIZE`] 4-byte-aligned
+    /// Reads `len` bytes back from `base` in [`OTA_IO_BUF_LEN`] 4-byte-aligned
     /// chunks and returns their SHA-256 (`FW-NET-18` read-back before
     /// `commit_update`).
     fn readback_digest<F: OtaFlashStorage>(
         flash: &mut F,
         base: u32,
         len: usize,
-        chunk: &mut AlignedFlashChunk,
+        chunk: &mut AlignedFlashIoBuf,
     ) -> Result<[u8; 32], OtaError> {
         let mut hasher = Sha256::new();
         let mut off = 0usize;
         while off < len {
-            let step = (len - off).min(OTA_CHUNK_SIZE);
+            let step = (len - off).min(OTA_IO_BUF_LEN);
             let aligned_step = (step + 3) & !3;
             let addr = base
                 .checked_add(off as u32)
@@ -2064,19 +2079,18 @@ impl OtaDataManager {
         flash: &mut F,
         base: u32,
         len: usize,
-        chunk: &mut AlignedFlashChunk,
+        chunk: &mut AlignedFlashIoBuf,
     ) -> Result<[u8; 32], OtaError> {
         if len < ESP_IMAGE_HEADER_LEN + ESP_IMAGE_DIGEST_LEN {
             return Err(OtaError::ImageTooSmall);
         }
-        let mut hdr_buf = AlignedOtaBuf::default();
-        flash.read_aligned(base, &mut hdr_buf.0)?;
+        flash.read_aligned(base, &mut chunk.0[..32])?;
         let header = validate_ota_image_header(
-            &hdr_buf.0[..ESP_IMAGE_HEADER_LEN],
+            &chunk.0[..ESP_IMAGE_HEADER_LEN],
             len,
             OTA_PARTITION_MAX_SIZE,
         )?;
-        if hdr_buf.0[23] != 1 {
+        if chunk.0[23] != 1 {
             return Err(OtaError::InvalidDigestPlacement);
         }
 
@@ -2103,18 +2117,7 @@ impl OtaDataManager {
             if end_seg > len {
                 return Err(OtaError::ImageTooSmall);
             }
-            let mut pos = offset;
-            while pos < end_seg {
-                let take = (end_seg - pos).min(OTA_CHUNK_SIZE);
-                let mut tmp = AlignedFlashChunk::default();
-                Self::read_exact_unaligned(flash, base, pos, &mut tmp.0[..take], chunk)?;
-                let mut b = 0;
-                while b < take {
-                    chk ^= tmp.0[b];
-                    b += 1;
-                }
-                pos += take;
-            }
+            Self::xor_flash_range(flash, base, offset, data_len, &mut chk, chunk)?;
             offset = end_seg;
             seg_idx += 1;
         }
@@ -2134,7 +2137,7 @@ impl OtaDataManager {
         let mut full_hasher = Sha256::new();
         let mut off = 0usize;
         while off < aligned_end {
-            let step = (aligned_end - off).min(OTA_CHUNK_SIZE);
+            let step = (aligned_end - off).min(OTA_IO_BUF_LEN);
             let aligned_step = (step + 3) & !3;
             let addr = base
                 .checked_add(off as u32)
@@ -2153,20 +2156,51 @@ impl OtaDataManager {
         Ok(full_hasher.finalize())
     }
 
+    /// Streams `len` bytes from `base + rel_offset` through `scratch` and
+    /// XORs them into `chk` without allocating a second stack buffer.
+    fn xor_flash_range<F: OtaFlashStorage>(
+        flash: &mut F,
+        base: u32,
+        rel_offset: usize,
+        len: usize,
+        chk: &mut u8,
+        scratch: &mut AlignedFlashIoBuf,
+    ) -> Result<(), OtaError> {
+        let mut done = 0usize;
+        while done < len {
+            let cur = rel_offset + done;
+            let aligned_cur = cur & !3;
+            let lead = cur - aligned_cur;
+            let max_copy = (OTA_IO_BUF_LEN - lead).min(len - done);
+            let read_len = ((lead + max_copy) + 3) & !3;
+            let addr = base
+                .checked_add(aligned_cur as u32)
+                .ok_or(OtaError::FlashWriteError)?;
+            flash.read_aligned(addr, &mut scratch.0[..read_len])?;
+            let mut b = 0usize;
+            while b < max_copy {
+                *chk ^= scratch.0[lead + b];
+                b += 1;
+            }
+            done += max_copy;
+        }
+        Ok(())
+    }
+
     /// Reads an arbitrary byte slice from flash using 4-byte-aligned reads.
     fn read_exact_unaligned<F: OtaFlashStorage>(
         flash: &mut F,
         base: u32,
         rel_offset: usize,
         out: &mut [u8],
-        scratch: &mut AlignedFlashChunk,
+        scratch: &mut AlignedFlashIoBuf,
     ) -> Result<(), OtaError> {
         let mut done = 0usize;
         while done < out.len() {
             let cur = rel_offset + done;
             let aligned_cur = cur & !3;
             let lead = cur - aligned_cur;
-            let max_copy = (OTA_CHUNK_SIZE - lead).min(out.len() - done);
+            let max_copy = (OTA_IO_BUF_LEN - lead).min(out.len() - done);
             let read_len = ((lead + max_copy) + 3) & !3;
             let addr = base
                 .checked_add(aligned_cur as u32)
@@ -4074,5 +4108,31 @@ mod tests {
             OtaDataManager::load_from_flash(&mut NoOpFlashStorage),
             Err(OtaError::FlashWriteError)
         );
+    }
+
+    #[test]
+    fn test_logic004_ota_io_buf_size_and_streaming_multi_chunk_verify() {
+        assert!(core::mem::size_of::<AlignedFlashIoBuf>() <= 512);
+        assert_eq!(core::mem::align_of::<AlignedFlashIoBuf>(), 4);
+
+        let mut flash: MockNorFlash<8192> = MockNorFlash::new_booted_ota0();
+        let mut mgr = OtaDataManager::load_from_flash(&mut flash).expect("load");
+        let image = make_valid_esp_image_with_len(1293, true);
+        let mut session = mgr
+            .begin_ota_session(&mut flash, image.len())
+            .expect("begin session");
+
+        // Feed a chunk spanning multiple 256 B I/O cycles plus an unaligned
+        // final tail chunk.
+        let split = (image.len() - 5) & !3;
+        session
+            .write_chunk(&mut flash, &image[..split])
+            .expect("write multi-page chunk");
+        session
+            .write_chunk(&mut flash, &image[split..])
+            .expect("write unaligned tail chunk");
+        let entry = session.finish(&mut mgr, &mut flash).expect("finish");
+        assert_eq!(entry.slot(), Some(OtaSlot::Ota1));
+        assert_eq!(&flash.ota_1[..image.len()], &image[..]);
     }
 }

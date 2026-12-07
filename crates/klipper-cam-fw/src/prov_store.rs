@@ -558,13 +558,12 @@ impl ProvStore {
     fn load_active<F: OtaFlashStorage>(
         flash: &mut F,
     ) -> Result<Option<(ActiveSector, u32, ProvisionedConfig)>, ProvStoreError> {
-        let mut buf_a = AlignedProvBuf::zeroed();
-        flash.read_aligned(PROV_SECTOR_A_OFFSET, &mut buf_a.0)?;
-        let rec_a = decode_record(&buf_a.0);
+        let mut buf = AlignedProvBuf::zeroed();
+        flash.read_aligned(PROV_SECTOR_A_OFFSET, &mut buf.0)?;
+        let rec_a = decode_record(&buf.0);
 
-        let mut buf_b = AlignedProvBuf::zeroed();
-        flash.read_aligned(PROV_SECTOR_B_OFFSET, &mut buf_b.0)?;
-        let rec_b = decode_record(&buf_b.0);
+        flash.read_aligned(PROV_SECTOR_B_OFFSET, &mut buf.0)?;
+        let rec_b = decode_record(&buf.0);
 
         let active = match (rec_a, rec_b) {
             (Some((seq_a, cfg_a)), Some((seq_b, cfg_b))) => {

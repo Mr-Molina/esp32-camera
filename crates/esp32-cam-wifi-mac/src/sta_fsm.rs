@@ -339,7 +339,6 @@ pub struct StaMacCore {
     active_gtk_id: Option<u8>,
     tx_buf: [u8; 1600],
     scratch_buf: [u8; 1600],
-    eth_buf: [u8; 1600],
     data_tx_primary_ok: u32,
     data_tx_fallback_ok: u32,
 }
@@ -398,14 +397,13 @@ impl StaMacCore {
                 active_gtk_id: _,
                 tx_buf: _,
                 scratch_buf: _,
-                eth_buf: _,
                 data_tx_primary_ok: _,
                 data_tx_fallback_ok: _,
             } = s;
         };
 
-        // JUSTIFICATION: Initializing `StaMacCore` (~8.5 KiB) directly inside a
-        // caller-provided `MaybeUninit` slot avoids allocating an ~8.5 KiB
+        // JUSTIFICATION: Initializing `StaMacCore` (~7 KiB) directly inside a
+        // caller-provided `MaybeUninit` slot avoids allocating an ~7 KiB
         // struct temporary on the 8 KiB Xtensa task stack.
         // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, so it is non-null,
         // properly aligned, and uniquely borrowed for `Self`. Every field of
@@ -461,9 +459,6 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).scratch_buf)
                 .cast::<u8>()
                 .write_bytes(0, 1600);
-            core::ptr::addr_of_mut!((*ptr).eth_buf)
-                .cast::<u8>()
-                .write_bytes(0, 1600);
             core::ptr::addr_of_mut!((*ptr).data_tx_primary_ok).write(0);
             core::ptr::addr_of_mut!((*ptr).data_tx_fallback_ok).write(0);
             slot.assume_init_mut()
@@ -513,7 +508,6 @@ impl StaMacCore {
             active_gtk_id: None,
             tx_buf: [0u8; 1600],
             scratch_buf: [0u8; 1600],
-            eth_buf: [0u8; 1600],
             data_tx_primary_ok: 0,
             data_tx_fallback_ok: 0,
         }
@@ -527,7 +521,6 @@ impl StaMacCore {
         volatile_zeroize(&mut self.config.passphrase);
         volatile_zeroize(&mut self.tx_buf);
         volatile_zeroize(&mut self.scratch_buf);
-        volatile_zeroize(&mut self.eth_buf);
     }
 
     /// Resets all internal state, buffers, and cryptographic contexts in place
@@ -792,21 +785,47 @@ impl StaMacCore {
         sink: &mut dyn StaTxSink,
         mut on_eth_rx: F,
     ) -> Result<(), StaError> {
+        let mut eth_buf = [0u8; 1600];
+        if let Some(total_eth_len) = self.handle_rx_mpdu_into(
+            raw_mpdu,
+            rssi,
+            hw_ccmp_decrypted,
+            now_ms,
+            sink,
+            &mut eth_buf,
+        )? {
+            on_eth_rx(&eth_buf[..total_eth_len]);
+        }
+        Ok(())
+    }
+
+    /// Processes an incoming raw MPDU from the hardware RX ring, decapsulating
+    /// any accepted Ethernet-II data frame directly into `eth_out` and returning
+    /// `Ok(Some(eth_len))` without intermediate Ethernet staging buffers.
+    pub fn handle_rx_mpdu_into(
+        &mut self,
+        raw_mpdu: &[u8],
+        rssi: i8,
+        hw_ccmp_decrypted: bool,
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+        eth_out: &mut [u8],
+    ) -> Result<Option<usize>, StaError> {
         // Fast-path Addr1 unicast/multicast filter before full header parsing
         // and stack copy of Addr1/Addr2/Addr3 (IEEE 802.11 Addr1 is bytes 4..10
         // for all valid Control >=10 B and Mgmt/Data >=24 B frames).
         if raw_mpdu.len() < 10 {
-            return Ok(());
+            return Ok(None);
         }
         let addr1 = &raw_mpdu[4..10];
         let is_broadcast = (addr1[0] & 0x01) != 0;
         if addr1 != self.sta_mac && !is_broadcast {
-            return Ok(());
+            return Ok(None);
         }
 
         let parsed = match parse_80211_header(raw_mpdu) {
             Ok(p) => p,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(None),
         };
 
         if let Some(cand) = self.selected_candidate.as_ref() {
@@ -816,16 +835,14 @@ impl StaMacCore {
         }
 
         match parsed.frame_type {
-            FrameType::Mgmt => self.handle_mgmt_frame(raw_mpdu, &parsed, rssi, now_ms, sink),
-            FrameType::Data => self.handle_data_frame(
-                raw_mpdu,
-                &parsed,
-                hw_ccmp_decrypted,
-                now_ms,
-                sink,
-                &mut on_eth_rx,
-            ),
-            _ => Ok(()),
+            FrameType::Mgmt => {
+                self.handle_mgmt_frame(raw_mpdu, &parsed, rssi, now_ms, sink)?;
+                Ok(None)
+            }
+            FrameType::Data => {
+                self.handle_data_frame(raw_mpdu, &parsed, hw_ccmp_decrypted, now_ms, sink, eth_out)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1238,24 +1255,24 @@ impl StaMacCore {
         }
     }
 
-    fn handle_data_frame<F: FnMut(&[u8])>(
+    fn handle_data_frame(
         &mut self,
         raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
         hw_ccmp_decrypted: bool,
         now_ms: u64,
         sink: &mut dyn StaTxSink,
-        on_eth_rx: &mut F,
-    ) -> Result<(), StaError> {
+        eth_out: &mut [u8],
+    ) -> Result<Option<usize>, StaError> {
         if self.state != StaState::FourWayWait && self.state != StaState::Connected {
-            return Ok(());
+            return Ok(None);
         }
         let bssid = match self.selected_candidate.as_ref() {
             Some(c) => c.bssid,
-            None => return Ok(()),
+            None => return Ok(None),
         };
         if parsed.addr2 != bssid {
-            return Ok(());
+            return Ok(None);
         }
         if parsed.subtype != 0x00 && parsed.subtype != 0x08 {
             return Err(StaError::Frame(FrameError::UnsupportedSubtype));
@@ -1285,7 +1302,7 @@ impl StaMacCore {
         let outcome = rx_80211_data_to_eth_ext(
             raw_mpdu,
             &mut self.scratch_buf,
-            &mut self.eth_buf,
+            eth_out,
             self.ptk.as_ref(),
             gtk_arg,
             &bssid,
@@ -1319,7 +1336,11 @@ impl StaMacCore {
 
         match outcome {
             RxDataOutcome::Eapol { len: elen, ccmp } => {
-                self.handle_rx_eapol(bssid, parsed, elen, ccmp, now_ms, sink)?;
+                let eapol_res =
+                    self.handle_rx_eapol(bssid, parsed, &eth_out[..elen], ccmp, now_ms, sink);
+                volatile_zeroize(&mut eth_out[..elen]);
+                eapol_res?;
+                Ok(None)
             }
             RxDataOutcome::Ethernet {
                 len: total_eth_len,
@@ -1335,10 +1356,9 @@ impl StaMacCore {
                     return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
                 }
                 self.last_tx_or_rx_ms = now_ms;
-                on_eth_rx(&self.eth_buf[..total_eth_len]);
+                Ok(Some(total_eth_len))
             }
         }
-        Ok(())
     }
 
     /// Processes a received EAPOL handshake frame out-of-line so the fast
@@ -1348,7 +1368,7 @@ impl StaMacCore {
         &mut self,
         bssid: [u8; 6],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
-        elen: usize,
+        eapol_payload: &[u8],
         ccmp: Option<CcmpRxMeta>,
         now_ms: u64,
         sink: &mut dyn StaTxSink,
@@ -1381,7 +1401,7 @@ impl StaMacCore {
             offset += to_copy;
         }
 
-        let act_res = self.wpa.on_rx_eapol(&bssid, &self.eth_buf[..elen], &snonce);
+        let act_res = self.wpa.on_rx_eapol(&bssid, eapol_payload, &snonce);
         volatile_zeroize(&mut snonce);
         let act = act_res?;
         match act {

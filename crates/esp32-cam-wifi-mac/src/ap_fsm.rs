@@ -193,15 +193,71 @@ pub struct ApMacCore {
 }
 
 impl ApMacCore {
+    /// Validates `cfg` without constructing an [`ApMacCore`] on the stack.
+    ///
+    /// # Errors
+    /// Returns [`ApError::InvalidConfig`] if `cfg.ssid_len` is outside `1..=32`
+    /// or `cfg.channel` is outside `1..=11`.
+    pub fn validate_config(cfg: &ApConfig) -> Result<(), ApError> {
+        if cfg.ssid_len == 0 || cfg.ssid_len > 32 || !(1..=11).contains(&cfg.channel) {
+            return Err(ApError::InvalidConfig);
+        }
+        Ok(())
+    }
+
+    /// Initializes an [`ApMacCore`] directly inside `slot`, avoiding an ~1.8 KiB
+    /// stack temporary when switching into SoftAP mode on constrained task stacks.
+    ///
+    /// # Errors
+    /// Returns [`ApError::InvalidConfig`] if `cfg.ssid_len` is outside `1..=32`
+    /// or `cfg.channel` is outside `1..=11`.
+    pub fn init_in_place(
+        slot: &mut core::mem::MaybeUninit<Self>,
+        cfg: ApConfig,
+    ) -> Result<&mut Self, ApError> {
+        Self::validate_config(&cfg)?;
+        let ptr = slot.as_mut_ptr();
+        // Compile-time guard: fails to compile if any field is added to `Self`
+        // without updating `init_in_place`.
+        let _ = |s: &Self| {
+            let Self {
+                config: _,
+                clients: _,
+                tx_seq: _,
+                last_beacon_ms: _,
+                last_activity_ms: _,
+                stats: _,
+                tx_mpdu_buf: _,
+            } = s;
+        };
+        // JUSTIFICATION: Initializing `ApMacCore` (~1.8 KiB) directly inside a
+        // caller-provided `MaybeUninit` slot avoids allocating an ~1.8 KiB
+        // struct temporary on the 8 KiB Xtensa task stack.
+        // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, so it is non-null,
+        // properly aligned, and uniquely borrowed for `Self`. Every field of
+        // `Self` is explicitly initialized via `addr_of_mut!` + `.write(...)`
+        // or `write_bytes` before `slot.assume_init_mut()`.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).config).write(cfg);
+            core::ptr::addr_of_mut!((*ptr).clients).write([None; MAX_AP_CLIENTS]);
+            core::ptr::addr_of_mut!((*ptr).tx_seq).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(None);
+            core::ptr::addr_of_mut!((*ptr).last_activity_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).stats).write(ApStats::default());
+            core::ptr::addr_of_mut!((*ptr).tx_mpdu_buf)
+                .cast::<u8>()
+                .write_bytes(0, 1600);
+            Ok(slot.assume_init_mut())
+        }
+    }
+
     /// Creates a new Open SoftAP MAC core after validating `cfg`.
     ///
     /// # Errors
     /// Returns [`ApError::InvalidConfig`] if `cfg.ssid_len` is outside `1..=32`
     /// or `cfg.channel` is outside `1..=11`.
     pub fn new(cfg: ApConfig) -> Result<Self, ApError> {
-        if cfg.ssid_len == 0 || cfg.ssid_len > 32 || !(1..=11).contains(&cfg.channel) {
-            return Err(ApError::InvalidConfig);
-        }
+        Self::validate_config(&cfg)?;
         Ok(Self {
             config: cfg,
             clients: [None; MAX_AP_CLIENTS],

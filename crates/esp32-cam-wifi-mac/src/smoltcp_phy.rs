@@ -7,6 +7,7 @@ use core::fmt::Display;
 use core::fmt::Formatter;
 use core::fmt::Result as FmtResult;
 use core::marker::PhantomPinned;
+use core::mem::MaybeUninit;
 use core::pin::Pin;
 
 use crate::ap_fsm::ApConfig;
@@ -16,6 +17,7 @@ use crate::ap_fsm::ApStats;
 use crate::ap_fsm::ApTxSink;
 use crate::dma_ring::DmaRingError;
 use crate::dma_ring::RxPop;
+use crate::dma_ring::WifiRxCtrl;
 use crate::dma_ring::WifiRxRing;
 use crate::dma_ring::WifiTxSlot;
 use crate::lmac_mmio::LmacError;
@@ -92,16 +94,12 @@ impl From<ApError> for DriverError {
     }
 }
 
-/// smoltcp RX token holding an immutable Ethernet frame slice.
-pub struct StaRxToken {
-    buf: [u8; 1536],
-    len: usize,
-}
+/// smoltcp RX token holding a borrowed slice of a queued Ethernet frame.
+pub struct StaRxToken<'a>(&'a [u8]);
 
-impl smoltcp::phy::RxToken for StaRxToken {
+impl smoltcp::phy::RxToken for StaRxToken<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        let valid_len = self.len.min(self.buf.len());
-        f(&self.buf[..valid_len])
+        f(self.0)
     }
 }
 
@@ -145,28 +143,97 @@ impl DiscoveredNetwork {
 }
 
 /// Maximum hardware RX MPDUs processed per [`Esp32StaWifiDriver::poll`] call
-/// to prevent remote frame-flood WDT starvation.
-pub const MAX_RX_PER_POLL: usize = 16;
+/// to prevent remote frame-flood WDT starvation, aligned with the 8-slot RX
+/// DMA ring, Ethernet RX queue capacity, and `smoltcp` burst size.
+pub const MAX_RX_PER_POLL: usize = 8;
+
+/// Capacity of the driver's decapsulated Ethernet RX ring queue, aligned with
+/// [`MAX_RX_PER_POLL`] and [`smoltcp::phy::DeviceCapabilities::max_burst_size`].
+const RX_ETH_QUEUE_CAP: usize = MAX_RX_PER_POLL;
+
+/// Batch interval (in recycled RX descriptors) between `reload_rx_dma()` pulses.
+const RX_DMA_RELOAD_BATCH: usize = 4;
 
 /// Hardware `rx_state` (`-0x0b` in `wdev.o`: `wDev_ProcessRxSucData`) emitted
 /// when an encrypted MPDU passes through for software crypto decryption.
 const RX_STATE_SW_CRYPTO_PASSTHROUGH: u8 = 0xF5;
 
+enum SlotTxError {
+    Ring(DmaRingError),
+    Lmac(LmacError),
+}
+
+fn reclaim_tx_slot_if_drained<B: WifiMmioBus>(
+    lmac: &mut LmacHal<B>,
+    tx_slot: &mut WifiTxSlot<1600>,
+) {
+    if tx_slot.is_in_flight() && lmac.try_reclaim_tx_drain() {
+        // JUSTIFICATION: Prior `TxDrainFailed` left `tx_slot` in flight;
+        // `try_reclaim_tx_drain()` confirmed `TX_ACTIVE == 0` or MAC clocks are
+        // gated so hardware TX DMA cannot read `tx_slot`.
+        // SAFETY: Hardware TX DMA is quiescent and `tx_slot` is uniquely borrowed.
+        unsafe {
+            tx_slot.mark_completed();
+        }
+    }
+}
+
+/// # Safety
+///
+/// Caller guarantees `tx_slot` remains pinned at a fixed address while TX DMA
+/// is in flight.
+// JUSTIFICATION: Shared pinned TX slot submission and `TxDrainFailed` guard.
+unsafe fn send_mpdu_on_slot<B: WifiMmioBus>(
+    lmac: &mut LmacHal<B>,
+    tx_slot: &mut WifiTxSlot<1600>,
+    mpdu: &[u8],
+    rate: WifiPhyRate,
+    wait_ack: bool,
+) -> Result<(), SlotTxError> {
+    reclaim_tx_slot_if_drained(lmac, tx_slot);
+    // JUSTIFICATION: Caller guarantees `tx_slot` stays pinned until TX DMA
+    // completes or drains.
+    // SAFETY: Forwarded from `send_mpdu_on_slot`'s pinned-slot contract.
+    let desc_addr = unsafe { tx_slot.tx_prepare(mpdu) }.map_err(SlotTxError::Ring)?;
+    let dur = estimate_tx_duration_us(mpdu.len(), rate);
+    let res = lmac.submit_and_poll_tx(desc_addr, mpdu, rate, dur, wait_ack, 50_000);
+    // M-074: Only reclaim TX slot ownership when TX succeeded, was never
+    // triggered, or was aborted and verified drained (`TX_ACTIVE == 0`).
+    // Leave `in_flight = true` on `TxDrainFailed` so subsequent `tx_prepare`
+    // fails safely with `TxBusy` instead of overwriting a live DMA buffer.
+    if !matches!(res, Err(LmacError::TxDrainFailed)) {
+        // JUSTIFICATION: LMAC confirmed TX finished or drained cleanly.
+        // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0`).
+        unsafe {
+            tx_slot.mark_completed();
+        }
+    }
+    res.map_err(SlotTxError::Lmac)
+}
+
+#[inline]
+fn is_valid_rx_mpdu(ctrl: &WifiRxCtrl, mpdu: &[u8], payload_no_fcs_len: usize) -> bool {
+    let sig_len = usize::from(ctrl.sig_len);
+    let mpdu_len = mpdu.len();
+    let rx_state_ok = ctrl.rx_state == 0
+        || (ctrl.rx_state == RX_STATE_SW_CRYPTO_PASSTHROUGH
+            && mpdu_len >= 2
+            && (mpdu[1] & 0x40) != 0);
+    rx_state_ok
+        && sig_len > 4
+        && payload_no_fcs_len > 0
+        && payload_no_fcs_len <= mpdu_len
+        && mpdu_len <= sig_len + 3
+}
+
 /// smoltcp TX token providing a staging buffer for an outgoing Ethernet frame.
 pub struct StaTxToken<'a, B: WifiMmioBus> {
-    driver: &'a mut Esp32StaWifiDriver<B>,
+    tx: &'a mut DriverTxState<B>,
 }
 
 impl<'a, B: WifiMmioBus> smoltcp::phy::TxToken for StaTxToken<'a, B> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        if len > self.driver.smol_tx_buf.len() {
-            self.driver.pending_eth_tx_failures =
-                self.driver.pending_eth_tx_failures.saturating_add(1);
-            return f(&mut []);
-        }
-        let result = f(&mut self.driver.smol_tx_buf[..len]);
-        self.driver.transmit_smol_tx_buf(len);
-        result
+        self.tx.consume_tx_token(len, f)
     }
 }
 
@@ -188,26 +255,16 @@ impl<'a, B: WifiMmioBus> StaTxSink for DriverTxSink<'a, B> {
         // `Esp32StaWifiDriver`, whose `init` / `init_pinned` contract guarantees
         // `self.tx_slot` remains pinned in place until `shutdown()`.
         // SAFETY: `self.tx_slot` is never moved while TX DMA is in flight.
-        let desc_addr = unsafe { self.tx_slot.tx_prepare(mpdu) }.map_err(|err| match err {
-            DmaRingError::TxBusy => StaError::Hardware(LmacError::TxDrainFailed),
-            _ => StaError::BufferTooSmall,
-        })?;
-        let dur = estimate_tx_duration_us(mpdu.len(), rate);
-        let res = self
-            .lmac
-            .submit_and_poll_tx(desc_addr, mpdu, rate, dur, wait_ack, 50_000);
-        // M-074: Only reclaim TX slot ownership when TX succeeded, was never
-        // triggered, or was aborted and verified drained (`TX_ACTIVE == 0`).
-        // Leave `in_flight = true` on `TxDrainFailed` so subsequent `tx_prepare`
-        // fails safely with `TxBusy` instead of overwriting a live DMA buffer.
-        if !matches!(res, Err(LmacError::TxDrainFailed)) {
-            // JUSTIFICATION: LMAC confirmed TX finished or drained cleanly.
-            // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0`).
-            unsafe {
-                self.tx_slot.mark_completed();
+        unsafe { send_mpdu_on_slot(self.lmac, self.tx_slot, mpdu, rate, wait_ack) }.map_err(|err| {
+            match err {
+                SlotTxError::Ring(DmaRingError::TxBusy)
+                | SlotTxError::Lmac(LmacError::TxDrainFailed) => {
+                    StaError::Hardware(LmacError::TxDrainFailed)
+                }
+                SlotTxError::Ring(_) => StaError::BufferTooSmall,
+                SlotTxError::Lmac(e) => StaError::Hardware(e),
             }
-        }
-        res.map_err(StaError::Hardware)
+        })
     }
 
     fn on_channel_switch(&mut self, channel: u8) -> Result<(), StaError> {
@@ -257,52 +314,217 @@ impl<'a, B: WifiMmioBus> ApTxSink for ApDriverTxSink<'a, B> {
         // `Esp32StaWifiDriver`, whose `init` / `init_pinned` contract guarantees
         // `self.tx_slot` remains pinned in place until `shutdown()`.
         // SAFETY: `self.tx_slot` is never moved while TX DMA is in flight.
-        let desc_addr = unsafe { self.tx_slot.tx_prepare(mpdu) }.map_err(|err| match err {
-            DmaRingError::TxBusy => ApError::Hardware(LmacError::TxDrainFailed),
-            _ => ApError::BufferTooSmall,
-        })?;
-        let dur = estimate_tx_duration_us(mpdu.len(), rate);
-        let res = self
-            .lmac
-            .submit_and_poll_tx(desc_addr, mpdu, rate, dur, wait_ack, 50_000);
-        // M-074: Only reclaim TX slot ownership when TX succeeded or drained
-        // cleanly (`TX_ACTIVE == 0`). Leave `in_flight = true` on
-        // `TxDrainFailed` so subsequent TX cannot overwrite live DMA memory.
-        if !matches!(res, Err(LmacError::TxDrainFailed)) {
-            // JUSTIFICATION: LMAC confirmed TX finished or drained cleanly.
-            // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0`).
-            unsafe {
-                self.tx_slot.mark_completed();
+        unsafe { send_mpdu_on_slot(self.lmac, self.tx_slot, mpdu, rate, wait_ack) }.map_err(|err| {
+            match err {
+                SlotTxError::Ring(DmaRingError::TxBusy)
+                | SlotTxError::Lmac(LmacError::TxDrainFailed) => {
+                    ApError::Hardware(LmacError::TxDrainFailed)
+                }
+                SlotTxError::Ring(_) => ApError::BufferTooSmall,
+                SlotTxError::Lmac(e) => ApError::Hardware(e),
             }
-        }
-        res.map_err(ApError::Hardware)
+        })
     }
 }
 
-/// High-level ESP32 802.11 STA Wi-Fi driver and smoltcp PHY device.
-///
-/// Marked `!Unpin` (`PhantomPinned`) because its embedded RX DMA ring and TX
-/// DMA slot contain self-referential physical DMA addresses once initialized.
+/// Fixed-capacity decapsulated Ethernet RX ring queue isolated from TX/LMAC
+/// state so [`smoltcp::phy::Device::receive`] can return borrowed
+/// [`StaRxToken`] slices alongside [`StaTxToken`].
+struct RxEthQueue {
+    frames: [[u8; 1536]; RX_ETH_QUEUE_CAP],
+    lens: [u16; RX_ETH_QUEUE_CAP],
+    head: usize,
+    tail: usize,
+    count: usize,
+}
+
+impl RxEthQueue {
+    const fn new() -> Self {
+        Self {
+            frames: [[0u8; 1536]; RX_ETH_QUEUE_CAP],
+            lens: [0u16; RX_ETH_QUEUE_CAP],
+            head: 0,
+            tail: 0,
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.count = 0;
+    }
+
+    #[inline]
+    const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    const fn is_full(&self) -> bool {
+        self.count >= RX_ETH_QUEUE_CAP
+    }
+
+    #[inline]
+    fn tail_buf_mut(&mut self) -> &mut [u8] {
+        &mut self.frames[self.tail]
+    }
+
+    #[inline]
+    fn commit_tail(&mut self, len: usize) {
+        self.lens[self.tail] = len as u16;
+        self.tail = (self.tail + 1) % RX_ETH_QUEUE_CAP;
+        self.count += 1;
+    }
+
+    #[inline]
+    fn pop_slice(&mut self) -> Option<&[u8]> {
+        if self.count == 0 {
+            return None;
+        }
+        let idx = self.head;
+        let len = usize::from(self.lens[idx]).min(self.frames[idx].len());
+        self.head = (self.head + 1) % RX_ETH_QUEUE_CAP;
+        self.count -= 1;
+        Some(&self.frames[idx][..len])
+    }
+}
+
+/// TX, LMAC, and MAC state split from [`RxEthQueue`] to allow simultaneous
+/// [`StaRxToken`] and [`StaTxToken`] borrows in `Device::receive`.
 #[repr(C, align(4))]
-pub struct Esp32StaWifiDriver<B: WifiMmioBus> {
+struct DriverTxState<B: WifiMmioBus> {
     lmac: LmacHal<B>,
-    rx_ring: WifiRxRing<8, 1600>,
     tx_slot: WifiTxSlot<1600>,
     sta: StaMacCore,
-    ap: Option<ApMacCore>,
-    rx_eth_queue: [[u8; 1536]; 8],
-    rx_eth_lens: [u16; 8],
-    rx_head: usize,
-    rx_tail: usize,
-    rx_count: usize,
-    rx_mpdu_scratch: [u8; 1600],
+    ap: MaybeUninit<ApMacCore>,
+    ap_active: bool,
     smol_tx_buf: [u8; 1536],
     now_ms: u64,
     initialized: bool,
     pending_eth_tx_failures: u32,
     eth_tx_ok: u32,
-    rx_dropped_overflow: u32,
     last_sta_error: Option<StaError>,
+}
+
+impl<B: WifiMmioBus> Drop for DriverTxState<B> {
+    fn drop(&mut self) {
+        self.clear_ap();
+    }
+}
+
+impl<B: WifiMmioBus> DriverTxState<B> {
+    const fn new(bus: B) -> Self {
+        Self {
+            lmac: LmacHal::new(bus),
+            tx_slot: WifiTxSlot::new(),
+            sta: StaMacCore::new([0; 6]),
+            ap: MaybeUninit::uninit(),
+            ap_active: false,
+            smol_tx_buf: [0u8; 1536],
+            now_ms: 0,
+            initialized: false,
+            pending_eth_tx_failures: 0,
+            eth_tx_ok: 0,
+            last_sta_error: None,
+        }
+    }
+
+    #[inline]
+    fn ap_ref(&self) -> Option<&ApMacCore> {
+        if self.ap_active {
+            // JUSTIFICATION: `ap_active` tracks initialization state of `self.ap`.
+            // SAFETY: `self.ap` was initialized via `ApMacCore::init_in_place`.
+            Some(unsafe { self.ap.assume_init_ref() })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn ap_sink_and_core(
+        &mut self,
+    ) -> (
+        &mut LmacHal<B>,
+        &mut WifiTxSlot<1600>,
+        Option<&mut ApMacCore>,
+    ) {
+        let ap = if self.ap_active {
+            // JUSTIFICATION: `ap_active` tracks initialization state of `self.ap`.
+            // SAFETY: `self.ap` was initialized via `ApMacCore::init_in_place`.
+            Some(unsafe { self.ap.assume_init_mut() })
+        } else {
+            None
+        };
+        (&mut self.lmac, &mut self.tx_slot, ap)
+    }
+
+    #[inline]
+    fn sta_sink_and_core(&mut self) -> (&mut LmacHal<B>, &mut WifiTxSlot<1600>, &mut StaMacCore) {
+        (&mut self.lmac, &mut self.tx_slot, &mut self.sta)
+    }
+
+    fn clear_ap(&mut self) {
+        if self.ap_active {
+            self.ap_active = false;
+            // JUSTIFICATION: Drop initialized `ApMacCore` in place when leaving AP mode.
+            // SAFETY: `self.ap` was initialized via `ApMacCore::init_in_place` and
+            // `ap_active` is cleared before dropping.
+            unsafe {
+                core::ptr::drop_in_place(self.ap.as_mut_ptr());
+            }
+        }
+    }
+
+    fn consume_tx_token<R, F: FnOnce(&mut [u8]) -> R>(&mut self, len: usize, f: F) -> R {
+        if len > self.smol_tx_buf.len() {
+            self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
+            return f(&mut []);
+        }
+        let result = f(&mut self.smol_tx_buf[..len]);
+        self.transmit_smol_tx_buf(len);
+        result
+    }
+
+    fn transmit_smol_tx_buf(&mut self, len: usize) {
+        if !self.initialized || len == 0 || len > self.smol_tx_buf.len() {
+            self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
+            return;
+        }
+        let frame = &self.smol_tx_buf[..len];
+        let tx_failed = if self.ap_active {
+            // JUSTIFICATION: `ap_active` tracks initialization state of `self.ap`.
+            // SAFETY: `self.ap` was initialized via `ApMacCore::init_in_place`.
+            let ap = unsafe { self.ap.assume_init_mut() };
+            let mut ap_sink = ApDriverTxSink {
+                lmac: &mut self.lmac,
+                tx_slot: &mut self.tx_slot,
+            };
+            ap.transmit_eth(frame, &mut ap_sink).is_err()
+        } else {
+            let mut sink = DriverTxSink {
+                lmac: &mut self.lmac,
+                tx_slot: &mut self.tx_slot,
+            };
+            match self.sta.transmit_eth(frame, self.now_ms, &mut sink) {
+                Ok(()) => false,
+                Err(e) => {
+                    self.last_sta_error = Some(e);
+                    true
+                }
+            }
+        };
+        if tx_failed {
+            self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
+        } else {
+            self.eth_tx_ok = self.eth_tx_ok.saturating_add(1);
+        }
+    }
+}
+
+struct RxDiagCounters {
+    rx_dropped_overflow: u32,
     last_connected_rx_info: Option<(u8, u8, u16)>,
     rx_popped_total: u32,
     rx_malformed_total: u32,
@@ -316,31 +538,12 @@ pub struct Esp32StaWifiDriver<B: WifiMmioBus> {
     rx_bssid_invalid_frame: u32,
     rx_bssid_not_for_us: u32,
     last_invalid_lens: Option<(u16, u16)>,
-    _pin: PhantomPinned,
 }
 
-impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
-    /// Creates an uninitialized Wi-Fi driver bound to the specified MMIO bus.
-    pub const fn new(bus: B) -> Self {
+impl RxDiagCounters {
+    const fn new() -> Self {
         Self {
-            lmac: LmacHal::new(bus),
-            rx_ring: WifiRxRing::new(),
-            tx_slot: WifiTxSlot::new(),
-            sta: StaMacCore::new([0; 6]),
-            ap: None,
-            rx_eth_queue: [[0u8; 1536]; 8],
-            rx_eth_lens: [0u16; 8],
-            rx_head: 0,
-            rx_tail: 0,
-            rx_count: 0,
-            rx_mpdu_scratch: [0u8; 1600],
-            smol_tx_buf: [0u8; 1536],
-            now_ms: 0,
-            initialized: false,
-            pending_eth_tx_failures: 0,
-            eth_tx_ok: 0,
             rx_dropped_overflow: 0,
-            last_sta_error: None,
             last_connected_rx_info: None,
             rx_popped_total: 0,
             rx_malformed_total: 0,
@@ -354,6 +557,31 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
             rx_bssid_invalid_frame: 0,
             rx_bssid_not_for_us: 0,
             last_invalid_lens: None,
+        }
+    }
+}
+
+/// High-level ESP32 802.11 STA Wi-Fi driver and smoltcp PHY device.
+///
+/// Marked `!Unpin` (`PhantomPinned`) because its embedded RX DMA ring and TX
+/// DMA slot contain self-referential physical DMA addresses once initialized.
+#[repr(C, align(4))]
+pub struct Esp32StaWifiDriver<B: WifiMmioBus> {
+    rx_ring: WifiRxRing<8, 1600>,
+    rx_queue: RxEthQueue,
+    tx: DriverTxState<B>,
+    diag: RxDiagCounters,
+    _pin: PhantomPinned,
+}
+
+impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
+    /// Creates an uninitialized Wi-Fi driver bound to the specified MMIO bus.
+    pub const fn new(bus: B) -> Self {
+        Self {
+            rx_ring: WifiRxRing::new(),
+            rx_queue: RxEthQueue::new(),
+            tx: DriverTxState::new(bus),
+            diag: RxDiagCounters::new(),
             _pin: PhantomPinned,
         }
     }
@@ -401,10 +629,10 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
         }
         let mac = match custom_mac {
             Some(m) => m,
-            None => self.lmac.read_efuse_sta_mac(),
+            None => self.tx.lmac.read_efuse_sta_mac(),
         };
-        self.sta.reset_with_mac(mac);
-        if let Err(err) = self.lmac.init_mac(mac, self.rx_ring.base_desc_addr()) {
+        self.tx.sta.reset_with_mac(mac);
+        if let Err(err) = self.tx.lmac.init_mac(mac, self.rx_ring.base_desc_addr()) {
             crate::phy_bridge::phy_disable_rx();
             return Err(DriverError::Lmac(err));
         }
@@ -415,51 +643,47 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
         // `esp32-open-mac` / `esp-wifi-hal`.
         if let Err(err) = crate::phy_bridge::phy_switch_channel_20mhz(1) {
             crate::phy_bridge::phy_disable_rx();
-            self.lmac.deinit_mac();
+            self.tx.lmac.deinit_mac();
             return Err(DriverError::Phy(err));
         }
         crate::phy_bridge::phy_set_low_rate_enabled(true);
-        self.lmac.enable_low_rate();
+        self.tx.lmac.enable_low_rate();
         crate::phy_bridge::phy_arm_bb_wdt(true);
         crate::phy_bridge::phy_set_max_tx_power_qdbm(78);
         crate::phy_bridge::phy_run_tx_pwctrl_bg();
-        self.initialized = true;
+        self.tx.initialized = true;
         Ok(mac)
     }
 
     /// Precomputes and caches the WPA2 PMK for `config` ahead of [`Self::connect`].
     pub fn warm_pmk_cache(&mut self, config: &StaConnectConfig) -> Result<(), DriverError> {
-        self.sta.precompute_pmk(config).map_err(DriverError::Sta)
+        self.tx.sta.precompute_pmk(config).map_err(DriverError::Sta)
     }
 
     /// Initiates association to an access point with the given configuration.
     pub fn connect(&mut self, config: StaConnectConfig, now_ms: u64) -> Result<(), DriverError> {
-        if !self.initialized {
+        if !self.tx.initialized {
             return Err(DriverError::NotInitialized);
         }
-        self.last_sta_error = None;
-        self.last_connected_rx_info = None;
-        self.last_non_beacon_rx = None;
-        self.now_ms = now_ms;
-        let mut sink = DriverTxSink {
-            lmac: &mut self.lmac,
-            tx_slot: &mut self.tx_slot,
-        };
-        self.sta.start_connect(config, now_ms, &mut sink)?;
+        self.tx.last_sta_error = None;
+        self.diag.last_connected_rx_info = None;
+        self.diag.last_non_beacon_rx = None;
+        self.tx.now_ms = now_ms;
+        let (lmac, tx_slot, sta) = self.tx.sta_sink_and_core();
+        let mut sink = DriverTxSink { lmac, tx_slot };
+        sta.start_connect(config, now_ms, &mut sink)?;
         Ok(())
     }
 
     /// Disconnects from the current access point.
     pub fn disconnect(&mut self, reason: u16, now_ms: u64) -> Result<(), DriverError> {
-        if !self.initialized {
+        if !self.tx.initialized {
             return Err(DriverError::NotInitialized);
         }
-        self.now_ms = now_ms;
-        let mut sink = DriverTxSink {
-            lmac: &mut self.lmac,
-            tx_slot: &mut self.tx_slot,
-        };
-        self.sta.disconnect(reason, now_ms, &mut sink)?;
+        self.tx.now_ms = now_ms;
+        let (lmac, tx_slot, sta) = self.tx.sta_sink_and_core();
+        let mut sink = DriverTxSink { lmac, tx_slot };
+        sta.disconnect(reason, now_ms, &mut sink)?;
         Ok(())
     }
 
@@ -475,81 +699,161 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
     /// [`DriverError::Ap`] if `cfg` is invalid, or [`DriverError::Phy`] if
     /// channel tuning fails.
     pub fn enter_ap_mode(&mut self, cfg: ApConfig) -> Result<(), DriverError> {
-        if !self.initialized {
+        if !self.tx.initialized {
             return Err(DriverError::NotInitialized);
         }
-        let ap = ApMacCore::new(cfg)?;
+        ApMacCore::validate_config(&cfg)?;
         crate::phy_bridge::phy_switch_channel_20mhz(cfg.channel)?;
-        self.lmac.set_scan_rx_policy();
-        self.rx_head = 0;
-        self.rx_tail = 0;
-        self.rx_count = 0;
-        self.ap = Some(ap);
+        self.tx.lmac.set_scan_rx_policy();
+        self.rx_queue.clear();
+        self.tx.clear_ap();
+        ApMacCore::init_in_place(&mut self.tx.ap, cfg)?;
+        self.tx.ap_active = true;
         Ok(())
     }
 
     /// Exits Open SoftAP mode, sending best-effort Deauth frames to connected
     /// stations and restoring STA mode on the shared DMA driver.
     pub fn exit_ap_mode(&mut self) {
-        if let Some(mut ap) = self.ap.take() {
-            if self.initialized {
-                let mut sink = ApDriverTxSink {
-                    lmac: &mut self.lmac,
-                    tx_slot: &mut self.tx_slot,
-                };
-                ap.deauth_all(&mut sink);
+        if self.tx.ap_active {
+            if self.tx.initialized {
+                let (lmac, tx_slot, ap) = self.tx.ap_sink_and_core();
+                if let Some(ap) = ap {
+                    let mut sink = ApDriverTxSink { lmac, tx_slot };
+                    ap.deauth_all(&mut sink);
+                }
             }
-            self.rx_head = 0;
-            self.rx_tail = 0;
-            self.rx_count = 0;
+            self.tx.clear_ap();
+            self.rx_queue.clear();
         }
     }
 
     /// Returns `true` when the driver is currently operating in SoftAP mode.
     #[must_use]
     pub const fn is_ap_mode(&self) -> bool {
-        self.ap.is_some()
+        self.tx.ap_active
     }
 
     /// Returns the number of stations currently associated with the SoftAP,
     /// or `0` when operating in STA mode.
     #[must_use]
     pub fn ap_associated_clients(&self) -> usize {
-        self.ap
-            .as_ref()
+        self.tx
+            .ap_ref()
             .map_or(0, ApMacCore::associated_client_count)
     }
 
     /// Returns the timestamp (in ms) of the last SoftAP client activity,
     /// or `0` when operating in STA mode.
     #[must_use]
-    pub const fn ap_last_activity_ms(&self) -> u64 {
-        match &self.ap {
-            Some(ap) => ap.last_activity_ms(),
-            None => 0,
-        }
+    pub fn ap_last_activity_ms(&self) -> u64 {
+        self.tx.ap_ref().map_or(0, ApMacCore::last_activity_ms)
     }
 
     /// Returns a snapshot of the SoftAP TX/RX diagnostic counters, or `None`
     /// when operating in STA mode.
     #[must_use]
     pub fn ap_stats(&self) -> Option<ApStats> {
-        self.ap.as_ref().map(ApMacCore::stats)
+        self.tx.ap_ref().map(ApMacCore::stats)
+    }
+
+    fn dispatch_rx_mpdu(
+        tx: &mut DriverTxState<B>,
+        rx_queue: &mut RxEthQueue,
+        diag: &mut RxDiagCounters,
+        mpdu_no_fcs: &[u8],
+        ctrl: &WifiRxCtrl,
+        now_ms: u64,
+    ) {
+        if tx.ap_active {
+            if !rx_queue.is_full() {
+                let eth_len = {
+                    let (lmac, tx_slot, ap) = tx.ap_sink_and_core();
+                    if let Some(ap) = ap {
+                        let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
+                        ap.handle_rx_mpdu(
+                            mpdu_no_fcs,
+                            now_ms,
+                            &mut ap_sink,
+                            rx_queue.tail_buf_mut(),
+                        )
+                    } else {
+                        None
+                    }
+                };
+                if let Some(len) = eth_len {
+                    rx_queue.commit_tail(len);
+                }
+            } else {
+                let mut discard = [0u8; 0];
+                let (lmac, tx_slot, ap) = tx.ap_sink_and_core();
+                if let Some(ap) = ap {
+                    let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
+                    let _ = ap.handle_rx_mpdu(mpdu_no_fcs, now_ms, &mut ap_sink, &mut discard);
+                }
+                if mpdu_no_fcs.len() >= 24 && ((mpdu_no_fcs[0] >> 2) & 0x03) == 2 {
+                    diag.rx_dropped_overflow = diag.rx_dropped_overflow.saturating_add(1);
+                }
+            }
+            return;
+        }
+
+        let hw_ccmp_decrypted = ctrl.rx_state == 0 && tx.lmac.is_sta_hw_crypto_enabled();
+        let res = if !rx_queue.is_full() {
+            let (lmac, tx_slot, sta) = tx.sta_sink_and_core();
+            let mut sink = DriverTxSink { lmac, tx_slot };
+            sta.handle_rx_mpdu_into(
+                mpdu_no_fcs,
+                ctrl.rssi,
+                hw_ccmp_decrypted,
+                now_ms,
+                &mut sink,
+                rx_queue.tail_buf_mut(),
+            )
+        } else {
+            let mut discard = [0u8; 0];
+            let (lmac, tx_slot, sta) = tx.sta_sink_and_core();
+            let mut sink = DriverTxSink { lmac, tx_slot };
+            sta.handle_rx_mpdu_into(
+                mpdu_no_fcs,
+                ctrl.rssi,
+                hw_ccmp_decrypted,
+                now_ms,
+                &mut sink,
+                &mut discard,
+            )
+        };
+        match res {
+            Ok(Some(len)) => {
+                rx_queue.commit_tail(len);
+                diag.rx_eth_delivered = diag.rx_eth_delivered.saturating_add(1);
+            }
+            Ok(None) => {}
+            Err(StaError::Frame(crate::frames_80211::FrameError::BufferTooSmall)) => {
+                diag.rx_dropped_overflow = diag.rx_dropped_overflow.saturating_add(1);
+            }
+            Err(err) => {
+                tx.last_sta_error = Some(err);
+                diag.rx_bssid_err_total = diag.rx_bssid_err_total.saturating_add(1);
+            }
+        }
     }
 
     /// Polls RX descriptors, handles incoming frames, and advances timers.
     pub fn poll(&mut self, now_ms: u64) -> Result<(), DriverError> {
-        if !self.initialized {
+        if !self.tx.initialized {
             return Err(DriverError::NotInitialized);
         }
-        self.now_ms = now_ms;
+        self.tx.now_ms = now_ms;
+        reclaim_tx_slot_if_drained(&mut self.tx.lmac, &mut self.tx.tx_slot);
 
-        let irq = self.lmac.poll_and_clear_irqs();
+        let irq = self.tx.lmac.poll_and_clear_irqs();
         if irq.panic_wdt {
             crate::phy_bridge::phy_arm_bb_wdt(true);
         }
 
         let mut processed = 0usize;
+        let mut recycled = 0usize;
         while processed < MAX_RX_PER_POLL {
             let (ctrl, mpdu) = match self.rx_ring.pop_received() {
                 RxPop::Empty => break,
@@ -558,47 +862,53 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
                     // (e.g., multi-descriptor jumbo frames or DMA runts) so a
                     // single bad descriptor can never wedge the RX ring head.
                     processed += 1;
-                    self.rx_malformed_total = self.rx_malformed_total.saturating_add(1);
-                    let _ = self.rx_ring.recycle_current();
-                    self.lmac.reload_rx_dma();
+                    self.diag.rx_malformed_total = self.diag.rx_malformed_total.saturating_add(1);
+                    if self.rx_ring.recycle_current().is_ok() {
+                        recycled += 1;
+                        if recycled >= RX_DMA_RELOAD_BATCH {
+                            self.tx.lmac.reload_rx_dma();
+                            recycled = 0;
+                        }
+                    }
                     continue;
                 }
                 RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
             };
             processed += 1;
-            self.rx_popped_total = self.rx_popped_total.saturating_add(1);
+            self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
 
             let sig_len = usize::from(ctrl.sig_len);
             let mpdu_len = mpdu.len();
             if mpdu_len >= 2 && (mpdu[1] & 0x40) != 0 {
-                self.rx_protected_total = self.rx_protected_total.saturating_add(1);
-                self.last_protected_rx_info = Some((ctrl.rx_state, mpdu[0]));
+                self.diag.rx_protected_total = self.diag.rx_protected_total.saturating_add(1);
+                self.diag.last_protected_rx_info = Some((ctrl.rx_state, mpdu[0]));
             }
-            if self.sta.is_connected() && mpdu_len >= 10 && mpdu[0] != 0x80 {
-                self.last_non_beacon_rx = Some((ctrl.rx_state, mpdu[0], mpdu[4], ctrl.sig_len));
+            if self.tx.sta.is_connected() && mpdu_len >= 10 && mpdu[0] != 0x80 {
+                self.diag.last_non_beacon_rx =
+                    Some((ctrl.rx_state, mpdu[0], mpdu[4], ctrl.sig_len));
             }
-            if self.sta.is_connected()
+            if self.tx.sta.is_connected()
                 && mpdu_len >= 10
-                && (mpdu[4..10] == self.sta.sta_mac()
+                && (mpdu[4..10] == self.tx.sta.sta_mac()
                     || ((mpdu[4] & 1) != 0 && ((mpdu[0] >> 2) & 0x03) == 2))
             {
-                self.last_connected_rx_info = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
+                self.diag.last_connected_rx_info = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
             }
             let mut from_bssid_data = false;
-            if let Some(bssid) = self.sta.bssid() {
-                if self.sta.is_connected()
+            if let Some(bssid) = self.tx.sta.bssid() {
+                if self.tx.sta.is_connected()
                     && mpdu_len >= 16
                     && ((mpdu[0] >> 2) & 0x03) == 2
                     && mpdu[10..16] == bssid
                 {
                     from_bssid_data = true;
-                    self.rx_bssid_data_total = self.rx_bssid_data_total.saturating_add(1);
-                    self.last_bssid_data_rx = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
+                    self.diag.rx_bssid_data_total = self.diag.rx_bssid_data_total.saturating_add(1);
+                    self.diag.last_bssid_data_rx = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
                 }
             }
-            let is_sta_hw_decap = self.ap.is_none()
+            let is_sta_hw_decap = !self.tx.ap_active
                 && ctrl.rx_state == 0
-                && self.lmac.is_sta_hw_crypto_enabled()
+                && self.tx.lmac.is_sta_hw_crypto_enabled()
                 && mpdu_len >= 2
                 && (mpdu[1] & 0x40) != 0;
             // On ESP32 silicon, hardware CCMP RX decryption (`rx_state == 0`,
@@ -615,110 +925,52 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
             // Also accept `RX_STATE_SW_CRYPTO_PASSTHROUGH` (0xF5) when the
             // 802.11 Protected bit (`mpdu[1] & 0x40`) is set so SW-decrypted
             // MPDUs are not dropped. Drop other RX errors, sig_len == 0
-            // fallbacks, runts, and oversized MPDUs (> scratch capacity).
-            let rx_state_ok = ctrl.rx_state == 0
-                || (ctrl.rx_state == RX_STATE_SW_CRYPTO_PASSTHROUGH
-                    && mpdu_len >= 2
-                    && (mpdu[1] & 0x40) != 0);
-            let valid_frame = rx_state_ok
-                && sig_len > 4
-                && payload_no_fcs_len > 0
-                && payload_no_fcs_len <= mpdu_len
-                && mpdu_len <= sig_len + 3
-                && payload_no_fcs_len <= self.rx_mpdu_scratch.len();
-            if valid_frame {
-                self.rx_mpdu_scratch[..payload_no_fcs_len]
-                    .copy_from_slice(&mpdu[..payload_no_fcs_len]);
-            }
-            let _ = self.rx_ring.recycle_current();
-            self.lmac.reload_rx_dma();
-
-            if !valid_frame {
-                if from_bssid_data {
-                    self.rx_bssid_invalid_frame = self.rx_bssid_invalid_frame.saturating_add(1);
-                    self.last_invalid_lens = Some((ctrl.sig_len, mpdu_len as u16));
+            // fallbacks, and runts.
+            if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
+                let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
+                if from_bssid_data
+                    && mpdu_no_fcs.len() >= 10
+                    && !(mpdu_no_fcs[4..10] == self.tx.sta.sta_mac() || (mpdu_no_fcs[4] & 1) != 0)
+                {
+                    self.diag.rx_bssid_not_for_us = self.diag.rx_bssid_not_for_us.saturating_add(1);
                 }
-                continue;
-            }
-
-            let mpdu_no_fcs = &self.rx_mpdu_scratch[..payload_no_fcs_len];
-            if from_bssid_data
-                && mpdu_no_fcs.len() >= 10
-                && !(mpdu_no_fcs[4..10] == self.sta.sta_mac() || (mpdu_no_fcs[4] & 1) != 0)
-            {
-                self.rx_bssid_not_for_us = self.rx_bssid_not_for_us.saturating_add(1);
-            }
-            if let Some(ap) = &mut self.ap {
-                let mut ap_sink = ApDriverTxSink {
-                    lmac: &mut self.lmac,
-                    tx_slot: &mut self.tx_slot,
-                };
-                if self.rx_count < 8 {
-                    if let Some(eth_len) = ap.handle_rx_mpdu(
-                        mpdu_no_fcs,
-                        now_ms,
-                        &mut ap_sink,
-                        &mut self.rx_eth_queue[self.rx_tail],
-                    ) {
-                        self.rx_eth_lens[self.rx_tail] = eth_len as u16;
-                        self.rx_tail = (self.rx_tail + 1) % 8;
-                        self.rx_count += 1;
-                    }
-                } else {
-                    let mut discard = [0u8; 0];
-                    let _ = ap.handle_rx_mpdu(mpdu_no_fcs, now_ms, &mut ap_sink, &mut discard);
-                    if mpdu_no_fcs.len() >= 24 && ((mpdu_no_fcs[0] >> 2) & 0x03) == 2 {
-                        self.rx_dropped_overflow = self.rx_dropped_overflow.saturating_add(1);
-                    }
-                }
-            } else {
-                let hw_ccmp_decrypted = ctrl.rx_state == 0 && self.lmac.is_sta_hw_crypto_enabled();
-                let mut sink = DriverTxSink {
-                    lmac: &mut self.lmac,
-                    tx_slot: &mut self.tx_slot,
-                };
-                if let Err(err) = self.sta.handle_rx_mpdu_ext(
+                Self::dispatch_rx_mpdu(
+                    &mut self.tx,
+                    &mut self.rx_queue,
+                    &mut self.diag,
                     mpdu_no_fcs,
-                    ctrl.rssi,
-                    hw_ccmp_decrypted,
+                    &ctrl,
                     now_ms,
-                    &mut sink,
-                    |eth| {
-                        if eth.len() > 1536 {
-                            self.rx_dropped_overflow = self.rx_dropped_overflow.saturating_add(1);
-                            return;
-                        }
-                        if self.rx_count < 8 {
-                            let copy_len = eth.len();
-                            self.rx_eth_queue[self.rx_tail][..copy_len].copy_from_slice(eth);
-                            self.rx_eth_lens[self.rx_tail] = copy_len as u16;
-                            self.rx_tail = (self.rx_tail + 1) % 8;
-                            self.rx_count += 1;
-                            self.rx_eth_delivered = self.rx_eth_delivered.saturating_add(1);
-                        } else {
-                            self.rx_dropped_overflow = self.rx_dropped_overflow.saturating_add(1);
-                        }
-                    },
-                ) {
-                    self.last_sta_error = Some(err);
-                    self.rx_bssid_err_total = self.rx_bssid_err_total.saturating_add(1);
+                );
+            } else if from_bssid_data {
+                self.diag.rx_bssid_invalid_frame =
+                    self.diag.rx_bssid_invalid_frame.saturating_add(1);
+                self.diag.last_invalid_lens = Some((ctrl.sig_len, mpdu_len as u16));
+            }
+
+            if self.rx_ring.recycle_current().is_ok() {
+                recycled += 1;
+                if recycled >= RX_DMA_RELOAD_BATCH {
+                    self.tx.lmac.reload_rx_dma();
+                    recycled = 0;
                 }
             }
         }
+        if recycled > 0 {
+            self.tx.lmac.reload_rx_dma();
+        }
 
-        if let Some(ap) = &mut self.ap {
-            let mut ap_sink = ApDriverTxSink {
-                lmac: &mut self.lmac,
-                tx_slot: &mut self.tx_slot,
-            };
-            ap.poll_tick(now_ms, &mut ap_sink);
+        if self.tx.ap_active {
+            let (lmac, tx_slot, ap) = self.tx.ap_sink_and_core();
+            if let Some(ap) = ap {
+                let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
+                ap.poll_tick(now_ms, &mut ap_sink);
+            }
         } else {
-            let mut sink = DriverTxSink {
-                lmac: &mut self.lmac,
-                tx_slot: &mut self.tx_slot,
-            };
-            if let Err(err) = self.sta.poll_tick(now_ms, &mut sink) {
-                self.last_sta_error = Some(err);
+            let (lmac, tx_slot, sta) = self.tx.sta_sink_and_core();
+            let mut sink = DriverTxSink { lmac, tx_slot };
+            if let Err(err) = sta.poll_tick(now_ms, &mut sink) {
+                self.tx.last_sta_error = Some(err);
                 return Err(DriverError::Sta(err));
             }
         }
@@ -726,137 +978,117 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
         Ok(())
     }
 
-    /// Transmits an Ethernet frame staged in [`Esp32StaWifiDriver::smol_tx_buf`].
+    /// Transmits an Ethernet frame staged in the driver's internal TX buffer.
     pub fn transmit_smol_tx_buf(&mut self, len: usize) {
-        if !self.initialized || len == 0 || len > self.smol_tx_buf.len() {
-            self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
-            return;
-        }
-        let tx_failed = if let Some(ap) = &mut self.ap {
-            let mut ap_sink = ApDriverTxSink {
-                lmac: &mut self.lmac,
-                tx_slot: &mut self.tx_slot,
-            };
-            ap.transmit_eth(&self.smol_tx_buf[..len], &mut ap_sink)
-                .is_err()
-        } else {
-            let mut sink = DriverTxSink {
-                lmac: &mut self.lmac,
-                tx_slot: &mut self.tx_slot,
-            };
-            match self
-                .sta
-                .transmit_eth(&self.smol_tx_buf[..len], self.now_ms, &mut sink)
-            {
-                Ok(()) => false,
-                Err(e) => {
-                    self.last_sta_error = Some(e);
-                    true
-                }
-            }
-        };
-        if tx_failed {
-            self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
-        } else {
-            self.eth_tx_ok = self.eth_tx_ok.saturating_add(1);
-        }
+        self.tx.transmit_smol_tx_buf(len);
     }
 
     /// Injects a mock MPDU into the driver receive pipeline for testing.
     pub fn push_mock_rx_mpdu(&mut self, mpdu: &[u8], rssi: i8) -> Result<(), DriverError> {
-        if !self.initialized {
+        if !self.tx.initialized {
             return Err(DriverError::NotInitialized);
         }
-        if let Some(ap) = &mut self.ap {
-            let mut ap_sink = ApDriverTxSink {
-                lmac: &mut self.lmac,
-                tx_slot: &mut self.tx_slot,
-            };
-            if self.rx_count < 8 {
-                if let Some(eth_len) = ap.handle_rx_mpdu(
-                    mpdu,
-                    self.now_ms,
-                    &mut ap_sink,
-                    &mut self.rx_eth_queue[self.rx_tail],
-                ) {
-                    self.rx_eth_lens[self.rx_tail] = eth_len as u16;
-                    self.rx_tail = (self.rx_tail + 1) % 8;
-                    self.rx_count += 1;
+        let now_ms = self.tx.now_ms;
+        if self.tx.ap_active {
+            if !self.rx_queue.is_full() {
+                let eth_len = {
+                    let (lmac, tx_slot, ap) = self.tx.ap_sink_and_core();
+                    if let Some(ap) = ap {
+                        let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
+                        ap.handle_rx_mpdu(mpdu, now_ms, &mut ap_sink, self.rx_queue.tail_buf_mut())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(len) = eth_len {
+                    self.rx_queue.commit_tail(len);
                 }
             } else {
                 let mut discard = [0u8; 0];
-                let _ = ap.handle_rx_mpdu(mpdu, self.now_ms, &mut ap_sink, &mut discard);
-                self.rx_dropped_overflow = self.rx_dropped_overflow.saturating_add(1);
+                let (lmac, tx_slot, ap) = self.tx.ap_sink_and_core();
+                if let Some(ap) = ap {
+                    let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
+                    let _ = ap.handle_rx_mpdu(mpdu, now_ms, &mut ap_sink, &mut discard);
+                }
+                self.diag.rx_dropped_overflow = self.diag.rx_dropped_overflow.saturating_add(1);
             }
             return Ok(());
         }
-        let mut sink = DriverTxSink {
-            lmac: &mut self.lmac,
-            tx_slot: &mut self.tx_slot,
+        let res = if !self.rx_queue.is_full() {
+            let (lmac, tx_slot, sta) = self.tx.sta_sink_and_core();
+            let mut sink = DriverTxSink { lmac, tx_slot };
+            sta.handle_rx_mpdu_into(
+                mpdu,
+                rssi,
+                false,
+                now_ms,
+                &mut sink,
+                self.rx_queue.tail_buf_mut(),
+            )
+        } else {
+            let mut discard = [0u8; 0];
+            let (lmac, tx_slot, sta) = self.tx.sta_sink_and_core();
+            let mut sink = DriverTxSink { lmac, tx_slot };
+            sta.handle_rx_mpdu_into(mpdu, rssi, false, now_ms, &mut sink, &mut discard)
         };
-        self.sta
-            .handle_rx_mpdu(mpdu, rssi, self.now_ms, &mut sink, |eth| {
-                if eth.len() > 1536 {
-                    self.rx_dropped_overflow = self.rx_dropped_overflow.saturating_add(1);
-                    return;
-                }
-                if self.rx_count < 8 {
-                    let copy_len = eth.len();
-                    self.rx_eth_queue[self.rx_tail][..copy_len].copy_from_slice(eth);
-                    self.rx_eth_lens[self.rx_tail] = copy_len as u16;
-                    self.rx_tail = (self.rx_tail + 1) % 8;
-                    self.rx_count += 1;
-                } else {
-                    self.rx_dropped_overflow = self.rx_dropped_overflow.saturating_add(1);
-                }
-            })?;
-        Ok(())
+        match res {
+            Ok(Some(len)) => {
+                self.rx_queue.commit_tail(len);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(StaError::Frame(crate::frames_80211::FrameError::BufferTooSmall)) => {
+                self.diag.rx_dropped_overflow = self.diag.rx_dropped_overflow.saturating_add(1);
+                Ok(())
+            }
+            Err(err) => Err(DriverError::Sta(err)),
+        }
     }
 
     /// Returns `true` if associated and 4-way handshake completed.
     pub fn is_connected(&self) -> bool {
-        self.sta.is_connected()
+        self.tx.sta.is_connected()
     }
 
     /// Returns the current state of the 802.11 STA state machine.
     pub fn state(&self) -> StaState {
-        self.sta.state()
+        self.tx.sta.state()
     }
 
     /// Returns the local station MAC address.
     pub fn sta_mac(&self) -> [u8; 6] {
-        self.sta.sta_mac()
+        self.tx.sta.sta_mac()
     }
 
     /// Returns the BSSID of the associated access point, if connected.
     pub fn bssid(&self) -> Option<[u8; 6]> {
-        self.sta.bssid()
+        self.tx.sta.bssid()
     }
 
     /// Returns the active 20 MHz Wi-Fi channel.
     pub fn channel(&self) -> u8 {
-        if let Some(ap) = &self.ap {
+        if let Some(ap) = self.tx.ap_ref() {
             return ap.config().channel;
         }
-        self.sta.channel()
+        self.tx.sta.channel()
     }
 
     /// Returns the last measured RSSI from the associated AP, or -127 dBm.
     #[must_use]
     pub const fn rssi(&self) -> i8 {
-        self.sta.rssi()
+        self.tx.sta.rssi()
     }
 
     /// Returns the assigned Association Identifier (AID), or 0 if unassigned.
     #[must_use]
     pub const fn aid(&self) -> u16 {
-        self.sta.aid()
+        self.tx.sta.aid()
     }
 
     /// Returns candidate access points discovered during scanning.
     #[must_use]
     pub fn scan_candidates(&self) -> &[ScanCandidate] {
-        self.sta.scan_candidates()
+        self.tx.sta.scan_candidates()
     }
 
     /// Scans channels `1..=11` for nearby 802.11 networks using active Probe Requests
@@ -870,7 +1102,7 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
         exclude_ssid: &[u8],
         out: &mut [DiscoveredNetwork; MAX_DISCOVERED_NETWORKS],
     ) -> Result<usize, DriverError> {
-        if !self.initialized {
+        if !self.tx.initialized {
             return Err(DriverError::NotInitialized);
         }
 
@@ -879,8 +1111,9 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
         }
 
         let saved_ch = self.channel();
-        self.lmac.set_scan_rx_policy();
+        self.tx.lmac.set_scan_rx_policy();
         let mut count = 0usize;
+        let sta_mac = self.tx.sta.sta_mac();
 
         let scan_res: Result<(), DriverError> = (|| {
             for ch in 1u8..=11 {
@@ -889,28 +1122,23 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
                 let mut probe_buf = [0u8; 64];
                 if let Ok(len) = crate::frames_80211::build_probe_req(
                     &mut probe_buf,
-                    self.sta.sta_mac(),
+                    sta_mac,
                     None,
                     u16::from(ch),
                 ) {
                     let mpdu = &probe_buf[..len];
-                    // JUSTIFICATION: `scan_nearby_networks` requires `self.initialized`,
-                    // which guarantees `self.tx_slot` remains pinned until `shutdown()`.
-                    // SAFETY: `self.tx_slot` is never moved while TX DMA is in flight.
-                    if let Ok(desc_addr) = unsafe { self.tx_slot.tx_prepare(mpdu) } {
-                        let rate = WifiPhyRate::Rate1mL;
-                        let dur = estimate_tx_duration_us(mpdu.len(), rate);
-                        let res = self
-                            .lmac
-                            .submit_and_poll_tx(desc_addr, mpdu, rate, dur, false, 50_000);
-                        if !matches!(res, Err(LmacError::TxDrainFailed)) {
-                            // JUSTIFICATION: LMAC confirmed TX finished or drained cleanly.
-                            // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0`).
-                            unsafe {
-                                self.tx_slot.mark_completed();
-                            }
-                        }
-                    }
+                    // JUSTIFICATION: `scan_nearby_networks` requires `self.tx.initialized`,
+                    // which guarantees `self.tx.tx_slot` remains pinned until `shutdown()`.
+                    // SAFETY: `self.tx.tx_slot` is never moved while TX DMA is in flight.
+                    let _ = unsafe {
+                        send_mpdu_on_slot(
+                            &mut self.tx.lmac,
+                            &mut self.tx.tx_slot,
+                            mpdu,
+                            WifiPhyRate::Rate1mL,
+                            false,
+                        )
+                    };
                 }
 
                 let ch_start = now_ms_fn();
@@ -920,89 +1148,89 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
                     feed_wdt_fn();
 
                     let mut processed = 0usize;
+                    let mut recycled = 0usize;
                     while processed < MAX_RX_PER_POLL {
                         let (ctrl, mpdu) = match self.rx_ring.pop_received() {
                             RxPop::Empty => break,
                             RxPop::Malformed => {
                                 processed += 1;
-                                self.rx_malformed_total = self.rx_malformed_total.saturating_add(1);
-                                let _ = self.rx_ring.recycle_current();
-                                self.lmac.reload_rx_dma();
+                                self.diag.rx_malformed_total =
+                                    self.diag.rx_malformed_total.saturating_add(1);
+                                if self.rx_ring.recycle_current().is_ok() {
+                                    recycled += 1;
+                                    if recycled >= RX_DMA_RELOAD_BATCH {
+                                        self.tx.lmac.reload_rx_dma();
+                                        recycled = 0;
+                                    }
+                                }
                                 continue;
                             }
                             RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
                         };
                         processed += 1;
-                        self.rx_popped_total = self.rx_popped_total.saturating_add(1);
+                        self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
 
-                        let sig_len = usize::from(ctrl.sig_len);
-                        let mpdu_len = mpdu.len();
-                        let payload_no_fcs_len = sig_len.saturating_sub(4);
-                        let rx_state_ok = ctrl.rx_state == 0
-                            || (ctrl.rx_state == RX_STATE_SW_CRYPTO_PASSTHROUGH
-                                && mpdu_len >= 2
-                                && (mpdu[1] & 0x40) != 0);
-                        let valid_frame = rx_state_ok
-                            && sig_len > 4
-                            && payload_no_fcs_len <= mpdu_len
-                            && mpdu_len <= sig_len + 3
-                            && payload_no_fcs_len <= self.rx_mpdu_scratch.len();
-                        if valid_frame {
-                            self.rx_mpdu_scratch[..payload_no_fcs_len]
-                                .copy_from_slice(&mpdu[..payload_no_fcs_len]);
-                        }
-                        let _ = self.rx_ring.recycle_current();
-                        self.lmac.reload_rx_dma();
-
-                        if !valid_frame {
-                            continue;
-                        }
-
-                        let mpdu_no_fcs = &self.rx_mpdu_scratch[..payload_no_fcs_len];
-                        if let Ok(info) =
-                            crate::frames_80211::parse_beacon_or_probe_resp(mpdu_no_fcs, ctrl.rssi)
-                        {
-                            if info.ssid.is_empty()
-                                || info.ssid == exclude_ssid
-                                || info.ssid.len() > 32
-                            {
-                                continue;
-                            }
-                            let entry_ch = info.channel.unwrap_or(ch);
-                            let encrypted =
-                                info.privacy || info.rsn_ie.is_some() || info.wpa_ie.is_some();
-                            if let Some(existing) = out[..count]
-                                .iter_mut()
-                                .find(|e| &e.ssid[..usize::from(e.ssid_len)] == info.ssid)
-                            {
-                                if info.rssi > existing.rssi {
-                                    existing.rssi = info.rssi;
-                                    existing.channel = entry_ch;
-                                    existing.encrypted = encrypted;
-                                }
-                            } else if count < MAX_DISCOVERED_NETWORKS {
-                                let mut entry = DiscoveredNetwork::empty();
-                                entry.ssid[..info.ssid.len()].copy_from_slice(info.ssid);
-                                entry.ssid_len = info.ssid.len() as u8;
-                                entry.channel = entry_ch;
-                                entry.rssi = info.rssi;
-                                entry.encrypted = encrypted;
-                                out[count] = entry;
-                                count += 1;
-                            } else if let Some((weakest_idx, _)) =
-                                out[..count].iter().enumerate().min_by_key(|(_, e)| e.rssi)
-                            {
-                                if info.rssi > out[weakest_idx].rssi {
-                                    let mut entry = DiscoveredNetwork::empty();
-                                    entry.ssid[..info.ssid.len()].copy_from_slice(info.ssid);
-                                    entry.ssid_len = info.ssid.len() as u8;
-                                    entry.channel = entry_ch;
-                                    entry.rssi = info.rssi;
-                                    entry.encrypted = encrypted;
-                                    out[weakest_idx] = entry;
+                        let payload_no_fcs_len = usize::from(ctrl.sig_len).saturating_sub(4);
+                        if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
+                            let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
+                            if let Ok(info) = crate::frames_80211::parse_beacon_or_probe_resp(
+                                mpdu_no_fcs,
+                                ctrl.rssi,
+                            ) {
+                                if !info.ssid.is_empty()
+                                    && info.ssid != exclude_ssid
+                                    && info.ssid.len() <= 32
+                                {
+                                    let entry_ch = info.channel.unwrap_or(ch);
+                                    let encrypted = info.privacy
+                                        || info.rsn_ie.is_some()
+                                        || info.wpa_ie.is_some();
+                                    if let Some(existing) = out[..count]
+                                        .iter_mut()
+                                        .find(|e| &e.ssid[..usize::from(e.ssid_len)] == info.ssid)
+                                    {
+                                        if info.rssi > existing.rssi {
+                                            existing.rssi = info.rssi;
+                                            existing.channel = entry_ch;
+                                            existing.encrypted = encrypted;
+                                        }
+                                    } else if count < MAX_DISCOVERED_NETWORKS {
+                                        let mut entry = DiscoveredNetwork::empty();
+                                        entry.ssid[..info.ssid.len()].copy_from_slice(info.ssid);
+                                        entry.ssid_len = info.ssid.len() as u8;
+                                        entry.channel = entry_ch;
+                                        entry.rssi = info.rssi;
+                                        entry.encrypted = encrypted;
+                                        out[count] = entry;
+                                        count += 1;
+                                    } else if let Some((weakest_idx, _)) =
+                                        out[..count].iter().enumerate().min_by_key(|(_, e)| e.rssi)
+                                    {
+                                        if info.rssi > out[weakest_idx].rssi {
+                                            let mut entry = DiscoveredNetwork::empty();
+                                            entry.ssid[..info.ssid.len()]
+                                                .copy_from_slice(info.ssid);
+                                            entry.ssid_len = info.ssid.len() as u8;
+                                            entry.channel = entry_ch;
+                                            entry.rssi = info.rssi;
+                                            entry.encrypted = encrypted;
+                                            out[weakest_idx] = entry;
+                                        }
+                                    }
                                 }
                             }
                         }
+
+                        if self.rx_ring.recycle_current().is_ok() {
+                            recycled += 1;
+                            if recycled >= RX_DMA_RELOAD_BATCH {
+                                self.tx.lmac.reload_rx_dma();
+                                recycled = 0;
+                            }
+                        }
+                    }
+                    if recycled > 0 {
+                        self.tx.lmac.reload_rx_dma();
                     }
                 }
             }
@@ -1017,49 +1245,49 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
 
     /// Returns the number of Ethernet frames waiting in the RX queue.
     pub fn rx_queue_len(&self) -> usize {
-        self.rx_count
+        self.rx_queue.len()
     }
 
     /// Returns an immutable reference to the transmit slot.
     #[must_use]
     pub const fn tx_slot(&self) -> &WifiTxSlot<1600> {
-        &self.tx_slot
+        &self.tx.tx_slot
     }
 
     /// Returns an immutable reference to the low-level MAC controller.
     pub fn lmac(&self) -> &LmacHal<B> {
-        &self.lmac
+        &self.tx.lmac
     }
 
     /// Returns a mutable reference to the low-level MAC controller.
     pub fn lmac_mut(&mut self) -> &mut LmacHal<B> {
-        &mut self.lmac
+        &mut self.tx.lmac
     }
 
     /// Returns `true` if the driver has completed [`Self::init`].
     pub fn is_initialized(&self) -> bool {
-        self.initialized
+        self.tx.initialized
     }
 
     /// Returns the cumulative number of failed outbound Ethernet frames.
     pub fn pending_eth_tx_failures(&self) -> u32 {
-        self.pending_eth_tx_failures
+        self.tx.pending_eth_tx_failures
     }
 
     /// Returns the cumulative count of dropped RX frames due to ring overflow.
     pub fn rx_dropped_overflow(&self) -> u32 {
-        self.rx_dropped_overflow
+        self.diag.rx_dropped_overflow
     }
 
     /// Returns and clears the most recent [`StaError`] captured during `poll()`.
     pub fn take_last_sta_error(&mut self) -> Option<StaError> {
-        self.last_sta_error.take()
+        self.tx.last_sta_error.take()
     }
 
     /// Returns and clears `(rx_state, mpdu_fc0, sig_len)` for the most recent
     /// unicast or broadcast/multicast Data RX frame seen while connected.
     pub fn take_last_connected_rx_info(&mut self) -> Option<(u8, u8, u16)> {
-        self.last_connected_rx_info.take()
+        self.diag.last_connected_rx_info.take()
     }
 
     /// Returns a diagnostic snapshot of RX ring & LMAC DMA state and clears
@@ -1069,8 +1297,8 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
     pub fn take_rx_diag_snapshot(
         &mut self,
     ) -> (u32, u32, u32, u32, u8, Option<(u8, u8, u8, u16)>, u32, u32) {
-        let rx_ctrl_reg = self.lmac.bus().read_reg(crate::regs::RX_CTRL_REG);
-        let rx_next_dscr_reg = self.lmac.bus().read_reg(crate::regs::RX_NEXT_DSCR_REG);
+        let rx_ctrl_reg = self.tx.lmac.bus().read_reg(crate::regs::RX_CTRL_REG);
+        let rx_next_dscr_reg = self.tx.lmac.bus().read_reg(crate::regs::RX_NEXT_DSCR_REG);
         let head_word0 = self.rx_ring.current_desc().map_or(0, |d| d.word0);
         let mut eof_mask = 0u8;
         for idx in 0..8 {
@@ -1083,26 +1311,26 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
             }
         }
         (
-            self.rx_popped_total,
+            self.diag.rx_popped_total,
             rx_ctrl_reg,
             rx_next_dscr_reg,
             head_word0,
             eof_mask,
-            self.last_non_beacon_rx.take(),
-            self.eth_tx_ok,
-            self.rx_malformed_total,
+            self.diag.last_non_beacon_rx.take(),
+            self.tx.eth_tx_ok,
+            self.diag.rx_malformed_total,
         )
     }
 
     /// Returns `(data_tx_primary_ok, data_tx_fallback_ok, rx_protected_total, last_protected_rx_info)`.
     #[must_use]
     pub const fn extra_diag_counts(&self) -> (u32, u32, u32, Option<(u8, u8)>) {
-        let (pri_ok, fb_ok) = self.sta.data_tx_counts();
+        let (pri_ok, fb_ok) = self.tx.sta.data_tx_counts();
         (
             pri_ok,
             fb_ok,
-            self.rx_protected_total,
-            self.last_protected_rx_info,
+            self.diag.rx_protected_total,
+            self.diag.last_protected_rx_info,
         )
     }
 
@@ -1121,13 +1349,13 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
         Option<(u16, u16)>,
     ) {
         (
-            self.rx_eth_delivered,
-            self.rx_bssid_data_total,
-            self.rx_bssid_err_total,
-            self.last_bssid_data_rx,
-            self.rx_bssid_invalid_frame,
-            self.rx_bssid_not_for_us,
-            self.last_invalid_lens,
+            self.diag.rx_eth_delivered,
+            self.diag.rx_bssid_data_total,
+            self.diag.rx_bssid_err_total,
+            self.diag.last_bssid_data_rx,
+            self.diag.rx_bssid_invalid_frame,
+            self.diag.rx_bssid_not_for_us,
+            self.diag.last_invalid_lens,
         )
     }
 
@@ -1135,22 +1363,24 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
     ///
     /// Idempotent: returns immediately when the driver is not initialized.
     pub fn shutdown(&mut self) {
-        if !self.initialized {
+        if !self.tx.initialized {
             return;
         }
         crate::phy_bridge::phy_disable_rx();
         crate::phy_bridge::phy_arm_bb_wdt(false);
-        self.lmac.deinit_mac();
-        self.ap = None;
-        self.last_connected_rx_info = None;
-        self.last_non_beacon_rx = None;
-        self.initialized = false;
+        self.tx.lmac.deinit_mac();
+        reclaim_tx_slot_if_drained(&mut self.tx.lmac, &mut self.tx.tx_slot);
+        self.tx.clear_ap();
+        self.rx_queue.clear();
+        self.diag.last_connected_rx_info = None;
+        self.diag.last_non_beacon_rx = None;
+        self.tx.initialized = false;
     }
 }
 
 impl<B: WifiMmioBus> Drop for Esp32StaWifiDriver<B> {
     fn drop(&mut self) {
-        if self.initialized {
+        if self.tx.initialized {
             self.shutdown();
         }
     }
@@ -1158,7 +1388,7 @@ impl<B: WifiMmioBus> Drop for Esp32StaWifiDriver<B> {
 
 impl<B: WifiMmioBus> smoltcp::phy::Device for Esp32StaWifiDriver<B> {
     type RxToken<'a>
-        = StaRxToken
+        = StaRxToken<'a>
     where
         Self: 'a;
     type TxToken<'a>
@@ -1170,30 +1400,21 @@ impl<B: WifiMmioBus> smoltcp::phy::Device for Esp32StaWifiDriver<B> {
         &mut self,
         _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.rx_count == 0 {
-            return None;
-        }
-        let len = self.rx_eth_lens[self.rx_head] as usize;
-        let mut buf = [0u8; 1536];
-        let copy_len = len.min(buf.len());
-        buf[..copy_len].copy_from_slice(&self.rx_eth_queue[self.rx_head][..copy_len]);
-        self.rx_head = (self.rx_head + 1) % 8;
-        self.rx_count -= 1;
-
-        let rx_token = StaRxToken { buf, len: copy_len };
-        let tx_token = StaTxToken { driver: self };
+        let frame = self.rx_queue.pop_slice()?;
+        let rx_token = StaRxToken(frame);
+        let tx_token = StaTxToken { tx: &mut self.tx };
         Some((rx_token, tx_token))
     }
 
     fn transmit(&mut self, _timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
-        Some(StaTxToken { driver: self })
+        Some(StaTxToken { tx: &mut self.tx })
     }
 
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
         let mut caps = smoltcp::phy::DeviceCapabilities::default();
         caps.medium = smoltcp::phy::Medium::Ethernet;
         caps.max_transmission_unit = 1514;
-        caps.max_burst_size = Some(4);
+        caps.max_burst_size = Some(RX_ETH_QUEUE_CAP);
         caps
     }
 }
@@ -1515,8 +1736,8 @@ mod tests {
         );
 
         let mut sink = DriverTxSink {
-            lmac: &mut driver.lmac,
-            tx_slot: &mut driver.tx_slot,
+            lmac: &mut driver.tx.lmac,
+            tx_slot: &mut driver.tx.tx_slot,
         };
         let frame1 = [0xAAu8; 24];
         let err1 = sink.send_mpdu(&frame1, WifiPhyRate::Rate1mL, false, 100);
@@ -1528,14 +1749,115 @@ mod tests {
         // Second TX attempt MUST fail with TxDrainFailed (from TxBusy) and MUST
         // NOT overwrite the in-flight buffer contents.
         let mut sink2 = DriverTxSink {
-            lmac: &mut driver.lmac,
-            tx_slot: &mut driver.tx_slot,
+            lmac: &mut driver.tx.lmac,
+            tx_slot: &mut driver.tx.tx_slot,
         };
         let frame2 = [0x55u8; 24];
         let err2 = sink2.send_mpdu(&frame2, WifiPhyRate::Rate1mL, false, 101);
         assert_eq!(err2, Err(StaError::Hardware(LmacError::TxDrainFailed)));
         assert!(driver.tx_slot().is_in_flight());
         assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame1);
+
+        // LOGIC-003: Once TX_ACTIVE clears (or abort reset drains), poll() and
+        // subsequent send_mpdu() reclaim tx_slot cleanly instead of deadlocking.
+        driver
+            .lmac_mut()
+            .bus_mut()
+            .set_reg(crate::regs::MAC_CLK_RST_REG, 0);
+        driver.poll(102).expect("poll reclaims drained tx_slot");
+        assert!(!driver.tx_slot().is_in_flight());
+
+        driver.lmac_mut().bus_mut().auto_tx_err = 0;
+        driver.lmac_mut().bus_mut().auto_tx_done = true;
+        let mut sink3 = DriverTxSink {
+            lmac: &mut driver.tx.lmac,
+            tx_slot: &mut driver.tx.tx_slot,
+        };
+        assert_eq!(
+            sink3.send_mpdu(&frame2, WifiPhyRate::Rate1mL, false, 103),
+            Ok(())
+        );
+        assert!(!driver.tx_slot().is_in_flight());
+        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame2);
+    }
+
+    #[test]
+    fn test_tx_drain_failure_reclaimed_by_tx_sink_and_shutdown() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = false;
+        bus.auto_tx_err = 1;
+        let mut driver = core::pin::pin!(Esp32StaWifiDriver::new(bus));
+        driver
+            .as_mut()
+            .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
+            .expect("init_pinned");
+
+        // JUSTIFICATION: Driving sink and shutdown on stack-pinned local driver.
+        // SAFETY: `driver` remains pinned for the entire test lifetime.
+        let drv = unsafe { driver.as_mut().get_unchecked_mut() };
+        drv.lmac_mut().bus_mut().set_reg(
+            crate::regs::MAC_CLK_RST_REG,
+            crate::regs::MAC_CLK_RST_BIT_TX_ACTIVE,
+        );
+
+        let frame1 = [0x11u8; 24];
+        {
+            let mut sink = DriverTxSink {
+                lmac: &mut drv.tx.lmac,
+                tx_slot: &mut drv.tx.tx_slot,
+            };
+            assert_eq!(
+                sink.send_mpdu(&frame1, WifiPhyRate::Rate1mL, false, 10),
+                Err(StaError::Hardware(LmacError::TxDrainFailed))
+            );
+        }
+        assert!(drv.tx_slot().is_in_flight());
+
+        // Hardware drains before next send_mpdu without an intervening poll().
+        drv.lmac_mut().bus_mut().auto_tx_err = 0;
+        drv.lmac_mut().bus_mut().auto_tx_done = true;
+        drv.lmac_mut()
+            .bus_mut()
+            .set_reg(crate::regs::MAC_CLK_RST_REG, 0);
+        let frame2 = [0x22u8; 24];
+        {
+            let mut sink2 = DriverTxSink {
+                lmac: &mut drv.tx.lmac,
+                tx_slot: &mut drv.tx.tx_slot,
+            };
+            assert_eq!(
+                sink2.send_mpdu(&frame2, WifiPhyRate::Rate1mL, false, 20),
+                Ok(())
+            );
+        }
+        assert!(!drv.tx_slot().is_in_flight());
+
+        // Trigger another stuck TxDrainFailed, then confirm shutdown() reclaims
+        // tx_slot after deinit_mac() gates MAC clocks.
+        drv.lmac_mut().bus_mut().auto_tx_done = false;
+        drv.lmac_mut().bus_mut().auto_tx_err = 1;
+        drv.lmac_mut().bus_mut().set_reg(
+            crate::regs::MAC_CLK_RST_REG,
+            crate::regs::MAC_CLK_RST_BIT_TX_ACTIVE,
+        );
+        {
+            let mut sink3 = DriverTxSink {
+                lmac: &mut drv.tx.lmac,
+                tx_slot: &mut drv.tx.tx_slot,
+            };
+            assert_eq!(
+                sink3.send_mpdu(&frame1, WifiPhyRate::Rate1mL, false, 30),
+                Err(StaError::Hardware(LmacError::TxDrainFailed))
+            );
+        }
+        assert!(drv.tx_slot().is_in_flight());
+        drv.shutdown();
+        assert!(!drv.tx_slot().is_in_flight());
     }
 
     #[test]
@@ -1923,14 +2245,32 @@ mod tests {
         );
 
         let mut sink = ApDriverTxSink {
-            lmac: &mut driver.lmac,
-            tx_slot: &mut driver.tx_slot,
+            lmac: &mut driver.tx.lmac,
+            tx_slot: &mut driver.tx.tx_slot,
         };
         let frame1 = [0xAAu8; 24];
         let err1 = sink.send_mpdu(&frame1, WifiPhyRate::Rate1mL, false);
         assert_eq!(err1, Err(ApError::Hardware(LmacError::TxDrainFailed)));
         assert!(driver.tx_slot().is_in_flight());
         assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame1);
+
+        driver.lmac_mut().bus_mut().auto_tx_err = 0;
+        driver.lmac_mut().bus_mut().auto_tx_done = true;
+        driver
+            .lmac_mut()
+            .bus_mut()
+            .set_reg(crate::regs::MAC_CLK_RST_REG, 0);
+        let frame2 = [0x33u8; 24];
+        let mut sink2 = ApDriverTxSink {
+            lmac: &mut driver.tx.lmac,
+            tx_slot: &mut driver.tx.tx_slot,
+        };
+        assert_eq!(
+            sink2.send_mpdu(&frame2, WifiPhyRate::Rate1mL, false),
+            Ok(())
+        );
+        assert!(!driver.tx_slot().is_in_flight());
+        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame2);
     }
 
     #[test]
@@ -2565,6 +2905,7 @@ mod tests {
 
     #[test]
     fn scan_nearby_networks_dedups_excludes_sorts_and_restores_ap_channel() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         crate::phy_bridge::host_mock_reset();
         crate::phy_bridge::host_mock_set_phy_enabled(true);
 
@@ -2693,5 +3034,167 @@ mod tests {
         // Channel must be restored to AP channel 6.
         assert_eq!(driver.channel(), 6);
         assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 6);
+    }
+
+    #[test]
+    fn test_rx_dma_reload_batched_and_burst_capacity_aligned() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        assert_eq!(
+            core::mem::size_of::<StaRxToken<'_>>(),
+            core::mem::size_of::<&[u8]>()
+        );
+
+        let ap_mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let cfg = ApConfig::for_setup_mac(ap_mac, 6);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut driver = core::pin::pin!(Esp32StaWifiDriver::new(bus));
+        driver
+            .as_mut()
+            .init_pinned(Some(ap_mac))
+            .expect("init_pinned");
+
+        // JUSTIFICATION: Driving AP mode and RX burst assertions on a pinned local driver.
+        // SAFETY: `driver` remains pinned for the entire test lifetime.
+        let drv = unsafe { driver.as_mut().get_unchecked_mut() };
+        assert_eq!(drv.capabilities().max_burst_size, Some(MAX_RX_PER_POLL));
+        assert_eq!(MAX_RX_PER_POLL, RX_ETH_QUEUE_CAP);
+
+        drv.enter_ap_mode(cfg).expect("enter_ap_mode");
+        drv.poll(10).expect("ap beacon poll");
+
+        // Associate `sta_mac`.
+        let mut auth = [0u8; 64];
+        let auth_len =
+            crate::frames_80211::build_open_auth_req(&mut auth, ap_mac, sta_mac, 1).expect("auth");
+        sim_hw_rx_slot(
+            drv,
+            0,
+            0xC4,
+            0,
+            (auth_len + 4) as u16,
+            auth_len,
+            &auth[..auth_len],
+        );
+
+        let mut assoc = [0u8; 128];
+        let assoc_len = crate::frames_80211::build_assoc_req(
+            &mut assoc,
+            ap_mac,
+            sta_mac,
+            b"KlipperCam-Setup-D4EC",
+            &[],
+            2,
+            10,
+        )
+        .expect("assoc");
+        sim_hw_rx_slot(
+            drv,
+            1,
+            0xC4,
+            0,
+            (assoc_len + 4) as u16,
+            assoc_len,
+            &assoc[..assoc_len],
+        );
+
+        let reloads_before_assoc = drv.lmac().bus().rx_ctrl_reload_count;
+        drv.poll(20).expect("poll 2 frames");
+        // 2 frames recycled -> 1 post-loop reload.
+        assert_eq!(
+            drv.lmac().bus().rx_ctrl_reload_count,
+            reloads_before_assoc + 1
+        );
+        assert_eq!(drv.ap_associated_clients(), 1);
+
+        // Fill all 8 RX ring descriptors starting at `head_index() == 2` with
+        // valid Data frames (wrapping around ring) -> 8 frames recycled in one
+        // poll should trigger exactly 2 reloads (every 4 frames, zero post-loop
+        // duplicate), enqueue all 8 Ethernet frames without overflow, and allow
+        // consuming `StaRxToken` alongside `StaTxToken`.
+        let head = drv.rx_ring.head_index();
+        for offset in 0..8usize {
+            let slot = (head + offset) % 8;
+            let mut eth = [0u8; 24];
+            eth[0..6].copy_from_slice(&ap_mac);
+            eth[6..12].copy_from_slice(&sta_mac);
+            eth[12..14].copy_from_slice(&[0x08, 0x00]);
+            eth[14..24].copy_from_slice(b"burst-0000");
+            eth[23] = b'0' + (offset as u8);
+            let mut mpdu = [0u8; 64];
+            let mlen = crate::frames_80211::eth_to_80211_data(
+                &mut mpdu,
+                &eth,
+                ap_mac,
+                (10 + offset) as u16,
+                None,
+            )
+            .expect("data mpdu");
+            sim_hw_rx_slot(drv, slot, 0xC4, 0, (mlen + 4) as u16, mlen, &mpdu[..mlen]);
+        }
+
+        let reloads_before_burst = drv.lmac().bus().rx_ctrl_reload_count;
+        drv.poll(30).expect("poll 8-frame burst");
+        assert_eq!(
+            drv.lmac().bus().rx_ctrl_reload_count,
+            reloads_before_burst + 2
+        );
+        assert_eq!(drv.rx_queue_len(), 8);
+        assert_eq!(drv.rx_dropped_overflow(), 0);
+
+        for offset in 0..8usize {
+            let (rx_tok, tx_tok) = drv
+                .receive(Instant::from_millis(30))
+                .expect("burst rx token");
+            let mut seen_tag = 0u8;
+            smoltcp::phy::RxToken::consume(rx_tok, |buf| {
+                assert_eq!(buf.len(), 24);
+                seen_tag = buf[23];
+            });
+            assert_eq!(seen_tag, b'0' + (offset as u8));
+            // Verify TxToken works simultaneously while RxToken borrowed RX queue.
+            tx_tok.consume(20, |buf| {
+                buf[0..6].copy_from_slice(&sta_mac);
+                buf[6..12].copy_from_slice(&ap_mac);
+                buf[12..14].copy_from_slice(&[0x08, 0x00]);
+                buf[14..20].copy_from_slice(b"ack-rx");
+            });
+            assert_eq!(drv.pending_eth_tx_failures(), 0);
+        }
+        assert_eq!(drv.rx_queue_len(), 0);
+
+        // 5-frame batch -> 1 reload at frame 4 + 1 post-loop reload = 2 reloads.
+        let head2 = drv.rx_ring.head_index();
+        for offset in 0..5usize {
+            let slot = (head2 + offset) % 8;
+            let mut eth = [0u8; 20];
+            eth[0..6].copy_from_slice(&ap_mac);
+            eth[6..12].copy_from_slice(&sta_mac);
+            eth[12..14].copy_from_slice(&[0x08, 0x00]);
+            eth[14..20].copy_from_slice(b"five00");
+            let mut mpdu = [0u8; 64];
+            let mlen = crate::frames_80211::eth_to_80211_data(
+                &mut mpdu,
+                &eth,
+                ap_mac,
+                (30 + offset) as u16,
+                None,
+            )
+            .expect("five mpdu");
+            sim_hw_rx_slot(drv, slot, 0xC4, 0, (mlen + 4) as u16, mlen, &mpdu[..mlen]);
+        }
+        let reloads_before_five = drv.lmac().bus().rx_ctrl_reload_count;
+        drv.poll(40).expect("poll 5 frames");
+        assert_eq!(
+            drv.lmac().bus().rx_ctrl_reload_count,
+            reloads_before_five + 2
+        );
+        assert_eq!(drv.rx_queue_len(), 5);
     }
 }

@@ -267,6 +267,12 @@ impl<'a> SliceWriter<'a> {
 
     /// Formats `v` as ASCII decimal directly without `core::fmt::Write`.
     #[inline]
+    pub fn write_u16(&mut self, v: u16) -> Result<(), HttpError> {
+        self.write_dec_u32(v as u32, false)
+    }
+
+    /// Formats `v` as ASCII decimal directly without `core::fmt::Write`.
+    #[inline]
     pub fn write_u32(&mut self, v: u32) -> Result<(), HttpError> {
         self.write_dec_u32(v, false)
     }
@@ -931,6 +937,62 @@ const fn u32_decimal_len(v: u32) -> usize {
 }
 
 #[inline]
+const fn usize_decimal_len(v: usize) -> usize {
+    match v.checked_ilog10() {
+        Some(d) => d as usize + 1,
+        None => 1,
+    }
+}
+
+#[inline]
+const fn framed_header_len(prefix_len: usize, content_len: usize, suffix_len: usize) -> usize {
+    prefix_len + usize_decimal_len(content_len) + suffix_len
+}
+
+/// Copies a fixed byte slice directly into `out_buf` without `core::fmt::Write`.
+#[inline]
+fn write_static_bytes<'b>(out_buf: &'b mut [u8], data: &[u8]) -> Result<&'b [u8], HttpError> {
+    if out_buf.len() < data.len() {
+        return Err(HttpError::BufferTooSmall);
+    }
+    out_buf[..data.len()].copy_from_slice(data);
+    Ok(&out_buf[..data.len()])
+}
+
+/// Formats `<prefix><decimal content_len><suffix>` directly into `out_buf` via
+/// fast integer-to-ASCII slice writes without intermediate stack buffers or
+/// `core::fmt::Write` (`PERF-020` / `PERF-046`).
+#[inline]
+fn write_framed_header<'b>(
+    prefix: &[u8],
+    content_len: usize,
+    suffix: &[u8],
+    out_buf: &'b mut [u8],
+) -> Result<&'b [u8], HttpError> {
+    let prefix_len = prefix.len();
+    let digits_len = usize_decimal_len(content_len);
+    let suffix_len = suffix.len();
+    let total_len = prefix_len + digits_len + suffix_len;
+    if out_buf.len() < total_len {
+        return Err(HttpError::BufferTooSmall);
+    }
+    out_buf[..prefix_len].copy_from_slice(prefix);
+    let digits_end = prefix_len + digits_len;
+    let mut v = content_len;
+    let mut idx = digits_end;
+    loop {
+        idx -= 1;
+        out_buf[idx] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out_buf[digits_end..total_len].copy_from_slice(suffix);
+    Ok(&out_buf[..total_len])
+}
+
+#[inline]
 const fn i32_decimal_len(v: i32) -> usize {
     u32_decimal_len(v.unsigned_abs()) + (v < 0) as usize
 }
@@ -1388,34 +1450,50 @@ pub const fn parse_framesize_val(val: isize) -> Option<FrameSize> {
     }
 }
 
-/// Formats a [`CameraControlState`] as JSON into a 384-byte stack buffer.
+fn write_control_json_to<S: JsonSink>(
+    ctrl: &CameraControlState,
+    sink: &mut S,
+) -> Result<(), HttpError> {
+    sink.put_bytes(b"{\"framesize\":")?;
+    sink.put_u32(u32::from(framesize_control_code(ctrl.framesize)))?;
+    sink.put_bytes(b",\"framesize_label\":\"")?;
+    sink.put_bytes(framesize_label(ctrl.framesize).as_bytes())?;
+    sink.put_bytes(b"\"")?;
+    let i32_fields: [(&[u8], i32); 5] = [
+        (b",\"quality\":", ctrl.quality),
+        (b",\"brightness\":", ctrl.brightness),
+        (b",\"contrast\":", ctrl.contrast),
+        (b",\"saturation\":", ctrl.saturation),
+        (b",\"special_effect\":", ctrl.special_effect),
+    ];
+    for (key, val) in i32_fields {
+        sink.put_bytes(key)?;
+        sink.put_i32(val)?;
+    }
+    let bool_fields: [(&[u8], bool); 5] = [
+        (b",\"hmirror\":", ctrl.hmirror),
+        (b",\"vflip\":", ctrl.vflip),
+        (b",\"awb\":", ctrl.awb),
+        (b",\"agc\":", ctrl.agc),
+        (b",\"aec\":", ctrl.aec),
+    ];
+    for (key, val) in bool_fields {
+        sink.put_bytes(key)?;
+        sink.put_bytes(if val { b"1" } else { b"0" })?;
+    }
+    sink.put_bytes(b",\"ae_level\":")?;
+    sink.put_i32(ctrl.ae_level)?;
+    sink.put_bytes(b"}")
+}
+
+/// Formats a [`CameraControlState`] as JSON into a 384-byte stack buffer
+/// directly without `core::fmt::Write` (`PERF-021`).
 pub fn format_control_json<'a>(
     ctrl: &CameraControlState,
     stack_buf: &'a mut [u8; CONTROL_JSON_BUF_LEN],
 ) -> Result<&'a str, HttpError> {
     let mut writer = SliceWriter::new(stack_buf);
-    write!(
-        writer,
-        "{{\"framesize\":{},\"framesize_label\":\"{}\",\"quality\":{},\
-        \"brightness\":{},\"contrast\":{},\"saturation\":{},\
-        \"special_effect\":{},\"hmirror\":{},\"vflip\":{},\
-        \"awb\":{},\"agc\":{},\"aec\":{},\"ae_level\":{}}}",
-        framesize_control_code(ctrl.framesize),
-        framesize_label(ctrl.framesize),
-        ctrl.quality,
-        ctrl.brightness,
-        ctrl.contrast,
-        ctrl.saturation,
-        ctrl.special_effect,
-        u8::from(ctrl.hmirror),
-        u8::from(ctrl.vflip),
-        u8::from(ctrl.awb),
-        u8::from(ctrl.agc),
-        u8::from(ctrl.aec),
-        ctrl.ae_level
-    )
-    .map_err(|_| HttpError::BufferTooSmall)?;
-
+    write_control_json_to(ctrl, &mut writer)?;
     let len = writer.written_len();
     core::str::from_utf8(&stack_buf[..len]).map_err(|_| HttpError::InvalidUtf8)
 }
@@ -1490,17 +1568,70 @@ catch(function(){clearTimeout(bt);pb=0;ne=1;$('st').innerText='Offline - reconne
 sc();ss();poll();setInterval(poll,3000);\
 </script></body></html>";
 
-/// Formats an MJPEG multipart frame boundary header into `out_buf` without
-/// copying the JPEG frame payload (`klipper_cam.c`).
+const MJPEG_PART_HDR_PREFIX: &[u8] =
+    b"\r\n--123456789000000000000987654321\r\nContent-Type: image/jpeg\r\nContent-Length: ";
+const MJPEG_PART_HDR_SUFFIX: &[u8] = b"\r\n\r\n";
+
+const _: () = {
+    let boundary = MJPEG_BOUNDARY.as_bytes();
+    assert!(MJPEG_PART_HDR_PREFIX.len() == 4 + boundary.len() + 44);
+    let mut i = 0;
+    while i < boundary.len() {
+        assert!(MJPEG_PART_HDR_PREFIX[4 + i] == boundary[i]);
+        i += 1;
+    }
+};
+
+const SNAPSHOT_HDR_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n\
+Content-Disposition: inline; filename=capture.jpg\r\n\
+Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
+Cache-Control: no-store\r\n\
+Content-Length: ";
+const SNAPSHOT_HDR_SUFFIX: &[u8] = b"\r\n\r\n";
+
+const STREAM_HEADERS_BYTES: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: \
+multipart/x-mixed-replace;boundary=123456789000000000000987654321\r\n\
+Access-Control-Allow-Origin: *\r\n\
+Cache-Control: no-store\r\n\
+Connection: close\r\n\
+X-Content-Type-Options: nosniff\r\n\r\n";
+
+const _: () = {
+    let ct = MJPEG_CONTENT_TYPE.as_bytes();
+    let prefix = b"HTTP/1.1 200 OK\r\nContent-Type: ";
+    let mut i = 0;
+    while i < ct.len() {
+        assert!(STREAM_HEADERS_BYTES[prefix.len() + i] == ct[i]);
+        i += 1;
+    }
+};
+
+/// Formats an MJPEG multipart frame boundary header directly into `out_buf` via
+/// fast integer-to-ASCII slice writes without copying the JPEG frame payload or
+/// invoking `core::fmt::Write` (`klipper_cam.c`, `PERF-020` / `PERF-046`).
 pub fn write_mjpeg_part_header(content_len: usize, out_buf: &mut [u8]) -> Result<&[u8], HttpError> {
-    let mut writer = SliceWriter::new(out_buf);
-    write!(
-        writer,
-        "\r\n--{}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-        MJPEG_BOUNDARY, content_len
+    write_framed_header(
+        MJPEG_PART_HDR_PREFIX,
+        content_len,
+        MJPEG_PART_HDR_SUFFIX,
+        out_buf,
     )
-    .map_err(|_| HttpError::BufferTooSmall)?;
-    Ok(writer.into_bytes())
+}
+
+/// Formats only the HTTP 200 `/snapshot` headers for a JPEG payload of
+/// `content_len` bytes directly into `out_buf` via fast integer-to-ASCII slice
+/// writes (`PERF-019` / `PERF-020`).
+///
+/// Allows zero-copy callers (such as `main.rs` reading from
+/// [`crate::frame_buffer::TripleFrameBuffer`]) to transmit headers and JPEG
+/// payload directly without copying 64-128 KiB frames through `p80_resp_bufs`.
+pub fn write_snapshot_headers(content_len: usize, out_buf: &mut [u8]) -> Result<&[u8], HttpError> {
+    write_framed_header(
+        SNAPSHOT_HDR_PREFIX,
+        content_len,
+        SNAPSHOT_HDR_SUFFIX,
+        out_buf,
+    )
 }
 
 /// Formats an MJPEG multipart frame boundary header into a 128-byte stack
@@ -1644,6 +1775,34 @@ impl<'a> CameraDriver<'a> {
         })
     }
 
+    /// Acquires the frame-buffer mutex, verifies readiness, and immediately
+    /// releases `fb_mutex` before returning the immutable JPEG slice so payload
+    /// copies never hold `fb_mutex` and starve concurrent requests
+    /// (`PERF-019` / `LOGIC-010`).
+    #[inline]
+    pub fn acquire_frame_bytes(&self) -> Result<&[u8], CameraError> {
+        let guard = self.acquire_frame()?;
+        Ok(guard.bytes())
+    }
+
+    /// Non-blocking bounded spin-hint retry wrapper around
+    /// [`Self::acquire_frame_bytes`] so transient concurrent `fb_mutex`
+    /// handoffs do not spuriously return `CameraBusy` or abort an active
+    /// stream (`PERF-019` / `LOGIC-010`).
+    pub fn acquire_frame_bytes_retry(&self, max_spins: u32) -> Result<&[u8], CameraError> {
+        let mut spins = 0u32;
+        loop {
+            match self.acquire_frame_bytes() {
+                Ok(bytes) => return Ok(bytes),
+                Err(CameraError::InvalidState) if spins < max_spins => {
+                    spins += 1;
+                    core::hint::spin_loop();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     /// Forces the frame-buffer mutex state (for testing mutex timeout/busy paths).
     #[cfg(test)]
     pub fn set_mutex_locked(&self, locked: bool) {
@@ -1706,24 +1865,40 @@ impl<'a> StreamSessionGuard<'a> {
     /// - `Cache-Control: no-store` (`FW-NET-21`)
     /// - `Connection: close` & `X-Content-Type-Options: nosniff` (`M-211`)
     pub fn write_stream_headers<'b>(&self, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
-        let mut writer = SliceWriter::new(out_buf);
-        write!(
-            writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n\
-            Access-Control-Allow-Origin: *\r\n\
-            Cache-Control: no-store\r\n\
-            Connection: close\r\n\
-            X-Content-Type-Options: nosniff\r\n\r\n",
-            MJPEG_CONTENT_TYPE
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
-        Ok(writer.into_bytes())
+        write_static_bytes(out_buf, STREAM_HEADERS_BYTES)
     }
 
-    /// Acquires one frame from `camera`, formats the MJPEG multipart boundary
-    /// header and JPEG payload into `out_buf`, and immediately releases the
-    /// [`FrameGuard`] so Port 80 `/snapshot` requests are never starved during
-    /// inter-frame pacing.
+    /// Formats only the MJPEG multipart boundary header for a frame of
+    /// `content_len` bytes directly into `out_buf` without copying the JPEG
+    /// payload (`PERF-019` / `PERF-020` / `PERF-046`).
+    ///
+    /// Enforces [`Self::should_abort`] and tracks consecutive formatting
+    /// failures (`M-048`), enabling zero-copy callers to stream JPEG bytes
+    /// directly from [`crate::frame_buffer::TripleFrameBuffer`].
+    pub fn write_next_frame_header_only<'b>(
+        &mut self,
+        content_len: usize,
+        out_buf: &'b mut [u8],
+    ) -> Result<&'b [u8], HttpError> {
+        if self.should_abort() {
+            return Err(HttpError::CaptureFailed);
+        }
+        match write_mjpeg_part_header(content_len, out_buf) {
+            Ok(hdr) => {
+                self.consecutive_failures = 0;
+                Ok(hdr)
+            }
+            Err(e) => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                Err(e)
+            }
+        }
+    }
+
+    /// Acquires one frame from `camera`, immediately releases `fb_mutex` before
+    /// copying, and formats the MJPEG multipart boundary header and JPEG
+    /// payload directly into `out_buf` without intermediate stack buffers or
+    /// `core::fmt::Write` (`PERF-019` / `PERF-020` / `PERF-046` / `LOGIC-010`).
     ///
     /// Tracks consecutive capture, busy, and formatting failures (`M-048`),
     /// resetting the counter only after header and JPEG bytes are written, and
@@ -1737,8 +1912,8 @@ impl<'a> StreamSessionGuard<'a> {
             return Err(HttpError::CaptureFailed);
         }
 
-        let guard = match camera.acquire_frame() {
-            Ok(g) => g,
+        let frame = match camera.acquire_frame_bytes_retry(8) {
+            Ok(bytes) => bytes,
             Err(CameraError::InvalidState) => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 return Err(HttpError::CameraBusy);
@@ -1749,27 +1924,24 @@ impl<'a> StreamSessionGuard<'a> {
             }
         };
 
-        let write_res = (|| -> Result<usize, HttpError> {
-            let mut part_hdr_buf = [0u8; MJPEG_PART_HDR_BUF_LEN];
-            let part_hdr = format_mjpeg_part_header(guard.len(), &mut part_hdr_buf)?;
-
-            let mut writer = SliceWriter::new(out_buf);
-            writer.write_bytes(part_hdr)?;
-            writer.write_bytes(guard.bytes())?;
-            Ok(writer.written_len())
-        })();
-        drop(guard);
-
-        match write_res {
-            Ok(written) => {
-                self.consecutive_failures = 0;
-                Ok(&out_buf[..written])
-            }
-            Err(e) => {
-                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                Err(e)
-            }
+        let hdr_len = framed_header_len(
+            MJPEG_PART_HDR_PREFIX.len(),
+            frame.len(),
+            MJPEG_PART_HDR_SUFFIX.len(),
+        );
+        let Some(total_len) = hdr_len.checked_add(frame.len()) else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            return Err(HttpError::BufferTooSmall);
+        };
+        if out_buf.len() < total_len {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            return Err(HttpError::BufferTooSmall);
         }
+
+        let written_hdr = write_mjpeg_part_header(frame.len(), out_buf)?.len();
+        out_buf[written_hdr..total_len].copy_from_slice(frame);
+        self.consecutive_failures = 0;
+        Ok(&out_buf[..total_len])
     }
 
     /// Returns the number of consecutive capture failures on this stream session.
@@ -2201,22 +2373,34 @@ impl<'a> KlipperCamServer<'a> {
         }
 
         let mut writer = SliceWriter::new(out_buf);
-        write!(
-            writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+        writer.write_bytes(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
             Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
-            Content-Length: {}\r\n\r\n{}",
-            KLIPPER_ROOT_STATUS_PAGE.len(),
-            KLIPPER_ROOT_STATUS_PAGE
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
+            Content-Length: ",
+        )?;
+        writer.write_usize(KLIPPER_ROOT_STATUS_PAGE.len())?;
+        writer.write_bytes(b"\r\n\r\n")?;
+        writer.write_bytes(KLIPPER_ROOT_STATUS_PAGE.as_bytes())?;
         Ok(writer.into_bytes())
+    }
+
+    /// Formats only the HTTP 200 `/snapshot` headers for a JPEG payload of
+    /// `content_len` bytes directly into `out_buf` so callers (`main.rs`) can
+    /// stream JPEG bytes from [`crate::frame_buffer::TripleFrameBuffer`]
+    /// without double-copying 64-128 KiB payloads (`PERF-019`).
+    #[inline]
+    pub fn write_snapshot_headers_only<'b>(
+        &self,
+        content_len: usize,
+        out_buf: &'b mut [u8],
+    ) -> Result<&'b [u8], HttpError> {
+        write_snapshot_headers(content_len, out_buf)
     }
 
     /// Handles `GET /snapshot` on Port 80 (`klipper_cam.c` lines 170-194).
     fn handle_snapshot<'b>(&self, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
-        let guard = match self.camera.acquire_frame() {
-            Ok(g) => g,
+        let frame = match self.camera.acquire_frame_bytes_retry(8) {
+            Ok(bytes) => bytes,
             Err(CameraError::InvalidState) => {
                 return write_http_error(
                     out_buf,
@@ -2237,19 +2421,20 @@ impl<'a> KlipperCamServer<'a> {
             }
         };
 
-        let mut writer = SliceWriter::new(out_buf);
-        write!(
-            writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n\
-            Content-Disposition: inline; filename=capture.jpg\r\n\
-            Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
-            Cache-Control: no-store\r\n\
-            Content-Length: {}\r\n\r\n",
-            guard.len()
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
-        writer.write_bytes(guard.bytes())?;
-        Ok(writer.into_bytes())
+        let hdr_len = framed_header_len(
+            SNAPSHOT_HDR_PREFIX.len(),
+            frame.len(),
+            SNAPSHOT_HDR_SUFFIX.len(),
+        );
+        let total_len = hdr_len
+            .checked_add(frame.len())
+            .ok_or(HttpError::BufferTooSmall)?;
+        if out_buf.len() < total_len {
+            return Err(HttpError::BufferTooSmall);
+        }
+        let written_hdr = write_snapshot_headers(frame.len(), out_buf)?.len();
+        out_buf[written_hdr..total_len].copy_from_slice(frame);
+        Ok(&out_buf[..total_len])
     }
 
     /// Handles `GET /status` on Port 80 (`klipper_cam.c` lines 196-230).
@@ -2591,23 +2776,21 @@ impl<'a> KlipperCamServer<'a> {
             self.control_state.dirty = true;
         }
 
-        let mut json_stack = [0u8; CONTROL_JSON_BUF_LEN];
-        let json_str = format_control_json(&self.control_state, &mut json_stack)?;
+        let mut counter = ByteCounter(0);
+        write_control_json_to(&self.control_state, &mut counter)?;
+        let json_len = counter.0;
 
         let mut writer = SliceWriter::new(out_buf);
-        write!(
-            writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{}\
-            Connection: close\r\nContent-Length: {}\r\n\r\n{}",
-            if cors {
-                "Access-Control-Allow-Origin: *\r\n"
-            } else {
-                ""
-            },
-            json_str.len(),
-            json_str
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
+        writer.write_bytes(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n",
+        )?;
+        if cors {
+            writer.write_bytes(b"Access-Control-Allow-Origin: *\r\n")?;
+        }
+        writer.write_bytes(b"Connection: close\r\nContent-Length: ")?;
+        writer.write_usize(json_len)?;
+        writer.write_bytes(b"\r\n\r\n")?;
+        write_control_json_to(&self.control_state, &mut writer)?;
         Ok(writer.into_bytes())
     }
 
@@ -2615,9 +2798,8 @@ impl<'a> KlipperCamServer<'a> {
     /// Preview dashboard.
     fn handle_panel_get<'b>(&self, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
         let mut writer = SliceWriter::new(out_buf);
-        write!(
-            writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+        writer.write_bytes(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
             Access-Control-Allow-Origin: *\r\n\
             X-Frame-Options: DENY\r\n\
             Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; \
@@ -2626,11 +2808,11 @@ impl<'a> KlipperCamServer<'a> {
             X-Content-Type-Options: nosniff\r\n\
             Cache-Control: no-store\r\n\
             Connection: close\r\n\
-            Content-Length: {}\r\n\r\n{}",
-            KLIPPER_CONTROL_PANEL_HTML.len(),
-            KLIPPER_CONTROL_PANEL_HTML
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
+            Content-Length: ",
+        )?;
+        writer.write_usize(KLIPPER_CONTROL_PANEL_HTML.len())?;
+        writer.write_bytes(b"\r\n\r\n")?;
+        writer.write_bytes(KLIPPER_CONTROL_PANEL_HTML.as_bytes())?;
         Ok(writer.into_bytes())
     }
 
@@ -2813,22 +2995,12 @@ xhr.send(file);}</script></body></html>";
             );
         }
 
-        // Pre-format the 200 OK response and verify `out_buf` capacity before
-        // mutating SPI flash or setting `reboot_scheduled` (M-043).
+        // Verify `out_buf` capacity for the 200 OK response before mutating
+        // SPI flash or setting `reboot_scheduled` (M-043) without a stack copy.
+        const OK_HDR_PREFIX: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: ";
         let ok_body = "Firmware update successful! Rebooting...\n";
-        let mut ok_resp_buf = [0u8; 160];
-        let ok_resp_len = {
-            let mut ok_writer = SliceWriter::new(&mut ok_resp_buf);
-            write!(
-                ok_writer,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
-                Connection: close\r\nContent-Length: {}\r\n\r\n{}",
-                ok_body.len(),
-                ok_body
-            )
-            .map_err(|_| HttpError::BufferTooSmall)?;
-            ok_writer.written_len()
-        };
+        let ok_resp_len = framed_header_len(OK_HDR_PREFIX.len(), ok_body.len(), 4) + ok_body.len();
         if out_buf.len() < ok_resp_len {
             return Err(HttpError::BufferTooSmall);
         }
@@ -2874,7 +3046,9 @@ xhr.send(file);}</script></body></html>";
         self.last_ota_target_slot = Some(written_slot);
         self.reboot_scheduled = true;
 
-        out_buf[..ok_resp_len].copy_from_slice(&ok_resp_buf[..ok_resp_len]);
+        let hdr_len =
+            write_framed_header(OK_HDR_PREFIX, ok_body.len(), b"\r\n\r\n", out_buf)?.len();
+        out_buf[hdr_len..ok_resp_len].copy_from_slice(ok_body.as_bytes());
         Ok(&out_buf[..ok_resp_len])
     }
 
@@ -2983,22 +3157,13 @@ xhr.send(file);}</script></body></html>";
             }
         };
 
+        const SETUP_OK_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+        Cache-Control: no-store\r\n\
+        X-Content-Type-Options: nosniff\r\n\
+        Connection: close\r\nContent-Length: ";
         let ok_body = "Configuration saved. Rebooting...\n";
-        let mut ok_resp_buf = [0u8; 256];
-        let ok_resp_len = {
-            let mut ok_writer = SliceWriter::new(&mut ok_resp_buf);
-            write!(
-                ok_writer,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
-                Cache-Control: no-store\r\n\
-                X-Content-Type-Options: nosniff\r\n\
-                Connection: close\r\nContent-Length: {}\r\n\r\n{}",
-                ok_body.len(),
-                ok_body
-            )
-            .map_err(|_| HttpError::BufferTooSmall)?;
-            ok_writer.written_len()
-        };
+        let ok_resp_len =
+            framed_header_len(SETUP_OK_PREFIX.len(), ok_body.len(), 4) + ok_body.len();
         if out_buf.len() < ok_resp_len {
             return Err(HttpError::BufferTooSmall);
         }
@@ -3024,7 +3189,9 @@ xhr.send(file);}</script></body></html>";
         }
 
         self.reboot_scheduled = true;
-        out_buf[..ok_resp_len].copy_from_slice(&ok_resp_buf[..ok_resp_len]);
+        let hdr_len =
+            write_framed_header(SETUP_OK_PREFIX, ok_body.len(), b"\r\n\r\n", out_buf)?.len();
+        out_buf[hdr_len..ok_resp_len].copy_from_slice(ok_body.as_bytes());
         Ok(&out_buf[..ok_resp_len])
     }
 
@@ -3128,18 +3295,18 @@ Upload Main Firmware:\n\
 fn write_control_method_not_allowed(out_buf: &mut [u8]) -> Result<&[u8], HttpError> {
     let body = "Use POST (or send X-Requested-With) to change camera settings\n";
     let mut writer = SliceWriter::new(out_buf);
-    write!(
-        writer,
-        "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: text/plain\r\n\
-        Connection: close\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(),
-        body
-    )
-    .map_err(|_| HttpError::BufferTooSmall)?;
+    writer.write_bytes(
+        b"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: text/plain\r\n\
+        Connection: close\r\nContent-Length: ",
+    )?;
+    writer.write_usize(body.len())?;
+    writer.write_bytes(b"\r\n\r\n")?;
+    writer.write_bytes(body.as_bytes())?;
     Ok(writer.into_bytes())
 }
 
-/// Helper to write an HTTP error response into `out_buf`.
+/// Helper to write an HTTP error response into `out_buf` without
+/// `core::fmt::Write` (`PERF-021`).
 pub fn write_http_error<'a>(
     out_buf: &'a mut [u8],
     status_code: u16,
@@ -3148,30 +3315,18 @@ pub fn write_http_error<'a>(
     include_cors: bool,
 ) -> Result<&'a [u8], HttpError> {
     let mut writer = SliceWriter::new(out_buf);
+    writer.write_bytes(b"HTTP/1.1 ")?;
+    writer.write_u16(status_code)?;
+    writer.write_bytes(b" ")?;
+    writer.write_bytes(reason.as_bytes())?;
+    writer.write_bytes(b"\r\nContent-Type: text/plain\r\n")?;
     if include_cors {
-        write!(
-            writer,
-            "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\n\
-            Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
-            Content-Length: {}\r\n\r\n{}",
-            status_code,
-            reason,
-            message.len(),
-            message
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
-    } else {
-        write!(
-            writer,
-            "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\n\
-            Connection: close\r\nContent-Length: {}\r\n\r\n{}",
-            status_code,
-            reason,
-            message.len(),
-            message
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
+        writer.write_bytes(b"Access-Control-Allow-Origin: *\r\n")?;
     }
+    writer.write_bytes(b"Connection: close\r\nContent-Length: ")?;
+    writer.write_usize(message.len())?;
+    writer.write_bytes(b"\r\n\r\n")?;
+    writer.write_bytes(message.as_bytes())?;
     Ok(writer.into_bytes())
 }
 
@@ -7192,5 +7347,164 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         secret.0.copy_from_slice(b"supersecret12345");
         assert_eq!(&secret.0, b"supersecret12345");
         drop(secret);
+    }
+
+    #[test]
+    fn test_wave2_mjpeg_and_snapshot_header_only_writers_and_bounds() {
+        for &len in &[0usize, 43, 51_200, 131_072, usize::MAX] {
+            let mut part_buf = [0u8; MJPEG_PART_HDR_BUF_LEN];
+            let hdr = write_mjpeg_part_header(len, &mut part_buf).expect("mjpeg part hdr");
+            let hdr_len = hdr.len();
+            let expected = alloc::format!(
+                "\r\n--{}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                MJPEG_BOUNDARY,
+                len
+            );
+            assert_eq!(hdr, expected.as_bytes());
+            assert_eq!(
+                write_mjpeg_part_header(len, &mut part_buf[..hdr_len - 1]),
+                Err(HttpError::BufferTooSmall)
+            );
+
+            let mut snap_hdr_buf = [0u8; 256];
+            let snap_hdr = write_snapshot_headers(len, &mut snap_hdr_buf).expect("snapshot hdr");
+            let snap_hdr_len = snap_hdr.len();
+            let expected_snap = alloc::format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n\
+                Content-Disposition: inline; filename=capture.jpg\r\n\
+                Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
+                Cache-Control: no-store\r\n\
+                Content-Length: {}\r\n\r\n",
+                len
+            );
+            assert_eq!(snap_hdr, expected_snap.as_bytes());
+            assert_eq!(
+                write_snapshot_headers(len, &mut snap_hdr_buf[..snap_hdr_len - 1]),
+                Err(HttpError::BufferTooSmall)
+            );
+        }
+
+        let server = test_server();
+        let mut srv_hdr_buf = [0u8; 256];
+        let hdr_only = server
+            .write_snapshot_headers_only(SYNTHETIC_HD_JFIF_FRAME.len(), &mut srv_hdr_buf)
+            .expect("server snapshot headers only")
+            .to_vec();
+        let mut full_buf = [0u8; 512];
+        let full_snap = server
+            .handle_snapshot(&mut full_buf)
+            .expect("full snapshot");
+        assert!(full_snap.starts_with(&hdr_only));
+        assert_eq!(&full_snap[hdr_only.len()..], &SYNTHETIC_HD_JFIF_FRAME);
+    }
+
+    #[test]
+    fn test_wave2_stream_header_only_and_immediate_fb_mutex_release() {
+        let camera = CameraDriver::new_hd_default();
+        let stream_flag = AtomicBool::new(false);
+        let mut session = StreamSessionGuard::try_acquire(&stream_flag).expect("acquire stream");
+
+        // Header-only writer formats MJPEG boundary + Content-Length directly and
+        // resets consecutive_failures, while still enforcing STREAM_MAX_CAPTURE_FAILURES.
+        let mut hdr_buf = [0u8; MJPEG_PART_HDR_BUF_LEN];
+        let hdr_only = session
+            .write_next_frame_header_only(SYNTHETIC_HD_JFIF_FRAME.len(), &mut hdr_buf)
+            .expect("header only")
+            .to_vec();
+
+        let mut chunk_buf = [0u8; 256];
+        let chunk = session
+            .write_next_frame_chunk(&camera, &mut chunk_buf)
+            .expect("chunk");
+        assert_eq!(&chunk[..hdr_only.len()], hdr_only.as_slice());
+        assert_eq!(&chunk[hdr_only.len()..], &SYNTHETIC_HD_JFIF_FRAME);
+
+        // fb_mutex was released immediately during acquire_frame_bytes_retry; a
+        // subsequent snapshot / acquire_frame succeeds without CameraBusy.
+        let frame_slice = camera
+            .acquire_frame_bytes_retry(8)
+            .expect("mutex released immediately");
+        assert_eq!(frame_slice, &SYNTHETIC_HD_JFIF_FRAME);
+        let guard = camera.acquire_frame().expect("guard free");
+        drop(guard);
+
+        // Simulated hardware error fails immediately without spinning forever.
+        camera.set_simulate_failure(true);
+        assert_eq!(
+            camera.acquire_frame_bytes_retry(8),
+            Err(CameraError::HardwareError)
+        );
+        camera.set_simulate_failure(false);
+
+        // Locked mutex returns CameraError::InvalidState cleanly.
+        camera.set_mutex_locked(true);
+        assert_eq!(
+            camera.acquire_frame_bytes_retry(4),
+            Err(CameraError::InvalidState)
+        );
+        camera.set_mutex_locked(false);
+
+        // write_next_frame_header_only tracks consecutive failures up to abort.
+        let mut tiny = [0u8; 8];
+        for expected in 1..=STREAM_MAX_CAPTURE_FAILURES {
+            assert_eq!(
+                session.write_next_frame_header_only(43, &mut tiny),
+                Err(HttpError::BufferTooSmall)
+            );
+            assert_eq!(session.consecutive_failures(), expected);
+        }
+        assert!(session.should_abort());
+        assert_eq!(
+            session.write_next_frame_header_only(43, &mut hdr_buf),
+            Err(HttpError::CaptureFailed)
+        );
+    }
+
+    #[test]
+    fn test_wave2_control_json_and_http_error_direct_formatting() {
+        let mut server = test_server();
+        server.control_state.framesize = FrameSize::Vga;
+        server.control_state.quality = 63;
+        server.control_state.brightness = -2;
+        server.control_state.contrast = 2;
+        server.control_state.saturation = -1;
+        server.control_state.special_effect = 4;
+        server.control_state.hmirror = true;
+        server.control_state.vflip = false;
+        server.control_state.awb = false;
+        server.control_state.agc = true;
+        server.control_state.aec = false;
+        server.control_state.ae_level = -2;
+
+        let mut json_buf = [0u8; CONTROL_JSON_BUF_LEN];
+        let json = format_control_json(&server.control_state, &mut json_buf).expect("ctrl json");
+        assert_eq!(
+            json,
+            "{\"framesize\":8,\"framesize_label\":\"640x480\",\"quality\":63,\
+            \"brightness\":-2,\"contrast\":2,\"saturation\":-1,\
+            \"special_effect\":4,\"hmirror\":1,\"vflip\":0,\
+            \"awb\":0,\"agc\":1,\"aec\":0,\"ae_level\":-2}"
+        );
+
+        let mut resp_buf = [0u8; 512];
+        let resp = server
+            .handle_raw_request(
+                ServerPort::Control,
+                b"GET /control HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut resp_buf,
+            )
+            .expect("GET /control");
+        let view = HttpResponseView::parse(resp).expect("parse /control");
+        assert_eq!(view.status_code, 200);
+        assert_eq!(view.access_control_allow_origin, Some("*"));
+        assert_eq!(view.body, json.as_bytes());
+
+        let mut err_buf = [0u8; 256];
+        let err_resp = write_http_error(&mut err_buf, 503, "Service Unavailable", "busy\n", true)
+            .expect("write_http_error");
+        let err_view = HttpResponseView::parse(err_resp).expect("parse err");
+        assert_eq!(err_view.status_code, 503);
+        assert_eq!(err_view.access_control_allow_origin, Some("*"));
+        assert_eq!(err_view.body, b"busy\n");
     }
 }

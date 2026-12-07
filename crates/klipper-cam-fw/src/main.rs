@@ -1157,7 +1157,10 @@ static CORE1_SYNC_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 static VSYNC_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(target_arch = "xtensa")]
-static CORE1_SPSC: Core1JpegSpsc<32> = Core1JpegSpsc::new();
+const CORE1_SPSC_SLOTS: usize = 32;
+
+#[cfg(target_arch = "xtensa")]
+static CORE1_SPSC: Core1JpegSpsc<CORE1_SPSC_SLOTS> = Core1JpegSpsc::new();
 
 #[cfg(target_arch = "xtensa")]
 static CORE1_PAUSE_STATE: Core1PauseState = Core1PauseState::new();
@@ -3725,7 +3728,11 @@ fn poll_deferred_rollback_cancel(
         && (*last_retry_ms == 0 || now_ms.saturating_sub(*last_retry_ms) >= 2_000)
     {
         *last_retry_ms = now_ms;
-        match runtime.try_cancel_rollback_with_flash(flash_adapter) {
+        let cancel_res =
+            klipper_cam_fw::Core1PauseGuard::with_core1_paused(&XtensaCore1Park, || {
+                runtime.try_cancel_rollback_with_flash(flash_adapter)
+            });
+        match cancel_res {
             Ok(true) => {
                 println!(
                     "[KLIPPER-CAM-RS] [OTA] Rollback cancelled; slot {:?} marked Valid",
@@ -4828,6 +4835,54 @@ impl Core0SpscAssembler {
 }
 
 #[cfg(target_arch = "xtensa")]
+fn commit_spsc_frame_to_triple(
+    triple_fb: &mut TripleFrameBuffer<'static>,
+    camera: &mut CameraDriver<'static>,
+    current_fs: FrameSize,
+    p81_active: bool,
+    written_len: usize,
+) {
+    if written_len < 64 {
+        FW_STATS.inc_c0_validation_failures();
+        return;
+    }
+    let mut valid_bounds: Option<(usize, usize)> = None;
+    {
+        let dst = triple_fb.write_slot_mut();
+        let soi_window = written_len.min(256);
+        if let Some(soi_pos) = verify_jpeg_soi(&dst[..soi_window]) {
+            // CONV-10: probe only the last SPSC chunk plus a margin.
+            if let Some(eoi_rel) =
+                esp32_cam_ll::find_jpeg_eoi_tail(&dst[soi_pos..written_len], JPEG_SPSC_CHUNK_BYTES)
+            {
+                valid_bounds = Some((soi_pos, soi_pos + eoi_rel + 2));
+            }
+        }
+    }
+    if let Some((soi_pos, eoi_end)) = valid_bounds {
+        let exact_len = eoi_end - soi_pos;
+        if exact_len >= 64 {
+            if soi_pos > 0 {
+                triple_fb.write_slot_mut().copy_within(soi_pos..eoi_end, 0);
+            }
+            if triple_fb.has_new_ready() {
+                FW_STATS.inc_p81_frames_superseded();
+            }
+            if triple_fb.commit_write_slot(exact_len).is_ok()
+                && !p81_active
+                && triple_fb.promote_ready_to_active()
+            {
+                camera.set_frame_size(current_fs);
+            }
+        } else {
+            FW_STATS.inc_c0_validation_failures();
+        }
+    } else {
+        FW_STATS.inc_c0_validation_failures();
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
 fn drain_core1_spsc_to_triple(
     asm: &mut Core0SpscAssembler,
     triple_fb: &mut TripleFrameBuffer<'static>,
@@ -4836,27 +4891,30 @@ fn drain_core1_spsc_to_triple(
     p81_active: bool,
 ) {
     let t0 = ccount();
-    for _ in 0..64u8 {
-        let mut frame_done_len: Option<usize> = None;
-        // JUSTIFICATION: Core 0 is the sole SPSC consumer on `CORE1_SPSC`.
-        // SAFETY:
-        // 1. Alignment & Non-null: `CORE1_SPSC` slots are 4-byte aligned in `.bss`.
-        // 2. Layout: `clamped_len <= JPEG_SPSC_CHUNK_BYTES` verified inside.
-        // 3. Provenance: Static `CORE1_SPSC` lives in internal DRAM for `'static`.
-        // 4. Aliasing: Single producer (Core 1) / single consumer (Core 0).
-        // 5. Synchronization: Acquire load of `head`, Release store of `tail`.
-        // 6. Unwind safety: Bounded slice copy into `write_slot_mut()`.
-        let popped = unsafe {
-            CORE1_SPSC.pop_with(|chunk, flags| {
-                if (flags & SPSC_FLAG_ABORT) != 0 {
-                    asm.write_len = 0;
-                    asm.in_frame = false;
-                }
-                if (flags & SPSC_FLAG_SOF) != 0 {
-                    asm.write_len = 0;
-                    asm.in_frame = true;
-                }
-                if asm.in_frame && !chunk.is_empty() {
+    if !triple_fb.can_commit_write() {
+        FW_STATS.add_c0_spsc_cycles(ccount().wrapping_sub(t0));
+        return;
+    }
+    // JUSTIFICATION: Core 0 is the sole SPSC consumer on `CORE1_SPSC`.
+    // SAFETY:
+    // 1. Alignment & Non-null: `CORE1_SPSC` slots are 4-byte aligned in `.bss`.
+    // 2. Layout: `clamped_len <= JPEG_SPSC_CHUNK_BYTES` verified inside.
+    // 3. Provenance: Static `CORE1_SPSC` lives in internal DRAM for `'static`.
+    // 4. Aliasing: Single producer (Core 1) / single consumer (Core 0).
+    // 5. Synchronization: Acquire load of `head`, Release store of `tail`.
+    // 6. Unwind safety: Bounded slice copy into `write_slot_mut()`.
+    let _ = unsafe {
+        CORE1_SPSC.pop_batch_with(CORE1_SPSC_SLOTS, |chunk, flags| {
+            if (flags & SPSC_FLAG_ABORT) != 0 {
+                asm.write_len = 0;
+                asm.in_frame = false;
+            }
+            if (flags & SPSC_FLAG_SOF) != 0 {
+                asm.write_len = 0;
+                asm.in_frame = true;
+            }
+            if asm.in_frame && !chunk.is_empty() {
+                if triple_fb.can_commit_write() {
                     let dst = triple_fb.write_slot_mut();
                     if asm.write_len + chunk.len() <= dst.len() {
                         dst[asm.write_len..asm.write_len + chunk.len()].copy_from_slice(chunk);
@@ -4865,59 +4923,19 @@ fn drain_core1_spsc_to_triple(
                         asm.in_frame = false;
                         asm.write_len = 0;
                     }
-                }
-                if (flags & SPSC_FLAG_EOF) != 0 && asm.in_frame {
+                } else {
                     asm.in_frame = false;
-                    frame_done_len = Some(asm.write_len);
                     asm.write_len = 0;
                 }
-            })
-        };
-        if popped.is_none() {
-            break;
-        }
-        if let Some(written_len) = frame_done_len {
-            if written_len >= 64 {
-                let mut valid_bounds: Option<(usize, usize)> = None;
-                {
-                    let dst = triple_fb.write_slot_mut();
-                    let soi_window = written_len.min(256);
-                    if let Some(soi_pos) = verify_jpeg_soi(&dst[..soi_window]) {
-                        // CONV-10: probe only the last SPSC chunk plus a margin.
-                        if let Some(eoi_rel) = esp32_cam_ll::find_jpeg_eoi_tail(
-                            &dst[soi_pos..written_len],
-                            JPEG_SPSC_CHUNK_BYTES,
-                        ) {
-                            valid_bounds = Some((soi_pos, soi_pos + eoi_rel + 2));
-                        }
-                    }
-                }
-                if let Some((soi_pos, eoi_end)) = valid_bounds {
-                    let exact_len = eoi_end - soi_pos;
-                    if exact_len >= 64 {
-                        if soi_pos > 0 {
-                            triple_fb.write_slot_mut().copy_within(soi_pos..eoi_end, 0);
-                        }
-                        if triple_fb.has_new_ready() {
-                            FW_STATS.inc_p81_frames_superseded();
-                        }
-                        if triple_fb.commit_write_slot(exact_len).is_ok()
-                            && !p81_active
-                            && triple_fb.promote_ready_to_active()
-                        {
-                            camera.set_frame_size(current_fs);
-                        }
-                    } else {
-                        FW_STATS.inc_c0_validation_failures();
-                    }
-                } else {
-                    FW_STATS.inc_c0_validation_failures();
-                }
-            } else {
-                FW_STATS.inc_c0_validation_failures();
             }
-        }
-    }
+            if (flags & SPSC_FLAG_EOF) != 0 && asm.in_frame {
+                asm.in_frame = false;
+                let written_len = asm.write_len;
+                asm.write_len = 0;
+                commit_spsc_frame_to_triple(triple_fb, camera, current_fs, p81_active, written_len);
+            }
+        })
+    };
     FW_STATS.add_c0_spsc_cycles(ccount().wrapping_sub(t0));
 }
 
@@ -5798,6 +5816,8 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     if !aborted_early && st.tx_len == 0 {
                         let mut req_complete = false;
                         let mut is_ota_post = false;
+                        let mut is_setup_post = false;
+                        let mut setup_needs_pause = false;
                         let mut is_snapshot_req = false;
                         let mut ota_auth_rej: Option<klipper_cam_fw::http::HttpRejection> = None;
                         let peer_closed_rx = matches!(sock80.state(), TcpState::CloseWait);
@@ -5830,6 +5850,16 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                         {
                                             ota_auth_rej = Some(rej);
                                         }
+                                    }
+                                    if parsed.method == HttpMethod::Post && parsed.path == "/setup"
+                                    {
+                                        is_setup_post = true;
+                                        setup_needs_pause = !runtime.server.is_reboot_scheduled()
+                                            && runtime.server.is_allowed_host(parsed.host)
+                                            && runtime
+                                                .server
+                                                .check_ota_auth(parsed.ota_token.unwrap_or(b""))
+                                                .is_ok();
                                     }
                                     if parsed.method == HttpMethod::Get
                                         && (parsed.path == "/snapshot"
@@ -5987,6 +6017,44 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     )
                                     .map(|s| s.len())
                                 }
+                            } else if is_setup_post && setup_needs_pause {
+                                if let Ok(outer_guard) =
+                                    klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
+                                {
+                                    let res = runtime
+                                        .server
+                                        .handle_raw_request_with_flash(
+                                            ServerPort::Control,
+                                            req_slice,
+                                            p80_resp_bufs[idx],
+                                            &mut flash_adapter,
+                                        )
+                                        .map(|s| s.len());
+                                    if runtime.server.is_reboot_scheduled() {
+                                        // M-019: Keep Core 1 parked across TX flush and reset.
+                                        core::mem::forget(outer_guard);
+                                        if reboot_scheduled_at_ms.is_none() {
+                                            reboot_scheduled_at_ms = Some(now_u64);
+                                        }
+                                    } else if outer_guard.resume().is_err() {
+                                        println!(
+                                            "camera: Core 1 resume timed out after aborted /setup"
+                                        );
+                                    }
+                                    res
+                                } else {
+                                    println!(
+                                        "[KLIPPER-CAM-RS] [CORE1] pause timeout; refusing /setup POST"
+                                    );
+                                    write_http_error(
+                                        p80_resp_bufs[idx],
+                                        503,
+                                        "Service Unavailable",
+                                        "503 Camera core busy; retry setup\n",
+                                        false,
+                                    )
+                                    .map(|s| s.len())
+                                }
                             } else if is_snapshot_req {
                                 // M-018: Pin snapshot slot, copy synchronously, then unpin.
                                 st.is_snapshot = true;
@@ -6085,12 +6153,16 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             }
         }
         FW_STATS.add_c0_p80_cycles(ccount().wrapping_sub(p80_t0));
-        poll_deferred_rollback_cancel(
-            runtime,
-            &mut flash_adapter,
-            now_u64,
-            &mut last_rollback_retry_ms,
-        );
+        let p81_mid_frame =
+            p81_stream_owner.is_some() && (p81_tx_off < p81_tx_len || p81_pinned_slot.is_some());
+        if !p81_mid_frame {
+            poll_deferred_rollback_cancel(
+                runtime,
+                &mut flash_adapter,
+                now_u64,
+                &mut last_rollback_retry_ms,
+            );
+        }
 
         // Apply pending camera control updates from `/control`. Decoupled from
         // slow `/snapshot` TX so slow snapshot readers cannot starve `/control`
@@ -6241,6 +6313,12 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     p81_tx_off >= p81_tx_len
                 };
 
+                if all_enqueued {
+                    if let Some(tok) = p81_pinned_slot.take() {
+                        triple_fb.unpin_slot(tok);
+                    }
+                }
+
                 if enqueued_more {
                     poll_net_burst(&mut iface, net_device, &mut sockets);
                     drain_core1_spsc_to_triple(
@@ -6316,7 +6394,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                 p81_last_tx_progress_ms = sent_ms;
                                 p81_last_send_queue = sock81.send_queue();
                             }
-                            p81_pinned_slot = Some(tok);
+                            if p81_tx_off < p81_tx_len {
+                                p81_pinned_slot = Some(tok);
+                            } else {
+                                triple_fb.unpin_slot(tok);
+                            }
                             poll_net_burst(&mut iface, net_device, &mut sockets);
                             drain_core1_spsc_to_triple(
                                 &mut spsc_asm,
@@ -6485,7 +6567,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                             triple_fb.slot_bytes(&tok),
                             &mut p81_tx_off,
                         );
-                        p81_pinned_slot = Some(tok);
+                        if p81_tx_off < p81_tx_len {
+                            p81_pinned_slot = Some(tok);
+                        } else {
+                            triple_fb.unpin_slot(tok);
+                        }
                         last_p81_send_ms = now_u64;
                         p81_last_tx_progress_ms = now_u64;
                         p81_last_send_queue = sock81.send_queue();
