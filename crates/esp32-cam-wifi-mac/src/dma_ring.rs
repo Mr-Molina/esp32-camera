@@ -1115,24 +1115,22 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
         unsafe { this.tx_prepare(mpdu) }
     }
 
-    /// Prepares an MPDU frame for transmission.
-    ///
-    /// Copies `mpdu` into the aligned buffer, writes descriptor pointers,
-    /// executes a Release/`memw` barrier, publishes `OWNER_HW | EOF` last,
-    /// marks the slot in-flight, and returns the physical descriptor address
-    /// to trigger in the MAC TX queue register.
-    ///
-    /// Prefer [`Self::tx_prepare_pinned`] when holding a `Pin<&mut Self>`.
+    /// Shared TX slot preparation helper; when `src` is `Some(ptr)`, copies
+    /// `len` bytes from `ptr` into `self.buffer`, otherwise uses bytes `0..len`
+    /// already staged in-place inside `self.buffer`.
     ///
     /// # Safety
     ///
-    /// This method writes the physical address of `self.buffer` into `self.desc`
-    /// and returns the physical address of `self.desc` for hardware TX DMA.
-    /// The caller MUST guarantee that `self` remains pinned at a fixed memory
-    /// address while the transmission is in flight.
-    // JUSTIFICATION: Hardware TX DMA requires stable physical descriptor and
-    // buffer addresses; `unsafe` enforces the pinned-address contract.
-    pub unsafe fn tx_prepare(&mut self, mpdu: &[u8]) -> Result<u32, DmaRingError> {
+    /// Caller guarantees `self` stays pinned while TX DMA is in flight and, if
+    /// `src` is `Some(ptr)`, `ptr` is valid for `len` bytes non-overlapping with
+    /// `self.buffer`.
+    // JUSTIFICATION: Shared pinned TX DMA descriptor/buffer preparation for
+    // both copied and in-place MPDU construction.
+    unsafe fn tx_prepare_common(
+        &mut self,
+        src: Option<*const u8>,
+        len: usize,
+    ) -> Result<u32, DmaRingError> {
         if BUF_LEN == 0 {
             return Err(DmaRingError::BufferTooShort);
         }
@@ -1153,7 +1151,6 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
             return Err(DmaRingError::TxBusy);
         }
 
-        let len = mpdu.len();
         if len == 0 {
             return Err(DmaRingError::BufferTooShort);
         }
@@ -1168,14 +1165,17 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
         let buf_addr = validate_dma_ptr(self.buffer.get() as usize)?;
         let desc_addr = validate_dma_ptr(self.desc.get() as usize)?;
 
-        // 1. Copy payload into aligned DMA buffer FIRST (while SW owns slot),
-        //    and zero the 4 trailing FCS bytes so hardware can fill FCS.
+        // 1. Copy payload if supplied, and zero the 4 trailing FCS bytes so
+        //    hardware can fill FCS while SW owns the slot.
         // JUSTIFICATION: Exclusive SW ownership is verified above (`OWNER==0`);
         // raw copy/zero avoids creating a mutable reference over DMA storage.
-        // SAFETY: `frame_len = len + 4 <= BUF_LEN`, non-overlapping buffers.
+        // SAFETY: `frame_len = len + 4 <= BUF_LEN`, and any `src` is valid and
+        // non-overlapping per caller contract.
         unsafe {
             let dst = self.buffer.get().cast::<u8>();
-            ptr::copy_nonoverlapping(mpdu.as_ptr(), dst, len);
+            if let Some(src_ptr) = src {
+                ptr::copy_nonoverlapping(src_ptr, dst, len);
+            }
             ptr::write_bytes(dst.add(len), 0, 4);
         }
 
@@ -1189,6 +1189,45 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
         self.in_flight = true;
 
         Ok(desc_addr)
+    }
+
+    /// Prepares an MPDU frame for transmission.
+    ///
+    /// Copies `mpdu` into the aligned buffer, writes descriptor pointers,
+    /// executes a Release/`memw` barrier, publishes `OWNER_HW | EOF` last,
+    /// marks the slot in-flight, and returns the physical descriptor address
+    /// to trigger in the MAC TX queue register.
+    ///
+    /// Prefer [`Self::tx_prepare_pinned`] when holding a `Pin<&mut Self>`.
+    ///
+    /// # Safety
+    ///
+    /// This method writes the physical address of `self.buffer` into `self.desc`
+    /// and returns the physical address of `self.desc` for hardware TX DMA.
+    /// The caller MUST guarantee that `self` remains pinned at a fixed memory
+    /// address while the transmission is in flight.
+    // JUSTIFICATION: Hardware TX DMA requires stable physical descriptor and
+    // buffer addresses; `unsafe` enforces the pinned-address contract.
+    pub unsafe fn tx_prepare(&mut self, mpdu: &[u8]) -> Result<u32, DmaRingError> {
+        // JUSTIFICATION: Forward pinned-address contract to `tx_prepare_common`.
+        // SAFETY: `mpdu.as_ptr()` is valid for `mpdu.len()` bytes and cannot
+        // alias `self.buffer` while `&mut self` is exclusively borrowed.
+        unsafe { self.tx_prepare_common(Some(mpdu.as_ptr()), mpdu.len()) }
+    }
+
+    /// Prepares an MPDU already staged in `self.buffer[..len]` for hardware
+    /// transmission without an extra payload copy.
+    ///
+    /// # Safety
+    ///
+    /// Caller MUST guarantee that `self` remains pinned at a fixed memory
+    /// address while the transmission is in flight.
+    // JUSTIFICATION: Hardware TX DMA requires stable physical descriptor and
+    // buffer addresses; `unsafe` enforces the pinned-address contract.
+    pub unsafe fn tx_prepare_in_place(&mut self, len: usize) -> Result<u32, DmaRingError> {
+        // JUSTIFICATION: Forward pinned-address contract to `tx_prepare_common`.
+        // SAFETY: No external source pointer; bytes `0..len` are already in `self.buffer`.
+        unsafe { self.tx_prepare_common(None, len) }
     }
 
     /// Checks if the TX slot is ready to accept a new packet.
@@ -1895,5 +1934,40 @@ mod tests {
         // SAFETY: `slot` is shadowed and never moved before drop.
         let pinned_slot = unsafe { Pin::new_unchecked(&mut slot) };
         assert!(pinned_slot.tx_prepare_pinned(&[1, 2, 3, 4]).is_ok());
+    }
+
+    #[test]
+    fn test_tx_prepare_in_place_and_bounds() {
+        let mut slot = WifiTxSlot::<64>::new();
+        {
+            let buf = slot.buffer_mut_slice().expect("sw owned");
+            buf[..6].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+            buf[6..10].copy_from_slice(&[0xFF; 4]);
+        }
+        // JUSTIFICATION: Local test slot remains pinned on stack.
+        // SAFETY: `slot` is never moved during simulated TX.
+        let r_short = unsafe { slot.tx_prepare_in_place(0) };
+        assert_eq!(r_short, Err(DmaRingError::BufferTooShort));
+        // JUSTIFICATION: Local test slot remains pinned on stack.
+        // SAFETY: `slot` is never moved during simulated TX.
+        let r_large = unsafe { slot.tx_prepare_in_place(61) };
+        assert_eq!(r_large, Err(DmaRingError::BufferTooLarge));
+        // JUSTIFICATION: Local test slot remains pinned on stack.
+        // SAFETY: `slot` is never moved during simulated TX.
+        assert!(unsafe { slot.tx_prepare_in_place(6) }.is_ok());
+        assert!(slot.is_in_flight());
+        // JUSTIFICATION: Local test slot remains pinned on stack.
+        // SAFETY: `slot` is never moved during simulated TX.
+        let r_busy = unsafe { slot.tx_prepare_in_place(6) };
+        assert_eq!(r_busy, Err(DmaRingError::TxBusy));
+        // JUSTIFICATION: Simulated TX completion in host unit test.
+        // SAFETY: No hardware DMA is active in unit tests.
+        unsafe {
+            slot.mark_completed();
+        }
+        let buf = slot.try_buffer_slice().expect("reclaimed");
+        assert_eq!(&buf[..6], &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        assert_eq!(&buf[6..10], &[0, 0, 0, 0]);
+        assert_eq!(slot.desc().payload_len(), 10);
     }
 }

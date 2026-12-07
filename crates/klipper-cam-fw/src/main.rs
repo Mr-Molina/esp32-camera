@@ -1840,14 +1840,14 @@ fn enqueue_tcp_sliding_window(
 }
 
 #[cfg(target_arch = "xtensa")]
-fn enqueue_p81_zero_copy(
+fn enqueue_hdr_and_payload_zero_copy(
     sock: &mut smoltcp::socket::tcp::Socket<'_>,
     hdr: &[u8],
-    jpeg: &[u8],
+    payload: &[u8],
     tx_off: &mut usize,
 ) {
     let hdr_end = hdr.len();
-    let total_len = hdr_end.saturating_add(jpeg.len());
+    let total_len = hdr_end.saturating_add(payload.len());
     while *tx_off < total_len && sock.can_send() {
         let queued = sock.send_queue();
         if queued >= TCP_MAX_INFLIGHT_BYTES {
@@ -1859,7 +1859,7 @@ fn enqueue_p81_zero_copy(
             &rem[..rem.len().min(budget)]
         } else {
             let off = *tx_off - hdr_end;
-            let rem = &jpeg[off..];
+            let rem = &payload[off..];
             &rem[..rem.len().min(budget)]
         };
         if seg.is_empty() {
@@ -2846,12 +2846,17 @@ struct Port80WorkerState {
     closing: bool,
     close_deadline_ms: u64,
     tx_started_ms: u64,
-    using_ota_accum: bool,
+    ota_streaming: bool,
+    ota_expected_len: usize,
+    ota_total_received: usize,
+    ota_stage_off: usize,
+    ota_stage_len: usize,
     req_started_ms: u64,
     ota_rx_started_ms: u64,
     conn_active_ms: u64,
     last_send_queue: usize,
     is_snapshot: bool,
+    snap_hdr_len: usize,
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -2863,12 +2868,17 @@ impl Port80WorkerState {
         closing: false,
         close_deadline_ms: 0,
         tx_started_ms: 0,
-        using_ota_accum: false,
+        ota_streaming: false,
+        ota_expected_len: 0,
+        ota_total_received: 0,
+        ota_stage_off: 0,
+        ota_stage_len: 0,
         req_started_ms: 0,
         ota_rx_started_ms: 0,
         conn_active_ms: 0,
         last_send_queue: 0,
         is_snapshot: false,
+        snap_hdr_len: 0,
     };
 }
 
@@ -3201,31 +3211,6 @@ fn capture_live_hd_jpeg_with_diag(
         head_bytes[2],
         last_int_raw,
     ))
-}
-
-/// Formats an HTTP 200 `/snapshot` response directly from a scoped
-/// [`TripleFrameBuffer`] slice into `out_buf` without `'static` lifetime
-/// laundering (`M-018` / `C3-002`).
-#[cfg(target_arch = "xtensa")]
-fn write_snapshot_http_response(
-    jpeg: &[u8],
-    out_buf: &mut [u8],
-) -> Result<usize, klipper_cam_fw::HttpError> {
-    use core::fmt::Write as _;
-
-    let mut writer = SliceWriter::new(out_buf);
-    write!(
-        writer,
-        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n\
-         Content-Disposition: inline; filename=capture.jpg\r\n\
-         Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
-         Cache-Control: no-store\r\n\
-         Content-Length: {}\r\n\r\n",
-        jpeg.len()
-    )
-    .map_err(|_| klipper_cam_fw::HttpError::BufferTooSmall)?;
-    writer.write_bytes(jpeg)?;
-    Ok(writer.written_len())
 }
 
 /// Why Core 1 abandoned the frame it was streaming into the SPSC ring.
@@ -3768,7 +3753,6 @@ struct PsramBuffers {
     tcp81_tx0: &'static mut [u8],
     tcp81_rx1: &'static mut [u8],
     tcp81_tx1: &'static mut [u8],
-    http80_ota_accum: &'static mut [u8],
     free_psram_bytes: u32,
 }
 
@@ -3928,7 +3912,7 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     use esp_println::println;
     use klipper_cam_fw::SYNTHETIC_HD_JFIF_FRAME;
 
-    const REQUIRED_PSRAM_BYTES: usize = 3_264 * 1024;
+    const REQUIRED_PSRAM_BYTES: usize = 1_464 * 1024;
     let mut psram_rw_ok = false;
     if !psram_ptr.is_null() && psram_len >= REQUIRED_PSRAM_BYTES {
         for attempt in 0..3u8 {
@@ -4004,8 +3988,7 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     let (tcp81_rx1, rem) = rem.split_at_mut(4 * 1024);
     let (tcp81_tx1, rem) = rem.split_at_mut(128 * 1024);
 
-    let (http80_ota_accum, psram_heap_rem) = rem.split_at_mut(1800 * 1024);
-    let free_psram_bytes = psram_heap_rem.len() as u32;
+    let free_psram_bytes = rem.len() as u32;
 
     let Ok(triple_fb) = TripleFrameBuffer::new(
         jpeg_slot_a,
@@ -4032,7 +4015,6 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
         tcp81_tx0,
         tcp81_rx1,
         tcp81_tx1,
-        http80_ota_accum,
         free_psram_bytes,
     }) {
         quiesce_psram_and_software_reset();
@@ -5010,7 +4992,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         tcp81_tx0,
         tcp81_rx1,
         tcp81_tx1,
-        http80_ota_accum,
         free_psram_bytes,
     }) = PSRAM_BUFFERS.take()
     else {
@@ -5102,7 +5083,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let Some(p80_states) = P80_STATES.take() else {
         quiesce_psram_and_software_reset();
     };
-    let mut ota_accum_owner: Option<usize> = None;
+    let mut ota_active_owner: Option<usize> = None;
+    let mut ota_session: Option<klipper_cam_fw::OtaWriteSession> = None;
+    let mut p80_snap_pins: [Option<PinnedFrameSlot>; PORT80_SOCKET_COUNT] =
+        [const { None }; PORT80_SOCKET_COUNT];
     let mut reboot_scheduled_at_ms: Option<u64> = None;
 
     let tcp81_handles: [smoltcp::iface::SocketHandle; PORT81_SOCKET_COUNT] = [
@@ -5358,7 +5342,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             }
             cached_wifi_rssi = None;
             if now_u64.saturating_sub(last_wifi_connected_ms) >= 90_000
-                && ota_accum_owner.is_none()
+                && ota_active_owner.is_none()
                 && !runtime.server.is_reboot_scheduled()
             {
                 println!(concat!(
@@ -5488,7 +5472,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     );
                 }
                 if now_u64.saturating_sub(last_ip_acquired_ms) >= 90_000
-                    && ota_accum_owner.is_none()
+                    && ota_active_owner.is_none()
                     && !runtime.server.is_reboot_scheduled()
                 {
                     println!(concat!(
@@ -5571,7 +5555,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 && !p80_actively_sending
                 && (now_u64.saturating_sub(last_capture_ms) >= 2_000);
             if ov2640_dma_ok
-                && ota_accum_owner.is_none()
+                && ota_active_owner.is_none()
                 && !runtime.server.is_reboot_scheduled()
                 && p81_stream_owner.is_none()
                 && (post_snap_due || idle_refresh_due)
@@ -5601,99 +5585,410 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         // ============================================================
         let p80_t0 = ccount();
         for idx in 0..PORT80_SOCKET_COUNT {
-            let sock80 = sockets.get_mut::<TcpSocket>(tcp80_handles[idx]);
-            let st = &mut p80_states[idx];
+            let mut did_flash_op = false;
+            {
+                let sock80 = sockets.get_mut::<TcpSocket>(tcp80_handles[idx]);
+                let st = &mut p80_states[idx];
 
-            if !sock80.is_open() {
-                if ota_accum_owner == Some(idx) {
-                    ota_accum_owner = None;
-                }
-                *st = Port80WorkerState::default();
-                sock80.set_ack_delay(None);
-                sock80.set_timeout(None);
-                sock80.set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
-                let _ = sock80.listen(80);
-                continue;
-            }
-
-            if sock80.is_active() {
-                if st.conn_active_ms == 0 {
-                    st.conn_active_ms = now_u64;
-                }
-            } else {
-                st.conn_active_ms = 0;
-            }
-
-            if st.closing {
-                let finished_cleanly =
-                    matches!(sock80.state(), TcpState::TimeWait | TcpState::Closed);
-                if !sock80.is_active() || finished_cleanly || now_u64 >= st.close_deadline_ms {
-                    let was_snapshot = st.is_snapshot;
-                    if was_snapshot && post_snapshot_refresh_at_ms.is_none() {
-                        post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
+                if !sock80.is_open() {
+                    if ota_active_owner == Some(idx) {
+                        ota_active_owner = None;
+                        ota_session = None;
                     }
-                    sock80.abort();
-                    if ota_accum_owner == Some(idx) {
-                        ota_accum_owner = None;
+                    if let Some(tok) = p80_snap_pins[idx].take() {
+                        triple_fb.unpin_slot(tok);
                     }
                     *st = Port80WorkerState::default();
+                    sock80.set_ack_delay(None);
+                    sock80.set_timeout(None);
+                    sock80.set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
+                    let _ = sock80.listen(80);
+                    continue;
                 }
-            } else if st.tx_len > 0 {
-                let cur_q = sock80.send_queue();
-                if cur_q < st.last_send_queue {
-                    st.last_send_queue = cur_q;
-                    st.close_deadline_ms = now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
+
+                if sock80.is_active() {
+                    if st.conn_active_ms == 0 {
+                        st.conn_active_ms = now_u64;
+                    }
+                } else {
+                    st.conn_active_ms = 0;
                 }
-                let peer_disconnected = !sock80.is_active()
-                    || !sock80.may_send()
-                    || matches!(
-                        sock80.state(),
-                        TcpState::Closing
-                            | TcpState::LastAck
-                            | TcpState::TimeWait
-                            | TcpState::Closed
-                    )
-                    || p80_tx_deadline_exceeded(now_u64, st.tx_started_ms, st.close_deadline_ms);
-                if peer_disconnected {
-                    let was_snapshot = st.is_snapshot;
-                    if was_snapshot && post_snapshot_refresh_at_ms.is_none() {
-                        post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
+
+                if st.closing {
+                    let finished_cleanly =
+                        matches!(sock80.state(), TcpState::TimeWait | TcpState::Closed);
+                    if !sock80.is_active() || finished_cleanly || now_u64 >= st.close_deadline_ms {
+                        let was_snapshot = st.is_snapshot;
+                        if was_snapshot && post_snapshot_refresh_at_ms.is_none() {
+                            post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
+                        }
+                        sock80.abort();
+                        if ota_active_owner == Some(idx) {
+                            ota_active_owner = None;
+                            ota_session = None;
+                        }
+                        if let Some(tok) = p80_snap_pins[idx].take() {
+                            triple_fb.unpin_slot(tok);
+                        }
+                        *st = Port80WorkerState::default();
                     }
-                    sock80.abort();
-                    if ota_accum_owner == Some(idx) {
-                        ota_accum_owner = None;
+                } else if st.tx_len > 0 {
+                    let cur_q = sock80.send_queue();
+                    if cur_q < st.last_send_queue {
+                        st.last_send_queue = cur_q;
+                        st.close_deadline_ms = now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
                     }
-                    *st = Port80WorkerState::default();
-                } else if st.tx_off < st.tx_len {
-                    if sock80.can_send() {
-                        let prev_off = st.tx_off;
+                    let peer_disconnected = !sock80.is_active()
+                        || !sock80.may_send()
+                        || matches!(
+                            sock80.state(),
+                            TcpState::Closing
+                                | TcpState::LastAck
+                                | TcpState::TimeWait
+                                | TcpState::Closed
+                        )
+                        || p80_tx_deadline_exceeded(
+                            now_u64,
+                            st.tx_started_ms,
+                            st.close_deadline_ms,
+                        );
+                    if peer_disconnected {
+                        let was_snapshot = st.is_snapshot;
+                        if was_snapshot && post_snapshot_refresh_at_ms.is_none() {
+                            post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
+                        }
+                        sock80.abort();
+                        if ota_active_owner == Some(idx) {
+                            ota_active_owner = None;
+                            ota_session = None;
+                        }
+                        if let Some(tok) = p80_snap_pins[idx].take() {
+                            triple_fb.unpin_slot(tok);
+                        }
+                        *st = Port80WorkerState::default();
+                    } else if st.tx_off < st.tx_len {
+                        if sock80.can_send() {
+                            let prev_off = st.tx_off;
+                            if st.is_snapshot {
+                                if let Some(ref tok) = p80_snap_pins[idx] {
+                                    enqueue_hdr_and_payload_zero_copy(
+                                        sock80,
+                                        &p80_resp_bufs[idx][..st.snap_hdr_len],
+                                        triple_fb.slot_bytes(tok),
+                                        &mut st.tx_off,
+                                    );
+                                }
+                                if st.tx_off >= st.tx_len {
+                                    if let Some(tok) = p80_snap_pins[idx].take() {
+                                        triple_fb.unpin_slot(tok);
+                                    }
+                                }
+                            } else {
+                                enqueue_tcp_sliding_window(
+                                    sock80,
+                                    p80_resp_bufs[idx],
+                                    &mut st.tx_off,
+                                    st.tx_len,
+                                );
+                            }
+                            if st.tx_off != prev_off {
+                                st.close_deadline_ms =
+                                    now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
+                                st.last_send_queue = sock80.send_queue();
+                            }
+                        }
+                    } else if sock80.send_queue() == 0 {
+                        if st.is_snapshot {
+                            if let Some(tok) = p80_snap_pins[idx].take() {
+                                triple_fb.unpin_slot(tok);
+                            }
+                            st.is_snapshot = false;
+                            st.snap_hdr_len = 0;
+                            post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(2));
+                        }
+                        sock80.close();
+                        st.closing = true;
+                        st.close_deadline_ms = now_u64.saturating_add(2_000);
+                    }
+                } else if st.ota_streaming {
+                    if st.ota_stage_off == st.ota_stage_len
+                        && st.ota_total_received < st.ota_expected_len
+                        && sock80.can_recv()
+                    {
+                        let rem = st.ota_expected_len - st.ota_total_received;
+                        let cap = p80_hdr_bufs[idx].len().min(rem);
+                        if cap > 0 {
+                            if let Ok(n) = sock80.recv_slice(&mut p80_hdr_bufs[idx][..cap]) {
+                                if n > 0 {
+                                    st.ota_stage_off = 0;
+                                    st.ota_stage_len = n;
+                                    st.ota_total_received += n;
+                                    st.req_started_ms = now_u64;
+                                }
+                            }
+                        }
+                    }
+
+                    let mut ota_reply_len: Option<(usize, u16)> = None;
+                    if let Some(ref mut sess) = ota_session {
+                        if st.ota_stage_off < st.ota_stage_len {
+                            let take = (st.ota_stage_len - st.ota_stage_off)
+                                .min(klipper_cam_fw::OTA_CHUNK_SIZE);
+                            if let Ok(guard) =
+                                klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
+                            {
+                                let step_res = if sess.needs_erase_for(take) {
+                                    sess.erase_next_sector(&mut flash_adapter).map(|_| 0usize)
+                                } else {
+                                    sess.write_chunk(
+                                        &mut flash_adapter,
+                                        &p80_hdr_bufs[idx]
+                                            [st.ota_stage_off..st.ota_stage_off + take],
+                                    )
+                                    .map(|()| take)
+                                };
+                                let resume_res = guard.resume();
+                                match (step_res, resume_res) {
+                                    (Ok(consumed), Ok(())) => {
+                                        st.ota_stage_off += consumed;
+                                        st.req_started_ms = now_u64;
+                                        did_flash_op = true;
+                                    }
+                                    (Err(err), _) | (Ok(_), Err(err)) => {
+                                        ota_session = None;
+                                        ota_active_owner = None;
+                                        st.ota_streaming = false;
+                                        if let Ok(r) =
+                                            klipper_cam_fw::http::write_ota_error_response(
+                                                err,
+                                                p80_resp_bufs[idx],
+                                            )
+                                        {
+                                            let st_code = HttpResponseView::parse(r)
+                                                .map(|v| v.status_code)
+                                                .unwrap_or(500);
+                                            ota_reply_len = Some((r.len(), st_code));
+                                        } else {
+                                            sock80.abort();
+                                            *st = Port80WorkerState::default();
+                                        }
+                                    }
+                                }
+                            } else {
+                                println!(
+                                    "[KLIPPER-CAM-RS] [CORE1] pause timeout; aborting OTA step"
+                                );
+                                ota_session = None;
+                                ota_active_owner = None;
+                                st.ota_streaming = false;
+                                if let Ok(r) = write_http_error(
+                                    p80_resp_bufs[idx],
+                                    503,
+                                    "Service Unavailable",
+                                    "503 Camera core busy; retry OTA\n",
+                                    false,
+                                ) {
+                                    ota_reply_len = Some((r.len(), 503));
+                                } else {
+                                    sock80.abort();
+                                    *st = Port80WorkerState::default();
+                                }
+                            }
+                        } else if st.ota_total_received == st.ota_expected_len {
+                            if !sess.is_verified() {
+                                if let Ok(guard) =
+                                    klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
+                                {
+                                    let vres = sess.step_verify(&mut flash_adapter);
+                                    let resume_res = guard.resume();
+                                    match (vres, resume_res) {
+                                        (Ok(_), Ok(())) => {
+                                            st.req_started_ms = now_u64;
+                                            did_flash_op = true;
+                                        }
+                                        (Err(err), _) | (Ok(_), Err(err)) => {
+                                            ota_session = None;
+                                            ota_active_owner = None;
+                                            st.ota_streaming = false;
+                                            if let Ok(r) =
+                                                klipper_cam_fw::http::write_ota_error_response(
+                                                    err,
+                                                    p80_resp_bufs[idx],
+                                                )
+                                            {
+                                                let st_code = HttpResponseView::parse(r)
+                                                    .map(|v| v.status_code)
+                                                    .unwrap_or(500);
+                                                ota_reply_len = Some((r.len(), st_code));
+                                            } else {
+                                                sock80.abort();
+                                                *st = Port80WorkerState::default();
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ota_session = None;
+                                    ota_active_owner = None;
+                                    st.ota_streaming = false;
+                                    if let Ok(r) = write_http_error(
+                                        p80_resp_bufs[idx],
+                                        503,
+                                        "Service Unavailable",
+                                        "503 Camera core busy; retry OTA\n",
+                                        false,
+                                    ) {
+                                        ota_reply_len = Some((r.len(), 503));
+                                    } else {
+                                        sock80.abort();
+                                        *st = Port80WorkerState::default();
+                                    }
+                                }
+                            } else if let Some(finished_sess) = ota_session.take() {
+                                if let Ok(outer_guard) =
+                                    klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
+                                {
+                                    let target_slot = finished_sess.target_slot();
+                                    let fin_res = finished_sess.finish(
+                                        &mut runtime.server.ota_manager,
+                                        &mut flash_adapter,
+                                    );
+                                    ota_active_owner = None;
+                                    st.ota_streaming = false;
+                                    match fin_res {
+                                        Ok(_) => {
+                                            if let Ok(r) =
+                                                runtime.server.complete_ota_session_response(
+                                                    st.ota_expected_len,
+                                                    target_slot,
+                                                    p80_resp_bufs[idx],
+                                                )
+                                            {
+                                                ota_reply_len = Some((r.len(), 200));
+                                            } else {
+                                                sock80.close();
+                                                st.closing = true;
+                                                st.close_deadline_ms =
+                                                    now_u64.saturating_add(2_000);
+                                            }
+                                            if runtime.server.is_reboot_scheduled() {
+                                                // M-019: Keep Core 1 parked across TX flush & reset.
+                                                core::mem::forget(outer_guard);
+                                                if reboot_scheduled_at_ms.is_none() {
+                                                    reboot_scheduled_at_ms = Some(now_u64);
+                                                }
+                                            } else if outer_guard.resume().is_err() {
+                                                println!(
+                                                    "camera: Core 1 resume timed out after OTA"
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if outer_guard.resume().is_err() {
+                                                println!(
+                                                    "camera: Core 1 resume timed out after aborted OTA"
+                                                );
+                                            }
+                                            if let Ok(r) =
+                                                klipper_cam_fw::http::write_ota_error_response(
+                                                    err,
+                                                    p80_resp_bufs[idx],
+                                                )
+                                            {
+                                                let st_code = HttpResponseView::parse(r)
+                                                    .map(|v| v.status_code)
+                                                    .unwrap_or(500);
+                                                ota_reply_len = Some((r.len(), st_code));
+                                            } else {
+                                                sock80.abort();
+                                                *st = Port80WorkerState::default();
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ota_active_owner = None;
+                                    st.ota_streaming = false;
+                                    if let Ok(r) = write_http_error(
+                                        p80_resp_bufs[idx],
+                                        503,
+                                        "Service Unavailable",
+                                        "503 Camera core busy; retry OTA\n",
+                                        false,
+                                    ) {
+                                        ota_reply_len = Some((r.len(), 503));
+                                    } else {
+                                        sock80.abort();
+                                        *st = Port80WorkerState::default();
+                                    }
+                                }
+                            }
+                        } else if matches!(sock80.state(), TcpState::CloseWait)
+                            && !sock80.can_recv()
+                        {
+                            ota_session = None;
+                            ota_active_owner = None;
+                            st.ota_streaming = false;
+                            if let Ok(r) = write_http_error(
+                                p80_resp_bufs[idx],
+                                400,
+                                "Bad Request",
+                                "Firmware image validation failed",
+                                false,
+                            ) {
+                                ota_reply_len = Some((r.len(), 400));
+                            } else {
+                                sock80.abort();
+                                *st = Port80WorkerState::default();
+                            }
+                        } else if p80_ota_rx_expired(
+                            now_u64,
+                            st.req_started_ms,
+                            st.ota_rx_started_ms,
+                        ) {
+                            sock80.abort();
+                            ota_session = None;
+                            ota_active_owner = None;
+                            *st = Port80WorkerState::default();
+                        }
+                    } else {
+                        ota_active_owner = None;
+                        st.ota_streaming = false;
+                        sock80.abort();
+                        *st = Port80WorkerState::default();
+                    }
+
+                    if let Some((resp_len, status_code)) = ota_reply_len {
+                        runtime.on_http_request_served_status(status_code);
+                        if static_ip_arp_pending && (200..=299).contains(&status_code) {
+                            if let Some(ip_octets) = current_ip_octets {
+                                runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
+                                    ip_octets[0],
+                                    ip_octets[1],
+                                    ip_octets[2],
+                                    ip_octets[3],
+                                ));
+                            }
+                            static_ip_arp_pending = false;
+                        }
+                        st.req_len = 0;
+                        st.tx_len = resp_len;
+                        st.tx_off = 0;
+                        st.tx_started_ms = now_u64;
+                        st.close_deadline_ms = now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
                         enqueue_tcp_sliding_window(
                             sock80,
                             p80_resp_bufs[idx],
                             &mut st.tx_off,
                             st.tx_len,
                         );
-                        if st.tx_off != prev_off {
-                            st.close_deadline_ms = now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                            st.last_send_queue = sock80.send_queue();
+                        st.last_send_queue = sock80.send_queue();
+                    }
+                } else {
+                    let mut aborted_early = false;
+                    let mut waiting_ota_header_body = false;
+                    if sock80.can_recv() {
+                        if st.req_started_ms == 0 {
+                            st.req_started_ms = now_u64;
                         }
-                    }
-                } else if sock80.send_queue() == 0 {
-                    if st.is_snapshot {
-                        st.is_snapshot = false;
-                        post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(2));
-                    }
-                    sock80.close();
-                    st.closing = true;
-                    st.close_deadline_ms = now_u64.saturating_add(2_000);
-                }
-            } else {
-                let mut aborted_early = false;
-                if sock80.can_recv() {
-                    if st.req_started_ms == 0 {
-                        st.req_started_ms = now_u64;
-                    }
-                    if !st.using_ota_accum {
                         let avail = p80_hdr_bufs[idx].len().saturating_sub(st.req_len);
                         if avail > 0 {
                             if let Ok(n) = sock80
@@ -5705,7 +6000,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
 
                         // M-081 & M-171: Enforce `check_ota_auth` unconditionally
                         // on EVERY `POST /update` once headers parse, before
-                        // accumulator promotion, Core 1 pause, or flash read.
+                        // session creation, Core 1 pause, or flash read.
+                        let mut ota_start_err: Option<(u16, &str, &str)> = None;
+                        let mut ota_ready_to_begin: Option<(usize, usize)> = None;
                         if let Ok(parsed) = parse_http_request(&p80_hdr_bufs[idx][..st.req_len]) {
                             let is_update_post =
                                 parsed.method == HttpMethod::Post && parsed.path == "/update";
@@ -5716,244 +6013,136 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                             let hdr_bytes = st.req_len.saturating_sub(parsed.body.len());
                             let total_needed = hdr_bytes.saturating_add(needed_body);
 
-                            let early_err: Option<(u16, &str, &str)> = if is_update_post {
+                            if is_update_post {
                                 if !runtime.server.is_allowed_host(parsed.host) {
-                                    Some((
+                                    ota_start_err = Some((
                                         403,
                                         "Forbidden",
                                         "Host header not allowed for /update\n",
-                                    ))
+                                    ));
                                 } else if let Err(rej) = runtime
                                     .server
                                     .check_ota_auth(parsed.ota_token.unwrap_or(b""))
                                 {
-                                    Some((rej.status, rej.reason, rej.body))
-                                } else if total_needed > p80_hdr_bufs[idx].len() {
-                                    if total_needed > http80_ota_accum.len() {
-                                        Some((
-                                            413,
-                                            "Content Too Large",
-                                            "OTA payload exceeds buffer capacity\n",
-                                        ))
-                                    } else if ota_accum_owner.is_none() {
-                                        http80_ota_accum[..st.req_len]
-                                            .copy_from_slice(&p80_hdr_bufs[idx][..st.req_len]);
-                                        st.using_ota_accum = true;
-                                        st.req_started_ms = now_u64;
-                                        st.ota_rx_started_ms = now_u64;
-                                        ota_accum_owner = Some(idx);
-                                        None
-                                    } else if ota_accum_owner != Some(idx) {
-                                        Some((
+                                    ota_start_err = Some((rej.status, rej.reason, rej.body));
+                                } else if runtime.server.is_reboot_scheduled() {
+                                    ota_start_err = Some((
+                                        409,
+                                        "Conflict",
+                                        "OTA update already committed; reboot pending\n",
+                                    ));
+                                } else if runtime.server.is_stream_active() {
+                                    ota_start_err = Some((
+                                        409,
+                                        "Conflict",
+                                        "Active MJPEG stream must stop before OTA update\n",
+                                    ));
+                                } else if needed_body == 0 {
+                                    ota_start_err = Some((
+                                        400,
+                                        "Bad Request",
+                                        "Content-Length header required",
+                                    ));
+                                } else {
+                                    let max_size = runtime
+                                        .server
+                                        .ota_manager
+                                        .next_update_slot()
+                                        .partition()
+                                        .size
+                                        .min(OTA_PARTITION_MAX_SIZE as u32)
+                                        as usize;
+                                    if needed_body > max_size {
+                                        ota_start_err = Some((
+                                            400,
+                                            "Bad Request",
+                                            "OTA image size exceeds target partition size",
+                                        ));
+                                    } else if needed_body < klipper_cam_fw::ESP_IMAGE_HEADER_LEN
+                                        || parsed.body.len() > needed_body
+                                    {
+                                        ota_start_err = Some((
+                                            400,
+                                            "Bad Request",
+                                            "Firmware image validation failed",
+                                        ));
+                                    } else if ota_active_owner.is_some() {
+                                        ota_start_err = Some((
                                             503,
                                             "Service Unavailable",
                                             "OTA update in progress on another connection\n",
-                                        ))
+                                        ));
+                                    } else if parsed.body.len()
+                                        < klipper_cam_fw::ESP_IMAGE_HEADER_LEN
+                                    {
+                                        if st.ota_rx_started_ms == 0 {
+                                            st.ota_rx_started_ms = now_u64;
+                                        }
+                                        if matches!(sock80.state(), TcpState::CloseWait)
+                                            && !sock80.can_recv()
+                                        {
+                                            ota_start_err = Some((
+                                                400,
+                                                "Bad Request",
+                                                "Firmware image validation failed",
+                                            ));
+                                        } else {
+                                            waiting_ota_header_body = true;
+                                        }
+                                    } else if klipper_cam_fw::validate_ota_image_header(
+                                        &parsed.body[..klipper_cam_fw::ESP_IMAGE_HEADER_LEN],
+                                        needed_body,
+                                        max_size,
+                                    )
+                                    .is_err()
+                                    {
+                                        ota_start_err = Some((
+                                            400,
+                                            "Bad Request",
+                                            "Firmware image validation failed",
+                                        ));
                                     } else {
-                                        None
+                                        ota_ready_to_begin = Some((hdr_bytes, needed_body));
                                     }
-                                } else {
-                                    None
                                 }
                             } else if total_needed > p80_hdr_bufs[idx].len() {
-                                Some((
+                                ota_start_err = Some((
                                     413,
                                     "Content Too Large",
                                     "Payload exceeds maximum buffer capacity\n",
-                                ))
-                            } else {
-                                None
-                            };
+                                ));
+                            }
+                        }
 
-                            if let Some((status, reason, body)) = early_err {
-                                if let Ok(err) = write_http_error(
+                        if let Some((status, reason, body)) = ota_start_err {
+                            if let Ok(err) =
+                                write_http_error(p80_resp_bufs[idx], status, reason, body, false)
+                            {
+                                st.req_len = 0;
+                                st.tx_len = err.len();
+                                st.tx_off = 0;
+                                st.tx_started_ms = now_u64;
+                                st.close_deadline_ms =
+                                    now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
+                                enqueue_tcp_sliding_window(
+                                    sock80,
                                     p80_resp_bufs[idx],
-                                    status,
-                                    reason,
-                                    body,
-                                    false,
-                                ) {
-                                    st.req_len = 0;
-                                    st.tx_len = err.len();
-                                    st.tx_off = 0;
-                                    st.tx_started_ms = now_u64;
-                                    st.close_deadline_ms =
-                                        now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                                    enqueue_tcp_sliding_window(
-                                        sock80,
-                                        p80_resp_bufs[idx],
-                                        &mut st.tx_off,
-                                        st.tx_len,
-                                    );
-                                    st.last_send_queue = sock80.send_queue();
-                                } else {
-                                    // M-171: Never fall through on error write fail.
-                                    sock80.abort();
-                                    if ota_accum_owner == Some(idx) {
-                                        ota_accum_owner = None;
-                                    }
-                                    *st = Port80WorkerState::default();
-                                    aborted_early = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if !aborted_early && st.using_ota_accum && sock80.can_recv() {
-                        let avail = http80_ota_accum.len().saturating_sub(st.req_len);
-                        if avail > 0 {
-                            if let Ok(n) = sock80
-                                .recv_slice(&mut http80_ota_accum[st.req_len..st.req_len + avail])
-                            {
-                                if n > 0 {
-                                    st.req_len += n;
-                                    st.req_started_ms = now_u64;
-                                }
-                            }
-                        }
-                    }
-
-                    if !aborted_early && st.tx_len == 0 {
-                        let mut req_complete = false;
-                        let mut is_ota_post = false;
-                        let mut is_setup_post = false;
-                        let mut setup_needs_pause = false;
-                        let mut is_snapshot_req = false;
-                        let mut ota_auth_rej: Option<klipper_cam_fw::http::HttpRejection> = None;
-                        let peer_closed_rx = matches!(sock80.state(), TcpState::CloseWait);
-                        {
-                            let req_slice: &[u8] = if st.using_ota_accum {
-                                &http80_ota_accum[..st.req_len]
+                                    &mut st.tx_off,
+                                    st.tx_len,
+                                );
+                                st.last_send_queue = sock80.send_queue();
                             } else {
-                                &p80_hdr_bufs[idx][..st.req_len]
-                            };
-                            if let Ok(parsed) = parse_http_request(req_slice) {
-                                let needed_body = match parsed.content_length {
-                                    Some(cl) if cl > 0 => cl.min(OTA_PARTITION_MAX_SIZE + 4096),
-                                    _ => 0,
-                                };
-                                if parsed.body.len() >= needed_body || peer_closed_rx {
-                                    req_complete = true;
-                                    if parsed.method == HttpMethod::Post && parsed.path == "/update"
-                                    {
-                                        is_ota_post = true;
-                                        if !runtime.server.is_allowed_host(parsed.host) {
-                                            ota_auth_rej =
-                                                Some(klipper_cam_fw::http::HttpRejection {
-                                                    status: 403,
-                                                    reason: "Forbidden",
-                                                    body: "Host header not allowed for /update\n",
-                                                });
-                                        } else if let Err(rej) = runtime
-                                            .server
-                                            .check_ota_auth(parsed.ota_token.unwrap_or(b""))
-                                        {
-                                            ota_auth_rej = Some(rej);
-                                        }
-                                    }
-                                    if parsed.method == HttpMethod::Post && parsed.path == "/setup"
-                                    {
-                                        is_setup_post = true;
-                                        setup_needs_pause = !runtime.server.is_reboot_scheduled()
-                                            && runtime.server.is_allowed_host(parsed.host)
-                                            && runtime
-                                                .server
-                                                .check_ota_auth(parsed.ota_token.unwrap_or(b""))
-                                                .is_ok();
-                                    }
-                                    if parsed.method == HttpMethod::Get
-                                        && (parsed.path == "/snapshot"
-                                            || (parsed.path == "/"
-                                                && parsed.query.is_some_and(|q| {
-                                                    klipper_cam_fw::http::query_has_pair(
-                                                        q,
-                                                        "action=snapshot",
-                                                    )
-                                                })))
-                                    {
-                                        is_snapshot_req = true;
-                                    }
-                                }
-                            } else if (!st.using_ota_accum && st.req_len >= p80_hdr_bufs[idx].len())
-                                || peer_closed_rx
-                            {
-                                req_complete = true;
+                                sock80.abort();
+                                *st = Port80WorkerState::default();
+                                aborted_early = true;
                             }
-                        }
-
-                        if req_complete {
-                            let free_dram = esp_alloc::HEAP
-                                .free_caps(esp_alloc::MemoryCapability::Internal.into())
-                                as u32;
-                            let core1_stack_hwm = if !core1_stack_base.is_null()
-                                && core1_stack_len > 0
+                        } else if let Some((hdr_bytes, content_len)) = ota_ready_to_begin {
+                            if let Ok(guard) =
+                                klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
                             {
-                                // JUSTIFICATION: Volatile byte-level scan of Core 1's
-                                // downward-growing stack canary without forming `&[u8]`
-                                // references that would alias `&mut Stack<8192>`.
-                                // SAFETY:
-                                // 1. Preconditions: base and len came from APP_CORE_STACK.
-                                // 2. Alignment: `u8` has alignment 1.
-                                // 3. Provenance & Lifetime: `'static` `.bss` stack memory.
-                                // 4. Aliasing: Raw volatile byte reads form zero refs.
-                                // 5. Volatile Semantics: `read_volatile` reads SRAM.
-                                // 6. Panic Safety: Bounded scan cannot panic or unwind.
-                                unsafe {
-                                    measure_stack_hwm_volatile(core1_stack_base, core1_stack_len)
-                                }
-                            } else {
-                                0
-                            };
-                            runtime.server.set_extended_telemetry(
-                                now_u64 as i64,
-                                free_dram,
-                                free_psram_bytes,
-                                cached_wifi_rssi,
-                            );
-                            runtime.server.set_diagnostics(
-                                reset_reason_label(BOOT_RESET_REASON.load(Ordering::Relaxed)),
-                                boot_app_sha256_str(),
-                                free_dram,
-                                core1_stack_hwm,
-                                FW_STATS.snapshot(),
-                            );
-
-                            let req_slice: &[u8] = if st.using_ota_accum {
-                                &http80_ota_accum[..st.req_len]
-                            } else {
-                                &p80_hdr_bufs[idx][..st.req_len]
-                            };
-
-                            let handle_res = if is_ota_post {
-                                if let Some(rej) = ota_auth_rej {
-                                    write_http_error(
-                                        p80_resp_bufs[idx],
-                                        rej.status,
-                                        rej.reason,
-                                        rej.body,
-                                        false,
-                                    )
-                                    .map(|s| s.len())
-                                } else if let Ok(outer_guard) =
-                                    klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
-                                {
-                                    let booted_slot = runtime.server.ota_manager.running_slot();
-                                    let res = if runtime
-                                        .server
-                                        .ota_manager
-                                        .pending_reboot_slot()
-                                        .is_some()
-                                    {
-                                        runtime
-                                            .server
-                                            .handle_raw_request_with_flash(
-                                                ServerPort::Control,
-                                                req_slice,
-                                                p80_resp_bufs[idx],
-                                                &mut flash_adapter,
-                                            )
-                                            .map(|s| s.len())
-                                    } else {
+                                let booted_slot = runtime.server.ota_manager.running_slot();
+                                let prep_res =
+                                    if runtime.server.ota_manager.pending_reboot_slot().is_none() {
                                         match klipper_cam_fw::OtaDataManager::load_from_flash(
                                             &mut flash_adapter,
                                         ) {
@@ -5964,13 +6153,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                                 }
                                                 runtime
                                                     .server
-                                                    .handle_raw_request_with_flash(
-                                                        ServerPort::Control,
-                                                        req_slice,
-                                                        p80_resp_bufs[idx],
+                                                    .ota_manager
+                                                    .begin_ota_session_cooperative(
                                                         &mut flash_adapter,
+                                                        content_len,
                                                     )
-                                                    .map(|s| s.len())
                                             }
                                             Err(err) => {
                                                 OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -5981,175 +6168,347 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                                     ),
                                                     err
                                                 );
-                                                write_http_error(
-                                                    p80_resp_bufs[idx],
-                                                    503,
-                                                    "Service Unavailable",
-                                                    "503 Failed to read otadata; retry OTA\n",
-                                                    false,
-                                                )
-                                                .map(|s| s.len())
+                                                Err(err)
                                             }
                                         }
+                                    } else {
+                                        Err(klipper_cam_fw::OtaError::RollbackStateInvalid)
                                     };
-                                    if runtime.server.is_reboot_scheduled() {
-                                        // M-019: Keep Core 1 parked across TX flush and reset.
-                                        core::mem::forget(outer_guard);
-                                        if reboot_scheduled_at_ms.is_none() {
-                                            reboot_scheduled_at_ms = Some(now_u64);
-                                        }
-                                    } else if outer_guard.resume().is_err() {
-                                        println!(
-                                            "camera: Core 1 resume timed out after aborted OTA"
-                                        );
+                                let resume_res = guard.resume();
+                                match (prep_res, resume_res) {
+                                    (Ok(sess), Ok(())) => {
+                                        let init_body_len = st.req_len.saturating_sub(hdr_bytes);
+                                        p80_hdr_bufs[idx].copy_within(hdr_bytes..st.req_len, 0);
+                                        st.req_len = 0;
+                                        st.ota_streaming = true;
+                                        st.ota_expected_len = content_len;
+                                        st.ota_total_received = init_body_len;
+                                        st.ota_stage_off = 0;
+                                        st.ota_stage_len = init_body_len;
+                                        st.req_started_ms = now_u64;
+                                        st.ota_rx_started_ms = now_u64;
+                                        ota_active_owner = Some(idx);
+                                        ota_session = Some(sess);
+                                        did_flash_op = true;
                                     }
-                                    res
-                                } else {
-                                    println!(
-                                        "[KLIPPER-CAM-RS] [CORE1] pause timeout; refusing OTA POST"
-                                    );
-                                    write_http_error(
-                                        p80_resp_bufs[idx],
-                                        503,
-                                        "Service Unavailable",
-                                        "503 Camera core busy; retry OTA\n",
-                                        false,
-                                    )
-                                    .map(|s| s.len())
-                                }
-                            } else if is_setup_post && setup_needs_pause {
-                                if let Ok(outer_guard) =
-                                    klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
-                                {
-                                    let res = runtime
-                                        .server
-                                        .handle_raw_request_with_flash(
-                                            ServerPort::Control,
-                                            req_slice,
-                                            p80_resp_bufs[idx],
-                                            &mut flash_adapter,
-                                        )
-                                        .map(|s| s.len());
-                                    if runtime.server.is_reboot_scheduled() {
-                                        // M-019: Keep Core 1 parked across TX flush and reset.
-                                        core::mem::forget(outer_guard);
-                                        if reboot_scheduled_at_ms.is_none() {
-                                            reboot_scheduled_at_ms = Some(now_u64);
-                                        }
-                                    } else if outer_guard.resume().is_err() {
-                                        println!(
-                                            "camera: Core 1 resume timed out after aborted /setup"
-                                        );
-                                    }
-                                    res
-                                } else {
-                                    println!(
-                                        "[KLIPPER-CAM-RS] [CORE1] pause timeout; refusing /setup POST"
-                                    );
-                                    write_http_error(
-                                        p80_resp_bufs[idx],
-                                        503,
-                                        "Service Unavailable",
-                                        "503 Camera core busy; retry setup\n",
-                                        false,
-                                    )
-                                    .map(|s| s.len())
-                                }
-                            } else if is_snapshot_req {
-                                // M-018: Pin snapshot slot, copy synchronously, then unpin.
-                                st.is_snapshot = true;
-                                let snap_tok = triple_fb.pin_latest_snapshot_slot();
-                                let res = write_snapshot_http_response(
-                                    triple_fb.slot_bytes(&snap_tok),
-                                    p80_resp_bufs[idx],
-                                );
-                                triple_fb.unpin_slot(snap_tok);
-                                res
-                            } else {
-                                runtime
-                                    .server
-                                    .handle_raw_request_with_flash(
-                                        ServerPort::Control,
-                                        req_slice,
-                                        p80_resp_bufs[idx],
-                                        &mut flash_adapter,
-                                    )
-                                    .map(|s| s.len())
-                            };
-
-                            if st.using_ota_accum {
-                                st.using_ota_accum = false;
-                                st.ota_rx_started_ms = 0;
-                                if ota_accum_owner == Some(idx) {
-                                    ota_accum_owner = None;
-                                }
-                            }
-
-                            match handle_res {
-                                Ok(resp_len) => {
-                                    if let Ok(view) =
-                                        HttpResponseView::parse(&p80_resp_bufs[idx][..resp_len])
-                                    {
-                                        runtime.on_http_request_served_status(view.status_code);
-                                        if static_ip_arp_pending
-                                            && (200..=299).contains(&view.status_code)
+                                    (Err(err), _) | (Ok(_), Err(err)) => {
+                                        if let Ok(r) =
+                                            klipper_cam_fw::http::write_ota_error_response(
+                                                err,
+                                                p80_resp_bufs[idx],
+                                            )
                                         {
-                                            if let Some(ip_octets) = current_ip_octets {
-                                                runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
-                                                    ip_octets[0],
-                                                    ip_octets[1],
-                                                    ip_octets[2],
-                                                    ip_octets[3],
-                                                ));
-                                            }
-                                            static_ip_arp_pending = false;
+                                            st.req_len = 0;
+                                            st.tx_len = r.len();
+                                            st.tx_off = 0;
+                                            st.tx_started_ms = now_u64;
+                                            st.close_deadline_ms =
+                                                now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
+                                            enqueue_tcp_sliding_window(
+                                                sock80,
+                                                p80_resp_bufs[idx],
+                                                &mut st.tx_off,
+                                                st.tx_len,
+                                            );
+                                            st.last_send_queue = sock80.send_queue();
+                                        } else {
+                                            sock80.abort();
+                                            *st = Port80WorkerState::default();
+                                            aborted_early = true;
                                         }
                                     }
-                                    st.req_len = 0;
-                                    st.tx_len = resp_len;
-                                    st.tx_off = 0;
-                                    st.tx_started_ms = now_u64;
-                                    st.close_deadline_ms =
-                                        now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                                    enqueue_tcp_sliding_window(
-                                        sock80,
-                                        p80_resp_bufs[idx],
-                                        &mut st.tx_off,
-                                        st.tx_len,
-                                    );
-                                    st.last_send_queue = sock80.send_queue();
                                 }
-                                Err(_) => {
-                                    st.req_len = 0;
-                                    sock80.close();
-                                    st.closing = true;
-                                    st.close_deadline_ms = now_u64.saturating_add(2_000);
+                            } else if let Ok(r) = write_http_error(
+                                p80_resp_bufs[idx],
+                                503,
+                                "Service Unavailable",
+                                "503 Camera core busy; retry OTA\n",
+                                false,
+                            ) {
+                                st.req_len = 0;
+                                st.tx_len = r.len();
+                                st.tx_off = 0;
+                                st.tx_started_ms = now_u64;
+                                st.close_deadline_ms =
+                                    now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
+                                enqueue_tcp_sliding_window(
+                                    sock80,
+                                    p80_resp_bufs[idx],
+                                    &mut st.tx_off,
+                                    st.tx_len,
+                                );
+                                st.last_send_queue = sock80.send_queue();
+                            } else {
+                                sock80.abort();
+                                *st = Port80WorkerState::default();
+                                aborted_early = true;
+                            }
+                        }
+
+                        if !aborted_early
+                            && !st.ota_streaming
+                            && !waiting_ota_header_body
+                            && st.tx_len == 0
+                        {
+                            let mut req_complete = false;
+                            let mut is_setup_post = false;
+                            let mut setup_needs_pause = false;
+                            let mut is_snapshot_req = false;
+                            let peer_closed_rx = matches!(sock80.state(), TcpState::CloseWait);
+                            {
+                                let req_slice = &p80_hdr_bufs[idx][..st.req_len];
+                                if let Ok(parsed) = parse_http_request(req_slice) {
+                                    let needed_body = match parsed.content_length {
+                                        Some(cl) if cl > 0 => cl.min(OTA_PARTITION_MAX_SIZE + 4096),
+                                        _ => 0,
+                                    };
+                                    if parsed.body.len() >= needed_body || peer_closed_rx {
+                                        req_complete = true;
+                                        if parsed.method == HttpMethod::Post
+                                            && parsed.path == "/setup"
+                                        {
+                                            is_setup_post = true;
+                                            setup_needs_pause = !runtime
+                                                .server
+                                                .is_reboot_scheduled()
+                                                && runtime.server.is_allowed_host(parsed.host)
+                                                && runtime
+                                                    .server
+                                                    .check_ota_auth(parsed.ota_token.unwrap_or(b""))
+                                                    .is_ok();
+                                        }
+                                        if parsed.method == HttpMethod::Get
+                                            && (parsed.path == "/snapshot"
+                                                || (parsed.path == "/"
+                                                    && parsed.query.is_some_and(|q| {
+                                                        klipper_cam_fw::http::query_has_pair(
+                                                            q,
+                                                            "action=snapshot",
+                                                        )
+                                                    })))
+                                        {
+                                            is_snapshot_req = true;
+                                        }
+                                    }
+                                } else if st.req_len >= p80_hdr_bufs[idx].len() || peer_closed_rx {
+                                    req_complete = true;
+                                }
+                            }
+
+                            if req_complete {
+                                let free_dram = esp_alloc::HEAP
+                                    .free_caps(esp_alloc::MemoryCapability::Internal.into())
+                                    as u32;
+                                let core1_stack_hwm =
+                                    if !core1_stack_base.is_null() && core1_stack_len > 0 {
+                                        // JUSTIFICATION: Volatile byte-level scan of Core 1's
+                                        // downward-growing stack canary without forming `&[u8]`
+                                        // references that would alias `&mut Stack<8192>`.
+                                        // SAFETY:
+                                        // 1. Preconditions: base and len came from APP_CORE_STACK.
+                                        // 2. Alignment: `u8` has alignment 1.
+                                        // 3. Provenance & Lifetime: `'static` `.bss` stack memory.
+                                        // 4. Aliasing: Raw volatile byte reads form zero refs.
+                                        // 5. Volatile Semantics: `read_volatile` reads SRAM.
+                                        // 6. Panic Safety: Bounded scan cannot panic or unwind.
+                                        unsafe {
+                                            measure_stack_hwm_volatile(
+                                                core1_stack_base,
+                                                core1_stack_len,
+                                            )
+                                        }
+                                    } else {
+                                        0
+                                    };
+                                runtime.server.set_extended_telemetry(
+                                    now_u64 as i64,
+                                    free_dram,
+                                    free_psram_bytes,
+                                    cached_wifi_rssi,
+                                );
+                                runtime.server.set_diagnostics(
+                                    reset_reason_label(BOOT_RESET_REASON.load(Ordering::Relaxed)),
+                                    boot_app_sha256_str(),
+                                    free_dram,
+                                    core1_stack_hwm,
+                                    FW_STATS.snapshot(),
+                                );
+
+                                let req_slice = &p80_hdr_bufs[idx][..st.req_len];
+                                if is_snapshot_req {
+                                    // M-018 / PERF-019: Pin snapshot slot and stream headers +
+                                    // JPEG payload zero-copy directly from TripleFrameBuffer.
+                                    let snap_tok = triple_fb.pin_latest_snapshot_slot();
+                                    let jpeg_len = snap_tok.len();
+                                    match runtime
+                                        .server
+                                        .write_snapshot_headers_only(jpeg_len, p80_resp_bufs[idx])
+                                    {
+                                        Ok(hdr) => {
+                                            let hdr_len = hdr.len();
+                                            runtime.on_http_request_served_status(200);
+                                            if static_ip_arp_pending {
+                                                if let Some(ip_octets) = current_ip_octets {
+                                                    runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
+                                                        ip_octets[0],
+                                                        ip_octets[1],
+                                                        ip_octets[2],
+                                                        ip_octets[3],
+                                                    ));
+                                                }
+                                                static_ip_arp_pending = false;
+                                            }
+                                            st.is_snapshot = true;
+                                            st.snap_hdr_len = hdr_len;
+                                            st.req_len = 0;
+                                            st.tx_len = hdr_len + jpeg_len;
+                                            st.tx_off = 0;
+                                            st.tx_started_ms = now_u64;
+                                            st.close_deadline_ms =
+                                                now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
+                                            enqueue_hdr_and_payload_zero_copy(
+                                                sock80,
+                                                &p80_resp_bufs[idx][..hdr_len],
+                                                triple_fb.slot_bytes(&snap_tok),
+                                                &mut st.tx_off,
+                                            );
+                                            if st.tx_off < st.tx_len {
+                                                p80_snap_pins[idx] = Some(snap_tok);
+                                            } else {
+                                                triple_fb.unpin_slot(snap_tok);
+                                            }
+                                            st.last_send_queue = sock80.send_queue();
+                                        }
+                                        Err(_) => {
+                                            triple_fb.unpin_slot(snap_tok);
+                                            st.req_len = 0;
+                                            sock80.close();
+                                            st.closing = true;
+                                            st.close_deadline_ms = now_u64.saturating_add(2_000);
+                                        }
+                                    }
+                                } else {
+                                    let handle_res = if is_setup_post && setup_needs_pause {
+                                        if let Ok(outer_guard) =
+                                            klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
+                                        {
+                                            let res = runtime
+                                                .server
+                                                .handle_raw_request_with_flash(
+                                                    ServerPort::Control,
+                                                    req_slice,
+                                                    p80_resp_bufs[idx],
+                                                    &mut flash_adapter,
+                                                )
+                                                .map(|s| s.len());
+                                            if runtime.server.is_reboot_scheduled() {
+                                                // M-019: Keep Core 1 parked across TX flush and reset.
+                                                core::mem::forget(outer_guard);
+                                                if reboot_scheduled_at_ms.is_none() {
+                                                    reboot_scheduled_at_ms = Some(now_u64);
+                                                }
+                                            } else if outer_guard.resume().is_err() {
+                                                println!(
+                                                    "camera: Core 1 resume timed out after aborted /setup"
+                                                );
+                                            }
+                                            res
+                                        } else {
+                                            println!(
+                                                "[KLIPPER-CAM-RS] [CORE1] pause timeout; refusing /setup POST"
+                                            );
+                                            write_http_error(
+                                                p80_resp_bufs[idx],
+                                                503,
+                                                "Service Unavailable",
+                                                "503 Camera core busy; retry setup\n",
+                                                false,
+                                            )
+                                            .map(|s| s.len())
+                                        }
+                                    } else {
+                                        runtime
+                                            .server
+                                            .handle_raw_request_with_flash(
+                                                ServerPort::Control,
+                                                req_slice,
+                                                p80_resp_bufs[idx],
+                                                &mut flash_adapter,
+                                            )
+                                            .map(|s| s.len())
+                                    };
+
+                                    match handle_res {
+                                        Ok(resp_len) => {
+                                            if let Ok(view) = HttpResponseView::parse(
+                                                &p80_resp_bufs[idx][..resp_len],
+                                            ) {
+                                                runtime.on_http_request_served_status(
+                                                    view.status_code,
+                                                );
+                                                if static_ip_arp_pending
+                                                    && (200..=299).contains(&view.status_code)
+                                                {
+                                                    if let Some(ip_octets) = current_ip_octets {
+                                                        runtime.on_wifi_ip_confirmed(
+                                                            Ipv4Addr::new(
+                                                                ip_octets[0],
+                                                                ip_octets[1],
+                                                                ip_octets[2],
+                                                                ip_octets[3],
+                                                            ),
+                                                        );
+                                                    }
+                                                    static_ip_arp_pending = false;
+                                                }
+                                            }
+                                            st.req_len = 0;
+                                            st.tx_len = resp_len;
+                                            st.tx_off = 0;
+                                            st.tx_started_ms = now_u64;
+                                            st.close_deadline_ms =
+                                                now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
+                                            enqueue_tcp_sliding_window(
+                                                sock80,
+                                                p80_resp_bufs[idx],
+                                                &mut st.tx_off,
+                                                st.tx_len,
+                                            );
+                                            st.last_send_queue = sock80.send_queue();
+                                        }
+                                        Err(_) => {
+                                            st.req_len = 0;
+                                            sock80.close();
+                                            st.closing = true;
+                                            st.close_deadline_ms = now_u64.saturating_add(2_000);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                if !aborted_early && st.tx_len == 0 && !st.closing {
-                    let idle_or_half_closed = (!st.using_ota_accum
-                        && st.conn_active_ms > 0
-                        && now_u64.saturating_sub(st.conn_active_ms) > 3_000)
-                        || (st.using_ota_accum
-                            && st.req_len > 0
-                            && p80_ota_rx_expired(
-                                now_u64,
-                                st.req_started_ms,
-                                st.ota_rx_started_ms,
-                            ))
-                        || (matches!(sock80.state(), TcpState::CloseWait) && !sock80.can_recv());
-                    if idle_or_half_closed {
-                        sock80.abort();
-                        if ota_accum_owner == Some(idx) {
-                            ota_accum_owner = None;
+                    if !aborted_early && !st.ota_streaming && st.tx_len == 0 && !st.closing {
+                        let idle_or_half_closed = (st.ota_rx_started_ms == 0
+                            && st.conn_active_ms > 0
+                            && now_u64.saturating_sub(st.conn_active_ms) > 3_000)
+                            || (st.ota_rx_started_ms > 0
+                                && p80_ota_rx_expired(
+                                    now_u64,
+                                    st.req_started_ms,
+                                    st.ota_rx_started_ms,
+                                ))
+                            || (matches!(sock80.state(), TcpState::CloseWait)
+                                && !sock80.can_recv());
+                        if idle_or_half_closed {
+                            sock80.abort();
+                            *st = Port80WorkerState::default();
                         }
-                        *st = Port80WorkerState::default();
                     }
                 }
+            }
+            if did_flash_op {
+                poll_net_burst(&mut iface, net_device, &mut sockets);
             }
         }
         FW_STATS.add_c0_p80_cycles(ccount().wrapping_sub(p80_t0));
@@ -6297,7 +6656,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     if p81_tx_off < p81_tx_len {
                         if let Some(ref tok) = p81_pinned_slot {
                             let prev_off = p81_tx_off;
-                            enqueue_p81_zero_copy(
+                            enqueue_hdr_and_payload_zero_copy(
                                 sock81,
                                 &p81_hdr_buf[..p81_hdr_len],
                                 triple_fb.slot_bytes(tok),
@@ -6347,7 +6706,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     if !CORE1_ACTIVE.load(Ordering::Acquire)
                         && ov2640_dma_ok
                         && !triple_fb.has_new_ready()
-                        && ota_accum_owner.is_none()
+                        && ota_active_owner.is_none()
                         && !runtime.server.is_reboot_scheduled()
                     {
                         if let Some(ref mut hw_i2s_cam) = fallback_i2s_cam {
@@ -6383,7 +6742,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                             p81_tx_off = 0;
                             {
                                 let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                                enqueue_p81_zero_copy(
+                                enqueue_hdr_and_payload_zero_copy(
                                     sock81,
                                     &p81_hdr_buf[..p81_hdr_len],
                                     triple_fb.slot_bytes(&tok),
@@ -6533,17 +6892,18 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         .set_frame_size(runtime.server.control_state.framesize);
 
                     let mut started_ok = false;
-                    if let Some(guard) =
+                    if let Some(mut guard) =
                         StreamSessionGuard::try_acquire(runtime.server.stream_active_flag())
                     {
                         let stream_hdr_res =
                             guard.write_stream_headers(p81_hdr_buf).map(|b| b.len());
                         if let Ok(stream_hdr_len) = stream_hdr_res {
-                            let part_hdr_res = write_mjpeg_part_header(
-                                initial_jpeg_len,
-                                &mut p81_hdr_buf[stream_hdr_len..],
-                            )
-                            .map(|h| h.len());
+                            let part_hdr_res = guard
+                                .write_next_frame_header_only(
+                                    initial_jpeg_len,
+                                    &mut p81_hdr_buf[stream_hdr_len..],
+                                )
+                                .map(|h| h.len());
                             if let Ok(part_hdr_len) = part_hdr_res {
                                 p81_hdr_len = stream_hdr_len + part_hdr_len;
                                 p81_tx_len = p81_hdr_len + initial_jpeg_len;
@@ -6561,7 +6921,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         FW_STATS.inc_p81_frames_sent();
                         p81_stream_owner = Some(idx);
                         p81_states[idx] = Port81WorkerState::default();
-                        enqueue_p81_zero_copy(
+                        enqueue_hdr_and_payload_zero_copy(
                             sock81,
                             &p81_hdr_buf[..p81_hdr_len],
                             triple_fb.slot_bytes(&tok),

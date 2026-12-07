@@ -10,6 +10,7 @@ use crate::frames_80211::build_deauth;
 use crate::frames_80211::build_null_data_keepalive;
 use crate::frames_80211::build_open_auth_req;
 use crate::frames_80211::build_probe_req;
+use crate::frames_80211::eth_parts_to_80211_data;
 use crate::frames_80211::eth_to_80211_data;
 use crate::frames_80211::parse_80211_header;
 use crate::frames_80211::parse_addba_req;
@@ -20,6 +21,7 @@ use crate::frames_80211::parse_deauth_or_disassoc;
 use crate::frames_80211::rx_80211_data_decapsulate;
 use crate::frames_80211::volatile_zeroize;
 use crate::frames_80211::CcmpRxMeta;
+use crate::frames_80211::EthTxHeader;
 use crate::frames_80211::FrameError;
 use crate::frames_80211::FrameType;
 use crate::frames_80211::RxDataContext;
@@ -349,7 +351,6 @@ pub struct StaMacCore {
     gtk_rx_pn: [u64; 4],
     active_gtk_id: Option<u8>,
     tx_buf: [u8; 1600],
-    scratch_buf: [u8; 1600],
     data_tx_primary_ok: u32,
     data_tx_fallback_ok: u32,
 }
@@ -407,7 +408,6 @@ impl StaMacCore {
                 gtk_rx_pn: _,
                 active_gtk_id: _,
                 tx_buf: _,
-                scratch_buf: _,
                 data_tx_primary_ok: _,
                 data_tx_fallback_ok: _,
             } = s;
@@ -467,9 +467,6 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).tx_buf)
                 .cast::<u8>()
                 .write_bytes(0, 1600);
-            core::ptr::addr_of_mut!((*ptr).scratch_buf)
-                .cast::<u8>()
-                .write_bytes(0, 1600);
             core::ptr::addr_of_mut!((*ptr).data_tx_primary_ok).write(0);
             core::ptr::addr_of_mut!((*ptr).data_tx_fallback_ok).write(0);
             slot.assume_init_mut()
@@ -518,7 +515,6 @@ impl StaMacCore {
             gtk_rx_pn: [0u64; 4],
             active_gtk_id: None,
             tx_buf: [0u8; 1600],
-            scratch_buf: [0u8; 1600],
             data_tx_primary_ok: 0,
             data_tx_fallback_ok: 0,
         }
@@ -531,7 +527,6 @@ impl StaMacCore {
         volatile_zeroize(&mut self.pmk_cache_passphrase);
         volatile_zeroize(&mut self.config.passphrase);
         volatile_zeroize(&mut self.tx_buf);
-        volatile_zeroize(&mut self.scratch_buf);
     }
 
     /// Resets all internal state, buffers, and cryptographic contexts in place
@@ -857,13 +852,21 @@ impl StaMacCore {
         }
     }
 
-    /// Encapsulates and transmits an Ethernet-II frame over the Wi-Fi link.
-    pub fn transmit_eth(
+    #[inline]
+    pub(crate) fn tx_buf_slice(&self) -> &[u8] {
+        &self.tx_buf
+    }
+
+    #[inline]
+    pub(crate) fn tx_buf_mut(&mut self) -> &mut [u8] {
+        &mut self.tx_buf
+    }
+
+    pub(crate) fn begin_staged_eth_tx(
         &mut self,
-        eth_frame: &[u8],
         now_ms: u64,
         sink: &mut dyn StaTxSink,
-    ) -> Result<(), StaError> {
+    ) -> Result<([u8; 6], u64, u16), StaError> {
         if self.state != StaState::Connected {
             return Err(StaError::NotConnected);
         }
@@ -873,6 +876,45 @@ impl StaMacCore {
         }
         let pn = self.allocate_ptk_tx_pn(now_ms, sink)?;
         let seq = self.next_seq();
+        Ok((bssid, pn, seq))
+    }
+
+    pub(crate) fn encode_staged_eth_mpdu(
+        &self,
+        eth_len: usize,
+        bssid: [u8; 6],
+        pn: u64,
+        seq: u16,
+        out_mpdu: &mut [u8],
+    ) -> Result<usize, StaError> {
+        let tk = self.ptk.as_ref().ok_or(StaError::NotConnected)?;
+        let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
+        let len = eth_to_80211_data(out_mpdu, eth_frame, bssid, seq, Some((tk, 0u8, pn)))?;
+        Ok(len)
+    }
+
+    pub(crate) fn record_eth_tx_outcome(&mut self, ok: bool, used_fallback: bool, now_ms: u64) {
+        if ok {
+            if used_fallback {
+                self.data_tx_fallback_ok = self.data_tx_fallback_ok.saturating_add(1);
+            } else {
+                self.data_tx_primary_ok = self.data_tx_primary_ok.saturating_add(1);
+            }
+            self.rate_ctrl.on_tx_success();
+            self.last_tx_or_rx_ms = now_ms;
+        } else {
+            self.rate_ctrl.on_tx_failure();
+        }
+    }
+
+    /// Encapsulates and transmits an Ethernet-II frame over the Wi-Fi link.
+    pub fn transmit_eth(
+        &mut self,
+        eth_frame: &[u8],
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<(), StaError> {
+        let (bssid, pn, seq) = self.begin_staged_eth_tx(now_ms, sink)?;
         let tk = self.ptk.as_ref().ok_or(StaError::NotConnected)?;
         let tx_key = Some((tk, 0u8, pn));
 
@@ -895,22 +937,8 @@ impl StaMacCore {
                 }
             }
         };
-        match res {
-            Ok(()) => {
-                if used_fallback {
-                    self.data_tx_fallback_ok = self.data_tx_fallback_ok.saturating_add(1);
-                } else {
-                    self.data_tx_primary_ok = self.data_tx_primary_ok.saturating_add(1);
-                }
-                self.rate_ctrl.on_tx_success();
-                self.last_tx_or_rx_ms = now_ms;
-                Ok(())
-            }
-            Err(e) => {
-                self.rate_ctrl.on_tx_failure();
-                Err(e)
-            }
-        }
+        self.record_eth_tx_outcome(res.is_ok(), used_fallback, now_ms);
+        res
     }
 
     fn allocate_ptk_tx_pn(
@@ -1318,7 +1346,7 @@ impl StaMacCore {
             bss_protected: true,
             hw_ccmp_decrypted,
         };
-        let decap = rx_80211_data_decapsulate(raw_mpdu, &mut self.scratch_buf, &ctx)?;
+        let decap = rx_80211_data_decapsulate(raw_mpdu, &mut self.tx_buf, &ctx)?;
 
         let ccmp_meta = match &decap {
             RxDecapSlice::Ethernet { ccmp, .. } | RxDecapSlice::Eapol { ccmp, .. } => *ccmp,
@@ -1416,7 +1444,7 @@ impl StaMacCore {
         // Connected, EAPOL MUST be CCMP-protected (CVE-2020-26140).
         if parsed.addr1 != self.sta_mac {
             if from_scratch {
-                volatile_zeroize(&mut self.scratch_buf[..eapol_start + eapol_len]);
+                volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
             }
             return Err(StaError::Frame(FrameError::MalformedHeader));
         }
@@ -1424,7 +1452,7 @@ impl StaMacCore {
             && (!parsed.is_protected || ccmp.is_none())
         {
             if from_scratch {
-                volatile_zeroize(&mut self.scratch_buf[..eapol_start + eapol_len]);
+                volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
             }
             return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
         }
@@ -1437,7 +1465,7 @@ impl StaMacCore {
                 Err(e) => {
                     volatile_zeroize(&mut snonce);
                     if from_scratch {
-                        volatile_zeroize(&mut self.scratch_buf[..eapol_start + eapol_len]);
+                        volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
                     }
                     return Err(e);
                 }
@@ -1451,7 +1479,7 @@ impl StaMacCore {
 
         let act_res = {
             let eapol_payload = if from_scratch {
-                &self.scratch_buf[eapol_start..eapol_start + eapol_len]
+                &self.tx_buf[eapol_start..eapol_start + eapol_len]
             } else {
                 &raw_mpdu[eapol_start..eapol_start + eapol_len]
             };
@@ -1459,22 +1487,15 @@ impl StaMacCore {
         };
         volatile_zeroize(&mut snonce);
         if from_scratch {
-            volatile_zeroize(&mut self.scratch_buf[..eapol_start + eapol_len]);
+            volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
         }
         let act = act_res?;
         match act {
             RxEapolAction::Ignore => {}
             RxEapolAction::SendFrame(txf) => {
-                let eth_len = 14usize
-                    .checked_add(txf.len)
-                    .ok_or(StaError::BufferTooSmall)?;
-                if txf.len > txf.data.len() || eth_len > self.scratch_buf.len() {
+                if txf.len > txf.data.len() {
                     return Err(StaError::BufferTooSmall);
                 }
-                self.scratch_buf[0..6].copy_from_slice(&bssid);
-                self.scratch_buf[6..12].copy_from_slice(&self.sta_mac);
-                self.scratch_buf[12..14].copy_from_slice(&[0x88, 0x8E]);
-                self.scratch_buf[14..eth_len].copy_from_slice(&txf.data[..txf.len]);
 
                 let seq = self.next_seq();
                 let tx_pn = if self.ptk.is_some() {
@@ -1486,9 +1507,14 @@ impl StaMacCore {
                     (Some(ref tk), Some(pn)) => Some((tk, 0u8, pn)),
                     _ => None,
                 };
-                let mpdu_len = eth_to_80211_data(
+                let mpdu_len = eth_parts_to_80211_data(
                     &mut self.tx_buf,
-                    &self.scratch_buf[..eth_len],
+                    EthTxHeader {
+                        da: bssid,
+                        sa: self.sta_mac,
+                        ethertype: [0x88, 0x8E],
+                    },
+                    &txf.data[..txf.len],
                     bssid,
                     seq,
                     tx_key,

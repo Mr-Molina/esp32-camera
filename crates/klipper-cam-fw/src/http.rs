@@ -1989,6 +1989,142 @@ pub struct KlipperCamServer<'a> {
     device_mac: [u8; 6],
 }
 
+/// Pre-formatted static `HTTP/1.1 200 OK` response for successful `POST /update`
+/// (`PERF-045` / `LOGIC-004`).
+pub const OTA_OK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+    Connection: close\r\nContent-Length: 41\r\n\r\nFirmware update successful! Rebooting...\n";
+
+const _: () = {
+    let body = b"Firmware update successful! Rebooting...\n";
+    assert!(body.len() == 41);
+    assert!(OTA_OK_RESPONSE.len() == 84 + 41);
+};
+
+/// Pre-formatted static `HTTP/1.1 200 OK` response for successful `POST /setup`
+/// (`PERF-045`).
+const SETUP_OK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+    Cache-Control: no-store\r\n\
+    X-Content-Type-Options: nosniff\r\n\
+    Connection: close\r\nContent-Length: 34\r\n\r\nConfiguration saved. Rebooting...\n";
+
+const _: () = {
+    let body = b"Configuration saved. Rebooting...\n";
+    assert!(body.len() == 34);
+    assert!(SETUP_OK_RESPONSE.len() == 142 + 34);
+};
+
+/// Maps an [`OtaError`] to the canonical Port 80 `POST /update` HTTP error
+/// response without duplicating error-mapping branches across `http.rs` and
+/// `main.rs` (`LOGIC-004`).
+pub fn write_ota_error_response(err: OtaError, out_buf: &mut [u8]) -> Result<&[u8], HttpError> {
+    match err {
+        OtaError::ReadbackMismatch => write_http_error(
+            out_buf,
+            500,
+            "Internal Server Error",
+            "Flash read-back verification failed",
+            false,
+        ),
+        OtaError::InvalidOtaDataCrc
+        | OtaError::RollbackStateInvalid
+        | OtaError::NoPassivePartition
+        | OtaError::SequenceOverflow
+        | OtaError::FlashWriteError => write_http_error(
+            out_buf,
+            500,
+            "Internal Server Error",
+            "Failed to update boot partition",
+            false,
+        ),
+        _ => write_http_error(
+            out_buf,
+            400,
+            "Bad Request",
+            "Firmware image validation failed",
+            false,
+        ),
+    }
+}
+
+/// Formats `val` as `"0xXXXXXXXX"` directly into `writer` without `core::fmt::Write`.
+fn write_hex_u32_08x(writer: &mut SliceWriter<'_>, val: u32) -> Result<(), HttpError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 10];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut i = 0usize;
+    while i < 8 {
+        let shift = 28 - (i * 4);
+        buf[2 + i] = HEX[((val >> shift) & 0x0F) as usize];
+        i += 1;
+    }
+    writer.write_bytes(&buf)
+}
+
+/// Writes the shared `/setup` security response headers directly into `writer`.
+fn write_setup_html_headers(
+    writer: &mut SliceWriter<'_>,
+    status_line: &[u8],
+    body_len: usize,
+) -> Result<(), HttpError> {
+    writer.write_bytes(b"HTTP/1.1 ")?;
+    writer.write_bytes(status_line)?;
+    writer.write_bytes(
+        b"\r\nContent-Type: text/html\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: ",
+    )?;
+    writer.write_bytes(SETUP_HTML_CSP.as_bytes())?;
+    writer.write_bytes(
+        b"\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ",
+    )?;
+    writer.write_usize(body_len)?;
+    writer.write_bytes(b"\r\n\r\n")
+}
+
+/// Writes STA `/setup` status summary (`<p class="m">...</p>`) into any
+/// [`core::fmt::Write`] sink (`CountWriter` or `SliceWriter`).
+fn write_sta_setup_info(
+    w: &mut impl core::fmt::Write,
+    mac_str: &str,
+    wifi_ssid: &str,
+    ip_mode: IpMode,
+) -> core::fmt::Result {
+    w.write_str("<p class=\"m\">MAC: ")?;
+    w.write_str(mac_str)?;
+    w.write_str("<br>Current SSID: ")?;
+    if wifi_ssid.is_empty() {
+        w.write_str("(not set)")?;
+    } else {
+        write_html_escaped(w, truncate_utf8_prefix(wifi_ssid, MAX_SSID_LEN))?;
+    }
+    w.write_str("<br>IP Mode: ")?;
+    match ip_mode {
+        IpMode::Dhcp => w.write_str("DHCP")?,
+        IpMode::Static(static_cfg) => {
+            write!(w, "Static ({}/{})", static_cfg.ip, static_cfg.prefix_len)?;
+        }
+    }
+    w.write_str("</p>")
+}
+
+impl<'a> KlipperCamServer<'a> {
+    /// Records cooperative OTA completion metadata and writes the static
+    /// `200 OK` response into `out_buf` (`LOGIC-004` / `PERF-045`).
+    pub fn complete_ota_session_response<'b>(
+        &mut self,
+        bytes_written: usize,
+        written_slot: OtaSlot,
+        out_buf: &'b mut [u8],
+    ) -> Result<&'b [u8], HttpError> {
+        if out_buf.len() < OTA_OK_RESPONSE.len() {
+            return Err(HttpError::BufferTooSmall);
+        }
+        self.last_ota_bytes_written = bytes_written;
+        self.last_ota_target_slot = Some(written_slot);
+        self.reboot_scheduled = true;
+        write_static_bytes(out_buf, OTA_OK_RESPONSE)
+    }
+}
+
 impl<'a> KlipperCamServer<'a> {
     /// Creates a new [`KlipperCamServer`] with the given configuration and camera
     /// driver.
@@ -2818,10 +2954,8 @@ impl<'a> KlipperCamServer<'a> {
 
     /// Handles `GET /update` on Port 80 (`klipper_cam.c` lines 280-348).
     fn handle_ota_get<'b>(&self, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
-        let running_label = self.ota_manager.running_slot().label();
-        let next_label = self.ota_manager.next_update_slot().label();
-
-        let html_prefix = "<!DOCTYPE html><html><head><title>Klipper Cam OTA Update</title>\
+        const HTML_PREFIX: &str =
+            "<!DOCTYPE html><html><head><title>Klipper Cam OTA Update</title>\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
 <style>body{font-family:sans-serif;margin:40px;background:#1e1e1e;color:#eee}\
 .card{background:#2a2a2a;padding:24px;border-radius:8px;max-width:500px;margin:auto}\
@@ -2832,8 +2966,10 @@ button{background:#007acc;color:#fff;cursor:pointer;width:100%}\
 #bar{width:0%;height:100%;background:#28a745;border-radius:4px;\
 text-align:center;font-size:12px;line-height:20px}\
 </style></head><body><div class=\"card\"><h2>Klipper Cam OTA Update</h2>";
-
-        let html_suffix =
+        const INFO_PREFIX: &str = "<p>Running Partition: <b>";
+        const INFO_MID: &str = "</b></p><p>Next Target: <b>";
+        const INFO_SUFFIX: &str = "</b></p>";
+        const HTML_SUFFIX: &str =
             "<input type=\"password\" id=\"tok\" placeholder=\"OTA Security Token\"><br>\
 <input type=\"file\" id=\"f\" accept=\".bin\"><br>\
 <button id=\"btn\" onclick=\"upload()\">Flash Firmware</button>\
@@ -2862,33 +2998,35 @@ xhr.onerror=function(){document.getElementById('st').innerText='Network error du
 document.getElementById('btn').disabled=false;};\
 xhr.send(file);}</script></body></html>";
 
-        let mut info_buf = [0u8; 160];
-        let info_str = {
-            let mut info_writer = SliceWriter::new(&mut info_buf);
-            write!(
-                info_writer,
-                "<p>Running Partition: <b>{}</b></p><p>Next Target: <b>{}</b></p>",
-                running_label, next_label
-            )
-            .map_err(|_| HttpError::BufferTooSmall)?;
-            let n = info_writer.written_len();
-            core::str::from_utf8(&info_buf[..n]).map_err(|_| HttpError::InvalidUtf8)?
-        };
+        let running_label = self.ota_manager.running_slot().label();
+        let next_label = self.ota_manager.next_update_slot().label();
+        let body_len = HTML_PREFIX.len()
+            + INFO_PREFIX.len()
+            + running_label.len()
+            + INFO_MID.len()
+            + next_label.len()
+            + INFO_SUFFIX.len()
+            + HTML_SUFFIX.len();
 
-        let body_len = html_prefix.len() + info_str.len() + html_suffix.len();
         let mut writer = SliceWriter::new(out_buf);
-        write!(
-            writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+        writer.write_bytes(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
             X-Frame-Options: DENY\r\n\
             Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; \
             style-src 'unsafe-inline'; frame-ancestors 'none'\r\n\
             X-Content-Type-Options: nosniff\r\n\
             Cache-Control: no-store\r\n\
-            Connection: close\r\nContent-Length: {}\r\n\r\n{}{}{}",
-            body_len, html_prefix, info_str, html_suffix
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
+            Connection: close\r\nContent-Length: ",
+        )?;
+        writer.write_usize(body_len)?;
+        writer.write_bytes(b"\r\n\r\n")?;
+        writer.write_bytes(HTML_PREFIX.as_bytes())?;
+        writer.write_bytes(INFO_PREFIX.as_bytes())?;
+        writer.write_bytes(running_label.as_bytes())?;
+        writer.write_bytes(INFO_MID.as_bytes())?;
+        writer.write_bytes(next_label.as_bytes())?;
+        writer.write_bytes(INFO_SUFFIX.as_bytes())?;
+        writer.write_bytes(HTML_SUFFIX.as_bytes())?;
         Ok(writer.into_bytes())
     }
 
@@ -2995,61 +3133,18 @@ xhr.send(file);}</script></body></html>";
             );
         }
 
-        // Verify `out_buf` capacity for the 200 OK response before mutating
-        // SPI flash or setting `reboot_scheduled` (M-043) without a stack copy.
-        const OK_HDR_PREFIX: &[u8] =
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: ";
-        let ok_body = "Firmware update successful! Rebooting...\n";
-        let ok_resp_len = framed_header_len(OK_HDR_PREFIX.len(), ok_body.len(), 4) + ok_body.len();
-        if out_buf.len() < ok_resp_len {
+        // Verify `out_buf` capacity for the static 200 OK response before
+        // mutating SPI flash or setting `reboot_scheduled` (M-043, PERF-045).
+        if out_buf.len() < OTA_OK_RESPONSE.len() {
             return Err(HttpError::BufferTooSmall);
         }
 
         let written_slot = match self.ota_manager.write_ota_image_to_flash(flash, payload) {
             Ok(slot) => slot,
-            Err(OtaError::ReadbackMismatch) => {
-                return write_http_error(
-                    out_buf,
-                    500,
-                    "Internal Server Error",
-                    "Flash read-back verification failed",
-                    false,
-                );
-            }
-            Err(
-                OtaError::InvalidOtaDataCrc
-                | OtaError::RollbackStateInvalid
-                | OtaError::NoPassivePartition
-                | OtaError::SequenceOverflow
-                | OtaError::FlashWriteError,
-            ) => {
-                return write_http_error(
-                    out_buf,
-                    500,
-                    "Internal Server Error",
-                    "Failed to update boot partition",
-                    false,
-                );
-            }
-            Err(_) => {
-                return write_http_error(
-                    out_buf,
-                    400,
-                    "Bad Request",
-                    "Firmware image validation failed",
-                    false,
-                );
-            }
+            Err(err) => return write_ota_error_response(err, out_buf),
         };
 
-        self.last_ota_bytes_written = content_len;
-        self.last_ota_target_slot = Some(written_slot);
-        self.reboot_scheduled = true;
-
-        let hdr_len =
-            write_framed_header(OK_HDR_PREFIX, ok_body.len(), b"\r\n\r\n", out_buf)?.len();
-        out_buf[hdr_len..ok_resp_len].copy_from_slice(ok_body.as_bytes());
-        Ok(&out_buf[..ok_resp_len])
+        self.complete_ota_session_response(content_len, written_slot, out_buf)
     }
 
     /// Handles `GET /setup` on Port 80 in normal STA mode, serving a blank
@@ -3059,47 +3154,34 @@ xhr.send(file);}</script></body></html>";
     fn handle_setup_get<'b>(&self, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
         let mut mac_buf = [0u8; 17];
         let mac_str = format_mac_lower(&self.device_mac, &mut mac_buf);
+        let ip_mode = self.config.ip_mode();
 
-        let mut info_buf = [0u8; 512];
-        let info_str = {
-            let mut iw = SliceWriter::new(&mut info_buf);
-            iw.write_str_checked("<p class=\"m\">MAC: ")?;
-            iw.write_str_checked(mac_str)?;
-            iw.write_str_checked("<br>Current SSID: ")?;
-            if self.config.network.wifi_ssid.is_empty() {
-                iw.write_str_checked("(not set)")?;
-            } else {
-                write_html_escaped(
-                    &mut iw,
-                    truncate_utf8_prefix(self.config.network.wifi_ssid, MAX_SSID_LEN),
-                )?;
-            }
-            iw.write_str_checked("<br>IP Mode: ")?;
-            match self.config.ip_mode() {
-                IpMode::Dhcp => iw.write_str_checked("DHCP")?,
-                IpMode::Static(static_cfg) => {
-                    write!(iw, "Static ({}/{})", static_cfg.ip, static_cfg.prefix_len)
-                        .map_err(|_| HttpError::BufferTooSmall)?;
-                }
-            }
-            iw.write_str_checked("</p>")?;
-            let n = iw.written_len();
-            core::str::from_utf8(&info_buf[..n]).map_err(|_| HttpError::InvalidUtf8)?
-        };
-
-        let body_len = SETUP_HTML_PREFIX.len() + info_str.len() + SETUP_STA_HTML_SUFFIX.len();
-        let mut writer = SliceWriter::new(out_buf);
-        write!(
-            writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
-            X-Frame-Options: DENY\r\n\
-            Content-Security-Policy: {SETUP_HTML_CSP}\r\n\
-            X-Content-Type-Options: nosniff\r\n\
-            Cache-Control: no-store\r\n\
-            Connection: close\r\nContent-Length: {}\r\n\r\n{}{}{}",
-            body_len, SETUP_HTML_PREFIX, info_str, SETUP_STA_HTML_SUFFIX
+        let mut counter = CountWriter(0);
+        write_sta_setup_info(
+            &mut counter,
+            mac_str,
+            self.config.network.wifi_ssid,
+            ip_mode,
         )
         .map_err(|_| HttpError::BufferTooSmall)?;
+        let body_len = SETUP_HTML_PREFIX.len()
+            + counter.0
+            + SETUP_STA_FORM_HEAD.len()
+            + SETUP_FORM_SHARED_SSID_PASS.len()
+            + SETUP_STA_TOKEN_LABEL.len()
+            + SETUP_FORM_SHARED_REST.len()
+            + SETUP_STA_HTML_TAIL.len();
+
+        let mut writer = SliceWriter::new(out_buf);
+        write_setup_html_headers(&mut writer, b"200 OK", body_len)?;
+        writer.write_bytes(SETUP_HTML_PREFIX.as_bytes())?;
+        write_sta_setup_info(&mut writer, mac_str, self.config.network.wifi_ssid, ip_mode)
+            .map_err(|_| HttpError::BufferTooSmall)?;
+        writer.write_bytes(SETUP_STA_FORM_HEAD.as_bytes())?;
+        writer.write_bytes(SETUP_FORM_SHARED_SSID_PASS.as_bytes())?;
+        writer.write_bytes(SETUP_STA_TOKEN_LABEL.as_bytes())?;
+        writer.write_bytes(SETUP_FORM_SHARED_REST.as_bytes())?;
+        writer.write_bytes(SETUP_STA_HTML_TAIL.as_bytes())?;
         Ok(writer.into_bytes())
     }
 
@@ -3157,14 +3239,7 @@ xhr.send(file);}</script></body></html>";
             }
         };
 
-        const SETUP_OK_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
-        Cache-Control: no-store\r\n\
-        X-Content-Type-Options: nosniff\r\n\
-        Connection: close\r\nContent-Length: ";
-        let ok_body = "Configuration saved. Rebooting...\n";
-        let ok_resp_len =
-            framed_header_len(SETUP_OK_PREFIX.len(), ok_body.len(), 4) + ok_body.len();
-        if out_buf.len() < ok_resp_len {
+        if out_buf.len() < SETUP_OK_RESPONSE.len() {
             return Err(HttpError::BufferTooSmall);
         }
 
@@ -3189,10 +3264,7 @@ xhr.send(file);}</script></body></html>";
         }
 
         self.reboot_scheduled = true;
-        let hdr_len =
-            write_framed_header(SETUP_OK_PREFIX, ok_body.len(), b"\r\n\r\n", out_buf)?.len();
-        out_buf[hdr_len..ok_resp_len].copy_from_slice(ok_body.as_bytes());
-        Ok(&out_buf[..ok_resp_len])
+        write_static_bytes(out_buf, SETUP_OK_RESPONSE)
     }
 
     /// Handles requests arriving on Port 81 (`s_stream_httpd` in `klipper_cam.c`
@@ -3254,39 +3326,48 @@ pub fn format_ota_minimal_root<'a>(
     free_heap: u32,
     out_buf: &'a mut [u8],
 ) -> Result<&'a [u8], HttpError> {
+    const P1: &[u8] = b"Klipper Cam OTA Minimal Intermediary\n\
+State: Ready for main application upload\n\
+Running Partition: ";
+    const P2: &[u8] = b" (";
+    const P3: &[u8] = b")\nNext Target:      ";
+    const P4: &[u8] = b" (";
+    const P5: &[u8] = b")\nFree Heap:        ";
+    const P6: &[u8] = b" bytes\n\n\
+Upload Main Firmware:\n  CLI: curl -X POST -H \"X-OTA-Token: <token>\" \
+--data-binary @firmware.bin http://<this-ip>/update\n  Web: http://<this-ip>/update\n";
+
     let running = ota_manager.running_slot().partition();
     let next = ota_manager.next_update_slot().partition();
-
-    let mut body_buf = [0u8; 512];
-    let body_str = {
-        let mut bw = SliceWriter::new(&mut body_buf);
-        write!(
-            bw,
-            "Klipper Cam OTA Minimal Intermediary\n\
-State: Ready for main application upload\n\
-Running Partition: {} (0x{:08x})\n\
-Next Target:      {} (0x{:08x})\n\
-Free Heap:        {} bytes\n\
-\n\
-Upload Main Firmware:\n\
-  CLI: curl -X POST -H \"X-OTA-Token: <token>\" --data-binary @firmware.bin http://<this-ip>/update\n\
-  Web: http://<this-ip>/update\n",
-            running.label, running.offset, next.label, next.offset, free_heap
-        )
-        .map_err(|_| HttpError::BufferTooSmall)?;
-        let len = bw.written_len();
-        core::str::from_utf8(&body_buf[..len]).map_err(|_| HttpError::InvalidUtf8)?
-    };
+    let body_len = P1.len()
+        + running.label.len()
+        + P2.len()
+        + 10
+        + P3.len()
+        + next.label.len()
+        + P4.len()
+        + 10
+        + P5.len()
+        + usize_decimal_len(free_heap as usize)
+        + P6.len();
 
     let mut writer = SliceWriter::new(out_buf);
-    write!(
-        writer,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
-        Connection: close\r\nContent-Length: {}\r\n\r\n{}",
-        body_str.len(),
-        body_str
-    )
-    .map_err(|_| HttpError::BufferTooSmall)?;
+    writer.write_bytes(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: ",
+    )?;
+    writer.write_usize(body_len)?;
+    writer.write_bytes(b"\r\n\r\n")?;
+    writer.write_bytes(P1)?;
+    writer.write_bytes(running.label.as_bytes())?;
+    writer.write_bytes(P2)?;
+    write_hex_u32_08x(&mut writer, running.offset)?;
+    writer.write_bytes(P3)?;
+    writer.write_bytes(next.label.as_bytes())?;
+    writer.write_bytes(P4)?;
+    write_hex_u32_08x(&mut writer, next.offset)?;
+    writer.write_bytes(P5)?;
+    writer.write_u32(free_heap)?;
+    writer.write_bytes(P6)?;
     Ok(writer.into_bytes())
 }
 
@@ -3353,25 +3434,45 @@ button{margin-top:14px;background:#007acc;border:none;cursor:pointer;font-weight
 #sip{margin-top:6px}#st{font-size:13px;margin-top:10px;color:#f88}\
 </style></head><body><div class=\"c\"><h2>Klipper Cam Setup</h2>";
 
-/// SoftAP `GET /setup` HTML form suffix (direct `POST /setup` submission).
-const SETUP_AP_HTML_SUFFIX: &str = "\
+/// SoftAP `GET /setup` form preamble (`<form ...>` + scan controls).
+const SETUP_AP_FORM_HEAD: &str = "\
 <form method=\"POST\" action=\"/setup\">\
 <button type=\"button\" onclick=\"sc(1)\">Scan Wi-Fi</button>\
-<select id=\"ss\" onchange=\"ps()\"><option value=\"\">-- Select network --</option></select>\
+<select id=\"ss\" onchange=\"ps()\"><option value=\"\">-- Select network --</option></select>";
+
+/// STA `GET /setup` form preamble (`<form ...>` + current OTA token field).
+const SETUP_STA_FORM_HEAD: &str = "\
+<form id=\"sf\" onsubmit=\"return sub(event)\">\
+<label>Current OTA Token</label>\
+<input id=\"cur_tok\" type=\"password\" maxlength=\"64\" required autocomplete=\"off\">";
+
+/// Deduplicated shared SSID + Passphrase form fields for SoftAP and STA `/setup`
+/// (`PERF-056`).
+const SETUP_FORM_SHARED_SSID_PASS: &str = "\
 <label>Wi-Fi SSID</label><input id=\"ssid\" name=\"ssid\" maxlength=\"32\" required>\
 <label>Wi-Fi Passphrase (8-63 chars)</label>\
-<input name=\"pass\" type=\"password\" maxlength=\"63\" autocomplete=\"off\">\
-<label>OTA Token (16-64 chars)</label>\
-<input name=\"token\" type=\"password\" minlength=\"16\" maxlength=\"64\" \
+<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"63\" autocomplete=\"off\"><label>";
+
+const SETUP_AP_TOKEN_LABEL: &str = "OTA Token";
+const SETUP_STA_TOKEN_LABEL: &str = "New OTA Token";
+
+/// Deduplicated shared OTA token + IP mode + Static IP form fields for SoftAP
+/// and STA `/setup` (`PERF-056`).
+const SETUP_FORM_SHARED_REST: &str = " (16-64 chars)</label>\
+<input id=\"token\" name=\"token\" type=\"password\" minlength=\"16\" maxlength=\"64\" \
 placeholder=\"&gt;= 16 chars\" required autocomplete=\"off\">\
 <label>IP Mode</label>\
-<select name=\"ip_mode\" id=\"im\" onchange=\"tg()\">\
+<select id=\"im\" name=\"ip_mode\" onchange=\"tg()\">\
 <option value=\"dhcp\">DHCP</option><option value=\"static\">Static IP</option></select>\
 <div id=\"sip\" style=\"display:none\">\
-<label>Static IP</label><input name=\"static_ip\" placeholder=\"172.22.1.52\">\
-<label>Gateway</label><input name=\"gateway\" placeholder=\"172.22.1.1\">\
-<label>Prefix Length (8-30)</label><input name=\"prefix\" value=\"24\" placeholder=\"24\">\
-</div><button type=\"submit\">Save &amp; Reboot</button></form></div>\
+<label>Static IP</label><input id=\"static_ip\" name=\"static_ip\" placeholder=\"172.22.1.52\">\
+<label>Gateway</label><input id=\"gateway\" name=\"gateway\" placeholder=\"172.22.1.1\">\
+<label>Prefix Length (8-30)</label>\
+<input id=\"prefix\" name=\"prefix\" value=\"24\" placeholder=\"24\">\
+</div><button id=\"btn\" type=\"submit\">Save &amp; Reboot</button></form>";
+
+/// SoftAP `GET /setup` closing container and scan script.
+const SETUP_AP_HTML_TAIL: &str = "</div>\
 <script>function tg(){document.getElementById('sip').style.display=\
 document.getElementById('im').value==='static'?'block':'none';}\
 function ps(){var v=document.getElementById('ss').value;if(v)document.getElementById('ssid').value=v;}\
@@ -3384,27 +3485,9 @@ s.options[0].text=a.length?'-- Select network --':'-- None found --';\
 tg();sc(0);</script>\
 </body></html>";
 
-/// STA-mode `GET /setup` HTML form suffix (authenticated `fetch('/setup')`
-/// carrying `X-OTA-Token` and `X-Requested-With: fetch`).
-const SETUP_STA_HTML_SUFFIX: &str = "\
-<form id=\"sf\" onsubmit=\"return sub(event)\">\
-<label>Current OTA Token</label>\
-<input id=\"cur_tok\" type=\"password\" maxlength=\"64\" required autocomplete=\"off\">\
-<label>Wi-Fi SSID</label><input id=\"ssid\" name=\"ssid\" maxlength=\"32\" required>\
-<label>Wi-Fi Passphrase (8-63 chars)</label>\
-<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"63\" autocomplete=\"off\">\
-<label>New OTA Token (16-64 chars)</label>\
-<input id=\"token\" name=\"token\" type=\"password\" minlength=\"16\" maxlength=\"64\" \
-placeholder=\"&gt;= 16 chars\" required autocomplete=\"off\">\
-<label>IP Mode</label>\
-<select id=\"im\" name=\"ip_mode\" onchange=\"tg()\">\
-<option value=\"dhcp\">DHCP</option><option value=\"static\">Static IP</option></select>\
-<div id=\"sip\" style=\"display:none\">\
-<label>Static IP</label><input id=\"static_ip\" name=\"static_ip\" placeholder=\"172.22.1.52\">\
-<label>Gateway</label><input id=\"gateway\" name=\"gateway\" placeholder=\"172.22.1.1\">\
-<label>Prefix Length (8-30)</label>\
-<input id=\"prefix\" name=\"prefix\" value=\"24\" placeholder=\"24\">\
-</div><button id=\"btn\" type=\"submit\">Save &amp; Reboot</button></form>\
+/// STA-mode `GET /setup` closing container and authenticated `fetch('/setup')`
+/// script.
+const SETUP_STA_HTML_TAIL: &str = "\
 <p id=\"st\"></p></div><script>\
 function g(i){return document.getElementById(i);}\
 function tg(){g('sip').style.display=g('im').value==='static'?'block':'none';}tg();\
@@ -3525,18 +3608,34 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..len]
 }
 
-/// Escapes HTML special characters and replaces ASCII control bytes with `'_'`.
-fn write_html_escaped(writer: &mut SliceWriter<'_>, input: &str) -> Result<(), HttpError> {
-    for b in input.bytes() {
-        match b {
-            b'&' => writer.write_str_checked("&amp;")?,
-            b'<' => writer.write_str_checked("&lt;")?,
-            b'>' => writer.write_str_checked("&gt;")?,
-            b'"' => writer.write_str_checked("&quot;")?,
-            b'\'' => writer.write_str_checked("&#39;")?,
-            0x00..=0x1F | 0x7F => writer.write_str_checked("_")?,
-            _ => writer.write_bytes(&[b])?,
+/// Escapes HTML special characters and replaces ASCII control bytes with `'_'`
+/// using chunked `write_str` slices between special ASCII bytes.
+fn write_html_escaped(w: &mut impl core::fmt::Write, input: &str) -> core::fmt::Result {
+    let bytes = input.as_bytes();
+    let mut clean_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let esc = match bytes[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            0x00..=0x1F | 0x7F => "_",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if i > clean_start {
+            w.write_str(&input[clean_start..i])?;
         }
+        w.write_str(esc)?;
+        i += 1;
+        clean_start = i;
+    }
+    if clean_start < bytes.len() {
+        w.write_str(&input[clean_start..])?;
     }
     Ok(())
 }
@@ -3870,20 +3969,52 @@ impl core::fmt::Write for CountWriter {
 }
 
 /// Escapes a UTF-8 string as a JSON string value (without surrounding quotes),
-/// escaping `"`, `\`, and all ASCII control characters `< 0x20`.
+/// escaping `"`, `\`, and all ASCII control characters `< 0x20` using chunked
+/// `write_str` slices between escape bytes (`PERF-055`).
 fn write_json_escaped(w: &mut impl core::fmt::Write, s: &str) -> core::fmt::Result {
-    for ch in s.chars() {
-        match ch {
-            '"' => w.write_str("\\\"")?,
-            '\\' => w.write_str("\\\\")?,
-            '\x08' => w.write_str("\\b")?,
-            '\x0c' => w.write_str("\\f")?,
-            '\n' => w.write_str("\\n")?,
-            '\r' => w.write_str("\\r")?,
-            '\t' => w.write_str("\\t")?,
-            c if (c as u32) < 0x20 => write!(w, "\\u{:04x}", c as u32)?,
-            c => w.write_char(c)?,
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut clean_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1F => None,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if i > clean_start {
+            w.write_str(&s[clean_start..i])?;
         }
+        match esc {
+            Some(seq) => w.write_str(seq)?,
+            None => {
+                let u_esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0F) as usize],
+                ];
+                let esc_str = core::str::from_utf8(&u_esc).map_err(|_| core::fmt::Error)?;
+                w.write_str(esc_str)?;
+            }
+        }
+        i += 1;
+        clean_start = i;
+    }
+    if clean_start < bytes.len() {
+        w.write_str(&s[clean_start..])?;
     }
     Ok(())
 }
@@ -3966,6 +4097,27 @@ fn write_setup_captive_redirect(out_buf: &mut [u8]) -> Result<usize, HttpError> 
     Ok(writer.written_len())
 }
 
+/// Writes the SoftAP `/setup` status summary (`<p class="m">...</p>`) into
+/// any [`core::fmt::Write`] sink (`CountWriter` or `SliceWriter`).
+fn write_softap_setup_info(
+    w: &mut impl core::fmt::Write,
+    mac_str: &str,
+    ap_ssid: &str,
+    current_ssid: &str,
+) -> core::fmt::Result {
+    w.write_str("<p class=\"m\">MAC: ")?;
+    w.write_str(mac_str)?;
+    w.write_str("<br>AP SSID: ")?;
+    write_html_escaped(w, truncate_utf8_prefix(ap_ssid, MAX_SSID_LEN))?;
+    w.write_str("<br>Current SSID: ")?;
+    if current_ssid.is_empty() {
+        w.write_str("(not set)")?;
+    } else {
+        write_html_escaped(w, truncate_utf8_prefix(current_ssid, MAX_SSID_LEN))?;
+    }
+    w.write_str("</p>")
+}
+
 /// Writes the SoftAP `GET /setup` mobile-friendly HTML form (`<= 3 KB`, zero
 /// external assets, strict CSP/frame/cache headers, never echoing secrets).
 fn write_softap_setup_get_html(
@@ -3977,37 +4129,27 @@ fn write_softap_setup_get_html(
     let mut mac_buf = [0u8; 17];
     let mac_str = format_mac_lower(mac, &mut mac_buf);
 
-    let mut info_buf = [0u8; 512];
-    let info_str = {
-        let mut iw = SliceWriter::new(&mut info_buf);
-        iw.write_str_checked("<p class=\"m\">MAC: ")?;
-        iw.write_str_checked(mac_str)?;
-        iw.write_str_checked("<br>AP SSID: ")?;
-        write_html_escaped(&mut iw, truncate_utf8_prefix(ap_ssid, MAX_SSID_LEN))?;
-        iw.write_str_checked("<br>Current SSID: ")?;
-        if current_ssid.is_empty() {
-            iw.write_str_checked("(not set)")?;
-        } else {
-            write_html_escaped(&mut iw, truncate_utf8_prefix(current_ssid, MAX_SSID_LEN))?;
-        }
-        iw.write_str_checked("</p>")?;
-        let n = iw.written_len();
-        core::str::from_utf8(&info_buf[..n]).map_err(|_| HttpError::InvalidUtf8)?
-    };
+    let mut counter = CountWriter(0);
+    write_softap_setup_info(&mut counter, mac_str, ap_ssid, current_ssid)
+        .map_err(|_| HttpError::BufferTooSmall)?;
+    let body_len = SETUP_HTML_PREFIX.len()
+        + counter.0
+        + SETUP_AP_FORM_HEAD.len()
+        + SETUP_FORM_SHARED_SSID_PASS.len()
+        + SETUP_AP_TOKEN_LABEL.len()
+        + SETUP_FORM_SHARED_REST.len()
+        + SETUP_AP_HTML_TAIL.len();
 
-    let body_len = SETUP_HTML_PREFIX.len() + info_str.len() + SETUP_AP_HTML_SUFFIX.len();
     let mut writer = SliceWriter::new(out_buf);
-    write!(
-        writer,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
-        X-Frame-Options: DENY\r\n\
-        Content-Security-Policy: {SETUP_HTML_CSP}\r\n\
-        X-Content-Type-Options: nosniff\r\n\
-        Cache-Control: no-store\r\n\
-        Connection: close\r\nContent-Length: {}\r\n\r\n{}{}{}",
-        body_len, SETUP_HTML_PREFIX, info_str, SETUP_AP_HTML_SUFFIX
-    )
-    .map_err(|_| HttpError::BufferTooSmall)?;
+    write_setup_html_headers(&mut writer, b"200 OK", body_len)?;
+    writer.write_bytes(SETUP_HTML_PREFIX.as_bytes())?;
+    write_softap_setup_info(&mut writer, mac_str, ap_ssid, current_ssid)
+        .map_err(|_| HttpError::BufferTooSmall)?;
+    writer.write_bytes(SETUP_AP_FORM_HEAD.as_bytes())?;
+    writer.write_bytes(SETUP_FORM_SHARED_SSID_PASS.as_bytes())?;
+    writer.write_bytes(SETUP_AP_TOKEN_LABEL.as_bytes())?;
+    writer.write_bytes(SETUP_FORM_SHARED_REST.as_bytes())?;
+    writer.write_bytes(SETUP_AP_HTML_TAIL.as_bytes())?;
     Ok(writer.written_len())
 }
 
@@ -4017,35 +4159,18 @@ fn write_softap_setup_error_html(err_msg: &str, out_buf: &mut [u8]) -> Result<us
     let trimmed = err_msg.trim_end_matches(['\r', '\n']);
     let body_len = SETUP_ERR_HTML_PREFIX.len() + trimmed.len() + SETUP_ERR_HTML_SUFFIX.len();
     let mut writer = SliceWriter::new(out_buf);
-    write!(
-        writer,
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\
-        X-Frame-Options: DENY\r\n\
-        Content-Security-Policy: {SETUP_HTML_CSP}\r\n\
-        X-Content-Type-Options: nosniff\r\n\
-        Cache-Control: no-store\r\n\
-        Connection: close\r\nContent-Length: {}\r\n\r\n{}{}{}",
-        body_len, SETUP_ERR_HTML_PREFIX, trimmed, SETUP_ERR_HTML_SUFFIX
-    )
-    .map_err(|_| HttpError::BufferTooSmall)?;
+    write_setup_html_headers(&mut writer, b"400 Bad Request", body_len)?;
+    writer.write_bytes(SETUP_ERR_HTML_PREFIX.as_bytes())?;
+    writer.write_bytes(trimmed.as_bytes())?;
+    writer.write_bytes(SETUP_ERR_HTML_SUFFIX.as_bytes())?;
     Ok(writer.written_len())
 }
 
 /// Writes the SoftAP `200 OK` reboot confirmation HTML page.
 fn write_softap_setup_saved_html(out_buf: &mut [u8]) -> Result<usize, HttpError> {
     let mut writer = SliceWriter::new(out_buf);
-    write!(
-        writer,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
-        X-Frame-Options: DENY\r\n\
-        Content-Security-Policy: {SETUP_HTML_CSP}\r\n\
-        X-Content-Type-Options: nosniff\r\n\
-        Cache-Control: no-store\r\n\
-        Connection: close\r\nContent-Length: {}\r\n\r\n{}",
-        SETUP_SAVED_HTML.len(),
-        SETUP_SAVED_HTML
-    )
-    .map_err(|_| HttpError::BufferTooSmall)?;
+    write_setup_html_headers(&mut writer, b"200 OK", SETUP_SAVED_HTML.len())?;
+    writer.write_bytes(SETUP_SAVED_HTML.as_bytes())?;
     Ok(writer.written_len())
 }
 

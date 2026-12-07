@@ -1074,19 +1074,46 @@ impl OtaDataSector {
     }
 }
 
+/// Readback verification step size (`4096` bytes = 16 x 256 B reads per
+/// cooperative tick, `LOGIC-004`).
+pub const OTA_VERIFY_STEP_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyPhase {
+    Header,
+    SegHeader,
+    SegData,
+    PadAndDigest,
+    Done,
+}
+
 /// Stateful streaming OTA write session enforcing partition bounds, header
 /// validation, sequential writes, running SHA-256, and full flash readback
-/// integrity verification before `otadata` commit (`M-035` / `C1-015`).
+/// integrity verification before `otadata` commit (`M-035` / `C1-015` /
+/// `LOGIC-004`).
 pub struct OtaWriteSession {
     target_slot: OtaSlot,
     expected_len: usize,
     bytes_written: usize,
+    bytes_flushed: usize,
+    tail: [u8; 4],
+    tail_len: u8,
     partition_offset: u32,
     partition_size: u32,
+    erase_end_rel: u32,
+    erased_rel: u32,
     header_buf: [u8; ESP_IMAGE_HEADER_LEN],
     header_len: usize,
     header_validated: bool,
     hasher: Sha256,
+    verify_phase: VerifyPhase,
+    verify_pos: usize,
+    verify_seg_idx: u8,
+    verify_seg_count: u8,
+    verify_seg_rem: usize,
+    verify_chk: u8,
+    verify_img_hasher: Sha256,
+    verify_full_hasher: Sha256,
 }
 
 impl OtaWriteSession {
@@ -1102,14 +1129,68 @@ impl OtaWriteSession {
         self.expected_len
     }
 
-    /// Returns the number of firmware payload bytes written so far.
+    /// Returns the number of firmware payload bytes accepted so far.
     #[inline]
     pub const fn bytes_written(&self) -> usize {
         self.bytes_written
     }
 
-    /// Writes the next sequential chunk of firmware bytes into the erased
-    /// passive partition, padding any final non-4-byte-aligned tail with `0xFF`.
+    /// Returns `true` if any target 4 KiB flash sectors still need erasing.
+    #[inline]
+    pub const fn has_unerased_sectors(&self) -> bool {
+        self.erased_rel < self.erase_end_rel
+    }
+
+    /// Returns `true` if writing `next_bytes` additional payload bytes would
+    /// reach an un-erased 4 KiB sector (`LOGIC-004`).
+    #[inline]
+    pub const fn needs_erase_for(&self, next_bytes: usize) -> bool {
+        let next_written = self.bytes_written.saturating_add(next_bytes);
+        let clamped = if next_written > self.expected_len {
+            self.expected_len
+        } else {
+            next_written
+        };
+        let write_end = if clamped == self.expected_len {
+            (clamped + 3) & !3
+        } else {
+            clamped & !3
+        };
+        (write_end as u32) > self.erased_rel
+    }
+
+    /// Erases the next single 4 KiB sector in the passive OTA partition,
+    /// returning `Ok(true)` if more sectors remain to be erased or `Ok(false)`
+    /// once the entire image range is erased (`LOGIC-004`).
+    pub fn erase_next_sector<F: OtaFlashStorage>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<bool, OtaError> {
+        if self.erased_rel >= self.erase_end_rel {
+            return Ok(false);
+        }
+        let start = self
+            .partition_offset
+            .checked_add(self.erased_rel)
+            .ok_or(OtaError::FlashWriteError)?;
+        let end = start
+            .checked_add(FLASH_SECTOR_SIZE)
+            .ok_or(OtaError::FlashWriteError)?;
+        flash.erase_range(start, end)?;
+        self.erased_rel = self.erased_rel.saturating_add(FLASH_SECTOR_SIZE);
+        Ok(self.erased_rel < self.erase_end_rel)
+    }
+
+    /// Returns `true` once incremental flash readback verification has
+    /// completed (`LOGIC-004`).
+    #[inline]
+    pub const fn is_verified(&self) -> bool {
+        matches!(self.verify_phase, VerifyPhase::Done)
+    }
+
+    /// Writes the next sequential chunk of firmware bytes into the passive
+    /// partition, staging sub-4-byte unaligned TCP boundaries internally and
+    /// padding any final non-4-byte-aligned tail with `0xFF`.
     pub fn write_chunk<F: OtaFlashStorage>(
         &mut self,
         flash: &mut F,
@@ -1131,10 +1212,6 @@ impl OtaWriteSession {
                 partition_size: self.expected_len,
             });
         }
-        // Only the final chunk may have a length not divisible by 4.
-        if (chunk.len() & 3) != 0 && next_written != self.expected_len {
-            return Err(OtaError::FlashWriteError);
-        }
 
         if !self.header_validated {
             let need = ESP_IMAGE_HEADER_LEN - self.header_len;
@@ -1152,11 +1229,79 @@ impl OtaWriteSession {
             }
         }
 
+        let needed_write_end = if next_written == self.expected_len {
+            (next_written + 3) & !3
+        } else {
+            next_written & !3
+        };
+        while (needed_write_end as u32) > self.erased_rel {
+            self.erase_next_sector(flash)?;
+        }
+
+        let mut pos = 0usize;
+        if self.tail_len > 0 {
+            let cur_tail = self.tail_len as usize;
+            let need = 4 - cur_tail;
+            let take = chunk.len().min(need);
+            self.tail[cur_tail..cur_tail + take].copy_from_slice(&chunk[..take]);
+            self.tail_len = (cur_tail + take) as u8;
+            self.hasher.update(&chunk[..take]);
+            self.bytes_written += take;
+            pos += take;
+
+            if self.tail_len == 4 || self.bytes_written == self.expected_len {
+                let valid_len = self.tail_len as usize;
+                let mut pad = valid_len;
+                while pad < 4 {
+                    self.tail[pad] = 0xFF;
+                    pad += 1;
+                }
+                let rel_off =
+                    u32::try_from(self.bytes_flushed).map_err(|_| OtaError::FlashWriteError)?;
+                let write_end = rel_off.checked_add(4).ok_or(OtaError::FlashWriteError)?;
+                if write_end > self.partition_size {
+                    return Err(OtaError::ImageTooLarge {
+                        image_size: write_end as usize,
+                        partition_size: self.partition_size as usize,
+                    });
+                }
+                let flash_addr = self
+                    .partition_offset
+                    .checked_add(rel_off)
+                    .ok_or(OtaError::FlashWriteError)?;
+                flash.write_aligned(flash_addr, &self.tail)?;
+                self.bytes_flushed += valid_len;
+                self.tail_len = 0;
+            }
+        }
+
         let mut buf = AlignedFlashIoBuf::default();
-        let mut off = 0usize;
-        while off < chunk.len() {
-            let step = (chunk.len() - off).min(OTA_IO_BUF_LEN);
-            buf.0[..step].copy_from_slice(&chunk[off..off + step]);
+        while pos < chunk.len() {
+            let rem = chunk.len() - pos;
+            let at_eof = self.bytes_written + rem == self.expected_len;
+            if rem < 4 && !at_eof {
+                self.tail[..rem].copy_from_slice(&chunk[pos..]);
+                self.tail_len = rem as u8;
+                self.hasher.update(&chunk[pos..]);
+                self.bytes_written += rem;
+                break;
+            }
+
+            let max_step = rem.min(OTA_IO_BUF_LEN);
+            let step = if self.bytes_written + max_step == self.expected_len {
+                max_step
+            } else {
+                max_step & !3
+            };
+            if step == 0 {
+                self.tail[..rem].copy_from_slice(&chunk[pos..]);
+                self.tail_len = rem as u8;
+                self.hasher.update(&chunk[pos..]);
+                self.bytes_written += rem;
+                break;
+            }
+
+            buf.0[..step].copy_from_slice(&chunk[pos..pos + step]);
             let aligned_step = (step + 3) & !3;
             let mut pad = step;
             while pad < aligned_step {
@@ -1164,7 +1309,7 @@ impl OtaWriteSession {
                 pad += 1;
             }
             let rel_off =
-                u32::try_from(self.bytes_written).map_err(|_| OtaError::FlashWriteError)?;
+                u32::try_from(self.bytes_flushed).map_err(|_| OtaError::FlashWriteError)?;
             let write_end = rel_off
                 .checked_add(aligned_step as u32)
                 .ok_or(OtaError::FlashWriteError)?;
@@ -1179,18 +1324,195 @@ impl OtaWriteSession {
                 .checked_add(rel_off)
                 .ok_or(OtaError::FlashWriteError)?;
             flash.write_aligned(flash_addr, &buf.0[..aligned_step])?;
-            self.hasher.update(&chunk[off..off + step]);
+            self.hasher.update(&chunk[pos..pos + step]);
+            self.bytes_flushed += step;
             self.bytes_written += step;
-            off += step;
+            pos += step;
         }
         Ok(())
     }
 
+    /// Executes up to [`OTA_VERIFY_STEP_BYTES`] bytes of incremental SPI flash
+    /// readback verification (header, segment headers, XOR checksum, appended
+    /// SHA-256, and written-stream SHA-256 parity), returning `Ok(true)` once
+    /// verification finishes (`LOGIC-004`).
+    pub fn step_verify<F: OtaFlashStorage>(&mut self, flash: &mut F) -> Result<bool, OtaError> {
+        if self.bytes_written != self.expected_len {
+            return Err(OtaError::IncompletePayload {
+                received: self.bytes_written,
+                expected: self.expected_len,
+            });
+        }
+        if !self.header_validated {
+            return Err(OtaError::ImageTooSmall);
+        }
+        if matches!(self.verify_phase, VerifyPhase::Done) {
+            return Ok(true);
+        }
+        if !flash.supports_readback() {
+            self.verify_phase = VerifyPhase::Done;
+            return Ok(true);
+        }
+
+        let len = self.expected_len;
+        let base = self.partition_offset;
+        let mut chunk = AlignedFlashIoBuf::default();
+        let mut budget = OTA_VERIFY_STEP_BYTES;
+
+        while budget > 0 {
+            match self.verify_phase {
+                VerifyPhase::Header => {
+                    if len < ESP_IMAGE_HEADER_LEN + ESP_IMAGE_DIGEST_LEN {
+                        return Err(OtaError::ImageTooSmall);
+                    }
+                    flash.read_aligned(base, &mut chunk.0[..32])?;
+                    let header = validate_ota_image_header(
+                        &chunk.0[..ESP_IMAGE_HEADER_LEN],
+                        len,
+                        OTA_PARTITION_MAX_SIZE,
+                    )?;
+                    if chunk.0[23] != 1 {
+                        return Err(OtaError::InvalidDigestPlacement);
+                    }
+                    self.verify_img_hasher
+                        .update(&chunk.0[..ESP_IMAGE_HEADER_LEN]);
+                    self.verify_full_hasher
+                        .update(&chunk.0[..ESP_IMAGE_HEADER_LEN]);
+                    self.verify_seg_count = header.segment_count;
+                    self.verify_seg_idx = 0;
+                    self.verify_chk = 0xEF;
+                    self.verify_pos = ESP_IMAGE_HEADER_LEN;
+                    self.verify_phase = VerifyPhase::SegHeader;
+                    budget = budget.saturating_sub(ESP_IMAGE_HEADER_LEN);
+                }
+                VerifyPhase::SegHeader => {
+                    if self.verify_seg_idx >= self.verify_seg_count {
+                        self.verify_phase = VerifyPhase::PadAndDigest;
+                        continue;
+                    }
+                    if self
+                        .verify_pos
+                        .checked_add(8)
+                        .ok_or(OtaError::ImageTooSmall)?
+                        > len
+                    {
+                        return Err(OtaError::ImageTooSmall);
+                    }
+                    let mut seg_hdr = [0u8; 8];
+                    OtaDataManager::read_exact_unaligned(
+                        flash,
+                        base,
+                        self.verify_pos,
+                        &mut seg_hdr,
+                        &mut chunk,
+                    )?;
+                    self.verify_img_hasher.update(&seg_hdr);
+                    self.verify_full_hasher.update(&seg_hdr);
+                    let load_addr =
+                        u32::from_le_bytes([seg_hdr[0], seg_hdr[1], seg_hdr[2], seg_hdr[3]]);
+                    let data_len =
+                        u32::from_le_bytes([seg_hdr[4], seg_hdr[5], seg_hdr[6], seg_hdr[7]])
+                            as usize;
+                    if data_len > 0 && (load_addr & 3) != 0 {
+                        return Err(OtaError::InvalidEntryAddr(load_addr));
+                    }
+                    self.verify_pos += 8;
+                    let end_seg = self
+                        .verify_pos
+                        .checked_add(data_len)
+                        .ok_or(OtaError::ImageTooSmall)?;
+                    if end_seg > len {
+                        return Err(OtaError::ImageTooSmall);
+                    }
+                    self.verify_seg_rem = data_len;
+                    self.verify_seg_idx += 1;
+                    self.verify_phase = VerifyPhase::SegData;
+                    budget = budget.saturating_sub(8);
+                }
+                VerifyPhase::SegData => {
+                    if self.verify_seg_rem == 0 {
+                        self.verify_phase = VerifyPhase::SegHeader;
+                        continue;
+                    }
+                    let take = self.verify_seg_rem.min(budget).min(OTA_IO_BUF_LEN);
+                    if (self.verify_pos & 3) == 0 && (take & 3) == 0 {
+                        let addr = base
+                            .checked_add(self.verify_pos as u32)
+                            .ok_or(OtaError::FlashWriteError)?;
+                        flash.read_aligned(addr, &mut chunk.0[..take])?;
+                    } else {
+                        OtaDataManager::read_exact_unaligned(
+                            flash,
+                            base,
+                            self.verify_pos,
+                            &mut chunk.0[..take],
+                            &mut AlignedFlashIoBuf::default(),
+                        )?;
+                    }
+                    let slice = &chunk.0[..take];
+                    let mut b = 0usize;
+                    while b < take {
+                        self.verify_chk ^= slice[b];
+                        b += 1;
+                    }
+                    self.verify_img_hasher.update(slice);
+                    self.verify_full_hasher.update(slice);
+                    self.verify_pos += take;
+                    self.verify_seg_rem -= take;
+                    budget -= take;
+                }
+                VerifyPhase::PadAndDigest => {
+                    let aligned_end = (self
+                        .verify_pos
+                        .checked_add(16)
+                        .ok_or(OtaError::ImageTooSmall)?)
+                        & !15;
+                    if aligned_end.checked_add(ESP_IMAGE_DIGEST_LEN) != Some(len) {
+                        return Err(OtaError::InvalidDigestPlacement);
+                    }
+                    let pad_len = aligned_end - self.verify_pos;
+                    let mut pad_buf = [0u8; 16];
+                    OtaDataManager::read_exact_unaligned(
+                        flash,
+                        base,
+                        self.verify_pos,
+                        &mut pad_buf[..pad_len],
+                        &mut chunk,
+                    )?;
+                    self.verify_img_hasher.update(&pad_buf[..pad_len]);
+                    self.verify_full_hasher.update(&pad_buf[..pad_len]);
+                    if pad_buf[pad_len - 1] != self.verify_chk {
+                        return Err(OtaError::InvalidChecksum);
+                    }
+                    let mut expected_digest = [0u8; ESP_IMAGE_DIGEST_LEN];
+                    OtaDataManager::read_exact_unaligned(
+                        flash,
+                        base,
+                        aligned_end,
+                        &mut expected_digest,
+                        &mut chunk,
+                    )?;
+                    if self.verify_img_hasher.finalize() != expected_digest {
+                        return Err(OtaError::InvalidSha256);
+                    }
+                    self.verify_full_hasher.update(&expected_digest);
+                    if self.verify_full_hasher.finalize() != self.hasher.finalize() {
+                        return Err(OtaError::ReadbackMismatch);
+                    }
+                    self.verify_phase = VerifyPhase::Done;
+                    return Ok(true);
+                }
+                VerifyPhase::Done => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     /// Finalizes the streaming OTA session: requires exact byte count,
-    /// validates full image header/segments/XOR checksum/SHA-256 via flash
-    /// readback (`FW-NET-18`), and commits `otadata` (`M-035`).
+    /// finishes any pending flash readback verification (`FW-NET-18`), and
+    /// commits `otadata` (`M-035`).
     pub fn finish<F: OtaFlashStorage>(
-        self,
+        mut self,
         mgr: &mut OtaDataManager,
         flash: &mut F,
     ) -> Result<OtaDataSelect, OtaError> {
@@ -1209,19 +1531,7 @@ impl OtaWriteSession {
         {
             return Err(OtaError::RollbackStateInvalid);
         }
-        let written_digest = self.hasher.finalize();
-        if flash.supports_readback() {
-            let mut chunk = AlignedFlashIoBuf::default();
-            let readback = OtaDataManager::readback_verify_image(
-                flash,
-                self.partition_offset,
-                self.expected_len,
-                &mut chunk,
-            )?;
-            if readback != written_digest {
-                return Err(OtaError::ReadbackMismatch);
-            }
-        }
+        while !self.step_verify(flash)? {}
         mgr.commit_update(flash, self.target_slot)
     }
 }
@@ -1571,15 +1881,11 @@ impl OtaDataManager {
         Ok(changed)
     }
 
-    /// Prepares the inactive partition for receiving OTA chunks by resyncing
-    /// `otadata` from flash, rejecting unconfirmed/pending-reboot states
-    /// (`M-004` / `M-005`), validating `image_size`, and erasing the 4KB-aligned
-    /// target range (`M-035`).
-    pub fn begin_ota<F: OtaFlashStorage>(
+    fn prepare_ota_params<F: OtaFlashStorage>(
         &mut self,
         flash: &mut F,
         image_size: usize,
-    ) -> Result<OtaSlot, OtaError> {
+    ) -> Result<(OtaSlot, u32), OtaError> {
         if self.pending_reboot_slot.is_some() {
             return Err(OtaError::RollbackStateInvalid);
         }
@@ -1623,6 +1929,53 @@ impl OtaDataManager {
                 partition_size: max_size,
             });
         }
+        Ok((target_slot, erase_len))
+    }
+
+    fn new_write_session(
+        target_slot: OtaSlot,
+        image_size: usize,
+        erase_len: u32,
+        erased_rel: u32,
+    ) -> OtaWriteSession {
+        let partition = target_slot.partition();
+        OtaWriteSession {
+            target_slot,
+            expected_len: image_size,
+            bytes_written: 0,
+            bytes_flushed: 0,
+            tail: [0xFF; 4],
+            tail_len: 0,
+            partition_offset: partition.offset,
+            partition_size: partition.size,
+            erase_end_rel: erase_len,
+            erased_rel,
+            header_buf: [0u8; ESP_IMAGE_HEADER_LEN],
+            header_len: 0,
+            header_validated: false,
+            hasher: Sha256::new(),
+            verify_phase: VerifyPhase::Header,
+            verify_pos: 0,
+            verify_seg_idx: 0,
+            verify_seg_count: 0,
+            verify_seg_rem: 0,
+            verify_chk: 0xEF,
+            verify_img_hasher: Sha256::new(),
+            verify_full_hasher: Sha256::new(),
+        }
+    }
+
+    /// Prepares the inactive partition for receiving OTA chunks by resyncing
+    /// `otadata` from flash, rejecting unconfirmed/pending-reboot states
+    /// (`M-004` / `M-005`), validating `image_size`, and erasing the 4KB-aligned
+    /// target range (`M-035`).
+    pub fn begin_ota<F: OtaFlashStorage>(
+        &mut self,
+        flash: &mut F,
+        image_size: usize,
+    ) -> Result<OtaSlot, OtaError> {
+        let (target_slot, erase_len) = self.prepare_ota_params(flash, image_size)?;
+        let partition = target_slot.partition();
         let erase_end = partition
             .offset
             .checked_add(erase_len)
@@ -1631,26 +1984,44 @@ impl OtaDataManager {
         Ok(target_slot)
     }
 
-    /// Starts a stateful [`OtaWriteSession`] that tracks byte count, header
-    /// validation, running SHA-256, and flash readback before commit (`M-035`).
+    /// Starts a stateful [`OtaWriteSession`] that erases upfront and tracks
+    /// byte count, header validation, running SHA-256, and flash readback
+    /// before commit (`M-035`).
     pub fn begin_ota_session<F: OtaFlashStorage>(
         &mut self,
         flash: &mut F,
         image_size: usize,
     ) -> Result<OtaWriteSession, OtaError> {
-        let target_slot = self.begin_ota(flash, image_size)?;
+        let (target_slot, erase_len) = self.prepare_ota_params(flash, image_size)?;
         let partition = target_slot.partition();
-        Ok(OtaWriteSession {
+        let erase_end = partition
+            .offset
+            .checked_add(erase_len)
+            .ok_or(OtaError::FlashWriteError)?;
+        flash.erase_range(partition.offset, erase_end)?;
+        Ok(Self::new_write_session(
             target_slot,
-            expected_len: image_size,
-            bytes_written: 0,
-            partition_offset: partition.offset,
-            partition_size: partition.size,
-            header_buf: [0u8; ESP_IMAGE_HEADER_LEN],
-            header_len: 0,
-            header_validated: false,
-            hasher: Sha256::new(),
-        })
+            image_size,
+            erase_len,
+            erase_len,
+        ))
+    }
+
+    /// Starts a cooperative [`OtaWriteSession`] without erasing the full
+    /// partition upfront, allowing callers to drive 4 KiB sector erases,
+    /// chunk writes, and readback verification incrementally (`LOGIC-004`).
+    pub fn begin_ota_session_cooperative<F: OtaFlashStorage>(
+        &mut self,
+        flash: &mut F,
+        image_size: usize,
+    ) -> Result<OtaWriteSession, OtaError> {
+        let (target_slot, erase_len) = self.prepare_ota_params(flash, image_size)?;
+        Ok(Self::new_write_session(
+            target_slot,
+            image_size,
+            erase_len,
+            0,
+        ))
     }
 
     /// Writes a 4-byte-aligned chunk of OTA firmware into the inactive flash
@@ -2536,6 +2907,7 @@ pub struct EspImageHeaderSummary {
 }
 
 /// Pure `#![no_std]` SHA-256 state and digest computation.
+#[derive(Clone, Copy)]
 pub struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
@@ -4134,5 +4506,90 @@ mod tests {
         let entry = session.finish(&mut mgr, &mut flash).expect("finish");
         assert_eq!(entry.slot(), Some(OtaSlot::Ota1));
         assert_eq!(&flash.ota_1[..image.len()], &image[..]);
+    }
+
+    #[test]
+    fn test_logic004_cooperative_incremental_erase_unaligned_stream_and_verify() {
+        let mut flash: MockNorFlash<8192> = MockNorFlash::new_booted_ota0();
+        let mut mgr = OtaDataManager::load_from_flash(&mut flash).expect("load");
+        let image = make_valid_esp_image_with_len(5003, true);
+        let mut session = mgr
+            .begin_ota_session_cooperative(&mut flash, image.len())
+            .expect("begin cooperative");
+
+        assert_eq!(
+            flash.erase_count, 0,
+            "cooperative session must not erase upfront"
+        );
+        assert!(session.has_unerased_sectors());
+        assert!(
+            !session.needs_erase_for(1),
+            "sub-word byte at 0 stages in tail"
+        );
+        assert!(session.needs_erase_for(4));
+
+        // Feed arbitrary unaligned TCP-sized chunks, erasing 1 sector at a time.
+        let mut off = 0usize;
+        let chunk_sizes = [17usize, 53, 300, 1024, 999, 1500, 777, 333];
+        let mut idx = 0usize;
+        while off < image.len() {
+            let take = chunk_sizes[idx % chunk_sizes.len()].min(image.len() - off);
+            idx += 1;
+            if session.needs_erase_for(take) {
+                let _more = session
+                    .erase_next_sector(&mut flash)
+                    .expect("erase 1 sector");
+            }
+            session
+                .write_chunk(&mut flash, &image[off..off + take])
+                .expect("write unaligned stream chunk");
+            off += take;
+        }
+        assert_eq!(session.bytes_written(), image.len());
+        assert_eq!(flash.erase_count, 2, "5003 B image erases 2x 4 KiB sectors");
+
+        // Incremental readback verify in <= 4 KiB steps.
+        let mut verify_steps = 0usize;
+        while !session.step_verify(&mut flash).expect("step verify") {
+            verify_steps += 1;
+        }
+        assert!(
+            verify_steps >= 1,
+            "5003 B image must span >= 2 verify steps"
+        );
+        assert!(session.is_verified());
+
+        let entry = session.finish(&mut mgr, &mut flash).expect("finish");
+        assert_eq!(entry.slot(), Some(OtaSlot::Ota1));
+        assert_eq!(&flash.ota_1[..image.len()], &image[..]);
+
+        // Corrupt flash after write and ensure step_verify catches it before commit.
+        let mut flash_bad: MockNorFlash<8192> = MockNorFlash::new_booted_ota0();
+        let mut mgr_bad = OtaDataManager::load_from_flash(&mut flash_bad).expect("load");
+        let otadata_before = (flash_bad.otadata_s0, flash_bad.otadata_s1);
+        let mut sess_bad = mgr_bad
+            .begin_ota_session_cooperative(&mut flash_bad, image.len())
+            .expect("begin bad");
+        sess_bad.write_chunk(&mut flash_bad, &image).expect("write");
+        flash_bad.ota_1[64] ^= 0x01;
+        let mut got_err = false;
+        loop {
+            match sess_bad.step_verify(&mut flash_bad) {
+                Ok(true) => break,
+                Ok(false) => continue,
+                Err(
+                    OtaError::InvalidChecksum
+                    | OtaError::InvalidSha256
+                    | OtaError::ReadbackMismatch,
+                ) => {
+                    got_err = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected verify err: {other:?}"),
+            }
+        }
+        assert!(got_err, "corrupt flash byte must fail step_verify");
+        assert_eq!((flash_bad.otadata_s0, flash_bad.otadata_s1), otadata_before);
+        assert_eq!(mgr_bad.pending_reboot_slot(), None);
     }
 }

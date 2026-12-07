@@ -189,7 +189,6 @@ pub struct ApMacCore {
     last_beacon_ms: Option<u64>,
     last_activity_ms: u64,
     stats: ApStats,
-    tx_mpdu_buf: [u8; 1600],
 }
 
 impl ApMacCore {
@@ -227,16 +226,15 @@ impl ApMacCore {
                 last_beacon_ms: _,
                 last_activity_ms: _,
                 stats: _,
-                tx_mpdu_buf: _,
             } = s;
         };
-        // JUSTIFICATION: Initializing `ApMacCore` (~1.8 KiB) directly inside a
-        // caller-provided `MaybeUninit` slot avoids allocating an ~1.8 KiB
+        // JUSTIFICATION: Initializing `ApMacCore` directly inside a
+        // caller-provided `MaybeUninit` slot avoids allocating a
         // struct temporary on the 8 KiB Xtensa task stack.
         // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, so it is non-null,
         // properly aligned, and uniquely borrowed for `Self`. Every field of
         // `Self` is explicitly initialized via `addr_of_mut!` + `.write(...)`
-        // or `write_bytes` before `slot.assume_init_mut()`.
+        // before `slot.assume_init_mut()`.
         unsafe {
             core::ptr::addr_of_mut!((*ptr).config).write(cfg);
             core::ptr::addr_of_mut!((*ptr).clients).write([None; MAX_AP_CLIENTS]);
@@ -244,9 +242,6 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(None);
             core::ptr::addr_of_mut!((*ptr).last_activity_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).stats).write(ApStats::default());
-            core::ptr::addr_of_mut!((*ptr).tx_mpdu_buf)
-                .cast::<u8>()
-                .write_bytes(0, 1600);
             Ok(slot.assume_init_mut())
         }
     }
@@ -265,7 +260,6 @@ impl ApMacCore {
             last_beacon_ms: None,
             last_activity_ms: 0,
             stats: ApStats::default(),
-            tx_mpdu_buf: [0u8; 1600],
         })
     }
 
@@ -380,6 +374,57 @@ impl ApMacCore {
         }
     }
 
+    /// Validates and encapsulates `eth_frame` directly into `out_mpdu`,
+    /// returning `(mpdu_len, is_group)`.
+    pub(crate) fn prepare_eth_mpdu(
+        &mut self,
+        eth_frame: &[u8],
+        out_mpdu: &mut [u8],
+    ) -> Result<(usize, bool), ApError> {
+        if eth_frame.len() < 14 {
+            return Err(ApError::Frame(FrameError::InvalidPayload));
+        }
+        let mut da = [0u8; 6];
+        da.copy_from_slice(&eth_frame[0..6]);
+        let is_group = (da[0] & 0x01) != 0;
+
+        if !is_group && !self.is_associated(&da) {
+            return Err(ApError::ClientNotAssociated);
+        }
+
+        let seq = self.next_seq();
+        let mpdu_len = ap_eth_to_80211_data(eth_frame, &self.config.ap_mac, seq, out_mpdu)?;
+        Ok((mpdu_len, is_group))
+    }
+
+    /// Encapsulates and transmits an outbound Ethernet-II frame from the SoftAP
+    /// using a caller-supplied `mpdu_buf` scratch slice.
+    ///
+    /// # Errors
+    /// Returns [`ApError::ClientNotAssociated`] for unicast frames targeting an
+    /// unassociated station, or propagates frame/hardware errors.
+    pub fn transmit_eth_into(
+        &mut self,
+        eth_frame: &[u8],
+        mpdu_buf: &mut [u8],
+        sink: &mut impl ApTxSink,
+    ) -> Result<(), ApError> {
+        let (mpdu_len, is_group) = self.prepare_eth_mpdu(eth_frame, mpdu_buf)?;
+        let mpdu = &mpdu_buf[..mpdu_len];
+
+        if is_group {
+            return sink.send_mpdu(mpdu, WifiPhyRate::Rate1mL, false);
+        }
+
+        match sink.send_mpdu(mpdu, WifiPhyRate::Rate6m, true) {
+            Ok(()) => Ok(()),
+            Err(ApError::Hardware(LmacError::TxDrainFailed)) => {
+                Err(ApError::Hardware(LmacError::TxDrainFailed))
+            }
+            Err(_) => sink.send_mpdu(mpdu, WifiPhyRate::Rate1mL, true),
+        }
+    }
+
     /// Encapsulates and transmits an outbound Ethernet-II frame from the SoftAP.
     ///
     /// Broadcast and multicast frames transmit at `Rate1mL` without ACK.
@@ -394,32 +439,8 @@ impl ApMacCore {
         eth_frame: &[u8],
         sink: &mut impl ApTxSink,
     ) -> Result<(), ApError> {
-        if eth_frame.len() < 14 {
-            return Err(ApError::Frame(FrameError::InvalidPayload));
-        }
-        let mut da = [0u8; 6];
-        da.copy_from_slice(&eth_frame[0..6]);
-        let is_group = (da[0] & 0x01) != 0;
-
-        if !is_group && !self.is_associated(&da) {
-            return Err(ApError::ClientNotAssociated);
-        }
-
-        let seq = self.next_seq();
-        let mpdu_len =
-            ap_eth_to_80211_data(eth_frame, &self.config.ap_mac, seq, &mut self.tx_mpdu_buf)?;
-
-        if is_group {
-            return sink.send_mpdu(&self.tx_mpdu_buf[..mpdu_len], WifiPhyRate::Rate1mL, false);
-        }
-
-        match sink.send_mpdu(&self.tx_mpdu_buf[..mpdu_len], WifiPhyRate::Rate6m, true) {
-            Ok(()) => Ok(()),
-            Err(ApError::Hardware(LmacError::TxDrainFailed)) => {
-                Err(ApError::Hardware(LmacError::TxDrainFailed))
-            }
-            Err(_) => sink.send_mpdu(&self.tx_mpdu_buf[..mpdu_len], WifiPhyRate::Rate1mL, true),
-        }
+        let mut mpdu_buf = [0u8; 1600];
+        self.transmit_eth_into(eth_frame, &mut mpdu_buf, sink)
     }
 
     /// Sends a best-effort Deauthentication frame to every tracked client and
