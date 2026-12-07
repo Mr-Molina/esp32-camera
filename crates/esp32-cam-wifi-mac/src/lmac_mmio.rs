@@ -1586,7 +1586,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
         }
         // M-073: Validate alignment and ESP32 internal DRAM bounds on Xtensa.
         validate_dma_desc_addr(desc_addr)?;
-        let plcp1 = build_tx_plcp1(mpdu_len, rate, tx_crypto, 0, true)?;
+        let plcp1 = build_tx_plcp1(mpdu_len, rate, tx_crypto, 0, !rate.is_ofdm())?;
 
         // 1. Program EDCA transmission timeout via RMW preserving upper bits.
         let r_edca = self.bus.read_reg(regs::TX_TIMEOUT_EDCA_REG);
@@ -2763,5 +2763,101 @@ mod tests {
             Ok(())
         );
         assert_eq!(hal.bus().reg(regs::TX_PLCP1_REG) & 0x01FE_0000, 0);
+    }
+
+    #[test]
+    fn test_plcp1_bandwidth_bit_cleared_only_for_ofdm() {
+        let mut mock = MockWifiMmioBus::new();
+        mock.auto_tx_done = true;
+        let mut hal = LmacHal::new(mock);
+        let mpdu = [0u8; 64];
+
+        for rate in [
+            WifiPhyRate::Rate1mL,
+            WifiPhyRate::Rate11mL,
+            WifiPhyRate::Rate11mS,
+        ] {
+            assert_eq!(
+                hal.submit_tx_async(0x3FFE_1000, &mpdu, rate, 40, true),
+                Ok(())
+            );
+            assert_eq!(
+                hal.bus().reg(regs::TX_PLCP1_REG) & regs::TX_PLCP1_BANDWIDTH_BIT,
+                regs::TX_PLCP1_BANDWIDTH_BIT,
+                "CCK rate {rate:?} must keep TX_PLCP1_BANDWIDTH_BIT set"
+            );
+            assert_eq!(hal.poll_tx_once(), TxPollStatus::Completed);
+        }
+
+        for rate in [
+            WifiPhyRate::Rate6m,
+            WifiPhyRate::Rate9m,
+            WifiPhyRate::Rate12m,
+            WifiPhyRate::Rate18m,
+            WifiPhyRate::Rate24m,
+            WifiPhyRate::Rate36m,
+            WifiPhyRate::Rate48m,
+            WifiPhyRate::Rate54m,
+        ] {
+            assert_eq!(
+                hal.submit_tx_async(0x3FFE_1000, &mpdu, rate, 40, true),
+                Ok(())
+            );
+            assert_eq!(
+                hal.bus().reg(regs::TX_PLCP1_REG) & regs::TX_PLCP1_BANDWIDTH_BIT,
+                0,
+                "OFDM rate {rate:?} must clear TX_PLCP1_BANDWIDTH_BIT"
+            );
+            assert_eq!(hal.poll_tx_once(), TxPollStatus::Completed);
+        }
+
+        for rate in [WifiPhyRate::Mcs0Lgi, WifiPhyRate::Mcs7Lgi] {
+            assert_eq!(
+                hal.submit_tx_async(0x3FFE_1000, &mpdu, rate, 40, true),
+                Ok(())
+            );
+            assert_eq!(
+                hal.bus().reg(regs::TX_PLCP1_REG) & regs::TX_PLCP1_BANDWIDTH_BIT,
+                regs::TX_PLCP1_BANDWIDTH_BIT,
+                "HT rate {rate:?} must keep TX_PLCP1_BANDWIDTH_BIT set"
+            );
+            assert_eq!(hal.poll_tx_once(), TxPollStatus::Completed);
+        }
+    }
+
+    #[test]
+    fn test_build_tx_plcp1_boundaries_and_modes() {
+        assert_eq!(
+            build_tx_plcp1(0, WifiPhyRate::Rate11mL, TxCrypto::None, 0, true),
+            Err(LmacError::InvalidPayloadLength)
+        );
+        assert_eq!(
+            build_tx_plcp1(4092, WifiPhyRate::Rate11mL, TxCrypto::None, 0, true),
+            Err(LmacError::InvalidPayloadLength)
+        );
+        let max_word = build_tx_plcp1(4091, WifiPhyRate::Rate11mL, TxCrypto::None, 3, true)
+            .expect("4091 + 4 = 4095 fits 12-bit PSDU length");
+        assert_eq!(max_word & regs::TX_PLCP1_LEN_MASK, 0x0FFF);
+        assert_eq!(
+            (max_word & regs::TX_PLCP1_INTERFACE_MASK) >> regs::TX_PLCP1_INTERFACE_SHIFT,
+            3
+        );
+        assert_eq!(
+            build_tx_plcp1(64, WifiPhyRate::Rate11mL, TxCrypto::None, 4, true),
+            Err(LmacError::InvalidParam)
+        );
+
+        let sw_word = build_tx_plcp1(64, WifiPhyRate::Rate6m, TxCrypto::SoftwareBypass, 0, false)
+            .expect("sw bypass");
+        assert_eq!(sw_word & 0x01FE_0000, regs::TX_PLCP1_SW_CRYPTO_BYPASS_BITS);
+        assert_eq!(sw_word & regs::TX_PLCP1_BANDWIDTH_BIT, 0);
+
+        let ht_word =
+            build_tx_plcp1(64, WifiPhyRate::Mcs0Lgi, TxCrypto::None, 0, true).expect("ht mcs0");
+        assert_eq!(ht_word & regs::TX_PLCP1_IS_HT, regs::TX_PLCP1_IS_HT);
+        assert_eq!(
+            ht_word & regs::TX_PLCP1_BANDWIDTH_BIT,
+            regs::TX_PLCP1_BANDWIDTH_BIT
+        );
     }
 }

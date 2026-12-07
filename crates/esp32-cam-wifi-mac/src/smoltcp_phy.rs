@@ -28,6 +28,8 @@ use crate::lmac_mmio::TxSubmitCfg;
 use crate::lmac_mmio::WifiMmioBus;
 use crate::phy_bridge::PhyBridgeError;
 use crate::rate_ctrl::estimate_tx_duration_us;
+use crate::rate_ctrl::next_sta_data_fallback_rate;
+use crate::rate_ctrl::STA_DATA_FALLBACK_RATES;
 use crate::regs::WifiPhyRate;
 use crate::sta_fsm::ScanCandidate;
 use crate::sta_fsm::StaConnectConfig;
@@ -162,8 +164,8 @@ const RX_DMA_RELOAD_BATCH: usize = 4;
 /// CCMP IV/MIC, and 4-byte hardware FCS overhead (`<= 40` bytes).
 const TX_ETH_STAGING_MAX: usize = 1536;
 
-/// Timeout per asynchronous STA data TX rate attempt (`Rate11mS`, `Rate6m`,
-/// `Rate1mL`) before aborting and stepping down the rate inside `poll()`.
+/// Timeout per asynchronous STA data TX rate attempt (`Rate11mL`, `Rate11mS`,
+/// `Rate6m`) before aborting and stepping down the rate inside `poll()`.
 const ASYNC_TX_ATTEMPT_TIMEOUT_MS: u64 = 50;
 
 /// Hardware `rx_state` (`-0x0b` in `wdev.o`: `wDev_ProcessRxSucData`) emitted
@@ -523,11 +525,7 @@ struct PendingStaTx {
 
 #[inline]
 const fn next_sta_fallback_rate(rate: WifiPhyRate) -> Option<WifiPhyRate> {
-    match rate {
-        WifiPhyRate::Rate11mS => Some(WifiPhyRate::Rate6m),
-        WifiPhyRate::Rate6m => Some(WifiPhyRate::Rate1mL),
-        _ => None,
-    }
+    next_sta_data_fallback_rate(rate)
 }
 
 #[inline]
@@ -997,7 +995,7 @@ impl<B: WifiMmioBus> DriverTxState<B> {
         };
 
         let tx_crypto = self.sta.data_tx_crypto();
-        self.drive_sta_tx_from(mpdu_len, WifiPhyRate::Rate11mS, false, tx_crypto);
+        self.drive_sta_tx_from(mpdu_len, STA_DATA_FALLBACK_RATES[0], false, tx_crypto);
     }
 
     fn transmit_smol_tx_buf(&mut self, len: usize) {
@@ -4735,7 +4733,7 @@ mod tests {
             buf[14..24].copy_from_slice(b"ASYNC_DATA");
         });
 
-        // Zero blocking inside transmit(); TX stays Pending at Rate11mS.
+        // Zero blocking inside transmit(); TX stays Pending at Rate11mL.
         assert_eq!(drv.lmac().bus().delay_us_total, delays_before);
         assert!(drv.tx_slot().is_in_flight());
         assert!(!drv.tx.tx_pending_idle());
@@ -4743,7 +4741,7 @@ mod tests {
         assert_eq!(drv.extra_diag_counts().0, 0);
         assert_eq!(
             (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
-            u32::from(WifiPhyRate::Rate11mS.hw_code())
+            u32::from(WifiPhyRate::Rate11mL.hw_code())
         );
 
         // PERF-035: Device::transmit MUST return None while async TX owns tx_slot.
@@ -4783,9 +4781,19 @@ mod tests {
         assert!(!drv.tx.tx_pending_idle());
         assert!(drv.receive(Instant::from_millis(now_ms as i64)).is_none());
 
-        // Advance past ASYNC_TX_ATTEMPT_TIMEOUT_MS (50 ms) -> Timeout aborts Rate11mS
-        // and retries in-place at Rate6m with FC1 Retry bit (0x08).
+        // Advance past ASYNC_TX_ATTEMPT_TIMEOUT_MS (50 ms) -> Timeout aborts Rate11mL
+        // and retries in-place at Rate11mS with FC1 Retry bit (0x08), then Rate6m.
         now_ms += 45;
+        drv.poll(now_ms).expect("poll timeout -> Rate11mS retry");
+        assert!(drv.tx_slot().is_in_flight());
+        assert!(!drv.tx.tx_pending_idle());
+        assert_eq!(drv.tx_slot().buffer_slice()[1] & 0x08, 0x08);
+        assert_eq!(
+            (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
+            u32::from(WifiPhyRate::Rate11mS.hw_code())
+        );
+
+        now_ms += 55;
         drv.poll(now_ms).expect("poll timeout -> Rate6m retry");
         assert!(drv.tx_slot().is_in_flight());
         assert!(!drv.tx.tx_pending_idle());
@@ -4793,6 +4801,10 @@ mod tests {
         assert_eq!(
             (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
             u32::from(WifiPhyRate::Rate6m.hw_code())
+        );
+        assert_eq!(
+            drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) & crate::regs::TX_PLCP1_BANDWIDTH_BIT,
+            0
         );
 
         // Complete Rate6m on next poll.
@@ -4864,6 +4876,60 @@ mod tests {
         assert!(!drv.tx_slot().is_in_flight());
         assert!(drv.tx.tx_pending_idle());
         assert_eq!(drv.pending_eth_tx_failures(), 2);
+    }
+
+    #[test]
+    fn test_async_tx_exhausts_at_rate6m_without_falling_back_to_rate1ml() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let sa = [0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut driver = alloc_test_driver(bus);
+        driver
+            .as_mut()
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+        // JUSTIFICATION: Heap-pinned test driver never relocated for test lifetime.
+        // SAFETY: `driver` stays pinned on the heap until drop.
+        let drv = unsafe { driver.as_mut().get_unchecked_mut() };
+
+        let mut now_ms = 1_000u64;
+        let _tk = connect_sta_for_test(drv, sta_mac, bssid, b"FloorNet", &mut now_ms);
+
+        // Reject all TX attempts synchronously with ACK failure (status 5).
+        drv.lmac_mut().bus_mut().auto_tx_done = true;
+        drv.lmac_mut().bus_mut().auto_tx_status = 5;
+
+        now_ms += 10;
+        drv.poll(now_ms).expect("poll sync");
+        let tx_tok = drv
+            .transmit(Instant::from_millis(now_ms as i64))
+            .expect("tx token");
+        tx_tok.consume(24, |buf| {
+            buf[0..6].copy_from_slice(&sa);
+            buf[6..12].copy_from_slice(&sta_mac);
+            buf[12..14].copy_from_slice(&[0x08, 0x00]);
+            buf[14..24].copy_from_slice(b"NO_1M_FALL");
+        });
+
+        // After Rate11mL -> Rate11mS -> Rate6m all fail, TX finishes in error at Rate6m
+        // and never drops to Rate1mL.
+        assert!(!drv.tx_slot().is_in_flight());
+        assert!(drv.tx.tx_pending_idle());
+        assert_eq!(drv.pending_eth_tx_failures(), 1);
+        assert_eq!(
+            (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
+            u32::from(WifiPhyRate::Rate6m.hw_code())
+        );
+        assert_eq!(drv.tx_slot().buffer_slice()[1] & 0x08, 0x08);
     }
 
     #[test]
@@ -4955,10 +5021,10 @@ mod tests {
         assert_eq!(&dma_buf[42..52], b"HW_CCMP_TX");
         assert_eq!(&dma_buf[52..60], &[0u8; 8]);
 
-        // Async timeout triggers Rate6m retry preserving FC1 Retry bit (0x08), PN=2, seq, and HW slot 4 PLCP1 bits.
+        // Async timeout triggers Rate11mS retry preserving FC1 Retry bit (0x08), PN=2, seq, and HW slot 4 PLCP1 bits.
         let seq_before = [dma_buf[22], dma_buf[23]];
         now_ms += 60;
-        drv.poll(now_ms).expect("poll timeout -> Rate6m HW retry");
+        drv.poll(now_ms).expect("poll timeout -> Rate11mS HW retry");
         assert_eq!(
             drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) & 0x01FE_0000,
             expected_hw_bits

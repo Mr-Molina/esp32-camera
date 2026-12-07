@@ -246,6 +246,13 @@ impl WifiPhyRate {
             },
         }
     }
+
+    /// Returns `true` if this PHY rate is an 802.11g OFDM rate (`0x08..=0x0F`).
+    #[inline]
+    #[must_use]
+    pub const fn is_ofdm(self) -> bool {
+        matches!(self as u8, 0x08..=0x0F)
+    }
 }
 
 /// Calculates the physical transmission duration in microseconds.
@@ -305,6 +312,29 @@ pub fn estimate_tx_duration_us(mpdu_len: usize, rate: WifiPhyRate) -> u16 {
             }
         }
     }
+}
+
+/// Ordered STA data TX rate fallback table (`>= 11 Mbps` CCK primary/short,
+/// stepping down at most to 6 Mbps OFDM, never 1 Mbps).
+pub const STA_DATA_FALLBACK_RATES: [WifiPhyRate; 3] = [
+    WifiPhyRate::Rate11mL,
+    WifiPhyRate::Rate11mS,
+    WifiPhyRate::Rate6m,
+];
+
+/// Returns the next fallback rate after `rate` in [`STA_DATA_FALLBACK_RATES`],
+/// or `None` when `rate` is the final fallback (`Rate6m`) or outside the table.
+#[inline]
+#[must_use]
+pub const fn next_sta_data_fallback_rate(rate: WifiPhyRate) -> Option<WifiPhyRate> {
+    let mut i = 0;
+    while i + 1 < STA_DATA_FALLBACK_RATES.len() {
+        if STA_DATA_FALLBACK_RATES[i].hw_code() == rate.hw_code() {
+            return Some(STA_DATA_FALLBACK_RATES[i + 1]);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Ordered ladder of data rates for Station rate adaptation.
@@ -476,5 +506,59 @@ mod tests {
             rc.on_tx_failure();
         }
         assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate1mL);
+    }
+
+    #[test]
+    fn test_is_ofdm_and_sta_data_fallback_rates() {
+        for cck in [
+            WifiPhyRate::Rate1mL,
+            WifiPhyRate::Rate2mL,
+            WifiPhyRate::Rate5m5L,
+            WifiPhyRate::Rate11mL,
+            WifiPhyRate::Rate2mS,
+            WifiPhyRate::Rate5m5S,
+            WifiPhyRate::Rate11mS,
+        ] {
+            assert!(!cck.is_ofdm(), "CCK rate {cck:?} must not be OFDM");
+        }
+        for ofdm in [
+            WifiPhyRate::Rate6m,
+            WifiPhyRate::Rate9m,
+            WifiPhyRate::Rate12m,
+            WifiPhyRate::Rate18m,
+            WifiPhyRate::Rate24m,
+            WifiPhyRate::Rate36m,
+            WifiPhyRate::Rate48m,
+            WifiPhyRate::Rate54m,
+        ] {
+            assert!(ofdm.is_ofdm(), "802.11g rate {ofdm:?} must be OFDM");
+        }
+        for ht in [
+            WifiPhyRate::Mcs0Lgi,
+            WifiPhyRate::Mcs7Lgi,
+            WifiPhyRate::Mcs0Sgi,
+            WifiPhyRate::Mcs7Sgi,
+        ] {
+            assert!(!ht.is_ofdm(), "HT rate {ht:?} must not be OFDM");
+        }
+
+        assert_eq!(
+            STA_DATA_FALLBACK_RATES,
+            [
+                WifiPhyRate::Rate11mL,
+                WifiPhyRate::Rate11mS,
+                WifiPhyRate::Rate6m,
+            ]
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate(WifiPhyRate::Rate11mL),
+            Some(WifiPhyRate::Rate11mS)
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate(WifiPhyRate::Rate11mS),
+            Some(WifiPhyRate::Rate6m)
+        );
+        assert_eq!(next_sta_data_fallback_rate(WifiPhyRate::Rate6m), None);
+        assert_eq!(next_sta_data_fallback_rate(WifiPhyRate::Rate1mL), None);
     }
 }
