@@ -389,6 +389,71 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
+    fn test_annex_j4_pbkdf2_vector() {
+        // IEEE 802.11i Annex H.4 / IEEE 802.11-2016 Annex J.4
+        let passphrase = b"ThisIsAPassword";
+        let ssid = b"ThisIsASSID";
+        let mut pmk = [0u8; 32];
+        pbkdf2_hmac_sha1(passphrase, ssid, 4096, &mut pmk)
+            .expect("PBKDF2 HMAC-SHA1 Annex J.4 derivation failed");
+
+        let expected = [
+            0x0d, 0xc0, 0xd6, 0xeb, 0x90, 0x55, 0x5e, 0xd6, 0x41, 0x97, 0x56, 0xb9, 0xa1, 0x5e,
+            0xc3, 0xe3, 0x20, 0x9b, 0x63, 0xdf, 0x70, 0x7d, 0xd5, 0x08, 0xd1, 0x45, 0x81, 0xf8,
+            0x98, 0x27, 0x21, 0xaf,
+        ];
+        assert_eq!(pmk, expected);
+    }
+
+    #[test]
+    fn test_sha1_prf_matches_rfc2202_hmac_blocks() {
+        // RFC 2202 HMAC-SHA1 Test Case 1 & Test Case 2 pin the underlying MAC.
+        let key1 = [0x0bu8; 20];
+        let expected_tc1 = [
+            0xb6, 0x17, 0x31, 0x86, 0x55, 0x05, 0x72, 0x64, 0xe2, 0x8b, 0xc0, 0xb6, 0xfb, 0x37,
+            0x8c, 0x8e, 0xf1, 0x46, 0xbe, 0x00,
+        ];
+        assert_eq!(hmac_sha1_vector(&key1, &[b"Hi There"]), expected_tc1);
+
+        let key2 = b"Jefe";
+        let expected_tc2 = [
+            0xef, 0xfc, 0xdf, 0x6a, 0xe5, 0xeb, 0x2f, 0xa2, 0xd2, 0x74, 0x16, 0xd5, 0xf1, 0x84,
+            0xdf, 0x9c, 0x25, 0x9a, 0x7c, 0x79,
+        ];
+        assert_eq!(
+            hmac_sha1_vector(key2, &[b"what do ya want for nothing?"]),
+            expected_tc2
+        );
+
+        // Differential check of sha1_prf counter-0..N concatenation + 0x00 separator + truncation
+        // at 384-bit (48 B) and 512-bit (64 B) outputs for both RFC 2202 keys.
+        let label = b"Pairwise key expansion";
+        let data = b"Hi There";
+        for &key in &[&key1[..], &key2[..]] {
+            let mut prf384 = [0u8; 48];
+            sha1_prf(key, label, data, &mut prf384).expect("sha1_prf 384");
+            let b0 = hmac_sha1_vector(key, &[label, &[0x00], data, &[0]]);
+            let b1 = hmac_sha1_vector(key, &[label, &[0x00], data, &[1]]);
+            let b2 = hmac_sha1_vector(key, &[label, &[0x00], data, &[2]]);
+            let mut expected384 = [0u8; 48];
+            expected384[0..20].copy_from_slice(&b0);
+            expected384[20..40].copy_from_slice(&b1);
+            expected384[40..48].copy_from_slice(&b2[..8]);
+            assert_eq!(prf384, expected384);
+
+            let mut prf512 = [0u8; 64];
+            sha1_prf(key, label, data, &mut prf512).expect("sha1_prf 512");
+            let b3 = hmac_sha1_vector(key, &[label, &[0x00], data, &[3]]);
+            let mut expected512 = [0u8; 64];
+            expected512[0..40].copy_from_slice(&expected384[0..40]);
+            expected512[40..60].copy_from_slice(&b2);
+            expected512[60..64].copy_from_slice(&b3[..4]);
+            assert_eq!(prf512, expected512);
+        }
+    }
+
+    #[test]
     fn test_prf_length_bounds() {
         let mut oversized_sha1 = [0u8; 5121];
         assert_eq!(

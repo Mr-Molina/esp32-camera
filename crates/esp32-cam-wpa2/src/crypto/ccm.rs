@@ -311,6 +311,71 @@ pub fn aes_ccm_ad(
     }
 }
 
+/// Parsed 802.11 MAC header metadata required for CCMP AAD/nonce construction.
+#[derive(Clone, Copy)]
+struct FrameHdrMeta {
+    hdr_len: usize,
+    frame_type: u8,
+    addr4: bool,
+    is_qos: bool,
+    qc_offset: usize,
+}
+
+fn map_mpdu_to_ccm_error(err: CcmpMpduError) -> CcmError {
+    match err {
+        CcmpMpduError::BufferTooSmall => CcmError::BufferTooSmall,
+        CcmpMpduError::InvalidHeader | CcmpMpduError::EncryptedFlagMissing => {
+            CcmError::InvalidHeader
+        }
+        CcmpMpduError::UnsupportedFrame => CcmError::UnsupportedFrame,
+        CcmpMpduError::MicMismatch => CcmError::AuthFailed,
+        CcmpMpduError::InvalidPacketNumber => CcmError::InvalidPacketNumber,
+        CcmpMpduError::InvalidKeyId => CcmError::InvalidKeyId,
+        CcmpMpduError::InvalidInputLength => CcmError::InvalidInputLength,
+    }
+}
+
+/// Extracts the 48-bit CCMP Packet Number from an 8-byte CCMP IV header.
+#[inline]
+fn ccmp_pn_from_iv(iv: &[u8]) -> u64 {
+    (u64::from(iv[0]))
+        | (u64::from(iv[1]) << 8)
+        | (u64::from(iv[4]) << 16)
+        | (u64::from(iv[5]) << 24)
+        | (u64::from(iv[6]) << 32)
+        | (u64::from(iv[7]) << 40)
+}
+
+/// Computes deterministic 802.11 MAC header length and frame flags for
+/// CCMP Data and Management MPDUs (accounting for 4-address, QoS, and `+HTC`).
+fn parse_hdr_meta(header: &[u8], allow_addr4_data: bool) -> Result<FrameHdrMeta, CcmpMpduError> {
+    if header.len() < 24 {
+        return Err(CcmpMpduError::InvalidHeader);
+    }
+    let frame_type = (header[0] & 0x0C) >> 2;
+    if frame_type != 0 && frame_type != 2 {
+        return Err(CcmpMpduError::UnsupportedFrame);
+    }
+    let addr4 = (header[1] & 0x03) == 0x03;
+    if addr4 && (!allow_addr4_data || frame_type == 0) {
+        return Err(CcmpMpduError::UnsupportedFrame);
+    }
+    let is_qos = frame_type == 2 && (header[0] & 0x80) != 0;
+    let qc_offset = 24 + if addr4 { 6 } else { 0 };
+    let has_htc = (is_qos || frame_type == 0) && (header[1] & 0x80) != 0;
+    let hdr_len = qc_offset + if is_qos { 2 } else { 0 } + if has_htc { 4 } else { 0 };
+    if header.len() < hdr_len {
+        return Err(CcmpMpduError::InvalidHeader);
+    }
+    Ok(FrameHdrMeta {
+        hdr_len,
+        frame_type,
+        addr4,
+        is_qos,
+        qc_offset,
+    })
+}
+
 /// Constructs CCMP AAD and Nonce from an 802.11 header and 8-byte CCMP IV
 /// header per IEEE 802.11-2016 Clause 12.5.3.3.3–12.5.3.3.4.
 ///
@@ -320,73 +385,12 @@ pub fn aes_ccm_ad(
 /// required 802.11/CCMP header length, or [`CcmError::UnsupportedFrame`] for
 /// Control/Extension frames or 4-address Management frames.
 pub fn ccmp_aad_nonce(hdr: &[u8], data: &[u8]) -> Result<([u8; 30], usize, [u8; 13]), CcmError> {
-    if hdr.len() < 24 || data.len() < 8 {
+    if data.len() < 8 {
         return Err(CcmError::InvalidHeader);
     }
-    let mut fc = u16::from_le_bytes([hdr[0], hdr[1]]);
-    let stype = (fc & 0x00f0) >> 4;
-    let type_ = (fc & 0x000c) >> 2;
-    let addr4 = (fc & 0x0300) == 0x0300;
-    let mut qos = false;
-    let mut nonce = [0u8; 13];
-
-    if type_ == 2 {
-        // Data frame: mask Subtype bits 4..6 (0x0070) per IEEE 802.11-2016 §12.5.3.3.3.
-        fc &= !0x0070;
-        if (stype & 0x08) != 0 {
-            qos = true;
-            fc &= !0x8000; // Mask +HTC/Order bit on QoS Data frames.
-        }
-    } else if type_ == 0 {
-        // Management frame: preserve Subtype bits; set Nonce Flags bit 4 (0x10).
-        if addr4 {
-            return Err(CcmError::UnsupportedFrame);
-        }
-        nonce[0] = 0x10;
-    } else {
-        return Err(CcmError::UnsupportedFrame);
-    }
-
-    let qc_offset = 24 + if addr4 { 6 } else { 0 };
-    let has_htc = (qos || type_ == 0) && (hdr[1] & 0x80) != 0;
-    let req_hdr_len = qc_offset + if qos { 2 } else { 0 } + if has_htc { 4 } else { 0 };
-    if hdr.len() < req_hdr_len {
-        return Err(CcmError::InvalidHeader);
-    }
-    if qos {
-        nonce[0] = hdr[qc_offset] & 0x0f;
-    }
-
-    fc &= !(0x0800 | 0x1000 | 0x2000); // Clear RETRY, PWRMGT, MOREDATA
-    fc |= 0x4000; // Set Protected Frame bit
-
-    let mut aad = [0u8; 30];
-    aad[0..2].copy_from_slice(&fc.to_le_bytes());
-    aad[2..20].copy_from_slice(&hdr[4..22]); // Addr1, Addr2, Addr3
-    let seq = u16::from_le_bytes([hdr[22], hdr[23]]) & !0xfff0;
-    aad[20..22].copy_from_slice(&seq.to_le_bytes());
-
-    let mut pos = 22;
-    if addr4 {
-        aad[pos..pos + 6].copy_from_slice(&hdr[24..30]);
-        pos += 6;
-    }
-    if qos {
-        aad[pos] = hdr[qc_offset] & 0x0f;
-        aad[pos + 1] = 0;
-        pos += 2;
-    }
-    let aad_len = pos;
-
-    nonce[1..7].copy_from_slice(&hdr[10..16]); // Addr2
-    nonce[7] = data[7]; // PN5
-    nonce[8] = data[6]; // PN4
-    nonce[9] = data[5]; // PN3
-    nonce[10] = data[4]; // PN2
-    nonce[11] = data[1]; // PN1
-    nonce[12] = data[0]; // PN0
-
-    Ok((aad, aad_len, nonce))
+    let meta = parse_hdr_meta(hdr, true).map_err(map_mpdu_to_ccm_error)?;
+    let pn = ccmp_pn_from_iv(data);
+    Ok(build_aad_and_nonce_from_meta(hdr, meta, pn))
 }
 
 /// Decrypts a CCMP-protected frame payload, always verifying the 8-byte MIC.
@@ -408,12 +412,7 @@ pub fn ccmp_decrypt_frame(
     if hdr.len() < 24 || (hdr[1] & 0x40) == 0 || (data[3] & 0x20) == 0 {
         return Err(CcmError::InvalidHeader);
     }
-    let pn = (u64::from(data[0]))
-        | (u64::from(data[1]) << 8)
-        | (u64::from(data[4]) << 16)
-        | (u64::from(data[5]) << 24)
-        | (u64::from(data[6]) << 32)
-        | (u64::from(data[7]) << 40);
+    let pn = ccmp_pn_from_iv(data);
     if pn == 0 || pn > MAX_CCMP_PN {
         return Err(CcmError::InvalidPacketNumber);
     }
@@ -629,28 +628,6 @@ fn map_ccm_error(err: CcmError) -> CcmpMpduError {
     }
 }
 
-/// Computes deterministic 802.11 MAC header length and frame flags for
-/// 3-address CCMP Data and Management MPDUs (accounting for QoS and `+HTC`).
-fn parse_mpdu_hdr_meta(header: &[u8]) -> Result<(usize, u8, bool), CcmpMpduError> {
-    if header.len() < 24 {
-        return Err(CcmpMpduError::InvalidHeader);
-    }
-    let frame_type = (header[0] & 0x0C) >> 2;
-    if frame_type != 0 && frame_type != 2 {
-        return Err(CcmpMpduError::UnsupportedFrame);
-    }
-    if (header[1] & 0x03) == 0x03 {
-        return Err(CcmpMpduError::UnsupportedFrame);
-    }
-    let is_qos = frame_type == 2 && (header[0] & 0x80) != 0;
-    let has_htc = (is_qos || frame_type == 0) && (header[1] & 0x80) != 0;
-    let hdr_len = 24 + if is_qos { 2 } else { 0 } + if has_htc { 4 } else { 0 };
-    if header.len() < hdr_len {
-        return Err(CcmpMpduError::InvalidHeader);
-    }
-    Ok((hdr_len, frame_type, is_qos))
-}
-
 /// Constructs a 13-byte CCMP-128 Nonce per IEEE 802.11i / RFC 3610.
 ///
 /// Nonce layout (13 bytes):
@@ -676,22 +653,15 @@ pub fn ccmp_build_nonce(ta: &[u8; 6], pn: u64, priority: u8) -> [u8; 13] {
 }
 
 /// Constructs the Additional Authentication Data (AAD) for CCMP-128 per
-/// IEEE 802.11-2016 Clause 12.5.3.3.3.
-///
-/// # Errors
-///
-/// Returns [`CcmpMpduError::InvalidHeader`] if `header` is shorter than the
-/// required 802.11 header length (24 B base, +2 B QoS, +4 B `+HTC`).
-/// Returns [`CcmpMpduError::UnsupportedFrame`] if the frame is a 4-address
-/// frame (`ToDS == 1` and `FromDS == 1`) or a Control/Extension frame.
-fn build_aad_from_meta(header: &[u8], frame_type: u8, is_qos: bool, out: &mut [u8; 30]) -> usize {
-    let is_data = frame_type == 2;
+/// IEEE 802.11-2016 Clause 12.5.3.3.3 from pre-validated header metadata.
+fn build_aad_from_meta(header: &[u8], meta: FrameHdrMeta, out: &mut [u8; 30]) -> usize {
+    let is_data = meta.frame_type == 2;
 
     out.fill(0);
     // Mask Subtype bits 4..6 (0x70) only on Data frames; keep on Mgmt frames.
     out[0] = if is_data { header[0] & 0x8F } else { header[0] };
     // Mask +HTC/Order on QoS Data; clear Retry/PwrMgt/MoreData, set Protected.
-    out[1] = if is_qos {
+    out[1] = if meta.is_qos {
         (header[1] & 0x47) | 0x40
     } else {
         (header[1] & 0xC7) | 0x40
@@ -700,13 +670,40 @@ fn build_aad_from_meta(header: &[u8], frame_type: u8, is_qos: bool, out: &mut [u
     out[20] = header[22] & 0x0F;
     out[21] = 0x00;
 
-    if is_qos {
-        out[22] = header[24] & 0x0F;
-        out[23] = 0x00;
-        24
-    } else {
-        22
+    let mut pos = 22;
+    if meta.addr4 {
+        out[pos..pos + 6].copy_from_slice(&header[24..30]);
+        pos += 6;
     }
+    if meta.is_qos {
+        out[pos] = header[meta.qc_offset] & 0x0F;
+        out[pos + 1] = 0x00;
+        pos += 2;
+    }
+    pos
+}
+
+/// Builds both CCMP AAD and Nonce from pre-validated 802.11 header metadata
+/// and a 48-bit packet number.
+fn build_aad_and_nonce_from_meta(
+    header: &[u8],
+    meta: FrameHdrMeta,
+    pn: u64,
+) -> ([u8; 30], usize, [u8; 13]) {
+    let mut aad = [0u8; 30];
+    let aad_len = build_aad_from_meta(header, meta, &mut aad);
+    let priority = if meta.is_qos {
+        header[meta.qc_offset] & 0x0F
+    } else if meta.frame_type == 0 {
+        0x10
+    } else {
+        0
+    };
+    let mut ta = [0u8; 6];
+    ta.copy_from_slice(&header[10..16]);
+    let nonce = ccmp_build_nonce(&ta, pn, priority);
+    zeroize_bytes(&mut ta);
+    (aad, aad_len, nonce)
 }
 
 /// Constructs the Additional Authentication Data (AAD) for CCMP-128 per
@@ -719,8 +716,8 @@ fn build_aad_from_meta(header: &[u8], frame_type: u8, is_qos: bool, out: &mut [u
 /// Returns [`CcmpMpduError::UnsupportedFrame`] if the frame is a 4-address
 /// frame (`ToDS == 1` and `FromDS == 1`) or a Control/Extension frame.
 pub fn ccmp_build_aad(header: &[u8], out: &mut [u8; 30]) -> Result<usize, CcmpMpduError> {
-    let (_hdr_len, frame_type, is_qos) = parse_mpdu_hdr_meta(header)?;
-    Ok(build_aad_from_meta(header, frame_type, is_qos, out))
+    let meta = parse_hdr_meta(header, false)?;
+    Ok(build_aad_from_meta(header, meta, out))
 }
 
 fn ccmp_encrypt_mpdu_parts(
@@ -744,7 +741,8 @@ fn ccmp_encrypt_mpdu_parts(
     if plain_len > u16::MAX as usize {
         return Err(CcmpMpduError::InvalidInputLength);
     }
-    let (hdr_len, frame_type, is_qos) = parse_mpdu_hdr_meta(hdr)?;
+    let meta = parse_hdr_meta(hdr, false)?;
+    let hdr_len = meta.hdr_len;
 
     let total_len = hdr_len
         .checked_add(8)
@@ -769,19 +767,8 @@ fn ccmp_encrypt_mpdu_parts(
     out_mpdu[ccmp_hdr_start + 6] = (pn >> 32) as u8;
     out_mpdu[ccmp_hdr_start + 7] = (pn >> 40) as u8;
 
-    let mut ta = [0u8; 6];
-    ta.copy_from_slice(&hdr[10..16]);
-    let priority = if is_qos {
-        hdr[24] & 0x0F
-    } else if frame_type == 0 {
-        0x10
-    } else {
-        0
-    };
-
-    let mut nonce = ccmp_build_nonce(&ta, pn, priority);
-    let mut aad = [0u8; 30];
-    let aad_len = build_aad_from_meta(&out_mpdu[..hdr_len], frame_type, is_qos, &mut aad);
+    let (mut aad, aad_len, mut nonce) =
+        build_aad_and_nonce_from_meta(&out_mpdu[..hdr_len], meta, pn);
 
     let payload_start = hdr_len + 8;
     let (crypt_out, tag_out) = out_mpdu[payload_start..total_len].split_at_mut(plain_len);
@@ -797,7 +784,6 @@ fn ccmp_encrypt_mpdu_parts(
     )
     .map_err(map_ccm_error);
 
-    zeroize_bytes(&mut ta);
     zeroize_bytes(&mut nonce);
     zeroize_bytes(&mut aad);
     res?;
@@ -882,7 +868,8 @@ pub fn ccmp_decrypt_mpdu(
     if mpdu.len() < 24 {
         return Err(CcmpMpduError::BufferTooSmall);
     }
-    let (hdr_len, frame_type, is_qos) = parse_mpdu_hdr_meta(mpdu)?;
+    let meta = parse_hdr_meta(mpdu, false)?;
+    let hdr_len = meta.hdr_len;
 
     let min_len = hdr_len
         .checked_add(16)
@@ -898,13 +885,7 @@ pub fn ccmp_decrypt_mpdu(
     }
 
     let key_id = (mpdu[hdr_len + 3] >> 6) & 0x03;
-    let iv = &mpdu[hdr_len..hdr_len + 8];
-    let pn = (u64::from(iv[0]))
-        | (u64::from(iv[1]) << 8)
-        | (u64::from(iv[4]) << 16)
-        | (u64::from(iv[5]) << 24)
-        | (u64::from(iv[6]) << 32)
-        | (u64::from(iv[7]) << 40);
+    let pn = ccmp_pn_from_iv(&mpdu[hdr_len..hdr_len + 8]);
     if pn == 0 || pn > MAX_CCMP_PN {
         return Err(CcmpMpduError::InvalidPacketNumber);
     }
@@ -917,19 +898,7 @@ pub fn ccmp_decrypt_mpdu(
         return Err(CcmpMpduError::BufferTooSmall);
     }
 
-    let mut ta = [0u8; 6];
-    ta.copy_from_slice(&mpdu[10..16]);
-    let priority = if is_qos {
-        mpdu[24] & 0x0F
-    } else if frame_type == 0 {
-        0x10
-    } else {
-        0
-    };
-
-    let mut nonce = ccmp_build_nonce(&ta, pn, priority);
-    let mut aad = [0u8; 30];
-    let aad_len = build_aad_from_meta(&mpdu[..hdr_len], frame_type, is_qos, &mut aad);
+    let (mut aad, aad_len, mut nonce) = build_aad_and_nonce_from_meta(&mpdu[..hdr_len], meta, pn);
 
     let ciphertext = &mpdu[hdr_len + 8..hdr_len + 8 + pt_len];
     let mic = &mpdu[hdr_len + 8 + pt_len..hdr_len + 16 + pt_len];
@@ -945,7 +914,6 @@ pub fn ccmp_decrypt_mpdu(
     )
     .map_err(map_ccm_error);
 
-    zeroize_bytes(&mut ta);
     zeroize_bytes(&mut nonce);
     zeroize_bytes(&mut aad);
     res?;
@@ -1679,5 +1647,79 @@ mod tests {
             Err(CcmpMpduError::BufferTooSmall)
         );
         assert_eq!(out, sentinel);
+    }
+
+    #[test]
+    fn test_ccmp_mpdu_ieee_annex_j_vector() {
+        // IEEE P802.11i / IEEE 802.11-2016 Annex J CCMP Test Vector 1
+        let tk: [u8; 16] = [
+            0xc9, 0x7c, 0x1f, 0x67, 0xce, 0x37, 0x11, 0x85, 0x51, 0x4a, 0x8a, 0x19, 0xf2, 0xbd,
+            0xd5, 0x2f,
+        ];
+        let pn: u64 = 0xb503_9776_e70c;
+        let key_id: u8 = 0;
+
+        let mac_header: [u8; 24] = [
+            0x08, 0x48, 0xc3, 0x2c, 0x0f, 0xd2, 0xe1, 0x28, 0xa5, 0x7c, 0x50, 0x30, 0xf1, 0x84,
+            0x44, 0x08, 0xab, 0xae, 0xa5, 0xb8, 0xfc, 0xba, 0x80, 0x33,
+        ];
+        let expected_aad: [u8; 22] = [
+            0x08, 0x40, 0x0f, 0xd2, 0xe1, 0x28, 0xa5, 0x7c, 0x50, 0x30, 0xf1, 0x84, 0x44, 0x08,
+            0xab, 0xae, 0xa5, 0xb8, 0xfc, 0xba, 0x00, 0x00,
+        ];
+        let expected_nonce: [u8; 13] = [
+            0x00, 0x50, 0x30, 0xf1, 0x84, 0x44, 0x08, 0xb5, 0x03, 0x97, 0x76, 0xe7, 0x0c,
+        ];
+        let plaintext: [u8; 20] = [
+            0xf8, 0xba, 0x1a, 0x55, 0xd0, 0x2f, 0x85, 0xae, 0x96, 0x7b, 0xb6, 0x2f, 0xb6, 0xcd,
+            0xa8, 0xeb, 0x7e, 0x78, 0xa0, 0x50,
+        ];
+        let expected_mpdu: [u8; 60] = [
+            // 24B MAC Header
+            0x08, 0x48, 0xc3, 0x2c, 0x0f, 0xd2, 0xe1, 0x28, 0xa5, 0x7c, 0x50, 0x30, 0xf1, 0x84,
+            0x44, 0x08, 0xab, 0xae, 0xa5, 0xb8, 0xfc, 0xba, 0x80, 0x33,
+            // 8B CCMP Header
+            0x0c, 0xe7, 0x00, 0x20, 0x76, 0x97, 0x03, 0xb5, // 20B Ciphertext
+            0xf3, 0xd0, 0xa2, 0xfe, 0x9a, 0x3d, 0xbf, 0x23, 0x42, 0xa6, 0x43, 0xe4, 0x32, 0x46,
+            0xe8, 0x0c, 0x3c, 0x04, 0xd0, 0x19, // 8B MIC
+            0x78, 0x45, 0xce, 0x0b, 0x16, 0xf9, 0x76, 0x23,
+        ];
+
+        let mut aad = [0u8; 30];
+        let aad_len = ccmp_build_aad(&mac_header, &mut aad).expect("annex J aad");
+        assert_eq!(aad_len, expected_aad.len());
+        assert_eq!(&aad[..aad_len], &expected_aad);
+
+        let ta: [u8; 6] = [0x50, 0x30, 0xf1, 0x84, 0x44, 0x08];
+        assert_eq!(ccmp_build_nonce(&ta, pn, 0), expected_nonce);
+
+        let mut out_mpdu = [0u8; 60];
+        let enc_len = ccmp_encrypt_mpdu(&tk, key_id, pn, &mac_header, &plaintext, &mut out_mpdu)
+            .expect("annex J encrypt");
+        assert_eq!(enc_len, expected_mpdu.len());
+        assert_eq!(out_mpdu, expected_mpdu);
+
+        let llc_snap: [u8; 8] = plaintext[..8].try_into().expect("8B prefix");
+        let mut split_mpdu = [0u8; 60];
+        let split_len = ccmp_encrypt_mpdu_split(
+            &tk,
+            key_id,
+            pn,
+            &mac_header,
+            &llc_snap,
+            &plaintext[8..],
+            &mut split_mpdu,
+        )
+        .expect("annex J split encrypt");
+        assert_eq!(split_len, expected_mpdu.len());
+        assert_eq!(split_mpdu, expected_mpdu);
+
+        let mut dec_plain = [0u8; 20];
+        let (dec_len, rx_key_id, rx_pn) =
+            ccmp_decrypt_mpdu(&tk, &expected_mpdu, &mut dec_plain).expect("annex J decrypt");
+        assert_eq!(dec_len, plaintext.len());
+        assert_eq!(rx_key_id, key_id);
+        assert_eq!(rx_pn, pn);
+        assert_eq!(dec_plain, plaintext);
     }
 }
