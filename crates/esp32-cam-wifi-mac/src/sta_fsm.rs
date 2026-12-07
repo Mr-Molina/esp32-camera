@@ -12,6 +12,7 @@ use crate::frames_80211::build_open_auth_req;
 use crate::frames_80211::build_probe_req;
 use crate::frames_80211::eth_parts_to_80211_data;
 use crate::frames_80211::eth_to_80211_data;
+use crate::frames_80211::eth_to_80211_data_hw_ccmp;
 use crate::frames_80211::parse_80211_header;
 use crate::frames_80211::parse_addba_req;
 use crate::frames_80211::parse_assoc_resp;
@@ -28,6 +29,7 @@ use crate::frames_80211::RxDataContext;
 use crate::frames_80211::RxDecapSlice;
 use crate::frames_80211::MAX_CCMP_PN;
 use crate::lmac_mmio::LmacError;
+use crate::lmac_mmio::TxCrypto;
 use crate::phy_bridge::PhyBridgeError;
 use crate::rate_ctrl::RateController;
 use crate::regs::WifiPhyRate;
@@ -249,6 +251,19 @@ pub trait StaTxSink {
         now_ms: u64,
     ) -> Result<(), StaError>;
 
+    /// Transmits an 802.11 MPDU at the given rate with an explicit [`TxCrypto`]
+    /// configuration.
+    fn send_mpdu_with_crypto(
+        &mut self,
+        mpdu: &[u8],
+        rate: WifiPhyRate,
+        wait_ack: bool,
+        _tx_crypto: TxCrypto,
+        now_ms: u64,
+    ) -> Result<(), StaError> {
+        self.send_mpdu(mpdu, rate, wait_ack, now_ms)
+    }
+
     /// Switches the active RF channel.
     fn on_channel_switch(&mut self, channel: u8) -> Result<(), StaError>;
 
@@ -311,6 +326,9 @@ struct EapolRxRef<'a> {
     ccmp: Option<CcmpRxMeta>,
 }
 
+/// Hardware MAC key table slot used for STA Pairwise Transient Key (PTK).
+pub(crate) const STA_PTK_KEY_SLOT: u8 = 4;
+
 /// Pure-Rust IEEE 802.11 STA MAC Core.
 pub struct StaMacCore {
     sta_mac: [u8; 6],
@@ -353,6 +371,7 @@ pub struct StaMacCore {
     tx_buf: [u8; 1600],
     data_tx_primary_ok: u32,
     data_tx_fallback_ok: u32,
+    use_hw_ccmp_tx: bool,
 }
 
 impl Drop for StaMacCore {
@@ -410,6 +429,7 @@ impl StaMacCore {
                 tx_buf: _,
                 data_tx_primary_ok: _,
                 data_tx_fallback_ok: _,
+                use_hw_ccmp_tx: _,
             } = s;
         };
 
@@ -469,6 +489,7 @@ impl StaMacCore {
                 .write_bytes(0, 1600);
             core::ptr::addr_of_mut!((*ptr).data_tx_primary_ok).write(0);
             core::ptr::addr_of_mut!((*ptr).data_tx_fallback_ok).write(0);
+            core::ptr::addr_of_mut!((*ptr).use_hw_ccmp_tx).write(false);
             slot.assume_init_mut()
         }
     }
@@ -517,6 +538,7 @@ impl StaMacCore {
             tx_buf: [0u8; 1600],
             data_tx_primary_ok: 0,
             data_tx_fallback_ok: 0,
+            use_hw_ccmp_tx: false,
         }
     }
 
@@ -568,6 +590,31 @@ impl StaMacCore {
     #[must_use]
     pub const fn data_tx_counts(&self) -> (u32, u32) {
         (self.data_tx_primary_ok, self.data_tx_fallback_ok)
+    }
+
+    /// Enables or disables hardware CCMP encryption for STA data frame TX.
+    ///
+    /// Defaults to `false` (`TxCrypto::SoftwareBypass`).
+    pub fn set_hw_ccmp_tx(&mut self, enabled: bool) {
+        self.use_hw_ccmp_tx = enabled;
+    }
+
+    /// Returns `true` when hardware CCMP encryption is enabled for STA data TX.
+    #[must_use]
+    pub const fn hw_ccmp_tx(&self) -> bool {
+        self.use_hw_ccmp_tx
+    }
+
+    /// Returns the [`TxCrypto`] mode used for STA data frame TX.
+    #[must_use]
+    pub(crate) const fn data_tx_crypto(&self) -> TxCrypto {
+        if self.use_hw_ccmp_tx {
+            TxCrypto::Hardware {
+                key_slot: STA_PTK_KEY_SLOT,
+            }
+        } else {
+            TxCrypto::SoftwareBypass
+        }
     }
 
     /// Returns the current state machine status.
@@ -894,7 +941,11 @@ impl StaMacCore {
     ) -> Result<usize, StaError> {
         let tk = self.ptk.as_ref().ok_or(StaError::NotConnected)?;
         let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
-        let len = eth_to_80211_data(out_mpdu, eth_frame, bssid, seq, Some((tk, 0u8, pn)))?;
+        let len = if self.use_hw_ccmp_tx {
+            eth_to_80211_data_hw_ccmp(out_mpdu, eth_frame, &bssid, &self.sta_mac, seq, 0, pn)?
+        } else {
+            eth_to_80211_data(out_mpdu, eth_frame, bssid, seq, Some((tk, 0u8, pn)))?
+        };
         Ok(len)
     }
 
@@ -920,12 +971,29 @@ impl StaMacCore {
         sink: &mut dyn StaTxSink,
     ) -> Result<(), StaError> {
         let (bssid, pn, seq) = self.begin_staged_eth_tx(now_ms, sink)?;
-        let tk = self.ptk.as_ref().ok_or(StaError::NotConnected)?;
-        let tx_key = Some((tk, 0u8, pn));
-
-        let len = eth_to_80211_data(&mut self.tx_buf, eth_frame, bssid, seq, tx_key)?;
+        let tx_crypto = self.data_tx_crypto();
+        let len = if self.use_hw_ccmp_tx {
+            eth_to_80211_data_hw_ccmp(
+                &mut self.tx_buf,
+                eth_frame,
+                &bssid,
+                &self.sta_mac,
+                seq,
+                0,
+                pn,
+            )?
+        } else {
+            let tk = self.ptk.as_ref().ok_or(StaError::NotConnected)?;
+            eth_to_80211_data(&mut self.tx_buf, eth_frame, bssid, seq, Some((tk, 0u8, pn)))?
+        };
         let mut used_fallback = false;
-        let res = match sink.send_mpdu(&self.tx_buf[..len], WifiPhyRate::Rate11mS, true, now_ms) {
+        let res = match sink.send_mpdu_with_crypto(
+            &self.tx_buf[..len],
+            WifiPhyRate::Rate11mS,
+            true,
+            tx_crypto,
+            now_ms,
+        ) {
             Ok(()) => Ok(()),
             Err(e @ StaError::Hardware(LmacError::TxDrainFailed | LmacError::TxBusy)) => Err(e),
             Err(_) => {
@@ -933,14 +1001,24 @@ impl StaMacCore {
                 // FC Retry is masked in CCMP AAD so the MIC remains valid.
                 self.tx_buf[1] |= 0x08;
                 used_fallback = true;
-                match sink.send_mpdu(&self.tx_buf[..len], WifiPhyRate::Rate6m, true, now_ms) {
+                match sink.send_mpdu_with_crypto(
+                    &self.tx_buf[..len],
+                    WifiPhyRate::Rate6m,
+                    true,
+                    tx_crypto,
+                    now_ms,
+                ) {
                     Ok(()) => Ok(()),
                     Err(e @ StaError::Hardware(LmacError::TxDrainFailed | LmacError::TxBusy)) => {
                         Err(e)
                     }
-                    Err(_) => {
-                        sink.send_mpdu(&self.tx_buf[..len], WifiPhyRate::Rate1mL, true, now_ms)
-                    }
+                    Err(_) => sink.send_mpdu_with_crypto(
+                        &self.tx_buf[..len],
+                        WifiPhyRate::Rate1mL,
+                        true,
+                        tx_crypto,
+                        now_ms,
+                    ),
                 }
             }
         };
@@ -1597,7 +1675,7 @@ impl StaMacCore {
                         self.unicast_rx_pn_non_qos = 0;
                     }
                     if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                        sink.on_install_ccmp_key(4, 0, bssid, &tk)?;
+                        sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)?;
                     }
                     volatile_zeroize(&mut tk);
                 }
@@ -2770,6 +2848,122 @@ mod tests {
         assert_eq!(
             fsm.handle_rx_mpdu_into(&enc[..enc_len], -40, false, 1000, &mut sink, &mut eth_out),
             Err(StaError::ReplayDetected)
+        );
+    }
+
+    #[test]
+    fn test_sta_mac_core_transmit_eth_hw_ccmp_mode() {
+        struct CryptoCaptureSink {
+            calls: [(TxCrypto, WifiPhyRate, u8, usize); 4],
+            count: usize,
+            fail_first: bool,
+        }
+
+        impl StaTxSink for CryptoCaptureSink {
+            fn send_mpdu(
+                &mut self,
+                _mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                Ok(())
+            }
+
+            fn send_mpdu_with_crypto(
+                &mut self,
+                mpdu: &[u8],
+                rate: WifiPhyRate,
+                _wait_ack: bool,
+                tx_crypto: TxCrypto,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                let fc1 = mpdu.get(1).copied().unwrap_or(0);
+                if self.count < self.calls.len() {
+                    self.calls[self.count] = (tx_crypto, rate, fc1, mpdu.len());
+                }
+                self.count += 1;
+                if self.fail_first && self.count == 1 {
+                    return Err(StaError::Hardware(LmacError::TxTimeout));
+                }
+                Ok(())
+            }
+
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x1234_5678)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut fsm = StaMacCore::new(sta_mac);
+        assert!(!fsm.hw_ccmp_tx());
+        fsm.state = StaState::Connected;
+        fsm.ptk = Some([0x55u8; 16]);
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 1,
+            rssi: -40,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ..EMPTY_CANDIDATE
+        });
+
+        let mut eth = [0u8; 24];
+        eth[0..6].copy_from_slice(&bssid);
+        eth[6..12].copy_from_slice(&sta_mac);
+        eth[12..14].copy_from_slice(&[0x08, 0x00]);
+        eth[14..24].copy_from_slice(b"0123456789");
+
+        let mut sink = CryptoCaptureSink {
+            calls: [(TxCrypto::None, WifiPhyRate::Rate1mL, 0, 0); 4],
+            count: 0,
+            fail_first: true,
+        };
+
+        // Default: SoftwareBypass
+        fsm.transmit_eth(&eth, 100, &mut sink).expect("sw tx");
+        assert_eq!(sink.count, 2);
+        assert_eq!(sink.calls[0].0, TxCrypto::SoftwareBypass);
+        assert_eq!(sink.calls[1].0, TxCrypto::SoftwareBypass);
+        assert_eq!(sink.calls[1].2 & 0x08, 0x08);
+
+        // Enable HW CCMP TX: Hardware { key_slot: 4 } + Retry FC1 |= 0x08 on fallback
+        fsm.set_hw_ccmp_tx(true);
+        assert!(fsm.hw_ccmp_tx());
+        sink.count = 0;
+        sink.fail_first = true;
+        fsm.transmit_eth(&eth, 200, &mut sink).expect("hw tx");
+        assert_eq!(sink.count, 2);
+        assert_eq!(
+            sink.calls[0],
+            (
+                TxCrypto::Hardware { key_slot: 4 },
+                WifiPhyRate::Rate11mS,
+                0x41,
+                60
+            )
+        );
+        assert_eq!(
+            sink.calls[1],
+            (
+                TxCrypto::Hardware { key_slot: 4 },
+                WifiPhyRate::Rate6m,
+                0x49,
+                60
+            )
         );
     }
 }

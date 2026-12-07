@@ -22,9 +22,6 @@ const MAX_TX_DRAIN_POLLS: u32 = 200;
 /// Maximum poll iterations waiting for `RX_CTRL_BIT_RELOAD` to self-clear.
 const MAX_RX_RELOAD_POLLS: u32 = 10_000;
 
-/// Software-CCMP TX bypass bits (`tx_info[16] = 0xC0 << 17`) in `TX_PLCP1_REG[24:17]`.
-const TX_PLCP1_SW_CRYPTO_BYPASS_BITS: u32 = 0xC0u32 << 17;
-
 /// Singleton acquisition guard for [`HardwareWifiMmioBus::take`].
 static HW_BUS_TAKEN: AtomicBool = AtomicBool::new(false);
 
@@ -58,6 +55,8 @@ pub enum LmacError {
     RngHealthCheckFailed,
     /// eFuse factory MAC failed CRC-8 or unicast/non-zero validation.
     InvalidEfuseMac,
+    /// Invalid parameter supplied to an LMAC operation (e.g., key slot or interface ID out of range).
+    InvalidParam,
 }
 
 impl fmt::Display for LmacError {
@@ -90,7 +89,91 @@ impl fmt::Display for LmacError {
             Self::InvalidEfuseMac => {
                 f.write_str("eFuse factory MAC failed CRC-8 or unicast validation")
             }
+            Self::InvalidParam => f.write_str("invalid LMAC parameter"),
         }
+    }
+}
+
+/// Hardware / software encryption mode programmed into `TX_PLCP1_REG[24:17]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxCrypto {
+    /// Unprotected frame (crypto bits `24:17` cleared).
+    None,
+    /// Software-encrypted MPDU bypassing hardware TX CCMP engine (`0xC0 << 17`).
+    SoftwareBypass,
+    /// Hardware CCMP encryption using MAC key table slot (`0..25`).
+    Hardware {
+        /// Key table slot index (`0..25`).
+        key_slot: u8,
+    },
+}
+
+/// Builds a validated `TX_PLCP1_REG` (`0x3FF7_4258`) configuration word.
+///
+/// Validates that `mpdu_len + 4` (802.11 FCS) fits in `TX_PLCP1_LEN_MASK`,
+/// `key_slot < KEY_SLOT_COUNT` (`25`), and `interface_id <= 3`.
+pub fn build_tx_plcp1(
+    mpdu_len: usize,
+    rate: WifiPhyRate,
+    tx_crypto: TxCrypto,
+    interface_id: u8,
+    bandwidth: bool,
+) -> Result<u32, LmacError> {
+    if mpdu_len == 0 {
+        return Err(LmacError::InvalidPayloadLength);
+    }
+    let psdu_len = mpdu_len
+        .checked_add(4)
+        .filter(|&n| n <= regs::TX_PLCP1_LEN_MASK as usize)
+        .ok_or(LmacError::InvalidPayloadLength)? as u32;
+
+    if interface_id > 3 {
+        return Err(LmacError::InvalidParam);
+    }
+
+    let crypto_bits = match tx_crypto {
+        TxCrypto::None => 0,
+        TxCrypto::SoftwareBypass => regs::TX_PLCP1_SW_CRYPTO_BYPASS_BITS,
+        TxCrypto::Hardware { key_slot } => {
+            if usize::from(key_slot) >= regs::KEY_SLOT_COUNT {
+                return Err(LmacError::InvalidParam);
+            }
+            ((u32::from(key_slot) << regs::TX_PLCP1_KEY_SLOT_SHIFT) & regs::TX_PLCP1_KEY_SLOT_MASK)
+                | regs::TX_PLCP1_HW_CRYPTO_BIT
+        }
+    };
+
+    let rate_bits =
+        (u32::from(rate.hw_code()) << regs::TX_PLCP1_RATE_SHIFT) & regs::TX_PLCP1_RATE_MASK;
+    let ht_bit = if rate.is_ht() {
+        regs::TX_PLCP1_IS_HT
+    } else {
+        0
+    };
+    let bw_bit = if bandwidth {
+        regs::TX_PLCP1_BANDWIDTH_BIT
+    } else {
+        0
+    };
+    let iface_bits =
+        (u32::from(interface_id) << regs::TX_PLCP1_INTERFACE_SHIFT) & regs::TX_PLCP1_INTERFACE_MASK;
+
+    Ok((psdu_len & regs::TX_PLCP1_LEN_MASK)
+        | rate_bits
+        | crypto_bits
+        | ht_bit
+        | bw_bit
+        | iface_bits)
+}
+
+/// Infers the legacy default [`TxCrypto`] mode from an MPDU's `FC[1]` Protected flag.
+#[inline]
+#[must_use]
+pub(crate) const fn default_tx_crypto(mpdu: &[u8]) -> TxCrypto {
+    if mpdu.len() >= 2 && (mpdu[1] & 0x40) != 0 {
+        TxCrypto::SoftwareBypass
+    } else {
+        TxCrypto::None
     }
 }
 
@@ -1445,7 +1528,8 @@ impl<B: WifiMmioBus> LmacHal<B> {
     }
 
     /// Programs TX DMA/PLCP registers and triggers hardware transmission without
-    /// blocking or spinning for completion.
+    /// blocking or spinning for completion, defaulting to [`TxCrypto::SoftwareBypass`]
+    /// when the MPDU `Protected` bit (`FC1 & 0x40`) is set or [`TxCrypto::None`] otherwise.
     ///
     /// Callers must poll [`Self::poll_tx_once`] (and [`Self::abort_tx_timeout`]
     /// if a software deadline expires) to reclaim ownership of the TX DMA slot.
@@ -1457,6 +1541,27 @@ impl<B: WifiMmioBus> LmacHal<B> {
         dur_us: u16,
         wait_ack: bool,
     ) -> Result<(), LmacError> {
+        self.submit_tx_async_with_crypto(
+            desc_addr,
+            mpdu,
+            rate,
+            dur_us,
+            wait_ack,
+            default_tx_crypto(mpdu),
+        )
+    }
+
+    /// Programs TX DMA/PLCP registers with explicit [`TxCrypto`] mode and triggers
+    /// hardware transmission without blocking or spinning for completion.
+    pub fn submit_tx_async_with_crypto(
+        &mut self,
+        desc_addr: u32,
+        mpdu: &[u8],
+        rate: WifiPhyRate,
+        dur_us: u16,
+        wait_ack: bool,
+        tx_crypto: TxCrypto,
+    ) -> Result<(), LmacError> {
         let mpdu_len = mpdu.len();
         if mpdu_len == 0 || mpdu_len > 1600 {
             return Err(LmacError::InvalidPayloadLength);
@@ -1467,6 +1572,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
         }
         // M-073: Validate alignment and ESP32 internal DRAM bounds on Xtensa.
         validate_dma_desc_addr(desc_addr)?;
+        let plcp1 = build_tx_plcp1(mpdu_len, rate, tx_crypto, 0, true)?;
 
         // 1. Program EDCA transmission timeout via RMW preserving upper bits.
         let r_edca = self.bus.read_reg(regs::TX_TIMEOUT_EDCA_REG);
@@ -1476,24 +1582,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
         );
 
         // 2. Program PLCP1 parameters.
-        // Hardware TX_PLCP1_REG bits [11:0] require the PSDU length, which
-        // includes the 4-byte hardware-appended 802.11 FCS (MPDU length + 4).
         let psdu_len = (mpdu_len as u32).saturating_add(4);
-        let is_ht_u32 = if rate.is_ht() { 1u32 } else { 0u32 };
-        // Vendor `ieee80211_ccmp_encrypt` sets `tx_info[16] = 0xC0` when FC[1]
-        // Protected (0x40) is set, and `mac_tx_set_plcp1` shifts `(u32)tx_info[16] << 17`
-        // into `TX_PLCP1_REG[24:17]` (`0x0180_0000`) so hardware skips TX encryption
-        // without toggling `HW_CRYPTO_DISABLE_START` (preserving RX HW decryption).
-        let sw_crypto_bypass = if mpdu.len() >= 2 && (mpdu[1] & 0x40) != 0 {
-            TX_PLCP1_SW_CRYPTO_BYPASS_BITS
-        } else {
-            0
-        };
-        let plcp1 = ((is_ht_u32 << 9) << 16)
-            | sw_crypto_bypass
-            | (u32::from(rate.hw_code() & 0x1F) << 12)
-            | (psdu_len & 0xFFF)
-            | regs::TX_PLCP1_BANDWIDTH_BIT;
         self.bus.write_reg(regs::TX_PLCP1_REG, plcp1);
 
         // 3. Program PLCP2 antenna via RMW preserving upper bits (M-167).
@@ -1609,7 +1698,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
     }
 
     /// Submits a frame for transmission and polls until completion, error,
-    /// or timeout.
+    /// or timeout, inferring [`TxCrypto`] from the MPDU `Protected` flag.
     pub fn submit_and_poll_tx(
         &mut self,
         desc_addr: u32,
@@ -1619,6 +1708,30 @@ impl<B: WifiMmioBus> LmacHal<B> {
         wait_ack: bool,
         max_polls: u32,
     ) -> Result<(), LmacError> {
+        self.submit_and_poll_tx_with_crypto(
+            desc_addr,
+            mpdu,
+            rate,
+            dur_us,
+            wait_ack,
+            default_tx_crypto(mpdu),
+            max_polls,
+        )
+    }
+
+    /// Submits a frame for transmission with an explicit [`TxCrypto`] mode and
+    /// polls until completion, error, or timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_and_poll_tx_with_crypto(
+        &mut self,
+        desc_addr: u32,
+        mpdu: &[u8],
+        rate: WifiPhyRate,
+        dur_us: u16,
+        wait_ack: bool,
+        tx_crypto: TxCrypto,
+        max_polls: u32,
+    ) -> Result<(), LmacError> {
         if mpdu.is_empty() || mpdu.len() > 1600 {
             return Err(LmacError::InvalidPayloadLength);
         }
@@ -1626,7 +1739,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
         if max_polls == 0 || max_polls > MAX_TX_POLLS {
             return Err(LmacError::InvalidPollCount);
         }
-        self.submit_tx_async(desc_addr, mpdu, rate, dur_us, wait_ack)?;
+        self.submit_tx_async_with_crypto(desc_addr, mpdu, rate, dur_us, wait_ack, tx_crypto)?;
 
         let mut poll = 0;
         while poll < max_polls {
@@ -2550,5 +2663,70 @@ mod tests {
         mock.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
         let mut stuck_hal = LmacHal::new(mock);
         assert_eq!(stuck_hal.abort_tx_timeout(), LmacError::TxDrainFailed);
+    }
+
+    #[test]
+    fn test_plcp1_fields_match_reference_layout() {
+        let mut mock = MockWifiMmioBus::new();
+        mock.auto_tx_done = true;
+        let mut hal = LmacHal::new(mock);
+
+        let mpdu = [0u8; 100];
+        assert_eq!(
+            hal.submit_tx_async_with_crypto(
+                0x3FFE_1000,
+                &mpdu,
+                WifiPhyRate::Rate11mS,
+                40,
+                true,
+                TxCrypto::Hardware { key_slot: 4 },
+            ),
+            Ok(())
+        );
+        let expected = (104 & regs::TX_PLCP1_LEN_MASK)
+            | ((0x07 << regs::TX_PLCP1_RATE_SHIFT) & regs::TX_PLCP1_RATE_MASK)
+            | ((4 << regs::TX_PLCP1_KEY_SLOT_SHIFT) & regs::TX_PLCP1_KEY_SLOT_MASK)
+            | regs::TX_PLCP1_HW_CRYPTO_BIT
+            | regs::TX_PLCP1_BANDWIDTH_BIT;
+        assert_eq!(expected, 0x1088_7068);
+        assert_eq!(hal.bus().reg(regs::TX_PLCP1_REG), 0x1088_7068);
+
+        // Key slot >= KEY_SLOT_COUNT (25) must fail cleanly without touching MMIO.
+        let writes_before = hal.bus().write_count;
+        assert_eq!(
+            hal.submit_tx_async_with_crypto(
+                0x3FFE_1000,
+                &mpdu,
+                WifiPhyRate::Rate11mS,
+                40,
+                true,
+                TxCrypto::Hardware { key_slot: 25 },
+            ),
+            Err(LmacError::InvalidParam)
+        );
+        assert_eq!(hal.bus().write_count, writes_before);
+    }
+
+    #[test]
+    fn test_plcp1_unprotected_frame_has_no_crypto_bits() {
+        let mut mock = MockWifiMmioBus::new();
+        mock.auto_tx_done = true;
+        let mut hal = LmacHal::new(mock);
+
+        let mut mgmt_mpdu = [0u8; 40];
+        mgmt_mpdu[0] = 0xB0; // Auth
+        mgmt_mpdu[1] = 0x00;
+        assert_eq!(
+            hal.submit_tx_async_with_crypto(
+                0x3FFE_1000,
+                &mgmt_mpdu,
+                WifiPhyRate::Rate6m,
+                40,
+                true,
+                TxCrypto::None,
+            ),
+            Ok(())
+        );
+        assert_eq!(hal.bus().reg(regs::TX_PLCP1_REG) & 0x01FE_0000, 0);
     }
 }

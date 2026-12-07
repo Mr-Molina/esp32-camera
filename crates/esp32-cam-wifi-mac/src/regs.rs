@@ -421,8 +421,28 @@ pub const TX_PLCP0_NO_ACK: u32 = 0x0000_0000;
 
 /// TX PLCP1 register.
 pub const TX_PLCP1_REG: u32 = 0x3FF7_4258;
+/// PSDU length mask (`[11:0]`, MPDU length + 4-byte FCS) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_LEN_MASK: u32 = 0x0FFF;
+/// PHY rate field shift (`[16:12]`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_RATE_SHIFT: u32 = 12;
+/// PHY rate field mask (`[16:12]`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_RATE_MASK: u32 = 0x1F << TX_PLCP1_RATE_SHIFT;
+/// Hardware key table slot shift (`[21:17]`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_KEY_SLOT_SHIFT: u32 = 17;
+/// Hardware key table slot mask (`[21:17]`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_KEY_SLOT_MASK: u32 = 0x1F << TX_PLCP1_KEY_SLOT_SHIFT;
+/// Hardware TX CCMP encryption enable bit (`1 << 23`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_HW_CRYPTO_BIT: u32 = 1 << 23;
+/// Software-CCMP TX bypass bits (`tx_info[16] = 0xC0 << 17`) in `TX_PLCP1_REG[24:17]`.
+pub const TX_PLCP1_SW_CRYPTO_BYPASS_BITS: u32 = 0xC0 << TX_PLCP1_KEY_SLOT_SHIFT;
+/// 802.11n HT PHY rate flag (`1 << 25`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_IS_HT: u32 = 1 << 25;
 /// Bandwidth bit (`1 << 28`) in `TX_PLCP1_REG`.
 pub const TX_PLCP1_BANDWIDTH_BIT: u32 = 0x1000_0000;
+/// MAC interface / VIF index shift (`[31:30]`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_INTERFACE_SHIFT: u32 = 30;
+/// MAC interface / VIF index mask (`[31:30]`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_INTERFACE_MASK: u32 = 0x3 << TX_PLCP1_INTERFACE_SHIFT;
 /// TX PLCP2 register.
 pub const TX_PLCP2_REG: u32 = 0x3FF7_425C;
 /// TX HT-SIG1 register.
