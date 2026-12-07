@@ -159,10 +159,39 @@ const RX_ETH_QUEUE_CAP: usize = MAX_RX_PER_POLL;
 /// Batch interval (in recycled RX descriptors) between `reload_rx_dma()` pulses.
 const RX_DMA_RELOAD_BATCH: usize = 4;
 
+/// Ethernet-II maximum transmission unit advertised via `smoltcp`
+/// [`smoltcp::phy::Device::capabilities`].
+const STA_MAX_TRANSMISSION_UNIT: usize = 1514;
+
 /// Maximum outbound Ethernet-II frame length accepted from `smoltcp` staging.
 /// Leaves 64 bytes of headroom inside [`WifiTxSlot<1600>`] for 802.11 QoS,
 /// CCMP IV/MIC, and 4-byte hardware FCS overhead (`<= 40` bytes).
 const TX_ETH_STAGING_MAX: usize = 1536;
+
+const _: () = assert!(STA_MAX_TRANSMISSION_UNIT <= TX_ETH_STAGING_MAX);
+
+/// Cold stack scratch buffer ceiling for [`drop_tx_token_with_scratch`] when a
+/// `TxToken` must be consumed and dropped without arming TX DMA (`len <= 2048`).
+const TX_TOKEN_FALLBACK_SCRATCH_BYTES: usize = 2048;
+
+const _: () = assert!(TX_ETH_STAGING_MAX <= TX_TOKEN_FALLBACK_SCRATCH_BYTES);
+
+/// Cold stack-allocated drop buffer for `TxToken::consume` fallback paths
+/// (contended TX slot/pending frame or oversize `len` up to
+/// [`TX_TOKEN_FALLBACK_SCRATCH_BYTES`] = 2048 B).
+///
+/// Isolating the `[u8; 2048]` temporary in a `#[inline(never)]` helper avoids
+/// any permanent `.bss`/`.data` DRAM reservation and keeps the hot path stack
+/// frame small. Requests exceeding the 2048 B ceiling receive `&mut []`.
+#[inline(never)]
+fn drop_tx_token_with_scratch<R, F: FnOnce(&mut [u8]) -> R>(len: usize, f: F) -> R {
+    if len <= TX_TOKEN_FALLBACK_SCRATCH_BYTES {
+        let mut scratch = [0u8; TX_TOKEN_FALLBACK_SCRATCH_BYTES];
+        f(&mut scratch[..len])
+    } else {
+        f(&mut [])
+    }
+}
 
 /// Timeout per asynchronous STA data TX rate attempt (`Rate11mL`, `Rate11mS`,
 /// `Rate6m`) before aborting and stepping down the rate inside `poll()`.
@@ -685,7 +714,7 @@ impl<B: WifiMmioBus> DriverTxState<B> {
         }
         if len > TX_ETH_STAGING_MAX || !self.tx_pending_idle() || self.tx_slot.is_in_flight() {
             self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
-            return f(&mut []);
+            return drop_tx_token_with_scratch(len, f);
         }
         let result = f(&mut self.sta.tx_buf_mut()[..len]);
         self.transmit_smol_tx_buf(len);
@@ -2004,7 +2033,7 @@ impl<B: WifiMmioBus> smoltcp::phy::Device for Esp32StaWifiDriver<B> {
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
         let mut caps = smoltcp::phy::DeviceCapabilities::default();
         caps.medium = smoltcp::phy::Medium::Ethernet;
-        caps.max_transmission_unit = 1514;
+        caps.max_transmission_unit = STA_MAX_TRANSMISSION_UNIT;
         caps.max_burst_size = Some(RX_ETH_QUEUE_CAP);
         caps
     }
@@ -2505,8 +2534,9 @@ mod tests {
         let driver = unsafe { driver_pin.as_mut().get_unchecked_mut() };
         let tx = driver.transmit(Instant::from_millis(0)).expect("tx token");
         let seen_len = tx.consume(2000, |buf| buf.len());
-        assert_eq!(seen_len, 0);
+        assert_eq!(seen_len, 2000);
         assert_eq!(driver.pending_eth_tx_failures(), 1);
+        assert!(!driver.tx_slot().is_in_flight());
     }
 
     #[test]
@@ -5037,5 +5067,53 @@ mod tests {
             &[0x02, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00]
         );
         assert_eq!(&retry_buf[52..60], &[0u8; 8]);
+    }
+
+    #[test]
+    fn test_tx_token_oversize_len_gets_full_length_buffer() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut driver = alloc_test_driver(bus);
+        driver
+            .as_mut()
+            .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]))
+            .expect("init_pinned");
+        // JUSTIFICATION: Heap-pinned local driver never moved after init.
+        // SAFETY: `driver` stays pinned on the heap for the entire test lifetime.
+        let drv = unsafe { driver.as_mut().get_unchecked_mut() };
+
+        let tx_tok = drv
+            .transmit(Instant::from_millis(0))
+            .expect("idle driver yields TxToken");
+        let observed_len = tx_tok.consume(2000, |b| {
+            b.fill(0xAA);
+            b.len()
+        });
+        assert_eq!(observed_len, 2000);
+        assert_eq!(drv.pending_eth_tx_failures(), 1);
+        assert!(!drv.tx_slot().is_in_flight());
+        assert!(drv.tx.tx_pending_idle());
+
+        // Verify busy-fallback when `tx_pending` is active also yields an exact `len` buffer.
+        drv.tx.tx_pending = Some(PendingStaTx {
+            mpdu_len: 64,
+            rate: WifiPhyRate::Rate11mL,
+            started_ms: 0,
+            used_fallback: false,
+            tx_crypto: TxCrypto::None,
+        });
+        let busy_len = drv.tx.consume_tx_token(128, |b| {
+            b.fill(0x11);
+            b.len()
+        });
+        assert_eq!(busy_len, 128);
+        assert_eq!(drv.pending_eth_tx_failures(), 2);
+        assert!(!drv.tx_slot().is_in_flight());
     }
 }
