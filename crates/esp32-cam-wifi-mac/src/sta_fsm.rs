@@ -280,7 +280,7 @@ pub trait StaTxSink {
     }
 }
 
-const MAX_SCAN_CANDIDATES: usize = 16;
+const MAX_SCAN_CANDIDATES: usize = 8;
 const MAX_FAILED_BSSIDS: usize = 8;
 const FAILED_BSSID_PENALTY: i32 = 200;
 const SCAN_CHANNEL_DWELL_MS: u64 = 90;
@@ -748,13 +748,18 @@ impl StaMacCore {
                             seq,
                             false,
                         )?;
-                        sink.send_mpdu(
+                        match sink.send_mpdu(
                             &self.tx_buf[..len],
                             self.rate_ctrl.mgmt_rate(),
                             true,
                             now_ms,
-                        )?;
-                        self.last_tx_or_rx_ms = now_ms;
+                        ) {
+                            Ok(()) => {
+                                self.last_tx_or_rx_ms = now_ms;
+                            }
+                            Err(StaError::Hardware(LmacError::TxBusy)) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
             }
@@ -922,7 +927,7 @@ impl StaMacCore {
         let mut used_fallback = false;
         let res = match sink.send_mpdu(&self.tx_buf[..len], WifiPhyRate::Rate11mS, true, now_ms) {
             Ok(()) => Ok(()),
-            Err(e @ StaError::Hardware(LmacError::TxDrainFailed)) => Err(e),
+            Err(e @ StaError::Hardware(LmacError::TxDrainFailed | LmacError::TxBusy)) => Err(e),
             Err(_) => {
                 // Set 802.11 Retry bit (FC1 bit 3) on fallback retransmission;
                 // FC Retry is masked in CCMP AAD so the MIC remains valid.
@@ -930,14 +935,18 @@ impl StaMacCore {
                 used_fallback = true;
                 match sink.send_mpdu(&self.tx_buf[..len], WifiPhyRate::Rate6m, true, now_ms) {
                     Ok(()) => Ok(()),
-                    Err(e @ StaError::Hardware(LmacError::TxDrainFailed)) => Err(e),
+                    Err(e @ StaError::Hardware(LmacError::TxDrainFailed | LmacError::TxBusy)) => {
+                        Err(e)
+                    }
                     Err(_) => {
                         sink.send_mpdu(&self.tx_buf[..len], WifiPhyRate::Rate1mL, true, now_ms)
                     }
                 }
             }
         };
-        self.record_eth_tx_outcome(res.is_ok(), used_fallback, now_ms);
+        if !matches!(res, Err(StaError::Hardware(LmacError::TxBusy))) {
+            self.record_eth_tx_outcome(res.is_ok(), used_fallback, now_ms);
+        }
         res
     }
 
@@ -2559,6 +2568,35 @@ mod tests {
         assert_eq!(drain6m_sink.call_count, 2);
         assert_eq!(drain6m_sink.calls[0].0, WifiPhyRate::Rate11mS);
         assert_eq!(drain6m_sink.calls[1].0, WifiPhyRate::Rate6m);
+        assert_eq!(fsm.data_tx_counts(), (1, 1));
+
+        // PERF-040: LmacError::TxBusy backpressure on Rate11mS or Rate6m must
+        // short-circuit immediately without retrying lower rates or penalizing rate_ctrl.
+        let mut busy_sink = RetryRecordingSink::new([
+            Some(StaError::Hardware(LmacError::TxBusy)),
+            None,
+            None,
+            None,
+        ]);
+        let rate_before = fsm.rate_controller().current_data_rate();
+        let busy_res = fsm.transmit_eth(&eth_frame, 4_500, &mut busy_sink);
+        assert_eq!(busy_res, Err(StaError::Hardware(LmacError::TxBusy)));
+        assert_eq!(busy_sink.call_count, 1);
+        assert_eq!(busy_sink.calls[0].0, WifiPhyRate::Rate11mS);
+        assert_eq!(fsm.data_tx_counts(), (1, 1));
+        assert_eq!(fsm.rate_controller().current_data_rate(), rate_before);
+
+        let mut busy6m_sink = RetryRecordingSink::new([
+            Some(StaError::Hardware(LmacError::TxTimeout)),
+            Some(StaError::Hardware(LmacError::TxBusy)),
+            None,
+            None,
+        ]);
+        let busy6m_res = fsm.transmit_eth(&eth_frame, 4_600, &mut busy6m_sink);
+        assert_eq!(busy6m_res, Err(StaError::Hardware(LmacError::TxBusy)));
+        assert_eq!(busy6m_sink.call_count, 2);
+        assert_eq!(busy6m_sink.calls[0].0, WifiPhyRate::Rate11mS);
+        assert_eq!(busy6m_sink.calls[1].0, WifiPhyRate::Rate6m);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
     }
 

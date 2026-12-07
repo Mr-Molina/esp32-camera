@@ -4645,12 +4645,12 @@ Content-Type: image/jpeg\r\nContent-Length: 43\r\n\r\n";
     #[test]
     fn test_challenger_6_port80_update_get_html() {
         let mut server = test_server();
-        let mut resp_buf = [0u8; 4096];
+        let mut resp_buf = alloc::boxed::Box::new([0u8; 4096]);
         let resp = server
             .handle_raw_request(
                 ServerPort::Control,
                 b"GET /update HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
-                &mut resp_buf,
+                &mut *resp_buf,
             )
             .expect("GET /update should succeed");
         let view = HttpResponseView::parse(resp).expect("parse HTML response");
@@ -5075,13 +5075,13 @@ X-OTA-Token: wrong-token\r\nContent-Length: 24\r\n\r\n\
     #[test]
     fn test_port80_panel_get_html_dashboard() {
         let mut server = test_server();
-        let mut resp_buf = [0u8; 5120];
+        let mut resp_buf = alloc::boxed::Box::new([0u8; 5120]);
 
         let resp = server
             .handle_raw_request(
                 ServerPort::Control,
                 b"GET /panel HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
-                &mut resp_buf,
+                &mut *resp_buf,
             )
             .expect("GET /panel");
         let view = HttpResponseView::parse(resp).expect("parse /panel response");
@@ -5230,10 +5230,9 @@ Content-Length: 9223372036854775808\r\n\r\n";
         let mut resp_buf = [0u8; 1024];
 
         // Query string > 256 bytes on GET / -> 400 Bad Request
-        let mut long_req = alloc::vec::Vec::new();
-        long_req.extend_from_slice(b"GET /?");
-        long_req.extend_from_slice(&[b'a'; 260]);
-        long_req.extend_from_slice(b" HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n");
+        let mut long_req = [b'a'; 298];
+        long_req[..6].copy_from_slice(b"GET /?");
+        long_req[266..].copy_from_slice(b" HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n");
         let r_long = server
             .handle_raw_request(ServerPort::Control, &long_req, &mut resp_buf)
             .expect("handled");
@@ -5463,7 +5462,7 @@ Host: 172.22.1.52\r\n\r\n";
     #[test]
     fn test_port80_responses_emit_connection_close_header() {
         let mut server = test_server();
-        let mut resp_buf = [0u8; 5120];
+        let mut resp_buf = alloc::boxed::Box::new([0u8; 5120]);
 
         for raw_req in [
             b"GET / HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
@@ -5477,7 +5476,7 @@ Host: 172.22.1.52\r\n\r\n";
                 .as_slice(),
         ] {
             let resp = server
-                .handle_raw_request(ServerPort::Control, raw_req, &mut resp_buf)
+                .handle_raw_request(ServerPort::Control, raw_req, &mut *resp_buf)
                 .expect("Port 80 request handled");
             let view = HttpResponseView::parse(resp).expect("parse Port 80 response");
             assert!(
@@ -5488,8 +5487,8 @@ Host: 172.22.1.52\r\n\r\n";
         }
 
         let mgr = OtaDataManager::new_booted_ota0();
-        let min_resp =
-            format_ota_minimal_root(&mgr, 180_000, &mut resp_buf).expect("format_ota_minimal_root");
+        let min_resp = format_ota_minimal_root(&mgr, 180_000, &mut *resp_buf)
+            .expect("format_ota_minimal_root");
         let min_view = HttpResponseView::parse(min_resp).expect("parse minimal root");
         assert!(min_view.headers_raw.contains("Connection: close"));
     }
@@ -6321,9 +6320,14 @@ Content-Length: \x0b10\r\n\r\n";
             "[::1]trailing",
         ] {
             assert!(!is_valid_http_host(bad_host), "bad: {bad_host}");
-            let raw = alloc::format!("GET /status HTTP/1.1\r\nHost: {bad_host}\r\n\r\n");
+            let mut req_buf = [0u8; 128];
+            let mut w = SliceWriter::new(&mut req_buf);
+            w.write_bytes(b"GET /status HTTP/1.1\r\nHost: ")
+                .expect("hdr");
+            w.write_bytes(bad_host.as_bytes()).expect("host");
+            w.write_bytes(b"\r\n\r\n").expect("crlf");
             assert_eq!(
-                parse_http_request(raw.as_bytes()),
+                parse_http_request(w.into_bytes()),
                 Err(HttpError::MalformedRequest),
                 "bad Host header must fail parse: {bad_host}"
             );
@@ -6379,11 +6383,14 @@ Content-Length: \x0b10\r\n\r\n";
             "localhost",
             "klipper-cam.local",
         ] {
-            let req = alloc::format!(
-                "POST /control?var=quality&val=15 HTTP/1.1\r\nHost: {allowed}\r\n\r\n"
-            );
+            let mut req_buf = [0u8; 128];
+            let mut w = SliceWriter::new(&mut req_buf);
+            w.write_bytes(b"POST /control?var=quality&val=15 HTTP/1.1\r\nHost: ")
+                .expect("hdr");
+            w.write_bytes(allowed.as_bytes()).expect("host");
+            w.write_bytes(b"\r\n\r\n").expect("crlf");
             let ok = server
-                .handle_raw_request(ServerPort::Control, req.as_bytes(), &mut resp_buf)
+                .handle_raw_request(ServerPort::Control, w.into_bytes(), &mut resp_buf)
                 .expect("200 written");
             assert_eq!(
                 HttpResponseView::parse(ok).expect("parse 200").status_code,
@@ -6417,12 +6424,12 @@ Content-Length: \x0b10\r\n\r\n";
                 .status_code,
             200
         );
-        let mut big_buf = [0u8; 4096];
+        let mut big_buf = alloc::boxed::Box::new([0u8; 4096]);
         let st_resp = status_srv
             .handle_raw_request(
                 ServerPort::Control,
                 b"GET /status HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
-                &mut big_buf,
+                &mut *big_buf,
             )
             .expect("GET /status");
         let st_body = core::str::from_utf8(HttpResponseView::parse(st_resp).expect("parse").body)
@@ -6432,13 +6439,13 @@ Content-Length: \x0b10\r\n\r\n";
             .handle_raw_request(
                 ServerPort::Control,
                 b"GET /update HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
-                &mut big_buf,
+                &mut *big_buf,
             )
             .expect("GET /update");
         let upd_body = core::str::from_utf8(HttpResponseView::parse(upd_resp).expect("parse").body)
             .expect("utf8");
         assert!(upd_body.contains("Running Partition: <b>ota_0</b>"));
-        let min_resp = format_ota_minimal_root(&status_srv.ota_manager, 100_000, &mut big_buf)
+        let min_resp = format_ota_minimal_root(&status_srv.ota_manager, 100_000, &mut *big_buf)
             .expect("minimal root");
         let min_body = core::str::from_utf8(HttpResponseView::parse(min_resp).expect("parse").body)
             .expect("utf8");
@@ -6526,13 +6533,15 @@ Content-Length: \x0b10\r\n\r\n";
     #[test]
     fn test_m138_m139_m141_m208_m209_m210_m211_http_hardening() {
         let mut server = test_server();
-        let mut resp_buf = [0u8; 5120];
+        let mut resp_buf = alloc::boxed::Box::new([0u8; 5120]);
 
         // M-138: Security headers on /panel and /update.
-        for path in ["/panel", "/update"] {
-            let req = alloc::format!("GET {path} HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n");
+        for req in [
+            b"GET /panel HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            b"GET /update HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+        ] {
             let resp = server
-                .handle_raw_request(ServerPort::Control, req.as_bytes(), &mut resp_buf)
+                .handle_raw_request(ServerPort::Control, req, &mut *resp_buf)
                 .expect("GET html");
             let view = HttpResponseView::parse(resp).expect("parse html");
             assert_eq!(view.status_code, 200);
@@ -6547,7 +6556,7 @@ Content-Length: \x0b10\r\n\r\n";
             .handle_raw_request(
                 ServerPort::Stream,
                 b"GET /stream HTTP/1.1\r\nHost: 172.22.1.52:81\r\n\r\n",
-                &mut resp_buf,
+                &mut *resp_buf,
             )
             .expect("GET /stream");
         let stream_view = HttpResponseView::parse(stream_resp).expect("parse stream");
@@ -6562,7 +6571,7 @@ Content-Length: \x0b10\r\n\r\n";
         let mut extra_req = ota_post_request(TEST_OTA_TOKEN, &image);
         extra_req.extend_from_slice(b"EXTRA");
         let extra_resp = server
-            .handle_raw_request(ServerPort::Control, &extra_req, &mut resp_buf)
+            .handle_raw_request(ServerPort::Control, &extra_req, &mut *resp_buf)
             .expect("400 written");
         assert_eq!(
             HttpResponseView::parse(extra_resp)
@@ -6594,7 +6603,7 @@ Content-Type: text/plain\r\nContent-Type: application/json\r\n\r\n"
         let bad_utf8_ctrl = b"POST /control HTTP/1.1\r\nHost: 172.22.1.52\r\n\
 Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         let ctrl_resp = server
-            .handle_raw_request(ServerPort::Control, bad_utf8_ctrl, &mut resp_buf)
+            .handle_raw_request(ServerPort::Control, bad_utf8_ctrl, &mut *resp_buf)
             .expect("400 written");
         assert_eq!(
             HttpResponseView::parse(ctrl_resp)
@@ -6666,16 +6675,16 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
     }
 
     struct MockSetupFlash {
-        sector_a: [u8; crate::ota::FLASH_SECTOR_SIZE as usize],
-        sector_b: [u8; crate::ota::FLASH_SECTOR_SIZE as usize],
+        sector_a: alloc::boxed::Box<[u8; crate::ota::FLASH_SECTOR_SIZE as usize]>,
+        sector_b: alloc::boxed::Box<[u8; crate::ota::FLASH_SECTOR_SIZE as usize]>,
         writes: u32,
     }
 
     impl MockSetupFlash {
         fn new() -> Self {
             Self {
-                sector_a: [0xFF; crate::ota::FLASH_SECTOR_SIZE as usize],
-                sector_b: [0xFF; crate::ota::FLASH_SECTOR_SIZE as usize],
+                sector_a: alloc::boxed::Box::new([0xFF; crate::ota::FLASH_SECTOR_SIZE as usize]),
+                sector_b: alloc::boxed::Box::new([0xFF; crate::ota::FLASH_SECTOR_SIZE as usize]),
                 writes: 0,
             }
         }
@@ -6758,7 +6767,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
     #[test]
     fn test_softap_setup_captive_portal_redirects() {
         let mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
-        let mut out_buf = [0u8; 4096];
+        let mut out_buf = alloc::boxed::Box::new([0u8; 4096]);
 
         for path in [
             "/generate_204",
@@ -6770,15 +6779,18 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             "/redirect",
             "/",
         ] {
-            let req = alloc::format!(
-                "GET {path} HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n"
-            );
+            let mut req_buf = [0u8; 128];
+            let mut w = SliceWriter::new(&mut req_buf);
+            w.write_bytes(b"GET ").expect("get");
+            w.write_bytes(path.as_bytes()).expect("path");
+            w.write_bytes(b" HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n")
+                .expect("host");
             let outcome = handle_setup_http_request(
-                req.as_bytes(),
+                w.into_bytes(),
                 &mac,
                 "KlipperCam-Setup-D4EC",
                 "",
-                &mut out_buf,
+                &mut *out_buf,
             );
             let SetupHttpOutcome::Responded(n) = outcome else {
                 panic!("captive probe {path} must return Responded");
@@ -6799,7 +6811,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             &mac,
             "KlipperCam-Setup-D4EC",
             "",
-            &mut out_buf,
+            &mut *out_buf,
         ) else {
             panic!("404 must return Responded");
         };
@@ -6815,7 +6827,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             &mac,
             "KlipperCam-Setup-D4EC",
             "",
-            &mut out_buf,
+            &mut *out_buf,
         ) else {
             panic!("405 must return Responded");
         };
@@ -6830,14 +6842,14 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
     #[test]
     fn test_softap_capport_rfc8908_json_endpoint() {
         let mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
-        let mut out_buf = [0u8; 4096];
+        let mut out_buf = alloc::boxed::Box::new([0u8; 4096]);
 
         let outcome = handle_setup_http_request(
             b"GET /capport HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
             &mac,
             "KlipperCam-Setup-D4EC",
             "",
-            &mut out_buf,
+            &mut *out_buf,
         );
         let SetupHttpOutcome::Responded(n) = outcome else {
             panic!("GET /capport must return Responded");
@@ -6852,9 +6864,9 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             "capport response must close connection"
         );
         let expected_body = r#"{"captive":true,"user-portal-url":"http://192.168.4.1/setup"}"#;
-        let expected_len_hdr = alloc::format!("Content-Length: {}", expected_body.len());
+        assert_eq!(expected_body.len(), 61);
         assert!(
-            view.headers_raw.contains(&expected_len_hdr),
+            view.headers_raw.contains("Content-Length: 61"),
             "capport response must include exact Content-Length"
         );
         assert_eq!(
@@ -6866,14 +6878,14 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
     #[test]
     fn test_softap_setup_get_form_headers_size_and_no_secrets() {
         let mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
-        let mut out_buf = [0u8; 4096];
+        let mut out_buf = alloc::boxed::Box::new([0u8; 4096]);
 
         let outcome = handle_setup_http_request(
             b"GET /setup HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
             &mac,
             "KlipperCam-Setup-D4EC",
             "Lab<Net>&1",
-            &mut out_buf,
+            &mut *out_buf,
         );
         let SetupHttpOutcome::Responded(n) = outcome else {
             panic!("GET /setup must return Responded");
@@ -6920,14 +6932,14 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
     #[test]
     fn test_softap_setup_scan_endpoint_and_json_escaping() {
         let mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
-        let mut out_buf = [0u8; 4096];
+        let mut out_buf = alloc::boxed::Box::new([0u8; 4096]);
 
         let outcome = handle_setup_http_request(
             b"GET /setup/scan HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
             &mac,
             "KlipperCam-Setup-D4EC",
             "",
-            &mut out_buf,
+            &mut *out_buf,
         );
         assert_eq!(outcome, SetupHttpOutcome::ScanRequested { refresh: false });
 
@@ -6936,7 +6948,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             &mac,
             "KlipperCam-Setup-D4EC",
             "",
-            &mut out_buf,
+            &mut *out_buf,
         );
         assert_eq!(
             outcome_refresh,
@@ -6957,7 +6969,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 encrypted: false,
             },
         ];
-        let n = write_setup_scan_json(&entries, &mut out_buf).expect("valid scan JSON");
+        let n = write_setup_scan_json(&entries, &mut *out_buf).expect("valid scan JSON");
         let view = HttpResponseView::parse(&out_buf[..n]).expect("valid 200 JSON");
         assert_eq!(view.status_code, 200);
         assert_eq!(view.content_type, Some("application/json"));
@@ -6975,7 +6987,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
     #[test]
     fn test_softap_setup_post_percent_decoding_and_static_ip() {
         let mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
-        let mut out_buf = [0u8; 4096];
+        let mut out_buf = alloc::boxed::Box::new([0u8; 4096]);
 
         // Review Focus #2: +, %20, %26, %3D, %25 decode accurately (DHCP mode).
         let dhcp_body = "ssid=My+Home%20WiFi%26Lab%3D1%25&\
@@ -6990,7 +7002,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             dhcp_body,
         );
         let outcome =
-            handle_setup_http_request(&dhcp_req, &mac, "KlipperCam-Setup-D4EC", "", &mut out_buf);
+            handle_setup_http_request(&dhcp_req, &mac, "KlipperCam-Setup-D4EC", "", &mut *out_buf);
         let SetupHttpOutcome::SavedAndReboot { resp_len, config } = outcome else {
             panic!("valid DHCP POST /setup must return SavedAndReboot");
         };
@@ -7003,7 +7015,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         assert!(!resp_text.contains("priv-tok"));
 
         assert_eq!(config.ssid_str(), "My Home WiFi&Lab=1%");
-        assert_eq!(config.pass_str(), "Pass Word &=%%!99".replace("%%", "%"));
+        assert_eq!(config.pass_str(), "Pass Word &=%!99");
         assert_eq!(config.ota_token_str(), "priv-tok&=%-2026-abcd");
         assert_eq!(config.ip_mode(), IpMode::Dhcp);
 
@@ -7018,9 +7030,13 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             "application/x-www-form-urlencoded",
             static_body,
         );
-        let SetupHttpOutcome::SavedAndReboot { resp_len, config } =
-            handle_setup_http_request(&static_req, &mac, "KlipperCam-Setup-D4EC", "", &mut out_buf)
-        else {
+        let SetupHttpOutcome::SavedAndReboot { resp_len, config } = handle_setup_http_request(
+            &static_req,
+            &mac,
+            "KlipperCam-Setup-D4EC",
+            "",
+            &mut *out_buf,
+        ) else {
             panic!("valid static POST /setup must return SavedAndReboot");
         };
         assert_eq!(
@@ -7037,40 +7053,37 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
 
     #[test]
     fn test_softap_setup_post_rejects_bad_encoding_and_never_echoes_secrets() {
-        let mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
-        let mut out_buf = [0u8; 4096];
+        const SECRET_PASS: &str = "UltraSecretPass9876";
+        const SECRET_TOK: &str = "ultra-secret-ota-token-9876";
+        const OVERSIZED_PREFIX: &str =
+            "ssid=GoodSsid&pass=UltraSecretPass9876&token=ultra-secret-ota-token-9876&ip_mode=dhcp&pad=";
 
-        let secret_pass = "UltraSecretPass9876";
-        let secret_tok = "ultra-secret-ota-token-9876";
+        let mac = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
+        let mut out_buf = alloc::boxed::Box::new([0u8; 4096]);
+
+        let mut oversized_buf = [b'a'; OVERSIZED_PREFIX.len() + 500];
+        oversized_buf[..OVERSIZED_PREFIX.len()].copy_from_slice(OVERSIZED_PREFIX.as_bytes());
+        let oversized_body = core::str::from_utf8(&oversized_buf).expect("ascii body");
 
         let bad_cases = [
             // Invalid hex %ZZ
-            alloc::format!("ssid=Bad%ZZSsid&pass={secret_pass}&token={secret_tok}&ip_mode=dhcp"),
+            "ssid=Bad%ZZSsid&pass=UltraSecretPass9876&token=ultra-secret-ota-token-9876&ip_mode=dhcp",
             // NUL byte %00 in pass
-            alloc::format!("ssid=GoodSsid&pass={secret_pass}%00&token={secret_tok}&ip_mode=dhcp"),
+            "ssid=GoodSsid&pass=UltraSecretPass9876%00&token=ultra-secret-ota-token-9876&ip_mode=dhcp",
             // CR/LF %0D%0A in token
-            alloc::format!(
-                "ssid=GoodSsid&pass={secret_pass}&token={secret_tok}%0D%0A&ip_mode=dhcp"
-            ),
+            "ssid=GoodSsid&pass=UltraSecretPass9876&token=ultra-secret-ota-token-9876%0D%0A&ip_mode=dhcp",
             // Truncated trailing %
-            alloc::format!("ssid=GoodSsid&pass={secret_pass}%2&token={secret_tok}&ip_mode=dhcp"),
+            "ssid=GoodSsid&pass=UltraSecretPass9876%2&token=ultra-secret-ota-token-9876&ip_mode=dhcp",
             // Default factory OTA token rejected
-            alloc::format!(
-                "ssid=GoodSsid&pass={secret_pass}&token={DEFAULT_OTA_TOKEN}&ip_mode=dhcp"
-            ),
+            "ssid=GoodSsid&pass=UltraSecretPass9876&token=klipper-cam-ota-2026&ip_mode=dhcp",
             // Short passphrase rejected
-            alloc::format!("ssid=GoodSsid&pass=short&token={secret_tok}&ip_mode=dhcp"),
+            "ssid=GoodSsid&pass=short&token=ultra-secret-ota-token-9876&ip_mode=dhcp",
             // Invalid static prefix (> 30)
-            alloc::format!(
-                "ssid=GoodSsid&pass={secret_pass}&token={secret_tok}&\
-                 ip_mode=static&static_ip=172.22.1.52&gateway=172.22.1.1&prefix=32"
-            ),
+            "ssid=GoodSsid&pass=UltraSecretPass9876&token=ultra-secret-ota-token-9876&ip_mode=static&static_ip=172.22.1.52&gateway=172.22.1.1&prefix=32",
             // Body > 512 bytes rejected
-            alloc::format!(
-                "ssid=GoodSsid&pass={secret_pass}&token={secret_tok}&ip_mode=dhcp&pad={}",
-                "a".repeat(500)
-            ),
+            oversized_body,
         ];
+        assert!(bad_cases[4].contains(DEFAULT_OTA_TOKEN));
 
         for body in bad_cases {
             let req = build_setup_post_req(
@@ -7078,10 +7091,10 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 None,
                 None,
                 "application/x-www-form-urlencoded",
-                &body,
+                body,
             );
             let outcome =
-                handle_setup_http_request(&req, &mac, "KlipperCam-Setup-D4EC", "", &mut out_buf);
+                handle_setup_http_request(&req, &mac, "KlipperCam-Setup-D4EC", "", &mut *out_buf);
             let SetupHttpOutcome::Responded(n) = outcome else {
                 panic!("invalid POST /setup must NOT return SavedAndReboot: {body}");
             };
@@ -7089,8 +7102,8 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             assert_eq!(view.status_code, 400);
             assert_eq!(view.content_type, Some("text/html"));
             let html = core::str::from_utf8(view.body).expect("utf8 error HTML");
-            assert!(!html.contains(secret_pass), "400 HTML must NEVER echo pass");
-            assert!(!html.contains(secret_tok), "400 HTML must NEVER echo token");
+            assert!(!html.contains(SECRET_PASS), "400 HTML must NEVER echo pass");
+            assert!(!html.contains(SECRET_TOK), "400 HTML must NEVER echo token");
         }
 
         // Wrong Content-Type rejected with 400.
@@ -7099,10 +7112,10 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             None,
             None,
             "text/plain",
-            &alloc::format!("ssid=GoodSsid&pass={secret_pass}&token={secret_tok}&ip_mode=dhcp"),
+            "ssid=GoodSsid&pass=UltraSecretPass9876&token=ultra-secret-ota-token-9876&ip_mode=dhcp",
         );
         let SetupHttpOutcome::Responded(n) =
-            handle_setup_http_request(&wrong_ct, &mac, "KlipperCam-Setup-D4EC", "", &mut out_buf)
+            handle_setup_http_request(&wrong_ct, &mac, "KlipperCam-Setup-D4EC", "", &mut *out_buf)
         else {
             panic!("wrong content-type must return Responded");
         };
@@ -7123,12 +7136,12 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         let mut server = KlipperCamServer::new(cfg, CameraDriver::new_hd_default());
         server.set_device_mac([0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC]);
 
-        let mut resp_buf = [0u8; 4096];
+        let mut resp_buf = alloc::boxed::Box::new([0u8; 4096]);
         let resp = server
             .handle_raw_request(
                 ServerPort::Control,
                 b"GET /setup HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
-                &mut resp_buf,
+                &mut *resp_buf,
             )
             .expect("STA GET /setup should succeed");
         let view = HttpResponseView::parse(resp).expect("parse STA setup HTML");
@@ -7160,7 +7173,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             .handle_raw_request(
                 ServerPort::Control,
                 b"GET /setup HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
-                &mut resp_buf,
+                &mut *resp_buf,
             )
             .expect("STA GET /setup DHCP");
         let html_dhcp =
@@ -7452,12 +7465,18 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         let mut json_buf = [0u8; STATUS_JSON_BUF_LEN];
         let expected_json = format_status_json(&telemetry, &mut json_buf).expect("json formats");
         assert_eq!(view.body, expected_json.as_bytes());
+        let mut expected_len_hdr_buf = [0u8; 40];
+        let mut len_hdr_writer = SliceWriter::new(&mut expected_len_hdr_buf);
+        len_hdr_writer.write_bytes(b"Content-Length: ").expect("cl");
+        len_hdr_writer
+            .write_usize(expected_json.len())
+            .expect("len");
+        len_hdr_writer.write_bytes(b"\r\n\r\n").expect("crlf");
+        let expected_len_hdr =
+            core::str::from_utf8(len_hdr_writer.into_bytes()).expect("ascii header");
         assert!(core::str::from_utf8(resp)
             .expect("ascii headers+json")
-            .contains(&alloc::format!(
-                "Content-Length: {}\r\n\r\n",
-                expected_json.len()
-            )));
+            .contains(expected_len_hdr));
 
         let mut tiny = [0u8; 64];
         assert_eq!(
@@ -7511,16 +7530,20 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
 
         let server = test_server();
         let mut srv_hdr_buf = [0u8; 256];
-        let hdr_only = server
-            .write_snapshot_headers_only(SYNTHETIC_HD_JFIF_FRAME.len(), &mut srv_hdr_buf)
-            .expect("server snapshot headers only")
-            .to_vec();
+        let mut hdr_copy = [0u8; 256];
+        let hdr_only_len = {
+            let hdr_only = server
+                .write_snapshot_headers_only(SYNTHETIC_HD_JFIF_FRAME.len(), &mut srv_hdr_buf)
+                .expect("server snapshot headers only");
+            hdr_copy[..hdr_only.len()].copy_from_slice(hdr_only);
+            hdr_only.len()
+        };
         let mut full_buf = [0u8; 512];
         let full_snap = server
             .handle_snapshot(&mut full_buf)
             .expect("full snapshot");
-        assert!(full_snap.starts_with(&hdr_only));
-        assert_eq!(&full_snap[hdr_only.len()..], &SYNTHETIC_HD_JFIF_FRAME);
+        assert!(full_snap.starts_with(&hdr_copy[..hdr_only_len]));
+        assert_eq!(&full_snap[hdr_only_len..], &SYNTHETIC_HD_JFIF_FRAME);
     }
 
     #[test]
@@ -7532,17 +7555,21 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         // Header-only writer formats MJPEG boundary + Content-Length directly and
         // resets consecutive_failures, while still enforcing STREAM_MAX_CAPTURE_FAILURES.
         let mut hdr_buf = [0u8; MJPEG_PART_HDR_BUF_LEN];
-        let hdr_only = session
-            .write_next_frame_header_only(SYNTHETIC_HD_JFIF_FRAME.len(), &mut hdr_buf)
-            .expect("header only")
-            .to_vec();
+        let mut hdr_copy = [0u8; MJPEG_PART_HDR_BUF_LEN];
+        let hdr_only_len = {
+            let hdr_only = session
+                .write_next_frame_header_only(SYNTHETIC_HD_JFIF_FRAME.len(), &mut hdr_buf)
+                .expect("header only");
+            hdr_copy[..hdr_only.len()].copy_from_slice(hdr_only);
+            hdr_only.len()
+        };
 
         let mut chunk_buf = [0u8; 256];
         let chunk = session
             .write_next_frame_chunk(&camera, &mut chunk_buf)
             .expect("chunk");
-        assert_eq!(&chunk[..hdr_only.len()], hdr_only.as_slice());
-        assert_eq!(&chunk[hdr_only.len()..], &SYNTHETIC_HD_JFIF_FRAME);
+        assert_eq!(&chunk[..hdr_only_len], &hdr_copy[..hdr_only_len]);
+        assert_eq!(&chunk[hdr_only_len..], &SYNTHETIC_HD_JFIF_FRAME);
 
         // fb_mutex was released immediately during acquire_frame_bytes_retry; a
         // subsequent snapshot / acquire_frame succeeds without CameraBusy.
@@ -7631,5 +7658,172 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         assert_eq!(err_view.status_code, 503);
         assert_eq!(err_view.access_control_allow_origin, Some("*"));
         assert_eq!(err_view.body, b"busy\n");
+    }
+
+    #[test]
+    fn test_wave4_64k_hd_jpeg_snapshot_and_stream_headers_zero_copy() {
+        const HD_JPEG_LEN: usize = 65_536;
+        const TCP_CHUNK_BYTES: usize = 1460;
+
+        let mut hd_jpeg = alloc::boxed::Box::new([0xAAu8; HD_JPEG_LEN]);
+        hd_jpeg[0..2].copy_from_slice(&[0xFF, 0xD8]);
+        hd_jpeg[HD_JPEG_LEN - 2..HD_JPEG_LEN].copy_from_slice(&[0xFF, 0xD9]);
+
+        let server = test_server();
+        let mut snap_hdr_buf = [0u8; 256];
+        let snap_hdr_len = server
+            .write_snapshot_headers_only(hd_jpeg.len(), &mut snap_hdr_buf)
+            .expect("64 KiB snapshot headers")
+            .len();
+        let snap_hdr_str =
+            core::str::from_utf8(&snap_hdr_buf[..snap_hdr_len]).expect("ascii snapshot headers");
+        assert!(snap_hdr_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(snap_hdr_str.contains("Content-Type: image/jpeg\r\n"));
+        assert!(snap_hdr_str.ends_with("Content-Length: 65536\r\n\r\n"));
+        assert_eq!(
+            server
+                .write_snapshot_headers_only(hd_jpeg.len(), &mut snap_hdr_buf[..snap_hdr_len - 1]),
+            Err(HttpError::BufferTooSmall)
+        );
+
+        // Simulate multi-chunk zero-copy TCP streaming of headers + 64 KiB HD JPEG body.
+        let mut snap_wire = alloc::boxed::Box::new([0u8; HD_JPEG_LEN + 256]);
+        snap_wire[..snap_hdr_len].copy_from_slice(&snap_hdr_buf[..snap_hdr_len]);
+        let mut wire_off = snap_hdr_len;
+        for chunk in hd_jpeg.chunks(TCP_CHUNK_BYTES) {
+            snap_wire[wire_off..wire_off + chunk.len()].copy_from_slice(chunk);
+            wire_off += chunk.len();
+        }
+        let snap_view =
+            HttpResponseView::parse(&snap_wire[..wire_off]).expect("valid 64 KiB snapshot");
+        assert_eq!(snap_view.status_code, 200);
+        assert!(snap_view.headers_raw.contains("Content-Length: 65536"));
+        assert_eq!(snap_view.body.len(), HD_JPEG_LEN);
+        assert_eq!(snap_view.body, &hd_jpeg[..]);
+
+        // Stream header-only framing + multi-chunk MJPEG payload boundary checks.
+        let stream_flag = AtomicBool::new(false);
+        let mut session = StreamSessionGuard::try_acquire(&stream_flag).expect("acquire stream");
+        let mut mjpeg_hdr_buf = [0u8; MJPEG_PART_HDR_BUF_LEN];
+        let mjpeg_hdr_len = session
+            .write_next_frame_header_only(hd_jpeg.len(), &mut mjpeg_hdr_buf)
+            .expect("64 KiB MJPEG frame header")
+            .len();
+        let mjpeg_hdr_str =
+            core::str::from_utf8(&mjpeg_hdr_buf[..mjpeg_hdr_len]).expect("ascii MJPEG header");
+        assert!(mjpeg_hdr_str.starts_with("\r\n--"));
+        assert!(mjpeg_hdr_str.contains(MJPEG_BOUNDARY));
+        assert!(mjpeg_hdr_str.ends_with("Content-Length: 65536\r\n\r\n"));
+        assert_eq!(
+            session.write_next_frame_header_only(
+                hd_jpeg.len(),
+                &mut mjpeg_hdr_buf[..mjpeg_hdr_len - 1]
+            ),
+            Err(HttpError::BufferTooSmall)
+        );
+        assert_eq!(session.consecutive_failures(), 1);
+
+        // Partial-fit MJPEG chunk boundary on `write_next_frame_chunk`.
+        let camera = CameraDriver::new_hd_default();
+        let mut small_mjpeg_hdr = [0u8; MJPEG_PART_HDR_BUF_LEN];
+        let small_hdr_len = session
+            .write_next_frame_header_only(SYNTHETIC_HD_JFIF_FRAME.len(), &mut small_mjpeg_hdr)
+            .expect("small frame header resets failures")
+            .len();
+        assert_eq!(session.consecutive_failures(), 0);
+        let exact_chunk_len = small_hdr_len + SYNTHETIC_HD_JFIF_FRAME.len();
+        let mut chunk_buf = [0u8; 256];
+        assert_eq!(
+            session.write_next_frame_chunk(&camera, &mut chunk_buf[..exact_chunk_len - 1]),
+            Err(HttpError::BufferTooSmall)
+        );
+        assert_eq!(session.consecutive_failures(), 1);
+        let ok_chunk = session
+            .write_next_frame_chunk(&camera, &mut chunk_buf[..exact_chunk_len])
+            .expect("exact-fit MJPEG chunk succeeds");
+        assert_eq!(ok_chunk.len(), exact_chunk_len);
+        assert_eq!(session.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn test_wave4_buffer_too_small_ota_setup_and_minimal_root() {
+        let mut server = test_server();
+        let mut large_buf = alloc::boxed::Box::new([0u8; 4096]);
+        let mut tiny = [0u8; 32];
+
+        // handle_ota_get exact boundary - 1 and tiny buffer.
+        let ota_get_len = server
+            .handle_ota_get(&mut *large_buf)
+            .expect("ota get")
+            .len();
+        assert_eq!(
+            server.handle_ota_get(&mut large_buf[..ota_get_len - 1]),
+            Err(HttpError::BufferTooSmall)
+        );
+        assert_eq!(
+            server.handle_ota_get(&mut tiny),
+            Err(HttpError::BufferTooSmall)
+        );
+
+        // handle_setup_get exact boundary - 1 and tiny buffer.
+        let setup_get_len = server
+            .handle_setup_get(&mut *large_buf)
+            .expect("setup get")
+            .len();
+        assert_eq!(
+            server.handle_setup_get(&mut large_buf[..setup_get_len - 1]),
+            Err(HttpError::BufferTooSmall)
+        );
+        assert_eq!(
+            server.handle_setup_get(&mut tiny),
+            Err(HttpError::BufferTooSmall)
+        );
+
+        // format_ota_minimal_root exact boundary - 1.
+        let min_len = format_ota_minimal_root(&server.ota_manager, 250_000, &mut *large_buf)
+            .expect("minimal root")
+            .len();
+        assert_eq!(
+            format_ota_minimal_root(&server.ota_manager, 250_000, &mut large_buf[..min_len - 1]),
+            Err(HttpError::BufferTooSmall)
+        );
+
+        // handle_ota_post pre-flash buffer check at OTA_OK_RESPONSE.len() - 1.
+        let image = crate::ota::make_valid_esp_image(true);
+        let ota_raw_req = ota_post_request(TEST_OTA_TOKEN, &image);
+        let ota_req = parse_http_request(&ota_raw_req).expect("parse ota req");
+        let mut ota_flash = crate::ota::MockNorFlash::<8192>::new_booted_ota0();
+        let otadata_before = (ota_flash.otadata_s0, ota_flash.otadata_s1);
+        assert_eq!(
+            server.handle_ota_post(
+                &ota_req,
+                &mut large_buf[..OTA_OK_RESPONSE.len() - 1],
+                &mut ota_flash
+            ),
+            Err(HttpError::BufferTooSmall)
+        );
+        assert!(!server.is_reboot_scheduled());
+        assert_eq!((ota_flash.otadata_s0, ota_flash.otadata_s1), otadata_before);
+
+        // handle_setup_post pre-flash buffer check at SETUP_OK_RESPONSE.len() - 1.
+        let setup_raw_req = build_setup_post_req(
+            "172.22.1.52",
+            Some("http://172.22.1.52"),
+            Some(TEST_OTA_TOKEN),
+            "application/x-www-form-urlencoded",
+            "ssid=LabNet&pass=StrongPass2026!&token=rotated-ota-token-2026-ok&ip_mode=dhcp",
+        );
+        let setup_req = parse_http_request(&setup_raw_req).expect("parse setup req");
+        let mut setup_flash = MockSetupFlash::new();
+        assert_eq!(
+            server.handle_setup_post(
+                &setup_req,
+                &mut large_buf[..SETUP_OK_RESPONSE.len() - 1],
+                &mut setup_flash
+            ),
+            Err(HttpError::BufferTooSmall)
+        );
+        assert!(!server.is_reboot_scheduled());
+        assert_eq!(setup_flash.writes, 0);
     }
 }

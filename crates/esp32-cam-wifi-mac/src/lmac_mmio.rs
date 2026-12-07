@@ -41,6 +41,8 @@ pub enum LmacError {
     TxAckFailed(u32),
     /// Transmission poll loop exceeded maximum iterations without completion.
     TxTimeout,
+    /// TX slot or hardware transmitter is busy with an in-flight transmission.
+    TxBusy,
     /// Hardware TX abort failed to drain `TX_ACTIVE == 0` even after pulsing
     /// the `MAC_INIT_REG_3C58` abort reset; DMA may still hold the TX buffer.
     TxDrainFailed,
@@ -70,6 +72,7 @@ impl fmt::Display for LmacError {
                 write!(f, "transmission ACK failed with status code {status}")
             }
             Self::TxTimeout => f.write_str("transmission timed out waiting for completion"),
+            Self::TxBusy => f.write_str("TX slot or hardware transmitter is busy"),
             Self::TxDrainFailed => {
                 f.write_str("hardware TX remained active after abort and MAC reset pulse")
             }
@@ -106,6 +109,20 @@ pub struct LmacIrqEvents {
     pub panic_wdt: bool,
     /// Raw interrupt status bits not decoded/cleared by this driver.
     pub raw_unhandled: u32,
+}
+
+/// Result of a single non-blocking TX hardware status check via
+/// [`LmacHal::poll_tx_once`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxPollStatus {
+    /// Transmission is still pending in hardware (`TX_DONE == 0`, `TX_ERR == 0`).
+    Pending,
+    /// Transmission completed with ACK status `0`.
+    Completed,
+    /// Hardware TX timeout fired and TX DMA was aborted and drained cleanly.
+    Timeout,
+    /// Transmission failed with a typed LMAC error.
+    Error(LmacError),
 }
 
 /// Abstract bus interface for reading and writing Wi-Fi MAC MMIO registers.
@@ -1427,24 +1444,22 @@ impl<B: WifiMmioBus> LmacHal<B> {
         drained
     }
 
-    /// Submits a frame for transmission and polls until completion, error,
-    /// or timeout.
-    pub fn submit_and_poll_tx(
+    /// Programs TX DMA/PLCP registers and triggers hardware transmission without
+    /// blocking or spinning for completion.
+    ///
+    /// Callers must poll [`Self::poll_tx_once`] (and [`Self::abort_tx_timeout`]
+    /// if a software deadline expires) to reclaim ownership of the TX DMA slot.
+    pub fn submit_tx_async(
         &mut self,
         desc_addr: u32,
         mpdu: &[u8],
         rate: WifiPhyRate,
         dur_us: u16,
         wait_ack: bool,
-        max_polls: u32,
     ) -> Result<(), LmacError> {
         let mpdu_len = mpdu.len();
         if mpdu_len == 0 || mpdu_len > 1600 {
             return Err(LmacError::InvalidPayloadLength);
-        }
-        // M-167: Reject 0 or unbounded poll counts before touching hardware.
-        if max_polls == 0 || max_polls > MAX_TX_POLLS {
-            return Err(LmacError::InvalidPollCount);
         }
         // M-220: Reject provisional SGI rates until TX_HTSIG1_SHORT_GI verified.
         if rate.is_sgi() {
@@ -1504,13 +1519,15 @@ impl<B: WifiMmioBus> LmacHal<B> {
             self.bus.write_reg(regs::TX_HTSIG2_REG, htsig2);
         }
 
-        // 6. Clear stale slot-0 TX_ERR/TX_DONE before arming trigger (M-074).
+        // 6. Clear stale slot-0 TX_ERR/TX_DONE/TX_TIMEOUT before arming trigger (M-074).
         let r_err_clr = self.bus.read_reg(regs::TX_ERR_CLEAR_REG);
         self.bus.write_reg(
             regs::TX_ERR_CLEAR_REG,
             (r_err_clr & 0xF800_F800) | 0x0001_0001,
         );
         self.bus.write_reg(regs::TX_DONE_CLEAR_REG, 1);
+        self.bus
+            .write_reg(regs::INT_CLEAR_REG, regs::INT_TX_TIMEOUT);
         self.bus.mem_barrier();
 
         // 7. Build PLCP0 base command word
@@ -1532,51 +1549,99 @@ impl<B: WifiMmioBus> LmacHal<B> {
         self.bus
             .write_reg(regs::TX_PLCP0_TRIG_REG, base | regs::TX_PLCP0_TRIGGER_BITS);
         self.bus.mem_barrier();
-
-        // 8. Poll for completion, error, or loop exhaustion
-        self.poll_tx_completion(max_polls)
+        Ok(())
     }
 
-    fn poll_tx_completion(&mut self, max_polls: u32) -> Result<(), LmacError> {
+    /// Performs a single non-blocking check of slot-0 hardware TX status.
+    ///
+    /// On [`TxPollStatus::Completed`], [`TxPollStatus::Timeout`], or
+    /// [`TxPollStatus::Error`], clears hardware latches and (on error/timeout)
+    /// aborts and drains `TX_ACTIVE == 0` unless draining itself fails with
+    /// [`LmacError::TxDrainFailed`].
+    pub fn poll_tx_once(&mut self) -> TxPollStatus {
+        let err_status = self.bus.read_reg(regs::TX_ERR_STATUS_REG);
+        if (err_status & 0x0001_0001) != 0 {
+            let r_err_clr = self.bus.read_reg(regs::TX_ERR_CLEAR_REG);
+            self.bus.write_reg(
+                regs::TX_ERR_CLEAR_REG,
+                (r_err_clr & 0xF800_F800) | (err_status & 0x0001_0001),
+            );
+            if !self.abort_and_drain_tx() {
+                return TxPollStatus::Error(LmacError::TxDrainFailed);
+            }
+            return TxPollStatus::Error(LmacError::TxHardwareError);
+        }
+
+        let done_status = self.bus.read_reg(regs::TX_DONE_STATUS_REG);
+        if (done_status & 1) != 0 {
+            let pmd = self.bus.read_reg(regs::TX_PMD_REG);
+            let status = (pmd >> 12) & 0x0F;
+            // Write only slot-0 bit 0 (avoid clobbering other slots' W1C).
+            self.bus.write_reg(regs::TX_DONE_CLEAR_REG, 1);
+            self.bus.write_reg(regs::TX_PLCP0_TRIG_REG, 0);
+            self.bus.mem_barrier();
+            if status == 0 {
+                return TxPollStatus::Completed;
+            }
+            return TxPollStatus::Error(LmacError::TxAckFailed(status));
+        }
+
+        if (self.bus.read_reg(regs::INT_STATUS_REG) & regs::INT_TX_TIMEOUT) != 0 {
+            self.bus
+                .write_reg(regs::INT_CLEAR_REG, regs::INT_TX_TIMEOUT);
+            if !self.abort_and_drain_tx() {
+                return TxPollStatus::Error(LmacError::TxDrainFailed);
+            }
+            return TxPollStatus::Timeout;
+        }
+
+        TxPollStatus::Pending
+    }
+
+    /// Aborts a timed-out in-flight transmission, drains `TX_ACTIVE == 0`,
+    /// and returns [`LmacError::TxTimeout`] or [`LmacError::TxDrainFailed`].
+    pub fn abort_tx_timeout(&mut self) -> LmacError {
+        if !self.abort_and_drain_tx() {
+            LmacError::TxDrainFailed
+        } else {
+            LmacError::TxTimeout
+        }
+    }
+
+    /// Submits a frame for transmission and polls until completion, error,
+    /// or timeout.
+    pub fn submit_and_poll_tx(
+        &mut self,
+        desc_addr: u32,
+        mpdu: &[u8],
+        rate: WifiPhyRate,
+        dur_us: u16,
+        wait_ack: bool,
+        max_polls: u32,
+    ) -> Result<(), LmacError> {
+        if mpdu.is_empty() || mpdu.len() > 1600 {
+            return Err(LmacError::InvalidPayloadLength);
+        }
+        // M-167: Reject 0 or unbounded poll counts before touching hardware.
+        if max_polls == 0 || max_polls > MAX_TX_POLLS {
+            return Err(LmacError::InvalidPollCount);
+        }
+        self.submit_tx_async(desc_addr, mpdu, rate, dur_us, wait_ack)?;
+
         let mut poll = 0;
         while poll < max_polls {
-            let err_status = self.bus.read_reg(regs::TX_ERR_STATUS_REG);
-            if (err_status & 0x0001_0001) != 0 {
-                let r_err_clr = self.bus.read_reg(regs::TX_ERR_CLEAR_REG);
-                self.bus.write_reg(
-                    regs::TX_ERR_CLEAR_REG,
-                    (r_err_clr & 0xF800_F800) | (err_status & 0x0001_0001),
-                );
-                if !self.abort_and_drain_tx() {
-                    return Err(LmacError::TxDrainFailed);
+            match self.poll_tx_once() {
+                TxPollStatus::Pending => {
+                    self.bus.delay_us(1);
+                    poll += 1;
                 }
-                return Err(LmacError::TxHardwareError);
+                TxPollStatus::Completed => return Ok(()),
+                TxPollStatus::Timeout => return Err(LmacError::TxTimeout),
+                TxPollStatus::Error(err) => return Err(err),
             }
-
-            let done_status = self.bus.read_reg(regs::TX_DONE_STATUS_REG);
-            if (done_status & 1) != 0 {
-                let pmd = self.bus.read_reg(regs::TX_PMD_REG);
-                let status = (pmd >> 12) & 0x0F;
-                // Write only slot-0 bit 0 (avoid clobbering other slots' W1C).
-                self.bus.write_reg(regs::TX_DONE_CLEAR_REG, 1);
-                self.bus.write_reg(regs::TX_PLCP0_TRIG_REG, 0);
-                self.bus.mem_barrier();
-                if status == 0 {
-                    return Ok(());
-                }
-                return Err(LmacError::TxAckFailed(status));
-            }
-
-            self.bus.delay_us(1);
-            poll += 1;
         }
 
-        // Timeout: abort trigger, barrier, drain TX_ACTIVE == 0 (pulsing
-        // MAC_INIT_REG_3C58 reset if needed), clear latches.
-        if !self.abort_and_drain_tx() {
-            return Err(LmacError::TxDrainFailed);
-        }
-        Err(LmacError::TxTimeout)
+        Err(self.abort_tx_timeout())
     }
 }
 
@@ -2401,5 +2466,89 @@ mod tests {
         bus.write_reg(regs::WDEV_RND_REG, 0x1234_5678);
         bus.write_reg(regs::DPORT_WIFI_CLK_EN_REG, 0x1234_5678);
         bus.write_reg(regs::DPORT_CORE_RST_EN_REG, 0x1234_5678);
+    }
+
+    #[test]
+    fn test_submit_tx_async_and_poll_tx_once_transitions() {
+        let mut mock = MockWifiMmioBus::new();
+        let mut hal = LmacHal::new(mock.clone());
+
+        // Validation guards execute before touching MMIO.
+        assert_eq!(
+            hal.submit_tx_async(0x3FFE_1000, &[], WifiPhyRate::Rate6m, 40, true),
+            Err(LmacError::InvalidPayloadLength)
+        );
+        assert_eq!(
+            hal.submit_tx_async(0x3FFE_1000, &[0u8; 64], WifiPhyRate::Mcs7Sgi, 40, true),
+            Err(LmacError::UnsupportedRate)
+        );
+        assert_eq!(
+            hal.submit_tx_async(0, &[0u8; 64], WifiPhyRate::Rate6m, 40, true),
+            Err(LmacError::InvalidDmaAddress)
+        );
+        assert_eq!(hal.bus().write_count, 0);
+
+        // Pending -> Completed without any delay_us spinning.
+        assert_eq!(
+            hal.submit_tx_async(0x3FFE_1000, &[0u8; 64], WifiPhyRate::Rate11mS, 40, true),
+            Ok(())
+        );
+        assert_eq!(hal.bus().delay_us_total, 0);
+        assert_eq!(hal.poll_tx_once(), TxPollStatus::Pending);
+        assert_eq!(hal.bus().delay_us_total, 0);
+
+        hal.bus_mut().auto_tx_done = true;
+        hal.bus_mut().auto_tx_status = 0;
+        assert_eq!(hal.poll_tx_once(), TxPollStatus::Completed);
+        assert_eq!(hal.bus().reg(regs::TX_PLCP0_TRIG_REG), 0);
+
+        // ACK failure status.
+        hal.bus_mut().auto_tx_status = 4;
+        assert_eq!(
+            hal.submit_tx_async(0x3FFE_1000, &[0u8; 64], WifiPhyRate::Rate6m, 40, true),
+            Ok(())
+        );
+        assert_eq!(
+            hal.poll_tx_once(),
+            TxPollStatus::Error(LmacError::TxAckFailed(4))
+        );
+
+        // Hardware error status.
+        hal.bus_mut().auto_tx_done = false;
+        hal.bus_mut().auto_tx_err = 1;
+        assert_eq!(
+            hal.submit_tx_async(0x3FFE_1000, &[0u8; 64], WifiPhyRate::Rate6m, 40, true),
+            Ok(())
+        );
+        assert_eq!(
+            hal.poll_tx_once(),
+            TxPollStatus::Error(LmacError::TxHardwareError)
+        );
+
+        // INT_TX_TIMEOUT status aborts and drains cleanly -> TxPollStatus::Timeout.
+        hal.bus_mut().auto_tx_err = 0;
+        hal.bus_mut()
+            .set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        hal.bus_mut().auto_clear_tx_active_on_abort_reset = true;
+        assert_eq!(
+            hal.submit_tx_async(0x3FFE_1000, &[0u8; 64], WifiPhyRate::Rate6m, 40, true),
+            Ok(())
+        );
+        hal.bus_mut()
+            .set_reg(regs::INT_STATUS_REG, regs::INT_TX_TIMEOUT);
+        assert_eq!(hal.poll_tx_once(), TxPollStatus::Timeout);
+        assert_eq!(
+            hal.bus().reg(regs::INT_STATUS_REG) & regs::INT_TX_TIMEOUT,
+            0
+        );
+        assert_eq!(
+            hal.bus().reg(regs::MAC_CLK_RST_REG) & regs::MAC_CLK_RST_BIT_TX_ACTIVE,
+            0
+        );
+
+        // Stuck TX_ACTIVE on abort_tx_timeout -> LmacError::TxDrainFailed.
+        mock.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        let mut stuck_hal = LmacHal::new(mock);
+        assert_eq!(stuck_hal.abort_tx_timeout(), LmacError::TxDrainFailed);
     }
 }

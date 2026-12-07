@@ -16,7 +16,9 @@ pub const JPEG_SPSC_CHUNK_BYTES: usize = 1024;
 /// SPSC frame flag: Start-of-Frame (first chunk of a frame).
 pub const SPSC_FLAG_SOF: u8 = 0x01;
 
-/// SPSC frame flag: End-of-Frame (final chunk of a frame).
+/// SPSC frame flag: End-of-Frame (final chunk of a frame; may be folded onto
+/// the final non-empty chunk, or combined with [`SPSC_FLAG_SOF`] on a
+/// single-chunk frame).
 pub const SPSC_FLAG_EOF: u8 = 0x02;
 
 /// SPSC frame flag: Abort / drop indicator for an interrupted frame.
@@ -403,6 +405,8 @@ impl<const SLOTS: usize> core::fmt::Debug for Core1JpegSpsc<SLOTS> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     #[test]
@@ -571,18 +575,20 @@ mod tests {
         let zero_popped = unsafe { ring.pop_batch_with(0, |_, _| panic!("must not run")) };
         assert_eq!(zero_popped, 0);
 
-        let mut seen = alloc::vec::Vec::new();
+        let mut seen = [(0u8, 0usize, 0u8); 8];
+        let mut seen_len = 0usize;
         // JUSTIFICATION: Single-threaded test consumer partial batch.
         // SAFETY: Single consumer in test context.
         let first_batch = unsafe {
             ring.pop_batch_with(3, |data, flags| {
-                seen.push((data[0], data.len(), flags));
+                seen[seen_len] = (data[0], data.len(), flags);
+                seen_len += 1;
             })
         };
         assert_eq!(first_batch, 3);
         assert_eq!(
-            seen,
-            alloc::vec![(1, 12, SPSC_FLAG_SOF), (2, 12, 0), (3, 12, 0)]
+            &seen[..seen_len],
+            &[(1, 12, SPSC_FLAG_SOF), (2, 12, 0), (3, 12, 0)]
         );
         assert!(!ring.is_empty());
 
@@ -594,12 +600,13 @@ mod tests {
             assert!(unsafe { ring.push_chunk(&[i; 8], flags) });
         }
 
-        seen.clear();
+        seen_len = 0;
         // JUSTIFICATION: Single-threaded test consumer batch drain across wrap.
         // SAFETY: Single consumer in test context.
         let second_batch = unsafe {
             ring.pop_batch_with(16, |data, flags| {
-                seen.push((data[0], data.len(), flags));
+                seen[seen_len] = (data[0], data.len(), flags);
+                seen_len += 1;
                 // Re-entrant consumer calls inside batch closure must be blocked.
                 ring.reset_consumer();
                 assert!(ring.pop_with(|_, _| 42u8).is_none());
@@ -608,8 +615,8 @@ mod tests {
         };
         assert_eq!(second_batch, 6);
         assert_eq!(
-            seen,
-            alloc::vec![
+            &seen[..seen_len],
+            &[
                 (4, 12, 0),
                 (5, 12, 0),
                 (6, 8, 0),
@@ -620,5 +627,151 @@ mod tests {
         );
         assert!(ring.is_empty());
         assert!(!ring.consumer_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_spsc_push_chunk_oversized_and_folded_eof_boundary() {
+        let ring = Core1JpegSpsc::<8>::new();
+
+        // 1025-byte chunk (> JPEG_SPSC_CHUNK_BYTES) must be rejected without mutating ring.
+        let oversized = [0xABu8; JPEG_SPSC_CHUNK_BYTES + 1];
+        // JUSTIFICATION: Single-threaded boundary test for oversized chunk rejection.
+        // SAFETY: Single producer in test context.
+        assert!(!unsafe { ring.push_chunk(&oversized, SPSC_FLAG_SOF) });
+        assert!(ring.is_empty());
+
+        // Exact JPEG_SPSC_CHUNK_BYTES (1024 B) chunk with folded SOF|EOF must succeed.
+        let exact = [0x5Cu8; JPEG_SPSC_CHUNK_BYTES];
+        // JUSTIFICATION: Single-threaded boundary test for exact-capacity folded chunk.
+        // SAFETY: Single producer in test context.
+        assert!(unsafe { ring.push_chunk(&exact, SPSC_FLAG_SOF | SPSC_FLAG_EOF) });
+
+        // JUSTIFICATION: Single-threaded consumer verifies folded SOF|EOF single-chunk frame.
+        // SAFETY: Single consumer in test context.
+        let popped = unsafe {
+            ring.pop_with(|data, flags| {
+                assert_eq!(data.len(), JPEG_SPSC_CHUNK_BYTES);
+                assert_eq!(data, &exact[..]);
+                assert_eq!(flags, SPSC_FLAG_SOF | SPSC_FLAG_EOF);
+                true
+            })
+        };
+        assert_eq!(popped, Some(true));
+        assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn test_spsc_concurrent_64k_hd_multi_chunk_wraparound() {
+        const HD_FRAME_BYTES: usize = 65_536;
+        const CHUNK_COUNT: usize = HD_FRAME_BYTES / JPEG_SPSC_CHUNK_BYTES;
+        const FRAMES: usize = 3;
+
+        let ring = Core1JpegSpsc::<32>::new();
+        let mut expected_frame = alloc::boxed::Box::new([0u8; HD_FRAME_BYTES]);
+        for (idx, byte) in expected_frame.iter_mut().enumerate() {
+            *byte = (idx.wrapping_mul(31) ^ (idx >> 8)) as u8;
+        }
+        expected_frame[0..2].copy_from_slice(&[0xFF, 0xD8]);
+        expected_frame[HD_FRAME_BYTES - 2..HD_FRAME_BYTES].copy_from_slice(&[0xFF, 0xD9]);
+
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                for frame_idx in 0..FRAMES {
+                    let tag = frame_idx as u8;
+                    for chunk_idx in 0..CHUNK_COUNT {
+                        let start = chunk_idx * JPEG_SPSC_CHUNK_BYTES;
+                        let end = start + JPEG_SPSC_CHUNK_BYTES;
+                        let mut chunk = [0u8; JPEG_SPSC_CHUNK_BYTES];
+                        chunk.copy_from_slice(&expected_frame[start..end]);
+                        if chunk_idx > 0 && chunk_idx + 1 < CHUNK_COUNT {
+                            chunk[0] ^= tag;
+                        }
+                        let mut flags = 0u8;
+                        if chunk_idx == 0 {
+                            flags |= SPSC_FLAG_SOF;
+                        }
+                        if chunk_idx + 1 == CHUNK_COUNT {
+                            flags |= SPSC_FLAG_EOF;
+                        }
+                        loop {
+                            // JUSTIFICATION: Dedicated producer thread in scoped SPSC test.
+                            // SAFETY: Only this thread calls `push_chunk` on `ring`.
+                            if unsafe { ring.push_chunk(&chunk, flags) } {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                    ring.record_frame_pushed();
+                }
+            });
+
+            let consumer = scope.spawn(|| {
+                let mut assembled = alloc::boxed::Box::new([0u8; HD_FRAME_BYTES]);
+                let mut write_len = 0usize;
+                let mut in_frame = false;
+                let mut completed_frames = 0usize;
+                let mut empty_chunks = 0usize;
+
+                while completed_frames < FRAMES {
+                    // JUSTIFICATION: Dedicated consumer thread in scoped SPSC test.
+                    // SAFETY: Only this thread calls `pop_batch_with` on `ring`.
+                    let popped = unsafe {
+                        ring.pop_batch_with(16, |chunk, flags| {
+                            if chunk.is_empty() {
+                                empty_chunks += 1;
+                            }
+                            if (flags & SPSC_FLAG_SOF) != 0 {
+                                write_len = 0;
+                                in_frame = true;
+                            }
+                            if in_frame && !chunk.is_empty() {
+                                assembled[write_len..write_len + chunk.len()]
+                                    .copy_from_slice(chunk);
+                                write_len += chunk.len();
+                            }
+                            if (flags & SPSC_FLAG_EOF) != 0 && in_frame {
+                                assert_eq!(write_len, HD_FRAME_BYTES);
+                                assert!(
+                                    !chunk.is_empty(),
+                                    "EOF must be folded onto non-empty chunk"
+                                );
+                                let tag = completed_frames as u8;
+                                assert_eq!(&assembled[..2], &[0xFF, 0xD8]);
+                                assert_eq!(&assembled[HD_FRAME_BYTES - 2..], &[0xFF, 0xD9]);
+                                for chunk_idx in 0..CHUNK_COUNT {
+                                    let pos = chunk_idx * JPEG_SPSC_CHUNK_BYTES;
+                                    if chunk_idx > 0 && chunk_idx + 1 < CHUNK_COUNT {
+                                        assert_eq!(assembled[pos], expected_frame[pos] ^ tag);
+                                        assert_eq!(
+                                            &assembled[pos + 1..pos + JPEG_SPSC_CHUNK_BYTES],
+                                            &expected_frame[pos + 1..pos + JPEG_SPSC_CHUNK_BYTES]
+                                        );
+                                    } else {
+                                        assert_eq!(
+                                            &assembled[pos..pos + JPEG_SPSC_CHUNK_BYTES],
+                                            &expected_frame[pos..pos + JPEG_SPSC_CHUNK_BYTES]
+                                        );
+                                    }
+                                }
+                                completed_frames += 1;
+                                in_frame = false;
+                                write_len = 0;
+                            }
+                        })
+                    };
+                    if popped == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                assert_eq!(empty_chunks, 0);
+            });
+
+            producer.join().expect("producer thread completes");
+            consumer.join().expect("consumer thread completes");
+        });
+
+        assert_eq!(ring.frames_pushed(), FRAMES as u32);
+        assert!(ring.is_empty());
     }
 }

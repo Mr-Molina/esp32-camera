@@ -3238,28 +3238,72 @@ enum Core1Abort {
     Paused,
 }
 
-/// Validates one filtered half-buffer chunk and pushes it into the SPSC ring.
+/// One-chunk staging buffer on Core 1 so `SPSC_FLAG_EOF` can be folded onto
+/// the final non-empty JPEG chunk instead of burning an extra empty ring slot.
+#[cfg(target_arch = "xtensa")]
+struct Core1PendingChunk {
+    buf: [u8; JPEG_SPSC_CHUNK_BYTES],
+    len: usize,
+    flags: u8,
+    pushed_any: bool,
+}
+
+#[cfg(target_arch = "xtensa")]
+impl Core1PendingChunk {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; JPEG_SPSC_CHUNK_BYTES],
+            len: 0,
+            flags: 0,
+            pushed_any: false,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.len = 0;
+        self.flags = 0;
+        self.pushed_any = false;
+    }
+}
+
+/// Validates one filtered half-buffer chunk and stages it for SPSC push so
+/// `SPSC_FLAG_EOF` can be folded directly onto the final non-empty chunk.
 #[cfg(target_arch = "xtensa")]
 #[inline]
 fn core1_accept_chunk(
     chunk: &[u8],
     is_first_chunk: &mut bool,
     total_bytes: &mut usize,
+    pending: &mut Core1PendingChunk,
     push: &impl Fn(&[u8], u8, u32) -> Result<(), Core1Abort>,
 ) -> Result<(), Core1Abort> {
-    if *is_first_chunk {
+    let payload = if *is_first_chunk {
         let scan_end = chunk.len().min(256);
-        if verify_jpeg_soi(&chunk[..scan_end]).is_none() {
+        let Some(soi_pos) = verify_jpeg_soi(&chunk[..scan_end]) else {
             return Err(Core1Abort::SoiMiss);
+        };
+        &chunk[soi_pos..]
+    } else {
+        if chunk.is_empty() {
+            return Ok(());
         }
-    }
-    if *total_bytes + chunk.len() > 128 * 1024 {
+        chunk
+    };
+    if *total_bytes + payload.len() > 128 * 1024 {
         return Err(Core1Abort::Overflow);
     }
     let flags = if *is_first_chunk { SPSC_FLAG_SOF } else { 0 };
-    push(chunk, flags, 8_000)?;
+    if pending.len > 0 {
+        push(&pending.buf[..pending.len], pending.flags, 8_000)?;
+        pending.pushed_any = true;
+        pending.len = 0;
+    }
+    pending.buf[..payload.len()].copy_from_slice(payload);
+    pending.len = payload.len();
+    pending.flags = flags;
     *is_first_chunk = false;
-    *total_bytes += chunk.len();
+    *total_bytes += payload.len();
     if CORE1_PAUSE_STATE.is_pause_requested() {
         return Err(Core1Abort::Paused);
     }
@@ -3440,6 +3484,7 @@ fn core1_camera_producer_loop() -> ! {
     }
 
     let mut unpack_buf = [0u8; JPEG_SPSC_CHUNK_BYTES];
+    let mut pending = Core1PendingChunk::new();
     let mut aligned_from_eof = false;
     let mut last_vsync_cycles = 0u32;
 
@@ -3550,6 +3595,7 @@ fn core1_camera_producer_loop() -> ! {
         let mut seen_vsync_high = false;
         let mut idle_spins = 0u32;
         let mut c1_drop_counted = false;
+        pending.reset();
 
         'frame_poll: loop {
             if (idle_spins & 0x3FF) == 0 && CORE1_PAUSE_STATE.is_pause_requested() {
@@ -3576,6 +3622,7 @@ fn core1_camera_producer_loop() -> ! {
                     chunk,
                     &mut is_first_chunk,
                     &mut total_bytes,
+                    &mut pending,
                     &push_spsc_bounded,
                 ) {
                     Ok(()) => core::ops::ControlFlow::Continue(()),
@@ -3632,6 +3679,7 @@ fn core1_camera_producer_loop() -> ! {
                                 tail,
                                 &mut is_first_chunk,
                                 &mut total_bytes,
+                                &mut pending,
                                 &push_spsc_bounded,
                             )
                         } else {
@@ -3670,31 +3718,47 @@ fn core1_camera_producer_loop() -> ! {
             FW_STATS.inc_i2s_stop_timeouts();
         }
 
+        let pushed_any = pending.pushed_any;
         if aborted || is_first_chunk || total_bytes < 64 {
             if !c1_drop_counted {
                 FW_STATS.inc_c1_dropped();
             }
             dma_slice.fill(esp32_cam_ll::DMA_POISON_BYTE);
-            if !is_first_chunk {
+            pending.reset();
+            if pushed_any {
                 let _ = push_spsc_bounded(&[], SPSC_FLAG_ABORT, 8_000);
             }
             if !CORE1_PAUSE_STATE.is_pause_requested() {
                 CORE1_SPSC.record_frame_dropped();
             }
         } else {
-            match push_spsc_bounded(&[], SPSC_FLAG_EOF, 32_000) {
+            let eof_res = if pending.len > 0 {
+                push_spsc_bounded(
+                    &pending.buf[..pending.len],
+                    pending.flags | SPSC_FLAG_EOF,
+                    32_000,
+                )
+            } else {
+                push_spsc_bounded(&[], SPSC_FLAG_EOF, 32_000)
+            };
+            pending.reset();
+            match eof_res {
                 Ok(()) => {
                     FW_STATS.inc_c1_pushed();
                     FW_STATS.record_frame_bytes(total_bytes as u32);
                     CORE1_SPSC.record_frame_pushed();
                 }
                 Err(Core1Abort::Paused) => {
-                    let _ = push_spsc_bounded(&[], SPSC_FLAG_ABORT, 1_000);
+                    if pushed_any {
+                        let _ = push_spsc_bounded(&[], SPSC_FLAG_ABORT, 1_000);
+                    }
                 }
                 Err(_) => {
                     FW_STATS.inc_ring_full_events();
                     FW_STATS.inc_c1_dropped();
-                    let _ = push_spsc_bounded(&[], SPSC_FLAG_ABORT, 8_000);
+                    if pushed_any {
+                        let _ = push_spsc_bounded(&[], SPSC_FLAG_ABORT, 8_000);
+                    }
                     CORE1_SPSC.record_frame_dropped();
                 }
             }
@@ -4881,52 +4945,65 @@ fn drain_core1_spsc_to_triple(
     current_fs: FrameSize,
     p81_active: bool,
 ) {
+    const DRAIN_BATCH_CHUNKS: usize = CORE1_SPSC_SLOTS / 2;
+    const MAX_DRAIN_PASSES: usize = 16;
+
     let t0 = ccount();
-    if !triple_fb.can_commit_write() {
-        FW_STATS.add_c0_spsc_cycles(ccount().wrapping_sub(t0));
-        return;
-    }
-    // JUSTIFICATION: Core 0 is the sole SPSC consumer on `CORE1_SPSC`.
-    // SAFETY:
-    // 1. Alignment & Non-null: `CORE1_SPSC` slots are 4-byte aligned in `.bss`.
-    // 2. Layout: `clamped_len <= JPEG_SPSC_CHUNK_BYTES` verified inside.
-    // 3. Provenance: Static `CORE1_SPSC` lives in internal DRAM for `'static`.
-    // 4. Aliasing: Single producer (Core 1) / single consumer (Core 0).
-    // 5. Synchronization: Acquire load of `head`, Release store of `tail`.
-    // 6. Unwind safety: Bounded slice copy into `write_slot_mut()`.
-    let _ = unsafe {
-        CORE1_SPSC.pop_batch_with(CORE1_SPSC_SLOTS, |chunk, flags| {
-            if (flags & SPSC_FLAG_ABORT) != 0 {
-                asm.write_len = 0;
-                asm.in_frame = false;
-            }
-            if (flags & SPSC_FLAG_SOF) != 0 {
-                asm.write_len = 0;
-                asm.in_frame = true;
-            }
-            if asm.in_frame && !chunk.is_empty() {
-                if triple_fb.can_commit_write() {
-                    let dst = triple_fb.write_slot_mut();
-                    if asm.write_len + chunk.len() <= dst.len() {
-                        dst[asm.write_len..asm.write_len + chunk.len()].copy_from_slice(chunk);
-                        asm.write_len += chunk.len();
+    for _ in 0..MAX_DRAIN_PASSES {
+        if !triple_fb.can_commit_write() {
+            break;
+        }
+        // JUSTIFICATION: Core 0 is the sole SPSC consumer on `CORE1_SPSC`.
+        // SAFETY:
+        // 1. Alignment & Non-null: `CORE1_SPSC` slots are 4-byte aligned in `.bss`.
+        // 2. Layout: `clamped_len <= JPEG_SPSC_CHUNK_BYTES` verified inside.
+        // 3. Provenance: Static `CORE1_SPSC` lives in internal DRAM for `'static`.
+        // 4. Aliasing: Single producer (Core 1) / single consumer (Core 0).
+        // 5. Synchronization: Acquire load of `head`, Release store of `tail`.
+        // 6. Unwind safety: Bounded slice copy into `write_slot_mut()`.
+        let popped = unsafe {
+            CORE1_SPSC.pop_batch_with(DRAIN_BATCH_CHUNKS, |chunk, flags| {
+                if (flags & SPSC_FLAG_ABORT) != 0 {
+                    asm.write_len = 0;
+                    asm.in_frame = false;
+                }
+                if (flags & SPSC_FLAG_SOF) != 0 {
+                    asm.write_len = 0;
+                    asm.in_frame = true;
+                }
+                if asm.in_frame && !chunk.is_empty() {
+                    if triple_fb.can_commit_write() {
+                        let dst = triple_fb.write_slot_mut();
+                        if asm.write_len + chunk.len() <= dst.len() {
+                            dst[asm.write_len..asm.write_len + chunk.len()].copy_from_slice(chunk);
+                            asm.write_len += chunk.len();
+                        } else {
+                            asm.in_frame = false;
+                            asm.write_len = 0;
+                        }
                     } else {
                         asm.in_frame = false;
                         asm.write_len = 0;
                     }
-                } else {
-                    asm.in_frame = false;
-                    asm.write_len = 0;
                 }
-            }
-            if (flags & SPSC_FLAG_EOF) != 0 && asm.in_frame {
-                asm.in_frame = false;
-                let written_len = asm.write_len;
-                asm.write_len = 0;
-                commit_spsc_frame_to_triple(triple_fb, camera, current_fs, p81_active, written_len);
-            }
-        })
-    };
+                if (flags & SPSC_FLAG_EOF) != 0 && asm.in_frame {
+                    asm.in_frame = false;
+                    let written_len = asm.write_len;
+                    asm.write_len = 0;
+                    commit_spsc_frame_to_triple(
+                        triple_fb,
+                        camera,
+                        current_fs,
+                        p81_active,
+                        written_len,
+                    );
+                }
+            })
+        };
+        if popped == 0 {
+            break;
+        }
+    }
     FW_STATS.add_c0_spsc_cycles(ccount().wrapping_sub(t0));
 }
 

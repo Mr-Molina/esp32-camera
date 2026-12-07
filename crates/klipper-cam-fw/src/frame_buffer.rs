@@ -856,4 +856,89 @@ mod tests {
         tfb.unpin_slot(active_pin);
         assert!(tfb.can_commit_write());
     }
+
+    #[test]
+    fn test_triple_frame_buffer_multi_pin_refcounts_and_double_unpin_guard() {
+        let mut slot_a = [0u8; 32];
+        let mut slot_b = [0u8; 32];
+        let mut slot_c = [0u8; 32];
+        let init = [0xFF, 0xD8, 0x01, 0xFF, 0xD9];
+
+        let mut tfb = TripleFrameBuffer::new(&mut slot_a, &mut slot_b, &mut slot_c, &init)
+            .expect("initialize TripleFrameBuffer");
+
+        // Two concurrent active-stream readers pin slot 0 (`pin_count == 2`).
+        let active_pin_1 = tfb.pin_active_slot();
+        let active_pin_2 = tfb.pin_active_slot();
+        assert_eq!(active_pin_1.slot_index(), 0);
+        assert_eq!(active_pin_2.slot_index(), 0);
+        assert_eq!(tfb.pin_count(0), 2);
+        assert!(tfb.is_slot_pinned(0));
+
+        // Commit frame 2 into ready slot while active read slot has 2 pins.
+        let frame2 = [0xFF, 0xD8, 0x02, 0x03, 0xFF, 0xD9];
+        tfb.write_slot_mut()[..frame2.len()].copy_from_slice(&frame2);
+        assert_eq!(tfb.commit_write_slot(frame2.len()), Ok(2));
+
+        // Promotion stays blocked until BOTH active reader pins are released.
+        assert!(!tfb.promote_ready_to_active());
+        tfb.unpin_slot(active_pin_1);
+        assert_eq!(tfb.pin_count(0), 1);
+        assert!(tfb.is_slot_pinned(0));
+        assert!(!tfb.promote_ready_to_active());
+
+        // Two concurrent snapshot readers pin the ready slot (`pin_count >= 2`).
+        let snap_pin_1 = tfb.pin_latest_snapshot_slot();
+        let snap_pin_2 = tfb.pin_latest_snapshot_slot();
+        let ready_idx = snap_pin_1.slot_index() as usize;
+        assert_eq!(snap_pin_2.slot_index() as usize, ready_idx);
+        assert_eq!(tfb.pin_count(ready_idx), 2);
+        assert!(!tfb.can_commit_write());
+
+        // Producer overwrite is rejected while either snapshot pin remains held.
+        let frame3 = [0xFF, 0xD8, 0x04, 0x05, 0xFF, 0xD9];
+        tfb.write_slot_mut()[..frame3.len()].copy_from_slice(&frame3);
+        assert_eq!(
+            tfb.commit_write_slot(frame3.len()),
+            Err(CameraError::InvalidState)
+        );
+        tfb.unpin_slot(snap_pin_1);
+        assert_eq!(tfb.pin_count(ready_idx), 1);
+        assert!(!tfb.can_commit_write());
+        assert_eq!(
+            tfb.commit_write_slot(frame3.len()),
+            Err(CameraError::InvalidState)
+        );
+        assert_eq!(tfb.slot_bytes(&snap_pin_2), &frame2);
+
+        // Releasing the second snapshot pin restores write-commit eligibility.
+        tfb.unpin_slot(snap_pin_2);
+        assert_eq!(tfb.pin_count(ready_idx), 0);
+        assert!(tfb.can_commit_write());
+        assert_eq!(tfb.commit_write_slot(frame3.len()), Ok(3));
+
+        // Releasing the remaining active pin allows promotion to frame 3.
+        tfb.unpin_slot(active_pin_2);
+        assert_eq!(tfb.pin_count(0), 0);
+        assert!(tfb.promote_ready_to_active());
+        assert_eq!(tfb.active_frame(), &frame3);
+
+        // Double-unpin saturates cleanly at 0 (never underflows to u32::MAX) and
+        // out-of-range slot indices are ignored safely.
+        let stale_pin = PinnedFrameSlot {
+            slot_idx: 0,
+            len: init.len(),
+            seq: 1,
+        };
+        tfb.unpin_slot(stale_pin);
+        assert_eq!(tfb.pin_count(0), 0);
+        assert!(!tfb.is_slot_pinned(0));
+        let oob_pin = PinnedFrameSlot {
+            slot_idx: 3,
+            len: 0,
+            seq: 0,
+        };
+        tfb.unpin_slot(oob_pin);
+        assert_eq!(tfb.pin_count(3), 0);
+    }
 }

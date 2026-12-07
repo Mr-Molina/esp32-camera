@@ -614,6 +614,38 @@ pub struct WifiRxRing<const N: usize, const BUF_LEN: usize> {
 }
 
 impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
+    /// Initializes a `WifiRxRing` directly inside `slot`, avoiding a large
+    /// stack allocation when instantiating inside static or heap storage.
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = slot.as_mut_ptr();
+        let _ = |s: &Self| {
+            let Self {
+                descs: _,
+                buffers: _,
+                head: _,
+                armed: _,
+                _pin: _,
+            } = s;
+        };
+        // JUSTIFICATION: Initializing `WifiRxRing` (~13 KiB) directly inside a
+        // caller-provided `MaybeUninit` slot avoids large stack temporaries.
+        // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, is non-null,
+        // properly aligned, and every field is initialized before `assume_init_mut`.
+        unsafe {
+            let descs_ptr = ptr::addr_of_mut!((*ptr).descs).cast::<WifiRxDmaDesc>();
+            let mut idx = 0usize;
+            while idx < N {
+                descs_ptr.add(idx).write(WifiRxDmaDesc::new());
+                idx += 1;
+            }
+            ptr::addr_of_mut!((*ptr).buffers).write_bytes(0, 1);
+            ptr::addr_of_mut!((*ptr).head).write(0);
+            ptr::addr_of_mut!((*ptr).armed).write(false);
+            ptr::addr_of_mut!((*ptr)._pin).write(PhantomPinned);
+            slot.assume_init_mut()
+        }
+    }
+
     /// Creates an unlinked, zeroed RX DMA ring.
     #[must_use]
     pub const fn new() -> Self {
@@ -1082,6 +1114,33 @@ pub struct WifiTxSlot<const BUF_LEN: usize> {
 }
 
 impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
+    /// Initializes a `WifiTxSlot` directly inside `slot`, avoiding a large
+    /// stack allocation when instantiating inside static or heap storage.
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = slot.as_mut_ptr();
+        let _ = |s: &Self| {
+            let Self {
+                desc: _,
+                buffer: _,
+                in_flight: _,
+                _pin: _,
+            } = s;
+        };
+        // JUSTIFICATION: Initializing `WifiTxSlot` (~1.6 KiB) directly inside
+        // a caller-provided `MaybeUninit` slot avoids large stack temporaries.
+        // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, is non-null,
+        // properly aligned, and every field is initialized before `assume_init_mut`.
+        unsafe {
+            ptr::addr_of_mut!((*ptr).desc)
+                .cast::<WifiTxDmaDesc>()
+                .write(WifiTxDmaDesc::new());
+            ptr::addr_of_mut!((*ptr).buffer).write_bytes(0, 1);
+            ptr::addr_of_mut!((*ptr).in_flight).write(false);
+            ptr::addr_of_mut!((*ptr)._pin).write(PhantomPinned);
+            slot.assume_init_mut()
+        }
+    }
+
     /// Creates an idle TX DMA slot.
     #[must_use]
     pub const fn new() -> Self {
@@ -1969,5 +2028,113 @@ mod tests {
         assert_eq!(&buf[..6], &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
         assert_eq!(&buf[6..10], &[0, 0, 0, 0]);
         assert_eq!(slot.desc().payload_len(), 10);
+    }
+
+    #[test]
+    fn test_rx_ring_wraparound_burst_and_full_overrun() {
+        let mut ring = WifiRxRing::<4, 256>::new();
+        // JUSTIFICATION: Stack-pinned local test ring never moved after arming.
+        // SAFETY: `ring` stays at a fixed stack address for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+
+        // Advance consumer head to index 2 by delivering and recycling slots 0 and 1.
+        for slot in 0..2usize {
+            let tag = [0xA0 + slot as u8; 8];
+            simulate_hw_rx(
+                &ring,
+                slot,
+                WifiRxDmaDesc::SOF_BIT | WifiRxDmaDesc::EOF_BIT,
+                8,
+                (RX_CTRL_LEN + 8) as u32,
+                0xC4,
+                &tag,
+            );
+            assert!(matches!(ring.pop_received(), RxPop::Frame(_, p) if p == tag));
+            assert_eq!(ring.recycle_current(), Ok(slot));
+        }
+        assert_eq!(ring.head_index(), 2);
+
+        // Full N-slot wrap-around burst starting at head == 2: slots 2, 3, 0, 1.
+        for step in 0..4usize {
+            let slot = (2 + step) % 4;
+            let payload = [0x10 + step as u8; 12];
+            simulate_hw_rx(
+                &ring,
+                slot,
+                WifiRxDmaDesc::SOF_BIT | WifiRxDmaDesc::EOF_BIT,
+                12,
+                (RX_CTRL_LEN + 12) as u32,
+                0xC8,
+                &payload,
+            );
+        }
+        for step in 0..4usize {
+            let expected_slot = (2 + step) % 4;
+            let expected_payload = [0x10 + step as u8; 12];
+            match ring.pop_received() {
+                RxPop::Frame(ctrl, payload) => {
+                    assert_eq!(ctrl.rssi, -56);
+                    assert_eq!(payload, &expected_payload);
+                }
+                other => panic!("expected frame at wrap step {step}, got {other:?}"),
+            }
+            assert_eq!(ring.recycle_current(), Ok(expected_slot));
+        }
+        assert_eq!(ring.head_index(), 2);
+        assert_eq!(ring.pop_received(), RxPop::Empty);
+        assert_eq!(ring.recycle_current(), Err(DmaRingError::RingEmpty));
+
+        // Full-ring overrun: hardware completes all N slots (with OWNER_HW | EOF_BIT
+        // as on ESP32 RX silicon) before software drains any slot.
+        for step in 0..4usize {
+            let slot = (2 + step) % 4;
+            let payload = [0x70 + step as u8; 10];
+            simulate_hw_rx(
+                &ring,
+                slot,
+                WifiRxDmaDesc::OWNER_HW | WifiRxDmaDesc::EOF_BIT,
+                10,
+                (RX_CTRL_LEN + 10) as u32,
+                0xC4,
+                &payload,
+            );
+            // Restore silicon OWNER_HW = 1 alongside EOF_BIT = 1.
+            // JUSTIFICATION: Simulating ESP32 RX silicon descriptor state where
+            // OWNER_HW stays 1 when EOF_BIT signals completion.
+            // SAFETY: `slot < 4`, single-threaded test owns `ring`.
+            unsafe {
+                let dptr = ring.desc_ptr(slot);
+                let cur = ptr::read_volatile(ptr::addr_of!((*dptr).word0));
+                ptr::write_volatile(
+                    ptr::addr_of_mut!((*dptr).word0),
+                    cur | WifiRxDmaDesc::OWNER_HW,
+                );
+            }
+        }
+        // Zero free armed (EOF==0) slots remain; re-arming is rejected as RingBusy.
+        for slot in 0..4usize {
+            let desc = ring.desc(slot).expect("desc");
+            assert!(desc.is_eof());
+            assert!(desc.is_owner_hw());
+        }
+        // JUSTIFICATION: Testing re-arm rejection during full-ring overrun.
+        // SAFETY: `ring` stays pinned in place.
+        assert_eq!(unsafe { ring.arm_ring() }, Err(DmaRingError::RingBusy));
+
+        // Draining all N frames returns every descriptor back to HW-armed state.
+        for step in 0..4usize {
+            let expected_slot = (2 + step) % 4;
+            let expected_payload = [0x70 + step as u8; 10];
+            assert!(matches!(
+                ring.pop_received(),
+                RxPop::Frame(_, p) if p == expected_payload
+            ));
+            assert_eq!(ring.recycle_current(), Ok(expected_slot));
+            let recycled = ring.desc(expected_slot).expect("recycled desc");
+            assert!(recycled.is_owner_hw());
+            assert!(!recycled.is_eof());
+        }
+        assert_eq!(ring.head_index(), 2);
+        assert_eq!(ring.pop_received(), RxPop::Empty);
     }
 }
