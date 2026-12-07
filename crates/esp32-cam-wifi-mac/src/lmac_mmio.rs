@@ -108,6 +108,20 @@ pub enum TxCrypto {
     },
 }
 
+/// Parameters controlling PHY rate, NAV duration, ACK wait, and crypto mode
+/// for [`LmacHal::submit_and_poll_tx_with_crypto`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxSubmitCfg {
+    /// Target PHY transmission rate.
+    pub rate: WifiPhyRate,
+    /// 802.11 NAV duration field in microseconds.
+    pub dur_us: u16,
+    /// Whether hardware waits for an 802.11 ACK after transmission.
+    pub wait_ack: bool,
+    /// Hardware / software encryption mode programmed into `TX_PLCP1_REG[24:17]`.
+    pub tx_crypto: TxCrypto,
+}
+
 /// Builds a validated `TX_PLCP1_REG` (`0x3FF7_4258`) configuration word.
 ///
 /// Validates that `mpdu_len + 4` (802.11 FCS) fits in `TX_PLCP1_LEN_MASK`,
@@ -1711,25 +1725,23 @@ impl<B: WifiMmioBus> LmacHal<B> {
         self.submit_and_poll_tx_with_crypto(
             desc_addr,
             mpdu,
-            rate,
-            dur_us,
-            wait_ack,
-            default_tx_crypto(mpdu),
+            TxSubmitCfg {
+                rate,
+                dur_us,
+                wait_ack,
+                tx_crypto: default_tx_crypto(mpdu),
+            },
             max_polls,
         )
     }
 
-    /// Submits a frame for transmission with an explicit [`TxCrypto`] mode and
+    /// Submits a frame for transmission with an explicit [`TxSubmitCfg`] and
     /// polls until completion, error, or timeout.
-    #[allow(clippy::too_many_arguments)]
     pub fn submit_and_poll_tx_with_crypto(
         &mut self,
         desc_addr: u32,
         mpdu: &[u8],
-        rate: WifiPhyRate,
-        dur_us: u16,
-        wait_ack: bool,
-        tx_crypto: TxCrypto,
+        cfg: TxSubmitCfg,
         max_polls: u32,
     ) -> Result<(), LmacError> {
         if mpdu.is_empty() || mpdu.len() > 1600 {
@@ -1739,7 +1751,14 @@ impl<B: WifiMmioBus> LmacHal<B> {
         if max_polls == 0 || max_polls > MAX_TX_POLLS {
             return Err(LmacError::InvalidPollCount);
         }
-        self.submit_tx_async_with_crypto(desc_addr, mpdu, rate, dur_us, wait_ack, tx_crypto)?;
+        self.submit_tx_async_with_crypto(
+            desc_addr,
+            mpdu,
+            cfg.rate,
+            cfg.dur_us,
+            cfg.wait_ack,
+            cfg.tx_crypto,
+        )?;
 
         let mut poll = 0;
         while poll < max_polls {
@@ -2689,6 +2708,22 @@ mod tests {
             | regs::TX_PLCP1_HW_CRYPTO_BIT
             | regs::TX_PLCP1_BANDWIDTH_BIT;
         assert_eq!(expected, 0x1088_7068);
+        assert_eq!(hal.bus().reg(regs::TX_PLCP1_REG), 0x1088_7068);
+
+        assert_eq!(
+            hal.submit_and_poll_tx_with_crypto(
+                0x3FFE_1000,
+                &mpdu,
+                TxSubmitCfg {
+                    rate: WifiPhyRate::Rate11mS,
+                    dur_us: 40,
+                    wait_ack: true,
+                    tx_crypto: TxCrypto::Hardware { key_slot: 4 },
+                },
+                100,
+            ),
+            Ok(())
+        );
         assert_eq!(hal.bus().reg(regs::TX_PLCP1_REG), 0x1088_7068);
 
         // Key slot >= KEY_SLOT_COUNT (25) must fail cleanly without touching MMIO.

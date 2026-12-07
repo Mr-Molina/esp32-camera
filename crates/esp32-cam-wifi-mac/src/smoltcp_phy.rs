@@ -24,6 +24,7 @@ use crate::lmac_mmio::LmacError;
 use crate::lmac_mmio::LmacHal;
 use crate::lmac_mmio::TxCrypto;
 use crate::lmac_mmio::TxPollStatus;
+use crate::lmac_mmio::TxSubmitCfg;
 use crate::lmac_mmio::WifiMmioBus;
 use crate::phy_bridge::PhyBridgeError;
 use crate::rate_ctrl::estimate_tx_duration_us;
@@ -228,8 +229,17 @@ unsafe fn send_mpdu_on_slot_with_crypto<B: WifiMmioBus>(
     // SAFETY: Forwarded from `send_mpdu_on_slot_with_crypto`'s pinned-slot contract.
     let desc_addr = unsafe { tx_slot.tx_prepare(mpdu) }.map_err(SlotTxError::Ring)?;
     let dur = estimate_tx_duration_us(mpdu.len(), rate);
-    let res = lmac
-        .submit_and_poll_tx_with_crypto(desc_addr, mpdu, rate, dur, wait_ack, tx_crypto, 50_000);
+    let res = lmac.submit_and_poll_tx_with_crypto(
+        desc_addr,
+        mpdu,
+        TxSubmitCfg {
+            rate,
+            dur_us: dur,
+            wait_ack,
+            tx_crypto,
+        },
+        50_000,
+    );
     // M-074: Only reclaim TX slot ownership when TX succeeded, was never
     // triggered, or was aborted and verified drained (`TX_ACTIVE == 0`).
     // Leave `in_flight = true` on `TxDrainFailed` so subsequent `tx_prepare`
