@@ -208,6 +208,41 @@ pub struct CcmpRxMeta {
     pub qos_tid: Option<u8>,
 }
 
+/// STA cryptographic and address validation context for
+/// [`rx_80211_data_to_eth_ext`].
+pub struct RxDataContext<'a> {
+    /// Pairwise temporal key (PTK) for unicast CCMP frames.
+    pub ptk: Option<&'a [u8; 16]>,
+    /// Active `(key_id, gtk)` pair for multicast/broadcast CCMP frames.
+    pub gtk: Option<(u8, &'a [u8; 16])>,
+    /// Expected AP BSSID (`Addr2` for `FromDS=1` frames).
+    pub expected_bssid: &'a [u8; 6],
+    /// Local STA MAC address (`Addr1` for unicast frames).
+    pub sta_mac: &'a [u8; 6],
+    /// Whether the associated BSS uses CCMP/RSN privacy.
+    pub bss_protected: bool,
+    /// `true` if ESP32 hardware already verified CCMP MIC and decrypted payload.
+    pub hw_ccmp_decrypted: bool,
+}
+
+/// Zero-copy result of validating and decrypting an 802.11 Data MPDU before
+/// Ethernet-II copying.
+pub(crate) enum RxDecapSlice<'a> {
+    Ethernet {
+        da: [u8; 6],
+        sa: [u8; 6],
+        ethertype: [u8; 2],
+        body: &'a [u8],
+        ccmp: Option<CcmpRxMeta>,
+    },
+    Eapol {
+        from_scratch: bool,
+        start: usize,
+        len: usize,
+        ccmp: Option<CcmpRxMeta>,
+    },
+}
+
 /// Outcome of processing a received 802.11 Data MPDU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxDataOutcome {
@@ -874,33 +909,24 @@ pub fn rx_80211_data_to_eth(
     sta_mac: &[u8; 6],
     bss_protected: bool,
 ) -> Result<RxDataOutcome, FrameError> {
-    rx_80211_data_to_eth_ext(
-        raw_mpdu,
-        scratch_plain,
-        out_eth,
+    let ctx = RxDataContext {
         ptk,
         gtk,
         expected_bssid,
         sta_mac,
         bss_protected,
-        false,
-    )
+        hw_ccmp_decrypted: false,
+    };
+    rx_80211_data_to_eth_ext(raw_mpdu, scratch_plain, out_eth, &ctx)
 }
 
-/// Decapsulates an 802.11 Data MPDU into an Ethernet-II frame or EAPOL packet,
-/// optionally accepting hardware-decrypted CCMP payloads (`hw_ccmp_decrypted`).
-#[allow(clippy::too_many_arguments)]
-pub fn rx_80211_data_to_eth_ext(
-    raw_mpdu: &[u8],
-    scratch_plain: &mut [u8],
-    out_eth: &mut [u8],
-    ptk: Option<&[u8; 16]>,
-    gtk: Option<(u8, &[u8; 16])>,
-    expected_bssid: &[u8; 6],
-    sta_mac: &[u8; 6],
-    bss_protected: bool,
-    hw_ccmp_decrypted: bool,
-) -> Result<RxDataOutcome, FrameError> {
+/// Validates and decrypts an 802.11 Data MPDU without requiring an Ethernet
+/// destination buffer for EAPOL (`0x888E`) frames.
+pub(crate) fn rx_80211_data_decapsulate<'a>(
+    raw_mpdu: &'a [u8],
+    scratch_plain: &'a mut [u8],
+    ctx: &RxDataContext<'_>,
+) -> Result<RxDecapSlice<'a>, FrameError> {
     if raw_mpdu.len() < 24 {
         return Err(FrameError::MalformedHeader);
     }
@@ -943,35 +969,42 @@ pub fn rx_80211_data_to_eth_ext(
     };
 
     // Verify Addr2 matches expected BSSID for AP-to-STA (FromDS=1) frames.
-    if raw_mpdu[10..16] != *expected_bssid {
+    if raw_mpdu[10..16] != *ctx.expected_bssid {
         return Err(FrameError::MalformedHeader);
     }
 
-    let da = &raw_mpdu[4..10]; // Addr1: DA
-    let sa = &raw_mpdu[16..22]; // Addr3: SA
+    let mut da = [0u8; 6];
+    da.copy_from_slice(&raw_mpdu[4..10]); // Addr1: DA
+    let mut sa = [0u8; 6];
+    sa.copy_from_slice(&raw_mpdu[16..22]); // Addr3: SA
     let is_group = (da[0] & 0x01) != 0;
     // Enforce unicast DA == sta_mac.
-    if !is_group && da != sta_mac {
+    if !is_group && da != *ctx.sta_mac {
         return Err(FrameError::MalformedHeader);
     }
 
-    let (plain_payload, ccmp_meta): (&[u8], Option<CcmpRxMeta>) = if is_protected {
+    let (plain_payload, plain_in_scratch, plain_base_off, ccmp_meta): (
+        &[u8],
+        bool,
+        usize,
+        Option<CcmpRxMeta>,
+    ) = if is_protected {
         let (key, expected_key_id) = if is_group {
-            let (kid, k) = gtk.ok_or(FrameError::MissingKey)?;
+            let (kid, k) = ctx.gtk.ok_or(FrameError::MissingKey)?;
             (k, kid)
         } else {
-            (ptk.ok_or(FrameError::MissingKey)?, 0u8)
+            (ctx.ptk.ok_or(FrameError::MissingKey)?, 0u8)
         };
 
         // Minimum CCMP-128 Data MPDU: MAC header + 8B CCMP IV + 8B LLC/SNAP + 8B MIC.
         let min_ccmp_len = hdr_len
-            .checked_add(if hw_ccmp_decrypted { 16 } else { 24 })
+            .checked_add(if ctx.hw_ccmp_decrypted { 16 } else { 24 })
             .ok_or(FrameError::MalformedHeader)?;
         if raw_mpdu.len() < min_ccmp_len {
             return Err(FrameError::CryptoError);
         }
 
-        if hw_ccmp_decrypted {
+        if ctx.hw_ccmp_decrypted {
             let iv = &raw_mpdu[hdr_len..hdr_len + 8];
             if iv[2] != 0 || (iv[3] & 0x20) == 0 || (iv[3] & 0x1F) != 0 {
                 return Err(FrameError::CryptoError);
@@ -995,8 +1028,11 @@ pub fn rx_80211_data_to_eth_ext(
             // 8-byte CCMP IV and decrypted LLC/SNAP + payload. Borrow the
             // decrypted payload slice directly without copying into `scratch_plain`.
             let _ = key;
+            let body_start = hdr_len + 8;
             (
-                &raw_mpdu[hdr_len + 8..],
+                &raw_mpdu[body_start..],
+                false,
+                body_start,
                 Some(CcmpRxMeta {
                     pn,
                     key_id,
@@ -1017,6 +1053,8 @@ pub fn rx_80211_data_to_eth_ext(
                 .ok_or(FrameError::BufferTooSmall)?;
             (
                 pt,
+                true,
+                0,
                 Some(CcmpRxMeta {
                     pn,
                     key_id,
@@ -1027,7 +1065,7 @@ pub fn rx_80211_data_to_eth_ext(
     } else {
         // FragAttacks (CVE-2020-26140): once PTK is installed, reject ALL
         // unencrypted frames, including EAPOL.
-        if ptk.is_some() {
+        if ctx.ptk.is_some() {
             return Err(FrameError::UnencryptedPayloadRejected);
         }
         let payload = &raw_mpdu[hdr_len..];
@@ -1036,10 +1074,10 @@ pub fn rx_80211_data_to_eth_ext(
             && payload[6..8] == [0x88, 0x8E];
         // On a protected BSS (or when GTK is active), reject pre-key plaintext
         // non-EAPOL data frames.
-        if (bss_protected || gtk.is_some()) && !is_eapol {
+        if (ctx.bss_protected || ctx.gtk.is_some()) && !is_eapol {
             return Err(FrameError::UnencryptedPayloadRejected);
         }
-        (payload, None)
+        (payload, false, hdr_len, None)
     };
 
     if plain_payload.len() < 8 {
@@ -1056,33 +1094,78 @@ pub fn rx_80211_data_to_eth_ext(
 
     // EtherType 0x888E demux: EAPOL must be unicast to sta_mac.
     if ethertype == [0x88, 0x8E] {
-        if is_group || da != sta_mac {
+        if is_group || da != *ctx.sta_mac {
             return Err(FrameError::MalformedHeader);
         }
-        if out_eth.len() < body.len() {
-            return Err(FrameError::BufferTooSmall);
-        }
-        out_eth[..body.len()].copy_from_slice(body);
-        Ok(RxDataOutcome::Eapol {
+        Ok(RxDecapSlice::Eapol {
+            from_scratch: plain_in_scratch,
+            start: plain_base_off + 8,
             len: body.len(),
             ccmp: ccmp_meta,
         })
     } else {
-        // Standard Ethernet-II frame: DA (6) + SA (6) + EtherType (2) + Body.
-        let total_eth_len = 14usize
-            .checked_add(body.len())
-            .ok_or(FrameError::BufferTooSmall)?;
-        if out_eth.len() < total_eth_len {
-            return Err(FrameError::BufferTooSmall);
-        }
-        out_eth[0..6].copy_from_slice(da);
-        out_eth[6..12].copy_from_slice(sa);
-        out_eth[12..14].copy_from_slice(&ethertype);
-        out_eth[14..total_eth_len].copy_from_slice(body);
-        Ok(RxDataOutcome::Ethernet {
-            len: total_eth_len,
+        Ok(RxDecapSlice::Ethernet {
+            da,
+            sa,
+            ethertype,
+            body,
             ccmp: ccmp_meta,
         })
+    }
+}
+
+/// Decapsulates an 802.11 Data MPDU into an Ethernet-II frame or EAPOL packet,
+/// optionally accepting hardware-decrypted CCMP payloads (`ctx.hw_ccmp_decrypted`).
+pub fn rx_80211_data_to_eth_ext(
+    raw_mpdu: &[u8],
+    scratch_plain: &mut [u8],
+    out_eth: &mut [u8],
+    ctx: &RxDataContext<'_>,
+) -> Result<RxDataOutcome, FrameError> {
+    match rx_80211_data_decapsulate(raw_mpdu, scratch_plain, ctx)? {
+        RxDecapSlice::Eapol {
+            from_scratch,
+            start,
+            len,
+            ccmp,
+        } => {
+            let body = if from_scratch {
+                &scratch_plain[start..start + len]
+            } else {
+                &raw_mpdu[start..start + len]
+            };
+            if out_eth.len() < body.len() {
+                return Err(FrameError::BufferTooSmall);
+            }
+            out_eth[..body.len()].copy_from_slice(body);
+            Ok(RxDataOutcome::Eapol {
+                len: body.len(),
+                ccmp,
+            })
+        }
+        RxDecapSlice::Ethernet {
+            da,
+            sa,
+            ethertype,
+            body,
+            ccmp,
+        } => {
+            // Standard Ethernet-II frame: DA (6) + SA (6) + EtherType (2) + Body.
+            let total_eth_len = 14usize
+                .checked_add(body.len())
+                .ok_or(FrameError::BufferTooSmall)?;
+            if out_eth.len() < total_eth_len {
+                return Err(FrameError::BufferTooSmall);
+            }
+            out_eth[0..6].copy_from_slice(&da);
+            out_eth[6..12].copy_from_slice(&sa);
+            out_eth[12..14].copy_from_slice(&ethertype);
+            out_eth[14..total_eth_len].copy_from_slice(body);
+            Ok(RxDataOutcome::Ethernet {
+                len: total_eth_len,
+                ccmp,
+            })
+        }
     }
 }
 
@@ -1845,12 +1928,14 @@ mod tests {
             &from_ds_mpdu[..from_ds_len],
             &mut scratch,
             &mut eth_rx,
-            Some(&tk),
-            None,
-            &bssid,
-            &sta_mac,
-            true,
-            false,
+            &RxDataContext {
+                ptk: Some(&tk),
+                gtk: None,
+                expected_bssid: &bssid,
+                sta_mac: &sta_mac,
+                bss_protected: true,
+                hw_ccmp_decrypted: false,
+            },
         )
         .expect("rx_80211_data_to_eth_ext QoS roundtrip");
         assert_eq!(
@@ -2597,12 +2682,14 @@ mod tests {
                 &uni_mpdu[..uni_len],
                 &mut scratch,
                 &mut out,
-                Some(&tk),
-                None,
-                &bssid,
-                &sta_mac,
-                true,
-                true,
+                &RxDataContext {
+                    ptk: Some(&tk),
+                    gtk: None,
+                    expected_bssid: &bssid,
+                    sta_mac: &sta_mac,
+                    bss_protected: true,
+                    hw_ccmp_decrypted: true,
+                },
             ),
             Ok(RxDataOutcome::Ethernet {
                 len: 14 + 6,
@@ -2625,12 +2712,14 @@ mod tests {
                 &grp_mpdu[..grp_len],
                 &mut scratch,
                 &mut out,
-                Some(&tk),
-                Some((1, &gtk)),
-                &bssid,
-                &sta_mac,
-                true,
-                true,
+                &RxDataContext {
+                    ptk: Some(&tk),
+                    gtk: Some((1, &gtk)),
+                    expected_bssid: &bssid,
+                    sta_mac: &sta_mac,
+                    bss_protected: true,
+                    hw_ccmp_decrypted: true,
+                },
             ),
             Ok(RxDataOutcome::Ethernet {
                 len: 14 + 6,
@@ -2650,12 +2739,14 @@ mod tests {
                 &bad_kid_mpdu[..bad_kid_len],
                 &mut scratch,
                 &mut out,
-                Some(&tk),
-                Some((1, &gtk)),
-                &bssid,
-                &sta_mac,
-                true,
-                true,
+                &RxDataContext {
+                    ptk: Some(&tk),
+                    gtk: Some((1, &gtk)),
+                    expected_bssid: &bssid,
+                    sta_mac: &sta_mac,
+                    bss_protected: true,
+                    hw_ccmp_decrypted: true,
+                },
             ),
             Err(FrameError::KeyIdMismatch)
         );
@@ -2667,12 +2758,14 @@ mod tests {
                 &zero_pn_mpdu[..zero_pn_len],
                 &mut scratch,
                 &mut out,
-                Some(&tk),
-                None,
-                &bssid,
-                &sta_mac,
-                true,
-                true,
+                &RxDataContext {
+                    ptk: Some(&tk),
+                    gtk: None,
+                    expected_bssid: &bssid,
+                    sta_mac: &sta_mac,
+                    bss_protected: true,
+                    hw_ccmp_decrypted: true,
+                },
             ),
             Err(FrameError::InvalidPacketNumber)
         );
@@ -2685,12 +2778,14 @@ mod tests {
                 &no_extiv_mpdu[..no_extiv_len],
                 &mut scratch,
                 &mut out,
-                Some(&tk),
-                None,
-                &bssid,
-                &sta_mac,
-                true,
-                true,
+                &RxDataContext {
+                    ptk: Some(&tk),
+                    gtk: None,
+                    expected_bssid: &bssid,
+                    sta_mac: &sta_mac,
+                    bss_protected: true,
+                    hw_ccmp_decrypted: true,
+                },
             ),
             Err(FrameError::CryptoError)
         );
@@ -2701,12 +2796,14 @@ mod tests {
                 &uni_mpdu[..uni_len],
                 &mut scratch,
                 &mut out,
-                Some(&tk),
-                None,
-                &bssid,
-                &sta_mac,
-                true,
-                false,
+                &RxDataContext {
+                    ptk: Some(&tk),
+                    gtk: None,
+                    expected_bssid: &bssid,
+                    sta_mac: &sta_mac,
+                    bss_protected: true,
+                    hw_ccmp_decrypted: false,
+                },
             ),
             Err(FrameError::CryptoError)
         );
@@ -2740,12 +2837,14 @@ mod tests {
                 &forged,
                 &mut scratch,
                 &mut out,
-                Some(&tk),
-                Some((1, &gtk)),
-                &bssid,
-                &sta_mac,
-                true,
-                false,
+                &RxDataContext {
+                    ptk: Some(&tk),
+                    gtk: Some((1, &gtk)),
+                    expected_bssid: &bssid,
+                    sta_mac: &sta_mac,
+                    bss_protected: true,
+                    hw_ccmp_decrypted: false,
+                },
             ),
             Err(FrameError::CryptoError)
         );
@@ -2755,87 +2854,50 @@ mod tests {
         let enc_len = ccmp_encrypt_mpdu(&tk, 0, 1, &forged[..24], &forged[32..46], &mut enc)
             .expect("encrypt valid frame");
 
+        let sw_ctx = RxDataContext {
+            ptk: Some(&tk),
+            gtk: None,
+            expected_bssid: &bssid,
+            sta_mac: &sta_mac,
+            bss_protected: true,
+            hw_ccmp_decrypted: false,
+        };
         let mut bad_payload = enc;
         bad_payload[40] ^= 0x01;
         assert_eq!(
-            rx_80211_data_to_eth_ext(
-                &bad_payload[..enc_len],
-                &mut scratch,
-                &mut out,
-                Some(&tk),
-                None,
-                &bssid,
-                &sta_mac,
-                true,
-                false,
-            ),
+            rx_80211_data_to_eth_ext(&bad_payload[..enc_len], &mut scratch, &mut out, &sw_ctx),
             Err(FrameError::CryptoError)
         );
 
         let mut bad_aad = enc;
         bad_aad[16] ^= 0x01; // Flip SA byte covered by CCMP AAD
         assert_eq!(
-            rx_80211_data_to_eth_ext(
-                &bad_aad[..enc_len],
-                &mut scratch,
-                &mut out,
-                Some(&tk),
-                None,
-                &bssid,
-                &sta_mac,
-                true,
-                false,
-            ),
+            rx_80211_data_to_eth_ext(&bad_aad[..enc_len], &mut scratch, &mut out, &sw_ctx),
             Err(FrameError::CryptoError)
         );
 
         let mut bad_mic = enc;
         bad_mic[enc_len - 1] ^= 0x01;
         assert_eq!(
-            rx_80211_data_to_eth_ext(
-                &bad_mic[..enc_len],
-                &mut scratch,
-                &mut out,
-                Some(&tk),
-                None,
-                &bssid,
-                &sta_mac,
-                true,
-                false,
-            ),
+            rx_80211_data_to_eth_ext(&bad_mic[..enc_len], &mut scratch, &mut out, &sw_ctx),
             Err(FrameError::CryptoError)
         );
 
         // 4. Genuine ciphertext MPDU passed with hw_ccmp_decrypted = true MUST NOT
         // silently fall back to software decryption (encrypted LLC/SNAP is rejected).
-        assert!(rx_80211_data_to_eth_ext(
-            &enc[..enc_len],
-            &mut scratch,
-            &mut out,
-            Some(&tk),
-            None,
-            &bssid,
-            &sta_mac,
-            true,
-            true,
-        )
-        .is_err());
+        let hw_ctx = RxDataContext {
+            hw_ccmp_decrypted: true,
+            ..sw_ctx
+        };
+        assert!(
+            rx_80211_data_to_eth_ext(&enc[..enc_len], &mut scratch, &mut out, &hw_ctx).is_err()
+        );
 
         // 5. Enforce minimum CCMP data MPDU length: `hdr_len + 24` for SW-decrypted
         // (8B IV + 8B LLC/SNAP + 8B MIC), `hdr_len + 16` for HW-decrypted (MIC stripped).
         for total_len in (24 + 16)..(24 + 24) {
             assert_eq!(
-                rx_80211_data_to_eth_ext(
-                    &forged[..total_len],
-                    &mut scratch,
-                    &mut out,
-                    Some(&tk),
-                    None,
-                    &bssid,
-                    &sta_mac,
-                    true,
-                    false,
-                ),
+                rx_80211_data_to_eth_ext(&forged[..total_len], &mut scratch, &mut out, &sw_ctx),
                 Err(FrameError::CryptoError)
             );
         }
@@ -2853,17 +2915,7 @@ mod tests {
             .expect("encrypt min-len frame");
         assert_eq!(min_enc_len, 24 + 24);
         assert_eq!(
-            rx_80211_data_to_eth_ext(
-                &min_enc[..min_enc_len],
-                &mut scratch,
-                &mut out,
-                Some(&tk),
-                None,
-                &bssid,
-                &sta_mac,
-                true,
-                false,
-            ),
+            rx_80211_data_to_eth_ext(&min_enc[..min_enc_len], &mut scratch, &mut out, &sw_ctx),
             Ok(RxDataOutcome::Ethernet {
                 len: 14,
                 ccmp: Some(CcmpRxMeta {
@@ -2877,17 +2929,7 @@ mod tests {
         min_hw[..32].copy_from_slice(&min_enc[..32]);
         min_hw[32..40].copy_from_slice(&min_pt);
         assert_eq!(
-            rx_80211_data_to_eth_ext(
-                &min_hw,
-                &mut scratch,
-                &mut out,
-                Some(&tk),
-                None,
-                &bssid,
-                &sta_mac,
-                true,
-                true,
-            ),
+            rx_80211_data_to_eth_ext(&min_hw, &mut scratch, &mut out, &hw_ctx),
             Ok(RxDataOutcome::Ethernet {
                 len: 14,
                 ccmp: Some(CcmpRxMeta {

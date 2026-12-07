@@ -799,30 +799,22 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
         }
 
         let hw_ccmp_decrypted = ctrl.rx_state == 0 && tx.lmac.is_sta_hw_crypto_enabled();
-        let res = if !rx_queue.is_full() {
-            let (lmac, tx_slot, sta) = tx.sta_sink_and_core();
-            let mut sink = DriverTxSink { lmac, tx_slot };
-            sta.handle_rx_mpdu_into(
-                mpdu_no_fcs,
-                ctrl.rssi,
-                hw_ccmp_decrypted,
-                now_ms,
-                &mut sink,
-                rx_queue.tail_buf_mut(),
-            )
+        let mut discard = [0u8; 0];
+        let eth_out = if rx_queue.is_full() {
+            &mut discard[..]
         } else {
-            let mut discard = [0u8; 0];
-            let (lmac, tx_slot, sta) = tx.sta_sink_and_core();
-            let mut sink = DriverTxSink { lmac, tx_slot };
-            sta.handle_rx_mpdu_into(
-                mpdu_no_fcs,
-                ctrl.rssi,
-                hw_ccmp_decrypted,
-                now_ms,
-                &mut sink,
-                &mut discard,
-            )
+            rx_queue.tail_buf_mut()
         };
+        let (lmac, tx_slot, sta) = tx.sta_sink_and_core();
+        let mut sink = DriverTxSink { lmac, tx_slot };
+        let res = sta.handle_rx_mpdu_into(
+            mpdu_no_fcs,
+            ctrl.rssi,
+            hw_ccmp_decrypted,
+            now_ms,
+            &mut sink,
+            eth_out,
+        );
         match res {
             Ok(Some(len)) => {
                 rx_queue.commit_tail(len);
@@ -1014,23 +1006,15 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
             }
             return Ok(());
         }
-        let res = if !self.rx_queue.is_full() {
-            let (lmac, tx_slot, sta) = self.tx.sta_sink_and_core();
-            let mut sink = DriverTxSink { lmac, tx_slot };
-            sta.handle_rx_mpdu_into(
-                mpdu,
-                rssi,
-                false,
-                now_ms,
-                &mut sink,
-                self.rx_queue.tail_buf_mut(),
-            )
+        let mut discard = [0u8; 0];
+        let eth_out = if self.rx_queue.is_full() {
+            &mut discard[..]
         } else {
-            let mut discard = [0u8; 0];
-            let (lmac, tx_slot, sta) = self.tx.sta_sink_and_core();
-            let mut sink = DriverTxSink { lmac, tx_slot };
-            sta.handle_rx_mpdu_into(mpdu, rssi, false, now_ms, &mut sink, &mut discard)
+            self.rx_queue.tail_buf_mut()
         };
+        let (lmac, tx_slot, sta) = self.tx.sta_sink_and_core();
+        let mut sink = DriverTxSink { lmac, tx_slot };
+        let res = sta.handle_rx_mpdu_into(mpdu, rssi, false, now_ms, &mut sink, eth_out);
         match res {
             Ok(Some(len)) => {
                 self.rx_queue.commit_tail(len);
@@ -3196,5 +3180,344 @@ mod tests {
             reloads_before_five + 2
         );
         assert_eq!(drv.rx_queue_len(), 5);
+    }
+
+    #[test]
+    fn test_group_key_rekey_eapol_and_replay_pn_succeed_when_rx_queue_full() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+        let bssid = [0x02, 0xCC, 0x00, 0x00, 0x00, 0x01];
+        let sa = [0x02, 0xDD, 0xEE, 0xFF, 0x00, 0x02];
+        let hex_psk = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pmk = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+            0x89, 0xab, 0xcd, 0xef,
+        ];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut driver = core::pin::pin!(Esp32StaWifiDriver::new(bus));
+        driver
+            .as_mut()
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+
+        // JUSTIFICATION: Driving full RX queue + Group Key M1 on a pinned local driver.
+        // SAFETY: `driver` remains pinned for the entire test lifetime.
+        let drv = unsafe { driver.as_mut().get_unchecked_mut() };
+        let cfg = StaConnectConfig::from_slices(b"RekeyFullQ", hex_psk, None, -90).expect("cfg");
+        let mut now_ms = 1_000u64;
+        drv.connect(cfg, now_ms).expect("connect");
+
+        let (mut beacon, beacon_len) = build_valid_rsn_beacon(bssid, b"RekeyFullQ", 1);
+        beacon[beacon_len..beacon_len + 4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        sim_hw_rx_slot(
+            drv,
+            0,
+            0xC4,
+            0x00,
+            (beacon_len + 4) as u16,
+            beacon_len + 4,
+            &beacon[..beacon_len + 4],
+        );
+        now_ms += 10;
+        drv.poll(now_ms).expect("beacon poll");
+        for _ in 1..=13 {
+            now_ms += 95;
+            drv.poll(now_ms).expect("scan dwell");
+        }
+        assert_eq!(drv.state(), StaState::AuthWait);
+
+        let mut auth_resp = [0u8; 34];
+        auth_resp[0] = 0xB0;
+        auth_resp[4..10].copy_from_slice(&sta_mac);
+        auth_resp[10..16].copy_from_slice(&bssid);
+        auth_resp[16..22].copy_from_slice(&bssid);
+        auth_resp[26..28].copy_from_slice(&2u16.to_le_bytes());
+        sim_hw_rx_slot(drv, 1, 0xC4, 0x00, 34, 34, &auth_resp);
+        now_ms += 10;
+        drv.poll(now_ms).expect("auth poll");
+
+        let mut assoc_resp = [0u8; 34];
+        assoc_resp[0] = 0x10;
+        assoc_resp[4..10].copy_from_slice(&sta_mac);
+        assoc_resp[10..16].copy_from_slice(&bssid);
+        assoc_resp[16..22].copy_from_slice(&bssid);
+        assoc_resp[24..26].copy_from_slice(&0x0011u16.to_le_bytes());
+        assoc_resp[28..30].copy_from_slice(&0xC001u16.to_le_bytes());
+        sim_hw_rx_slot(drv, 2, 0xC4, 0x00, 34, 34, &assoc_resp);
+        now_ms += 10;
+        drv.poll(now_ms).expect("assoc poll");
+
+        let anonce = [0x22u8; 32];
+        let mut m1 = [0u8; 32 + 99 + 4];
+        m1[0] = 0x08;
+        m1[1] = 0x02;
+        m1[4..10].copy_from_slice(&sta_mac);
+        m1[10..16].copy_from_slice(&bssid);
+        m1[16..22].copy_from_slice(&bssid);
+        m1[24..32].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]);
+        {
+            let eapol = &mut m1[32..32 + 99];
+            eapol[0] = 0x02;
+            eapol[1] = 0x03;
+            eapol[2..4].copy_from_slice(&95u16.to_be_bytes());
+            eapol[4] = 0x02;
+            eapol[5..7].copy_from_slice(&0x008Au16.to_be_bytes());
+            eapol[7..9].copy_from_slice(&16u16.to_be_bytes());
+            eapol[16] = 1;
+            eapol[17..49].copy_from_slice(&anonce);
+        }
+        sim_hw_rx_slot(drv, 3, 0xC4, 0x00, m1.len() as u16, m1.len(), &m1);
+        now_ms += 10;
+        drv.poll(now_ms).expect("M1 poll");
+
+        let mut snonce = [0u8; 32];
+        snonce.copy_from_slice(&drv.tx_slot().buffer_slice()[32 + 17..32 + 49]);
+        let ptk = esp32_cam_wpa2::kdf::wpa_pmk_to_ptk(
+            &pmk,
+            b"Pairwise key expansion",
+            &bssid,
+            &sta_mac,
+            &anonce,
+            &snonce,
+            false,
+        );
+
+        let mut ap_rsn = [0u8; 32];
+        let ap_rsn_len = gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_PSK,
+            0,
+            0,
+            &mut ap_rsn,
+        )
+        .expect("ap rsn");
+        let gtk1 = [0x99u8; 16];
+        let mut plain_kd = [0u8; 48];
+        plain_kd[..ap_rsn_len].copy_from_slice(&ap_rsn[..ap_rsn_len]);
+        plain_kd[22] = 0xDD;
+        plain_kd[23] = 22;
+        plain_kd[24..27].copy_from_slice(&[0x00, 0x0F, 0xAC]);
+        plain_kd[27] = 0x01;
+        plain_kd[28] = 1;
+        plain_kd[30..46].copy_from_slice(&gtk1);
+        plain_kd[46] = 0xDD;
+        let mut wrapped_kd = [0u8; 56];
+        esp32_cam_wpa2::crypto::aes_wrap(&ptk.kek, &plain_kd, &mut wrapped_kd).expect("aes_wrap");
+
+        let mut m3 = [0u8; 32 + 99 + 56 + 4];
+        m3[0] = 0x08;
+        m3[1] = 0x02;
+        m3[4..10].copy_from_slice(&sta_mac);
+        m3[10..16].copy_from_slice(&bssid);
+        m3[16..22].copy_from_slice(&bssid);
+        m3[24..32].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]);
+        {
+            let eapol = &mut m3[32..32 + 99 + 56];
+            eapol[0] = 0x02;
+            eapol[1] = 0x03;
+            eapol[2..4].copy_from_slice(&((95 + 56) as u16).to_be_bytes());
+            eapol[4] = 0x02;
+            eapol[5..7].copy_from_slice(&0x13CAu16.to_be_bytes());
+            eapol[7..9].copy_from_slice(&16u16.to_be_bytes());
+            eapol[16] = 2;
+            eapol[17..49].copy_from_slice(&anonce);
+            eapol[97..99].copy_from_slice(&(56u16).to_be_bytes());
+            eapol[99..99 + 56].copy_from_slice(&wrapped_kd);
+            let mic = esp32_cam_wpa2::crypto::hmac_sha1_vector(&ptk.kck, &[&eapol[..]]);
+            eapol[81..97].copy_from_slice(&mic[..16]);
+        }
+        sim_hw_rx_slot(drv, 4, 0xC4, 0x00, m3.len() as u16, m3.len(), &m3);
+        now_ms += 10;
+        drv.poll(now_ms).expect("M3 poll");
+        assert_eq!(drv.state(), StaState::Connected);
+
+        // Fill rx_queue to 8/8 using CCMP-protected FromDS Data frames (PN 1..=8).
+        for pn in 1u64..=8 {
+            let mut hdr = [0u8; 24];
+            hdr[0] = 0x08;
+            hdr[1] = 0x42; // FromDS=1 | Protected=1
+            hdr[4..10].copy_from_slice(&sta_mac);
+            hdr[10..16].copy_from_slice(&bssid);
+            hdr[16..22].copy_from_slice(&sa);
+            hdr[22..24].copy_from_slice(&((pn as u16) << 4).to_le_bytes());
+            let pt = [
+                0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, b'D', pn as u8,
+            ];
+            let mut enc = [0u8; 64];
+            let enc_len =
+                esp32_cam_wpa2::crypto::ccm::ccmp_encrypt_mpdu(&ptk.tk, 0, pn, &hdr, &pt, &mut enc)
+                    .expect("ccmp data");
+            drv.push_mock_rx_mpdu(&enc[..enc_len], -45)
+                .expect("fill rx_queue");
+        }
+        assert_eq!(drv.rx_queue_len(), RX_ETH_QUEUE_CAP);
+        assert_eq!(drv.rx_dropped_overflow(), 0);
+
+        // With rx_queue FULL (8/8), inject a valid CCMP-encrypted Group Key
+        // Handshake M1 (PN=9, GTK key_id=2) via RX DMA ring + poll().
+        let gtk2 = [0x5Au8; 16];
+        let mut gm1_plain_kd = [0u8; 24];
+        gm1_plain_kd[0] = 0xDD;
+        gm1_plain_kd[1] = 22;
+        gm1_plain_kd[2..5].copy_from_slice(&[0x00, 0x0F, 0xAC]);
+        gm1_plain_kd[5] = 0x01;
+        gm1_plain_kd[6] = 2; // GTK key_id = 2
+        gm1_plain_kd[8..24].copy_from_slice(&gtk2);
+        let mut gm1_wrapped_kd = [0u8; 32];
+        esp32_cam_wpa2::crypto::aes_wrap(&ptk.kek, &gm1_plain_kd, &mut gm1_wrapped_kd)
+            .expect("wrap gtk2");
+
+        let mut gm1_eapol = [0u8; 8 + 99 + 32];
+        gm1_eapol[0..8].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]);
+        {
+            let eapol = &mut gm1_eapol[8..];
+            eapol[0] = 0x02;
+            eapol[1] = 0x03;
+            eapol[2..4].copy_from_slice(&((95 + 32) as u16).to_be_bytes());
+            eapol[4] = 0x02;
+            eapol[5..7].copy_from_slice(&0x1382u16.to_be_bytes()); // !Pair | Ack | MIC | Sec | Enc | kver=2
+            eapol[7..9].copy_from_slice(&16u16.to_be_bytes());
+            eapol[16] = 3; // replay_counter = 3
+            eapol[97..99].copy_from_slice(&(32u16).to_be_bytes());
+            eapol[99..99 + 32].copy_from_slice(&gm1_wrapped_kd);
+            let mic = esp32_cam_wpa2::crypto::hmac_sha1_vector(&ptk.kck, &[&eapol[..]]);
+            eapol[81..97].copy_from_slice(&mic[..16]);
+        }
+
+        let mut gm1_hdr = [0u8; 24];
+        gm1_hdr[0] = 0x08;
+        gm1_hdr[1] = 0x42; // FromDS=1 | Protected=1
+        gm1_hdr[4..10].copy_from_slice(&sta_mac);
+        gm1_hdr[10..16].copy_from_slice(&bssid);
+        gm1_hdr[16..22].copy_from_slice(&bssid);
+        gm1_hdr[22..24].copy_from_slice(&(9u16 << 4).to_le_bytes());
+
+        let mut gm1_enc = [0u8; 256];
+        let gm1_len = esp32_cam_wpa2::crypto::ccm::ccmp_encrypt_mpdu(
+            &ptk.tk,
+            0,
+            9,
+            &gm1_hdr,
+            &gm1_eapol,
+            &mut gm1_enc,
+        )
+        .expect("encrypt gm1");
+        let gm1_slot = drv.rx_ring.head_index();
+        // Software-crypto passthrough (0xF5) with FCS included so STA decrypts via CCMP.
+        gm1_enc[gm1_len..gm1_len + 4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        sim_hw_rx_slot(
+            drv,
+            gm1_slot,
+            0xC4,
+            RX_STATE_SW_CRYPTO_PASSTHROUGH,
+            (gm1_len + 4) as u16,
+            gm1_len + 4,
+            &gm1_enc[..gm1_len + 4],
+        );
+
+        let tx_writes_before = drv.lmac().bus().write_count;
+        now_ms += 10;
+        drv.poll(now_ms)
+            .expect("poll Group Key M1 while rx_queue full");
+        // Group Key M1 must NOT be dropped as overflow and MUST transmit Group Key M2.
+        assert_eq!(drv.rx_dropped_overflow(), 0);
+        assert_eq!(drv.take_last_sta_error(), None);
+        assert_eq!(drv.rx_queue_len(), RX_ETH_QUEUE_CAP);
+        assert!(drv.lmac().bus().write_count > tx_writes_before);
+
+        // Verify TX slot holds the encrypted Group Key M2 EAPOL response (Key Info = 0x0302).
+        let tx_frame_len = drv.tx_slot().desc().payload_len() as usize;
+        assert!(tx_frame_len > 4);
+        let tx_mpdu = &drv.tx_slot().buffer_slice()[..tx_frame_len - 4];
+        let mut gm2_plain = [0u8; 256];
+        let (gm2_pt_len, _, _) =
+            esp32_cam_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&ptk.tk, tx_mpdu, &mut gm2_plain)
+                .expect("decrypt Group Key M2 in tx_slot");
+        assert!(gm2_pt_len >= 8 + 99);
+        assert_eq!(&gm2_plain[6..8], &[0x88, 0x8E]);
+        assert_eq!(&gm2_plain[8 + 5..8 + 7], &0x0302u16.to_be_bytes());
+        assert_eq!(gm2_plain[8 + 16], 3);
+
+        // Pop 1 Ethernet frame (`rx_queue_len() == 7`), then replay PN=9 -> MUST
+        // fail with `ReplayDetected`, proving PN tracking ran even on full queue.
+        let (rx_tok, _) = drv
+            .receive(Instant::from_millis(now_ms as i64))
+            .expect("pop 1");
+        smoltcp::phy::RxToken::consume(rx_tok, |_| {});
+        assert_eq!(drv.rx_queue_len(), RX_ETH_QUEUE_CAP - 1);
+        assert_eq!(
+            drv.push_mock_rx_mpdu(&gm1_enc[..gm1_len], -45),
+            Err(DriverError::Sta(StaError::ReplayDetected))
+        );
+
+        // Verify newly rekeyed GTK (key_id=2) works for broadcast data RX.
+        let mut bcast_hdr = [0u8; 24];
+        bcast_hdr[0] = 0x08;
+        bcast_hdr[1] = 0x42;
+        bcast_hdr[4..10].fill(0xFF);
+        bcast_hdr[10..16].copy_from_slice(&bssid);
+        bcast_hdr[16..22].copy_from_slice(&sa);
+        bcast_hdr[22..24].copy_from_slice(&(1u16 << 4).to_le_bytes());
+        let bcast_pt = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, b'G', b'2'];
+        let mut bcast_enc = [0u8; 64];
+        let bcast_len = esp32_cam_wpa2::crypto::ccm::ccmp_encrypt_mpdu(
+            &gtk2,
+            2,
+            1,
+            &bcast_hdr,
+            &bcast_pt,
+            &mut bcast_enc,
+        )
+        .expect("encrypt gtk2 bcast");
+        drv.push_mock_rx_mpdu(&bcast_enc[..bcast_len], -45)
+            .expect("gtk2 multicast accepted");
+        assert_eq!(drv.rx_queue_len(), RX_ETH_QUEUE_CAP);
+        let (gtk_tok, _) = drv
+            .receive(Instant::from_millis(now_ms as i64))
+            .expect("pop 2");
+        smoltcp::phy::RxToken::consume(gtk_tok, |_| {});
+        assert_eq!(drv.rx_queue_len(), RX_ETH_QUEUE_CAP - 1);
+
+        // Refill queue to 8/8 with PN=10, then inject PN=11 (overflow Ethernet data)
+        // and verify PN=11 is dropped as overflow yet STILL blocks PN=11 replay!
+        let make_data = |pn: u64| -> ([u8; 64], usize) {
+            let mut hdr = [0u8; 24];
+            hdr[0] = 0x08;
+            hdr[1] = 0x42;
+            hdr[4..10].copy_from_slice(&sta_mac);
+            hdr[10..16].copy_from_slice(&bssid);
+            hdr[16..22].copy_from_slice(&sa);
+            hdr[22..24].copy_from_slice(&((pn as u16) << 4).to_le_bytes());
+            let pt = [
+                0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, b'D', pn as u8,
+            ];
+            let mut enc = [0u8; 64];
+            let enc_len =
+                esp32_cam_wpa2::crypto::ccm::ccmp_encrypt_mpdu(&ptk.tk, 0, pn, &hdr, &pt, &mut enc)
+                    .expect("ccmp data");
+            (enc, enc_len)
+        };
+        let (d10, d10_len) = make_data(10);
+        drv.push_mock_rx_mpdu(&d10[..d10_len], -45)
+            .expect("fill back to 8/8");
+        assert_eq!(drv.rx_queue_len(), RX_ETH_QUEUE_CAP);
+
+        let (d11, d11_len) = make_data(11);
+        drv.push_mock_rx_mpdu(&d11[..d11_len], -45)
+            .expect("overflow drop increments counter");
+        assert_eq!(drv.rx_dropped_overflow(), 1);
+        assert_eq!(
+            drv.push_mock_rx_mpdu(&d11[..d11_len], -45),
+            Err(DriverError::Sta(StaError::ReplayDetected))
+        );
     }
 }

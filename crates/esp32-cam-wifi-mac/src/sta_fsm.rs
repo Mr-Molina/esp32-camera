@@ -17,12 +17,13 @@ use crate::frames_80211::parse_assoc_resp;
 use crate::frames_80211::parse_auth_resp;
 use crate::frames_80211::parse_beacon_or_probe_resp;
 use crate::frames_80211::parse_deauth_or_disassoc;
-use crate::frames_80211::rx_80211_data_to_eth_ext;
+use crate::frames_80211::rx_80211_data_decapsulate;
 use crate::frames_80211::volatile_zeroize;
 use crate::frames_80211::CcmpRxMeta;
 use crate::frames_80211::FrameError;
 use crate::frames_80211::FrameType;
-use crate::frames_80211::RxDataOutcome;
+use crate::frames_80211::RxDataContext;
+use crate::frames_80211::RxDecapSlice;
 use crate::frames_80211::MAX_CCMP_PN;
 use crate::lmac_mmio::LmacError;
 use crate::phy_bridge::PhyBridgeError;
@@ -296,6 +297,16 @@ const fn rsc_to_pn(rsc: [u8; 6]) -> u64 {
         | ((rsc[3] as u64) << 24)
         | ((rsc[4] as u64) << 32)
         | ((rsc[5] as u64) << 40)
+}
+
+struct EapolRxRef<'a> {
+    bssid: [u8; 6],
+    parsed: &'a crate::frames_80211::ParsedFrame<'a>,
+    raw_mpdu: &'a [u8],
+    from_scratch: bool,
+    start: usize,
+    len: usize,
+    ccmp: Option<CcmpRxMeta>,
 }
 
 /// Pure-Rust IEEE 802.11 STA MAC Core.
@@ -1299,20 +1310,18 @@ impl StaMacCore {
             }
         };
 
-        let outcome = rx_80211_data_to_eth_ext(
-            raw_mpdu,
-            &mut self.scratch_buf,
-            eth_out,
-            self.ptk.as_ref(),
-            gtk_arg,
-            &bssid,
-            &self.sta_mac,
-            true,
+        let ctx = RxDataContext {
+            ptk: self.ptk.as_ref(),
+            gtk: gtk_arg,
+            expected_bssid: &bssid,
+            sta_mac: &self.sta_mac,
+            bss_protected: true,
             hw_ccmp_decrypted,
-        )?;
+        };
+        let decap = rx_80211_data_decapsulate(raw_mpdu, &mut self.scratch_buf, &ctx)?;
 
-        let ccmp_meta = match outcome {
-            RxDataOutcome::Ethernet { ccmp, .. } | RxDataOutcome::Eapol { ccmp, .. } => ccmp,
+        let ccmp_meta = match &decap {
+            RxDecapSlice::Ethernet { ccmp, .. } | RxDecapSlice::Eapol { ccmp, .. } => *ccmp,
         };
 
         if let Some(meta) = ccmp_meta {
@@ -1334,16 +1343,30 @@ impl StaMacCore {
             }
         }
 
-        match outcome {
-            RxDataOutcome::Eapol { len: elen, ccmp } => {
-                let eapol_res =
-                    self.handle_rx_eapol(bssid, parsed, &eth_out[..elen], ccmp, now_ms, sink);
-                volatile_zeroize(&mut eth_out[..elen]);
-                eapol_res?;
+        match decap {
+            RxDecapSlice::Eapol {
+                from_scratch,
+                start,
+                len,
+                ccmp,
+            } => {
+                let rx = EapolRxRef {
+                    bssid,
+                    parsed,
+                    raw_mpdu,
+                    from_scratch,
+                    start,
+                    len,
+                    ccmp,
+                };
+                self.handle_rx_eapol(rx, now_ms, sink)?;
                 Ok(None)
             }
-            RxDataOutcome::Ethernet {
-                len: total_eth_len,
+            RxDecapSlice::Ethernet {
+                da,
+                sa,
+                ethertype,
+                body,
                 ccmp,
             } => {
                 // IEEE 802.1X controlled-port invariant: drop Ethernet data
@@ -1356,6 +1379,16 @@ impl StaMacCore {
                     return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
                 }
                 self.last_tx_or_rx_ms = now_ms;
+                let total_eth_len = 14usize
+                    .checked_add(body.len())
+                    .ok_or(StaError::Frame(FrameError::BufferTooSmall))?;
+                if eth_out.len() < total_eth_len {
+                    return Err(StaError::Frame(FrameError::BufferTooSmall));
+                }
+                eth_out[0..6].copy_from_slice(&da);
+                eth_out[6..12].copy_from_slice(&sa);
+                eth_out[12..14].copy_from_slice(&ethertype);
+                eth_out[14..total_eth_len].copy_from_slice(body);
                 Ok(Some(total_eth_len))
             }
         }
@@ -1366,21 +1399,33 @@ impl StaMacCore {
     #[inline(never)]
     fn handle_rx_eapol(
         &mut self,
-        bssid: [u8; 6],
-        parsed: &crate::frames_80211::ParsedFrame<'_>,
-        eapol_payload: &[u8],
-        ccmp: Option<CcmpRxMeta>,
+        rx: EapolRxRef<'_>,
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<(), StaError> {
+        let EapolRxRef {
+            bssid,
+            parsed,
+            raw_mpdu,
+            from_scratch,
+            start: eapol_start,
+            len: eapol_len,
+            ccmp,
+        } = rx;
         // EAPOL must be unicast to sta_mac; once PTK is active or
         // Connected, EAPOL MUST be CCMP-protected (CVE-2020-26140).
         if parsed.addr1 != self.sta_mac {
+            if from_scratch {
+                volatile_zeroize(&mut self.scratch_buf[..eapol_start + eapol_len]);
+            }
             return Err(StaError::Frame(FrameError::MalformedHeader));
         }
         if (self.state == StaState::Connected || self.ptk.is_some())
             && (!parsed.is_protected || ccmp.is_none())
         {
+            if from_scratch {
+                volatile_zeroize(&mut self.scratch_buf[..eapol_start + eapol_len]);
+            }
             return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
         }
 
@@ -1391,6 +1436,9 @@ impl StaMacCore {
                 Ok(val) => val,
                 Err(e) => {
                     volatile_zeroize(&mut snonce);
+                    if from_scratch {
+                        volatile_zeroize(&mut self.scratch_buf[..eapol_start + eapol_len]);
+                    }
                     return Err(e);
                 }
             };
@@ -1401,8 +1449,18 @@ impl StaMacCore {
             offset += to_copy;
         }
 
-        let act_res = self.wpa.on_rx_eapol(&bssid, eapol_payload, &snonce);
+        let act_res = {
+            let eapol_payload = if from_scratch {
+                &self.scratch_buf[eapol_start..eapol_start + eapol_len]
+            } else {
+                &raw_mpdu[eapol_start..eapol_start + eapol_len]
+            };
+            self.wpa.on_rx_eapol(&bssid, eapol_payload, &snonce)
+        };
         volatile_zeroize(&mut snonce);
+        if from_scratch {
+            volatile_zeroize(&mut self.scratch_buf[..eapol_start + eapol_len]);
+        }
         let act = act_res?;
         match act {
             RxEapolAction::Ignore => {}
@@ -2597,5 +2655,57 @@ mod tests {
             .handle_rx_mpdu_ext(&bcast_bcn, -42, false, 30, &mut sink, |_| {})
             .is_ok());
         assert_eq!(fsm.rssi(), -42);
+    }
+
+    #[test]
+    fn test_handle_rx_mpdu_into_updates_pn_and_timestamp_when_eth_out_empty() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let sa = [0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x02];
+        let tk = [0x44u8; 16];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+        fsm.state = StaState::Connected;
+        fsm.ptk = Some(tk);
+        fsm.last_tx_or_rx_ms = 100;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -50,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ap_ie: [0u8; 128],
+            ap_ie_len: 0,
+            score: 0,
+        });
+
+        let mut hdr = [0u8; 24];
+        hdr[0] = 0x08;
+        hdr[1] = 0x42; // FromDS=1 | Protected=1
+        hdr[4..10].copy_from_slice(&sta_mac);
+        hdr[10..16].copy_from_slice(&bssid);
+        hdr[16..22].copy_from_slice(&sa);
+        hdr[22..24].copy_from_slice(&(7u16 << 4).to_le_bytes());
+        let pt = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0xCA, 0xFE];
+        let mut enc = [0u8; 64];
+        let enc_len = ccmp_encrypt_mpdu(&tk, 0, 7, &hdr, &pt, &mut enc).expect("ccmp");
+
+        let mut empty = [0u8; 0];
+        assert_eq!(
+            fsm.handle_rx_mpdu_into(&enc[..enc_len], -40, false, 999, &mut sink, &mut empty),
+            Err(StaError::Frame(FrameError::BufferTooSmall))
+        );
+        assert_eq!(fsm.unicast_rx_pn_non_qos, 7);
+        assert_eq!(fsm.last_tx_or_rx_ms, 999);
+
+        // Replay of PN=7 with valid buffer must now be rejected.
+        let mut eth_out = [0u8; 64];
+        assert_eq!(
+            fsm.handle_rx_mpdu_into(&enc[..enc_len], -40, false, 1000, &mut sink, &mut eth_out),
+            Err(StaError::ReplayDetected)
+        );
     }
 }
