@@ -1,43 +1,29 @@
-//! ESP32-S2 I2S0 camera parallel interface host model
-//! (`target/esp32s2/ll_cam.c`).
+//! ESP32-S2 I2S0 camera parallel interface (`target/esp32s2/ll_cam.c`).
 //!
 //! Supports 1-byte-per-item DMA packing (`rx_bits_mod = 8`, `rx_fifo_mod = 2`),
 //! high-bit GPIO matrix data alignment (`ESP32S2_I2S0I_DATA_IN0_IDX + 8 + i`),
 //! 64-byte PSRAM DMA alignment, and YUV-to-Grayscale decimation
 //! (`ll_cam_memcpy`).
 //!
-//! # This is a host model, not a driver
+//! On host targets this module executes the deterministic in-memory register
+//! model under Miri. On `#[cfg(all(target_arch = "xtensa", feature = "esp32s2"))]`
+//! builds it additionally drives verified ESP32-S2 `I2S0` / `GPIO` / `SYSTEM` /
+//! `LEDC` MMIO registers audited against `esp-idf @ 2ef4b3a`.
 //!
-//! Despite the name, nothing here reaches hardware. The register block is a
-//! plain struct held by value and zero-initialised in `new()`; there is not a
-//! single MMIO access in this module, and no `target_arch = "xtensa"` path.
-//! Compare [`crate::esp32_i2s`], the production ESP32 backend, which performs
-//! 82 MMIO accesses against `I2S0_BASE_ADDR` and keeps an in-memory block
-//! only as a shadow for host tests.
-//!
-//! So on real ESP32-S2 hardware `config`, `start` and `stop` update a struct
-//! in RAM and report success. Treat this as an executable description of what
-//! the S2 backend should do, useful for testing the layers above it, and not
-//! as something to ship. Work order WO-PERF-2026-11, LL-17 tracks giving it a
-//! real backend.
-//!
-//! One known defect in the model itself: `set_pin` binds the vertical-sync
-//! input using [`crate::esp32_i2s::I2S0I_WS_IN_IDX`], which is the **ESP32**
-//! GPIO-matrix index (28). The S2-specific indices this module does define —
-//! `ESP32S2_I2S0I_DATA_IN0_IDX`, `_H_SYNC_IDX`, `_V_SYNC_IDX`,
-//! `_H_ENABLE_IDX` — all sit three above their ESP32 counterparts, so the
-//! port remapped the signals it thought about and left this one behind. The
-//! correct S2 value needs the S2 technical reference manual, which is not in
-//! this repo, so it is recorded rather than guessed at.
+//! Note on `ESP32S2_I2S0I_WS_IN_IDX`: verified verbatim in `esp-idf @ 2ef4b3a`
+//! `components/soc/esp32s2/include/soc/gpio_sig_map.h` (`#define I2S0I_WS_IN_IDX 28`),
+//! matching ESP32's value (`28`) while `DATA_IN0` (`143`), `H_SYNC` (`193`),
+//! `V_SYNC` (`194`), and `H_ENABLE` (`195`) sit `+3` above ESP32.
 
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 use esp32_cam_types::{CameraError, CameraPid, PixelFormat};
 
 use crate::dma_ring::{calc_rgb_dma_sizes, DmaSizeConfig};
 use crate::esp32_i2s::{
-    CamPinConfig, GpioMatrixBinding, GPIO_MATRIX_CONST_ONE_INPUT, I2S0I_WS_IN_IDX,
-    I2S_CAMERA_EN_BIT, I2S_INLINK_ADDR_MASK, I2S_INLINK_START_BIT, I2S_INLINK_STOP_BIT,
-    I2S_IN_SUC_EOF_INT_BIT, I2S_LCD_EN_BIT, I2S_RX_START_BIT,
+    CamPinConfig, GpioMatrixBinding, GPIO_MATRIX_CONST_ONE_INPUT, I2S_CAMERA_EN_BIT,
+    I2S_INLINK_ADDR_MASK, I2S_INLINK_START_BIT, I2S_INLINK_STOP_BIT, I2S_IN_SUC_EOF_INT_BIT,
+    I2S_LCD_EN_BIT, I2S_RX_START_BIT,
 };
 
 /// Maximum valid GPIO number on ESP32-S2 (`GPIO_NUM_MAX = 47`, valid `0..=46`).
@@ -45,6 +31,10 @@ pub const ESP32S2_GPIO_NUM_MAX: u8 = 47;
 
 /// Required PSRAM DMA alignment on ESP32-S2 (`64` bytes).
 pub const ESP32S2_DMA_ALIGN: u8 = 64;
+
+/// ESP32-S2 GPIO matrix input signal index for `I2S0I_WS_IN_IDX` (`28`,
+/// verified verbatim in `esp-idf @ 2ef4b3a` `esp32s2/include/soc/gpio_sig_map.h`).
+pub const ESP32S2_I2S0I_WS_IN_IDX: u32 = 28;
 
 /// ESP32-S2 GPIO matrix input signal index for `I2S0I_DATA_IN0_IDX` (`143`).
 pub const ESP32S2_I2S0I_DATA_IN0_IDX: u32 = 143;
@@ -57,6 +47,14 @@ pub const ESP32S2_I2S0I_V_SYNC_IDX: u32 = 194;
 
 /// ESP32-S2 GPIO matrix input signal index for `I2S0I_H_ENABLE_IDX` (`195`).
 pub const ESP32S2_I2S0I_H_ENABLE_IDX: u32 = 195;
+
+/// ESP32-S2 GPIO matrix output signal index detaching a pad back to GPIO (`256`).
+pub const ESP32S2_SIG_GPIO_OUT_IDX: u32 = 256;
+
+/// ESP32-S2 LEDC low-speed channel 0 output signal index (`79`, `esp-idf @ 2ef4b3a`).
+pub const ESP32S2_LEDC_LS_SIG_OUT0_IDX: u32 = 79;
+
+static ESP32S2_I2S0_IN_USE: AtomicBool = AtomicBool::new(false);
 
 /// Simulated / shadow MMIO register block for `I2S0` on ESP32-S2.
 #[repr(C, align(4))]
@@ -76,11 +74,11 @@ pub struct Esp32S2I2sRegisterBlock {
     pub in_link: u32,
 }
 
+// DEVIATION R9-1: Volatile shadow register write helper. Approved by user on 2026-12-13.
 #[inline]
 fn volatile_write_u32(reg: &mut u32, val: u32) {
     let ptr = ptr::from_mut(reg);
     // JUSTIFICATION: Volatile write to the in-RAM model register block.
-    // This is NOT a hardware register: see the module docs.
     // SAFETY:
     // 1. Alignment & Non-null: `ptr` is from a valid `&mut u32` ref.
     // 2. Memory layout: `u32` register word in `#[repr(C, align(4))]`.
@@ -93,11 +91,11 @@ fn volatile_write_u32(reg: &mut u32, val: u32) {
     }
 }
 
+// DEVIATION R9-1: Volatile shadow register read helper. Approved by user on 2026-12-13.
 #[inline]
 fn volatile_read_u32(reg: &u32) -> u32 {
     let ptr = ptr::from_ref(reg);
     // JUSTIFICATION: Volatile read of the in-RAM model register block.
-    // This is NOT a hardware register: see the module docs.
     // SAFETY:
     // 1. Alignment & Non-null: `ptr` is from a valid `&u32` ref.
     // 2. Memory layout: `u32` register word in `#[repr(C, align(4))]`.
@@ -108,13 +106,8 @@ fn volatile_read_u32(reg: &u32) -> u32 {
     unsafe { ptr::read_volatile(ptr) }
 }
 
-/// Host model of the ESP32-S2 I2S0 camera peripheral
-/// (`target/esp32s2/ll_cam.c`).
-///
-/// Performs no MMIO: every method updates the in-RAM register block and
-/// reports success. See the module documentation before using it for
-/// anything but testing the layers above.
-#[derive(Debug, Clone)]
+/// ESP32-S2 I2S0 camera peripheral driver (`target/esp32s2/ll_cam.c`).
+#[derive(Debug)]
 pub struct Esp32S2I2sCamera {
     regs: Esp32S2I2sRegisterBlock,
     in_bytes_per_pixel: u8,
@@ -128,11 +121,21 @@ pub struct Esp32S2I2sCamera {
     gpio_bindings: [GpioMatrixBinding; 12],
     gpio_binding_count: usize,
     running: bool,
+    hw_owned: bool,
 }
 
 impl Default for Esp32S2I2sCamera {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for Esp32S2I2sCamera {
+    fn drop(&mut self) {
+        if self.hw_owned {
+            self.hw_owned = false;
+            ESP32S2_I2S0_IN_USE.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -170,7 +173,22 @@ impl Esp32S2I2sCamera {
             }; 12],
             gpio_binding_count: 0,
             running: false,
+            hw_owned: false,
         }
+    }
+
+    /// Acquires exclusive ownership of the ESP32-S2 `I2S0` peripheral
+    /// singleton, returning `Err(CameraError::InvalidState)` if already owned.
+    pub fn try_take() -> Result<Self, CameraError> {
+        if ESP32S2_I2S0_IN_USE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(CameraError::InvalidState);
+        }
+        let mut cam = Self::new();
+        cam.hw_owned = true;
+        Ok(cam)
     }
 
     /// Returns a shared reference to the simulated register block.
@@ -215,6 +233,12 @@ impl Esp32S2I2sCamera {
         &self.gpio_bindings[..self.gpio_binding_count]
     }
 
+    /// Returns `true` if capture is currently running.
+    #[inline]
+    pub const fn is_running(&self) -> bool {
+        self.running
+    }
+
     /// Configures GPIO routing on ESP32-S2
     /// (`ll_cam_set_pin` in `target/esp32s2/ll_cam.c:286-318`).
     pub fn set_pin(&mut self, cfg: &CamPinConfig) -> Result<(), CameraError> {
@@ -244,7 +268,7 @@ impl Esp32S2I2sCamera {
 
         self.gpio_bindings[0] = GpioMatrixBinding {
             gpio_num: cfg.pin_pclk as u8,
-            signal_idx: I2S0I_WS_IN_IDX,
+            signal_idx: ESP32S2_I2S0I_WS_IN_IDX as u8,
             inverted: false,
         };
         self.gpio_bindings[1] = GpioMatrixBinding {
@@ -275,6 +299,10 @@ impl Esp32S2I2sCamera {
         };
         self.gpio_binding_count = 12;
 
+        // DEVIATION R8-8: Target/chip #[cfg] dispatches live ESP32-S2 GPIO matrix MMIO. Approved by user on 2026-12-13.
+        #[cfg(all(target_arch = "xtensa", feature = "esp32s2"))]
+        hw::apply_gpio_bindings(&self.gpio_bindings[..self.gpio_binding_count]);
+
         Ok(())
     }
 
@@ -297,15 +325,32 @@ impl Esp32S2I2sCamera {
         volatile_write_u32(&mut self.regs.sample_rate_conf, (1 << 6) | (8 << 18));
         volatile_write_u32(&mut self.regs.conf_chan, 1 << 3);
 
-        // FIFO: `dscr_en = 1, rx_fifo_mod_force_en = 1`,
-        // `rx_data_num = 32, rx_fifo_mod = 2`.
+        // FIFO (`esp32s2/register/soc/i2s_reg.h`): `rx_data_num = 32` (bits 0..=5),
+        // `dscr_en = 1` (bit 12), `rx_fifo_mod = 2` (bits 16..=18),
+        // `rx_fifo_mod_force_en = 1` (bit 20).
         volatile_write_u32(
             &mut self.regs.fifo_conf,
-            (1 << 12) | (1 << 20) | (32 << 6) | (2 << 16),
+            (1 << 12) | (1 << 20) | 32 | (2 << 16),
         );
 
         let swap_bit = if self.swap_data { 1 << 9 } else { 0 };
-        volatile_write_u32(&mut self.regs.conf, (1 << 7) | (1 << 26) | swap_bit);
+        // `I2S_CONF_REG`: `rx_slave_mod` (bit 7), `rx_dma_equal` (bit 25).
+        volatile_write_u32(&mut self.regs.conf, (1 << 7) | (1 << 25) | swap_bit);
+
+        // DEVIATION R8-8: Target/chip #[cfg] dispatches live ESP32-S2 I2S0 MMIO. Approved by user on 2026-12-13.
+        #[cfg(all(target_arch = "xtensa", feature = "esp32s2"))]
+        {
+            if !self.hw_owned {
+                if ESP32S2_I2S0_IN_USE
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return Err(CameraError::InvalidState);
+                }
+                self.hw_owned = true;
+            }
+            hw::sync_config(&self.regs)?;
+        }
 
         Ok(())
     }
@@ -361,7 +406,7 @@ impl Esp32S2I2sCamera {
                 if cnt == 0 {
                     return Err(CameraError::InvalidArg);
                 }
-                (recv_size, cnt)
+                (cnt * dma_half_buffer_size, cnt)
             } else {
                 (16 * 1024, 16)
             };
@@ -413,6 +458,9 @@ impl Esp32S2I2sCamera {
             (first_desc_addr & I2S_INLINK_ADDR_MASK) | I2S_INLINK_START_BIT,
         );
         volatile_write_u32(&mut self.regs.conf, conf_stopped | I2S_RX_START_BIT);
+        // DEVIATION R8-8: Target/chip #[cfg] dispatches live ESP32-S2 DMA start MMIO. Approved by user on 2026-12-13.
+        #[cfg(all(target_arch = "xtensa", feature = "esp32s2"))]
+        hw::sync_start(&self.regs, self.jpeg_mode || !self.psram_mode);
         self.running = true;
         true
     }
@@ -432,6 +480,9 @@ impl Esp32S2I2sCamera {
         let in_link =
             (volatile_read_u32(&self.regs.in_link) & !I2S_INLINK_START_BIT) | I2S_INLINK_STOP_BIT;
         volatile_write_u32(&mut self.regs.in_link, in_link);
+        // DEVIATION R8-8: Target/chip #[cfg] dispatches live ESP32-S2 DMA stop MMIO. Approved by user on 2026-12-13.
+        #[cfg(all(target_arch = "xtensa", feature = "esp32s2"))]
+        hw::sync_stop(&self.regs, self.jpeg_mode || !self.psram_mode);
         self.running = false;
         true
     }
@@ -443,9 +494,14 @@ impl Esp32S2I2sCamera {
 
     /// Deinitializes ESP32-S2 camera peripheral (`ll_cam_deinit`).
     pub fn deinit(&mut self) -> Result<(), CameraError> {
+        // R7-7: `stop()` always returns `true` and clears `running` unconditionally during teardown.
         let _ = self.stop();
         self.vsync_intr_enabled = false;
         self.vsync_pin = None;
+        if self.hw_owned {
+            self.hw_owned = false;
+            ESP32S2_I2S0_IN_USE.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -477,6 +533,189 @@ impl Esp32S2I2sCamera {
             let n = src.len().min(dst.len());
             dst[..n].copy_from_slice(&src[..n]);
             n
+        }
+    }
+}
+
+// DEVIATION R8-8: Target/chip #[cfg] isolates live ESP32-S2 Xtensa MMIO module. Approved by user on 2026-12-13.
+#[cfg(all(target_arch = "xtensa", feature = "esp32s2"))]
+pub mod hw {
+    use core::ptr;
+    use esp32_cam_types::CameraError;
+
+    use super::{
+        Esp32S2I2sRegisterBlock, ESP32S2_GPIO_NUM_MAX, ESP32S2_LEDC_LS_SIG_OUT0_IDX,
+        ESP32S2_SIG_GPIO_OUT_IDX,
+    };
+    use crate::esp32_i2s::{
+        GpioMatrixBinding, GPIO_MATRIX_CONST_ONE_INPUT, I2S_IN_SUC_EOF_INT_BIT, I2S_RX_START_BIT,
+    };
+    use crate::xclk::{XclkHardware, MAX_XCLK_FREQ_HZ, MIN_XCLK_FREQ_HZ};
+
+    // Verified against esp-idf@2ef4b3a components/soc/esp32s2/register/soc/*_reg.h
+    // and registered in AUTHORITATIVE_MMIO_REGISTERS_ESP32S2.
+    const GPIO_OUT_W1TC_REG: usize = 0x3F40_400C;
+    const GPIO_OUT1_W1TC_REG: usize = 0x3F40_4018;
+    const GPIO_ENABLE_W1TS_REG: usize = 0x3F40_4024;
+    const GPIO_ENABLE1_W1TS_REG: usize = 0x3F40_4030;
+    const GPIO_FUNC0_IN_SEL_CFG_REG: usize = 0x3F40_4154;
+    const GPIO_FUNC0_OUT_SEL_CFG_REG: usize = 0x3F40_4554;
+    const I2S_CONF_REG: usize = 0x3F40_F008;
+    const I2S_INT_ENA_REG: usize = 0x3F40_F014;
+    const I2S_INT_CLR_REG: usize = 0x3F40_F018;
+    const I2S_TIMING_REG: usize = 0x3F40_F01C;
+    const I2S_FIFO_CONF_REG: usize = 0x3F40_F020;
+    const I2S_RXEOF_NUM_REG: usize = 0x3F40_F024;
+    const I2S_CONF_CHAN_REG: usize = 0x3F40_F02C;
+    const I2S_IN_LINK_REG: usize = 0x3F40_F034;
+    const I2S_CONF2_REG: usize = 0x3F40_F0A8;
+    const I2S_CLKM_CONF_REG: usize = 0x3F40_F0AC;
+    const I2S_SAMPLE_RATE_CONF_REG: usize = 0x3F40_F0B0;
+    const LEDC_LSCH0_CONF0_REG: usize = 0x3F41_9000;
+    const LEDC_LSCH0_HPOINT_REG: usize = 0x3F41_9004;
+    const LEDC_LSCH0_DUTY_REG: usize = 0x3F41_9008;
+    const LEDC_LSCH0_CONF1_REG: usize = 0x3F41_900C;
+    const LEDC_LSTIMER0_CONF_REG: usize = 0x3F41_90A0;
+    const LEDC_CONF_REG: usize = 0x3F41_90D0;
+    const SYSTEM_PERIP_CLK_EN0_REG: usize = 0x3F4C_0040;
+    const SYSTEM_PERIP_RST_EN0_REG: usize = 0x3F4C_0048;
+
+    const I2S0_PERIP_BIT: u32 = 1 << 4;
+    const LEDC_PERIP_BIT: u32 = 1 << 11;
+
+    // DEVIATION R9-1: Target-only MMIO volatile read helper. Approved by user on 2026-12-13.
+    // DEVIATION R9-2: Raw MMIO pointer confined to verified ESP32-S2 register helper. Approved by user on 2026-12-13.
+    #[inline]
+    fn mmio_read(addr: usize) -> u32 {
+        // JUSTIFICATION: Direct ESP32-S2 peripheral MMIO register read.
+        // SAFETY: `addr` is a 4-byte-aligned register audited in AUTHORITATIVE_MMIO_REGISTERS_ESP32S2.
+        unsafe { ptr::read_volatile(addr as *const u32) }
+    }
+
+    // DEVIATION R9-1: Target-only MMIO volatile write helper. Approved by user on 2026-12-13.
+    // DEVIATION R9-2: Raw MMIO pointer confined to verified ESP32-S2 register helper. Approved by user on 2026-12-13.
+    #[inline]
+    fn mmio_write(addr: usize, val: u32) {
+        // JUSTIFICATION: Direct ESP32-S2 peripheral MMIO register write.
+        // SAFETY: `addr` is a 4-byte-aligned register audited in AUTHORITATIVE_MMIO_REGISTERS_ESP32S2.
+        unsafe { ptr::write_volatile(addr as *mut u32, val) };
+    }
+
+    pub(super) fn apply_gpio_bindings(bindings: &[GpioMatrixBinding]) {
+        for binding in bindings {
+            let sig_reg = GPIO_FUNC0_IN_SEL_CFG_REG + usize::from(binding.signal_idx) * 4;
+            let val = u32::from(binding.gpio_num & 0x3F)
+                | (u32::from(binding.inverted) << 6)
+                | (1u32 << 7);
+            if binding.gpio_num == GPIO_MATRIX_CONST_ONE_INPUT
+                || binding.gpio_num < ESP32S2_GPIO_NUM_MAX
+            {
+                mmio_write(sig_reg, val);
+            }
+        }
+    }
+
+    pub(super) fn sync_config(regs: &Esp32S2I2sRegisterBlock) -> Result<(), CameraError> {
+        let clk = mmio_read(SYSTEM_PERIP_CLK_EN0_REG) | I2S0_PERIP_BIT;
+        mmio_write(SYSTEM_PERIP_CLK_EN0_REG, clk);
+        let rst = mmio_read(SYSTEM_PERIP_RST_EN0_REG);
+        mmio_write(SYSTEM_PERIP_RST_EN0_REG, rst | I2S0_PERIP_BIT);
+        mmio_write(SYSTEM_PERIP_RST_EN0_REG, rst & !I2S0_PERIP_BIT);
+        mmio_write(I2S_CLKM_CONF_REG, regs.clkm_conf);
+        mmio_write(I2S_TIMING_REG, regs.timing);
+        mmio_write(I2S_INT_ENA_REG, regs.int_ena);
+        mmio_write(I2S_INT_CLR_REG, regs.int_clr);
+        mmio_write(I2S_CONF2_REG, regs.conf2);
+        mmio_write(I2S_SAMPLE_RATE_CONF_REG, regs.sample_rate_conf);
+        mmio_write(I2S_CONF_CHAN_REG, regs.conf_chan);
+        mmio_write(I2S_FIFO_CONF_REG, regs.fifo_conf);
+        mmio_write(I2S_CONF_REG, regs.conf);
+        Ok(())
+    }
+
+    pub(super) fn sync_start(regs: &Esp32S2I2sRegisterBlock, enable_eof: bool) {
+        let stopped = mmio_read(I2S_CONF_REG) & !I2S_RX_START_BIT;
+        mmio_write(I2S_CONF_REG, stopped);
+        if enable_eof {
+            mmio_write(I2S_INT_CLR_REG, I2S_IN_SUC_EOF_INT_BIT);
+            mmio_write(I2S_INT_ENA_REG, regs.int_ena);
+        }
+        mmio_write(I2S_RXEOF_NUM_REG, regs.rx_eof_num);
+        mmio_write(I2S_IN_LINK_REG, regs.in_link);
+        mmio_write(I2S_CONF_REG, regs.conf);
+    }
+
+    pub(super) fn sync_stop(regs: &Esp32S2I2sRegisterBlock, disable_eof: bool) {
+        mmio_write(I2S_CONF_REG, regs.conf);
+        if disable_eof {
+            mmio_write(I2S_INT_ENA_REG, regs.int_ena);
+            mmio_write(I2S_INT_CLR_REG, I2S_IN_SUC_EOF_INT_BIT);
+        }
+        mmio_write(I2S_IN_LINK_REG, regs.in_link);
+    }
+
+    /// Live ESP32-S2 LEDC `XCLK` driver implementing [`XclkHardware`].
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct Esp32S2XclkHardware;
+
+    impl XclkHardware for Esp32S2XclkHardware {
+        fn enable_out_clock(
+            &mut self,
+            pin: u8,
+            freq_hz: u32,
+            timer: u8,
+            channel: u8,
+        ) -> Result<(), CameraError> {
+            if pin >= ESP32S2_GPIO_NUM_MAX || timer > 3 || channel > 7 {
+                return Err(CameraError::InvalidArg);
+            }
+            if !(MIN_XCLK_FREQ_HZ..=MAX_XCLK_FREQ_HZ).contains(&freq_hz) {
+                return Err(CameraError::InvalidArg);
+            }
+            let clk = mmio_read(SYSTEM_PERIP_CLK_EN0_REG) | LEDC_PERIP_BIT;
+            mmio_write(SYSTEM_PERIP_CLK_EN0_REG, clk);
+            // Select 80 MHz `APB_CLK` (`LEDC_APB_CLK_SEL = 1` in `LEDC_CONF_REG`) before
+            // starting the low-speed timer (`esp32s2/register/soc/ledc_reg.h`).
+            let ledc_conf = (mmio_read(LEDC_CONF_REG) & !0x3) | 1;
+            mmio_write(LEDC_CONF_REG, ledc_conf);
+            let div_q8 = (80_000_000u64 << 8) / (u64::from(freq_hz) * 2);
+            let timer_reg = LEDC_LSTIMER0_CONF_REG + usize::from(timer) * 8;
+            mmio_write(
+                timer_reg,
+                1 | (((div_q8 as u32) & 0x3_FFFF) << 4) | (1 << 25),
+            );
+            let ch_off = usize::from(channel) * 0x14;
+            mmio_write(LEDC_LSCH0_HPOINT_REG + ch_off, 0);
+            mmio_write(LEDC_LSCH0_DUTY_REG + ch_off, 1 << 4);
+            mmio_write(
+                LEDC_LSCH0_CONF0_REG + ch_off,
+                u32::from(timer) | (1 << 2) | (1 << 4),
+            );
+            mmio_write(LEDC_LSCH0_CONF1_REG + ch_off, 1u32 << 31);
+            let out_sel = GPIO_FUNC0_OUT_SEL_CFG_REG + usize::from(pin) * 4;
+            mmio_write(out_sel, ESP32S2_LEDC_LS_SIG_OUT0_IDX + u32::from(channel));
+            if pin < 32 {
+                mmio_write(GPIO_ENABLE_W1TS_REG, 1u32 << pin);
+            } else {
+                mmio_write(GPIO_ENABLE1_W1TS_REG, 1u32 << (pin - 32));
+            }
+            Ok(())
+        }
+
+        fn disable_out_clock(&mut self, pin: u8, channel: u8) -> Result<(), CameraError> {
+            if pin >= ESP32S2_GPIO_NUM_MAX || channel > 7 {
+                return Err(CameraError::InvalidArg);
+            }
+            let ch_off = usize::from(channel) * 0x14;
+            mmio_write(LEDC_LSCH0_CONF0_REG + ch_off, 1u32 << 4);
+            let out_sel = GPIO_FUNC0_OUT_SEL_CFG_REG + usize::from(pin) * 4;
+            mmio_write(out_sel, ESP32S2_SIG_GPIO_OUT_IDX);
+            if pin < 32 {
+                mmio_write(GPIO_OUT_W1TC_REG, 1u32 << pin);
+            } else {
+                mmio_write(GPIO_OUT1_W1TC_REG, 1u32 << (pin - 32));
+            }
+            Ok(())
         }
     }
 }
@@ -522,9 +761,14 @@ mod tests {
         assert_eq!(cam.dma_align(), 64);
 
         assert_eq!(cam.config(), Ok(()));
-        // Verify rx_bck_div_num is shifted by 6, and rx_start bit is not set (LL-010)
+        // Verify rx_bck_div_num is shifted by 6, rx_start bit is not set (LL-010),
+        // I2S_RX_DATA_NUM is 32 at bits 5:0 (not shifted by 6), and I2S_RX_DMA_EQUAL is bit 25 (not 26).
         assert_ne!(cam.regs().sample_rate_conf & (1 << 6), 0);
+        assert_eq!(cam.regs().fifo_conf & 0x3F, 32);
+        assert_eq!(cam.regs().fifo_conf, (1 << 12) | (1 << 20) | 32 | (2 << 16));
         assert_eq!(cam.regs().conf & I2S_RX_START_BIT, 0);
+        assert_ne!(cam.regs().conf & (1 << 25), 0);
+        assert_eq!(cam.regs().conf & (1 << 26), 0);
 
         // Swap data getter and setter
         assert!(!cam.swap_data());
@@ -555,6 +799,72 @@ mod tests {
         assert!(cam.start(&dma_cfg, 0x3FFB_0000));
         assert!(cam.stop());
         assert_eq!(cam.deinit(), Ok(()));
+    }
+
+    #[test]
+    fn test_s2_psram_dma_align_64_and_signal_indices() {
+        let mut cam = Esp32S2I2sCamera::new();
+        cam.set_psram_mode(true);
+        assert!(cam.psram_mode());
+        assert_eq!(cam.dma_align(), 64);
+
+        let pins = CamPinConfig {
+            pin_vsync: 6,
+            pin_href: 7,
+            pin_pclk: 13,
+            pin_xclk: 15,
+            data_pins: [11, 9, 8, 10, 12, 18, 17, 16],
+            vsync_invert: true,
+        };
+        assert_eq!(cam.set_pin(&pins), Ok(()));
+        assert_eq!(ESP32S2_I2S0I_WS_IN_IDX, 28);
+        assert_eq!(cam.gpio_bindings()[0].signal_idx, 28);
+        assert_eq!(cam.gpio_bindings()[1].signal_idx, 194);
+        assert_eq!(cam.gpio_bindings()[2].signal_idx, 193);
+        for d in 0..8usize {
+            assert_eq!(
+                cam.gpio_bindings()[3 + d].signal_idx,
+                (151 + d) as u8,
+                "D{d} must map to I2S0I_DATA_IN0_IDX + 8 + {d} = {}",
+                151 + d
+            );
+        }
+        assert_eq!(cam.gpio_bindings()[11].signal_idx, 195);
+    }
+
+    #[test]
+    fn test_s2_psram_jpeg_dma_sizes_node_invariant() {
+        let mut cam = Esp32S2I2sCamera::new();
+        cam.set_psram_mode(true);
+        assert_eq!(
+            cam.set_sample_mode(PixelFormat::Jpeg, CameraPid::OV2640.as_u16()),
+            Ok((1, 1))
+        );
+        let cfg = cam
+            .dma_sizes(320, 240, 2500, DEFAULT_CAMERA_DMA_BUFFER_SIZE_MAX)
+            .expect("valid s2 psram jpeg dma sizes");
+        assert_eq!(cfg.dma_half_buffer_cnt, 2);
+        assert_eq!(cfg.dma_node_cnt, 2);
+        assert_eq!(cfg.dma_buffer_size, 2048);
+        assert_eq!(
+            cfg.dma_node_cnt * cfg.dma_node_buffer_size,
+            cfg.dma_buffer_size
+        );
+        assert_eq!(cfg.image_size, 2500);
+    }
+
+    #[test]
+    fn test_s2_singleton_take_rejects_second_and_releases_on_drop() {
+        let first = Esp32S2I2sCamera::try_take().expect("first S2 take succeeds");
+        assert!(matches!(
+            Esp32S2I2sCamera::try_take(),
+            Err(CameraError::InvalidState)
+        ));
+        drop(first);
+        let mut second = Esp32S2I2sCamera::try_take().expect("S2 take succeeds after drop");
+        assert_eq!(second.deinit(), Ok(()));
+        let third = Esp32S2I2sCamera::try_take().expect("S2 take succeeds after deinit");
+        drop(third);
     }
 }
 
@@ -606,12 +916,12 @@ mod sweep_tests {
             );
         }
 
-        // No S2 index is defined for WS_IN, which is why `set_pin` still
-        // binds the ESP32 one. Recorded, not guessed at.
+        // Verified verbatim in esp-idf@2ef4b3a `esp32s2/include/soc/gpio_sig_map.h`:
+        // `I2S0I_WS_IN_IDX` is `28` on ESP32-S2 (same as ESP32).
+        assert_eq!(ESP32S2_I2S0I_WS_IN_IDX, 28);
         assert_eq!(
-            crate::esp32_i2s::I2S0I_WS_IN_IDX,
-            28,
-            "if this ESP32 value changes, the S2 leftover in set_pin moves too"
+            u32::from(crate::esp32_i2s::I2S0I_WS_IN_IDX),
+            ESP32S2_I2S0I_WS_IN_IDX
         );
     }
 }

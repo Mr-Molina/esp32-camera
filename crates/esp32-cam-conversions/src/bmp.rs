@@ -123,6 +123,40 @@ pub fn write_bmp_header(
     Ok(BMP_HEADER_LEN)
 }
 
+/// Converts a 24-bit RGB888/BGR888 buffer into a 24-bit BMP image in `dst`.
+pub fn rgb888_to_bmp_with_order(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+    order: yuv::ColorOrder,
+) -> Result<usize, CameraError> {
+    let layout = compute_bmp_layout(width, height, 3, 3, 0)?;
+    if src.len() < layout.src_required {
+        return Err(CameraError::InvalidArg);
+    }
+    if dst.len() < layout.total_size {
+        return Err(CameraError::BufferTooSmall);
+    }
+    write_bmp_header(dst, width, height, 24, layout.image_size, 0)?;
+    let row_stride = layout.row_bytes + layout.padding;
+    let src_rows = src[..layout.src_required].chunks_exact(layout.row_bytes);
+    let dst_rows = dst[BMP_HEADER_LEN..layout.total_size].chunks_exact_mut(row_stride);
+    for (src_row, dst_row) in src_rows.zip(dst_rows) {
+        if order == yuv::ColorOrder::Bgr {
+            dst_row[..layout.row_bytes].copy_from_slice(src_row);
+        } else {
+            let (in_pixels, _) = src_row.as_chunks::<3>();
+            let (out_pixels, _) = dst_row[..layout.row_bytes].as_chunks_mut::<3>();
+            for (in_pix, out_pix) in in_pixels.iter().zip(out_pixels) {
+                *out_pix = [in_pix[2], in_pix[1], in_pix[0]];
+            }
+        }
+        dst_row[layout.row_bytes..].fill(0);
+    }
+    Ok(layout.total_size)
+}
+
 /// Converts a 24-bit RGB888 buffer into a 24-bit BMP image in `dst`.
 ///
 /// Returns the total BMP size in bytes written to `dst`.
@@ -132,31 +166,39 @@ pub fn rgb888_to_bmp(
     width: u16,
     height: u16,
 ) -> Result<usize, CameraError> {
-    let layout = compute_bmp_layout(width, height, 3, 3, 0)?;
+    rgb888_to_bmp_with_order(src, dst, width, height, yuv::ColorOrder::Rgb)
+}
+
+/// Converts a 16-bit RGB565 buffer (with explicit byte order) into a 24-bit
+/// BMP image in `dst`.
+pub fn rgb565_to_bmp_with_order(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+    order: yuv::Rgb565Order,
+) -> Result<usize, CameraError> {
+    let layout = compute_bmp_layout(width, height, 2, 3, 0)?;
     if src.len() < layout.src_required {
         return Err(CameraError::InvalidArg);
     }
     if dst.len() < layout.total_size {
         return Err(CameraError::BufferTooSmall);
     }
-
     write_bmp_header(dst, width, height, 24, layout.image_size, 0)?;
-
+    let src_row_bytes = (width as usize) * 2;
     let row_stride = layout.row_bytes + layout.padding;
-    let src_rows = src[..layout.src_required].chunks_exact(layout.row_bytes);
+    let src_rows = src[..layout.src_required].chunks_exact(src_row_bytes);
     let dst_rows = dst[BMP_HEADER_LEN..layout.total_size].chunks_exact_mut(row_stride);
-
     for (src_row, dst_row) in src_rows.zip(dst_rows) {
-        let (in_pixels, _) = src_row.as_chunks::<3>();
+        let (in_pixels, _) = src_row.as_chunks::<2>();
         let (out_pixels, _) = dst_row[..layout.row_bytes].as_chunks_mut::<3>();
         for (in_pix, out_pix) in in_pixels.iter().zip(out_pixels) {
-            out_pix[0] = in_pix[2];
-            out_pix[1] = in_pix[1];
-            out_pix[2] = in_pix[0];
+            let (r, g, b) = yuv::unpack_rgb565_full(in_pix[0], in_pix[1], order);
+            *out_pix = [b, g, r];
         }
         dst_row[layout.row_bytes..].fill(0);
     }
-
     Ok(layout.total_size)
 }
 
@@ -171,32 +213,7 @@ pub fn rgb565_to_bmp(
     width: u16,
     height: u16,
 ) -> Result<usize, CameraError> {
-    let layout = compute_bmp_layout(width, height, 2, 3, 0)?;
-    if src.len() < layout.src_required {
-        return Err(CameraError::InvalidArg);
-    }
-    if dst.len() < layout.total_size {
-        return Err(CameraError::BufferTooSmall);
-    }
-
-    write_bmp_header(dst, width, height, 24, layout.image_size, 0)?;
-
-    let src_row_bytes = (width as usize) * 2;
-    let row_stride = layout.row_bytes + layout.padding;
-    let src_rows = src[..layout.src_required].chunks_exact(src_row_bytes);
-    let dst_rows = dst[BMP_HEADER_LEN..layout.total_size].chunks_exact_mut(row_stride);
-
-    for (src_row, dst_row) in src_rows.zip(dst_rows) {
-        let (in_pixels, _) = src_row.as_chunks::<2>();
-        let (out_pixels, _) = dst_row[..layout.row_bytes].as_chunks_mut::<3>();
-        for (in_pix, out_pix) in in_pixels.iter().zip(out_pixels) {
-            let (r, g, b) = yuv::unpack_rgb565_be_full(in_pix[0], in_pix[1]);
-            *out_pix = [b, g, r];
-        }
-        dst_row[layout.row_bytes..].fill(0);
-    }
-
-    Ok(layout.total_size)
+    rgb565_to_bmp_with_order(src, dst, width, height, yuv::Rgb565Order::BigEndian)
 }
 
 /// Converts an 8-bit grayscale buffer into an 8-bit indexed BMP image with a
@@ -247,37 +264,42 @@ pub fn grayscale_to_bmp(
     Ok(layout.total_size)
 }
 
+#[inline]
+fn ensure_bmp(condition: bool, error: CameraError) -> Result<(), CameraError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 /// Converts a packed YUV422 (YUYV: `[Y0, U, Y1, V]`) buffer into a 24-bit
 /// BMP image in `dst`.
 ///
-/// Matches `conversions/to_bmp.c:342-362` and `396-428`.
+/// Matches `conversions/to_bmp.c:342-362` and `396-428`, including odd-width
+/// row tails `[Y0, U]` with synthesized `V = 128`.
 pub fn yuv422_to_bmp(
     src: &[u8],
     dst: &mut [u8],
     width: u16,
     height: u16,
 ) -> Result<usize, CameraError> {
-    if (width & 1) != 0 {
-        return Err(CameraError::InvalidArg);
-    }
+    ensure_bmp(width > 0 && height > 0, CameraError::InvalidArg)?;
     let layout = compute_bmp_layout(width, height, 2, 3, 0)?;
-    if src.len() < layout.src_required {
-        return Err(CameraError::InvalidArg);
-    }
-    if dst.len() < layout.total_size {
-        return Err(CameraError::BufferTooSmall);
-    }
+    ensure_bmp(src.len() >= layout.src_required, CameraError::InvalidArg)?;
+    ensure_bmp(dst.len() >= layout.total_size, CameraError::BufferTooSmall)?;
 
-    write_bmp_header(dst, width, height, 24, layout.image_size, 0)?;
+    let header_written = write_bmp_header(dst, width, height, 24, layout.image_size, 0)?;
+    ensure_bmp(header_written == BMP_HEADER_LEN, CameraError::InvalidState)?;
 
-    let src_row_bytes = (width as usize) * 2;
+    let src_row_bytes = usize::from(width) * 2;
     let row_stride = layout.row_bytes + layout.padding;
     let src_rows = src[..layout.src_required].chunks_exact(src_row_bytes);
     let dst_rows = dst[BMP_HEADER_LEN..layout.total_size].chunks_exact_mut(row_stride);
 
     for (src_row, dst_row) in src_rows.zip(dst_rows) {
-        let (in_pairs, _) = src_row.as_chunks::<4>();
-        let (out_pairs, _) = dst_row[..layout.row_bytes].as_chunks_mut::<6>();
+        let (in_pairs, in_tail) = src_row.as_chunks::<4>();
+        let (out_pairs, out_tail) = dst_row[..layout.row_bytes].as_chunks_mut::<6>();
         for (chunk, out) in in_pairs.iter().zip(out_pairs) {
             let ((r0, g0, b0), (r1, g1, b1)) =
                 yuv::yuv422_pair_to_rgb(chunk[0], chunk[1], chunk[2], chunk[3]);
@@ -287,6 +309,12 @@ pub fn yuv422_to_bmp(
             out[3] = b1;
             out[4] = g1;
             out[5] = r1;
+        }
+        if let ([y_tail, u_tail], [out_b, out_g, out_r]) = (in_tail, out_tail) {
+            let (rt, gt, bt) = yuv::yuv2rgb(*y_tail, *u_tail, 128);
+            *out_b = bt;
+            *out_g = gt;
+            *out_r = rt;
         }
         dst_row[layout.row_bytes..].fill(0);
     }
@@ -311,14 +339,105 @@ pub fn frame_to_bmp(
     height: u16,
     format: PixelFormat,
 ) -> Result<usize, CameraError> {
+    frame_to_bmp_with_options(
+        src,
+        dst,
+        width,
+        height,
+        format,
+        yuv::Rgb565Order::BigEndian,
+        yuv::ColorOrder::Rgb,
+    )
+}
+
+/// Converts a camera frame buffer into a BMP image with explicit `RGB565`
+/// endianness and `RGB888`/`BGR888` channel ordering.
+pub fn frame_to_bmp_with_options(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+    format: PixelFormat,
+    rgb565_order: yuv::Rgb565Order,
+    rgb888_order: yuv::ColorOrder,
+) -> Result<usize, CameraError> {
     match format {
-        PixelFormat::Rgb888 => rgb888_to_bmp(src, dst, width, height),
-        PixelFormat::Rgb565 => rgb565_to_bmp(src, dst, width, height),
+        PixelFormat::Rgb888 => rgb888_to_bmp_with_order(src, dst, width, height, rgb888_order),
+        PixelFormat::Rgb565 => rgb565_to_bmp_with_order(src, dst, width, height, rgb565_order),
         PixelFormat::Grayscale => grayscale_to_bmp(src, dst, width, height),
         PixelFormat::Yuv422 => yuv422_to_bmp(src, dst, width, height),
         PixelFormat::Jpeg => jpeg_codec::jpeg_to_bmp_checked(src, dst, width, height),
         _ => Err(CameraError::InvalidFormat),
     }
+}
+
+/// Unified [`PixelFormat`] -> 24-bit `[R, G, B]` RGB888 converter
+/// (`fmt2rgb888` / `fmt2rgb888_bounded` parity).
+pub fn frame_to_rgb888(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+    format: PixelFormat,
+) -> Result<usize, CameraError> {
+    frame_to_rgb888_with_options(
+        src,
+        dst,
+        width,
+        height,
+        format,
+        yuv::Rgb565Order::BigEndian,
+        yuv::ColorOrder::Rgb,
+    )
+}
+
+/// Unified [`PixelFormat`] -> 24-bit RGB888/BGR888 converter with explicit
+/// `RGB565` byte order and output channel order.
+pub fn frame_to_rgb888_with_options(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+    format: PixelFormat,
+    rgb565_order: yuv::Rgb565Order,
+    out_order: yuv::ColorOrder,
+) -> Result<usize, CameraError> {
+    let written = match format {
+        PixelFormat::Rgb888 => copy_rgb888_checked(src, dst, width, height)?,
+        PixelFormat::Rgb565 => yuv::rgb565_to_rgb888(src, dst, width, height, rgb565_order)?,
+        PixelFormat::Grayscale => yuv::grayscale_to_rgb888(src, dst, width, height)?,
+        PixelFormat::Yuv422 => yuv::yuv422_to_rgb888(src, dst, width, height)?,
+        PixelFormat::Jpeg => jpeg_codec::decode_jpeg_to_rgb888(src, dst)?,
+        _ => return Err(CameraError::NotSupported),
+    };
+    if out_order == yuv::ColorOrder::Bgr {
+        yuv::swap_rgb_bgr_in_place(&mut dst[..written])?;
+    }
+    Ok(written)
+}
+
+fn copy_rgb888_checked(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+) -> Result<usize, CameraError> {
+    if width == 0 || height == 0 {
+        return Err(CameraError::InvalidArg);
+    }
+    let bytes = u32::from(width)
+        .checked_mul(u32::from(height))
+        .and_then(|p| p.checked_mul(3))
+        .ok_or(CameraError::Overflow)?;
+    let req = usize::try_from(bytes).map_err(|_| CameraError::Overflow)?;
+    if src.len() < req {
+        return Err(CameraError::InvalidArg);
+    }
+    if dst.len() < req {
+        return Err(CameraError::BufferTooSmall);
+    }
+    dst[..req].copy_from_slice(&src[..req]);
+    Ok(req)
 }
 
 #[cfg(test)]
@@ -504,11 +623,30 @@ mod tests {
     }
 
     #[test]
-    fn test_yuv422_to_bmp_odd_width_rejection() {
-        // CONV-005: Reject odd width in yuv422_to_bmp.
-        let mut dst = [0u8; 128];
+    fn test_yuv422_to_bmp_odd_width_parity() {
+        // Odd-width YUV422 row tail [Y0, U] synthesizes V=128 (to_bmp.c:416-423).
+        let src = [
+            100u8, 80, 140, 160, 120, 200, // row 0: pair + tail [120, 200]
+            180, 90, 60, 170, 70, 50, // row 1: pair + tail [70, 50]
+        ];
+        // 3x2: row_bytes = 9, row_stride = 12 (3 bytes padding), total = 54 + 24 = 78.
+        let mut dst = [0xEEu8; 128];
+        let written = yuv422_to_bmp(&src, &mut dst, 3, 2).expect("odd-width yuv422_to_bmp");
+        assert_eq!(written, BMP_HEADER_LEN + 24);
+        let (r0t, g0t, b0t) = yuv::yuv2rgb(120, 200, 128);
         assert_eq!(
-            yuv422_to_bmp(&[128u8; 12], &mut dst, 3, 2),
+            &dst[BMP_HEADER_LEN + 6..BMP_HEADER_LEN + 9],
+            &[b0t, g0t, r0t]
+        );
+        assert_eq!(&dst[BMP_HEADER_LEN + 9..BMP_HEADER_LEN + 12], &[0, 0, 0]);
+        let (r1t, g1t, b1t) = yuv::yuv2rgb(70, 50, 128);
+        assert_eq!(
+            &dst[BMP_HEADER_LEN + 18..BMP_HEADER_LEN + 21],
+            &[b1t, g1t, r1t]
+        );
+        assert_eq!(&dst[BMP_HEADER_LEN + 21..BMP_HEADER_LEN + 24], &[0, 0, 0]);
+        assert_eq!(
+            yuv422_to_bmp(&src[..11], &mut dst, 3, 2),
             Err(CameraError::InvalidArg)
         );
     }

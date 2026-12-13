@@ -450,6 +450,7 @@ pub struct Gc0308 {
     status: CameraStatus,
     slv_addr: u8,
     pixformat: PixelFormat,
+    window_mode: crate::GcWindowMode,
 }
 
 pub type GC0308 = Gc0308;
@@ -503,6 +504,7 @@ impl Gc0308 {
             },
             slv_addr: CameraSccbAddr::GC0308,
             pixformat: PixelFormat::Rgb565,
+            window_mode: crate::GcWindowMode::default_mode(),
         }
     }
 
@@ -564,6 +566,111 @@ impl Gc0308 {
     pub fn status_mut(&mut self) -> &mut CameraStatus {
         &mut self.status
     }
+
+    /// Returns the active [`crate::GcWindowMode`].
+    pub const fn window_mode(&self) -> crate::GcWindowMode {
+        self.window_mode
+    }
+
+    /// Sets the active [`crate::GcWindowMode`] (`Subsample` or `Windowing`).
+    pub fn set_window_mode(&mut self, mode: crate::GcWindowMode) {
+        self.window_mode = mode;
+    }
+
+    fn set_framesize_windowing<B: SccbBus>(
+        &self,
+        bus: &mut B,
+        w: u16,
+        h: u16,
+    ) -> Result<(), CameraError> {
+        let vga_w = FrameSize::Vga.width();
+        let vga_h = FrameSize::Vga.height();
+        ensure(w > 0 && w <= vga_w, CameraError::FailedToSetFrameSize)?;
+        ensure(h > 0 && h <= vga_h, CameraError::FailedToSetFrameSize)?;
+        let row_s = (vga_h - h) / 2;
+        let col_s = (vga_w - w) / 2;
+        bus.write_reg8(self.slv_addr, 0xFE, 0x00)?;
+        bus.write_reg8(self.slv_addr, SUB_COL_N, (col_s / 4) as u8)?;
+        bus.write_reg8(self.slv_addr, SUB_ROW_N, (row_s / 4) as u8)?;
+        bus.write_reg8(self.slv_addr, SUB_COL_N1, ((col_s + w) / 4) as u8)?;
+        bus.write_reg8(self.slv_addr, SUB_ROW_N1, ((row_s + h) / 4) as u8)?;
+        bus.write_reg8(self.slv_addr, ROW_START_H, h8(row_s))?;
+        bus.write_reg8(self.slv_addr, ROW_START_L, l8(row_s))?;
+        bus.write_reg8(self.slv_addr, COL_START_H, h8(col_s))?;
+        bus.write_reg8(self.slv_addr, COL_START_L, l8(col_s))?;
+        bus.write_reg8(self.slv_addr, WIN_HEIGHT_H, h8(h + 8))?;
+        bus.write_reg8(self.slv_addr, WIN_HEIGHT_L, l8(h + 8))?;
+        bus.write_reg8(self.slv_addr, WIN_WIDTH_H, h8(w + 8))?;
+        bus.write_reg8(self.slv_addr, WIN_WIDTH_L, l8(w + 8))
+    }
+
+    fn set_framesize_subsample<B: SccbBus>(
+        &self,
+        bus: &mut B,
+        w: u16,
+        h: u16,
+    ) -> Result<(), CameraError> {
+        let vga_w = FrameSize::Vga.width();
+        let vga_h = FrameSize::Vga.height();
+        ensure(w > 0 && w <= vga_w, CameraError::FailedToSetFrameSize)?;
+        ensure(h > 0 && h <= vga_h, CameraError::FailedToSetFrameSize)?;
+        let (win_w, win_h, row_s, col_s, chosen) = select_gc0308_subsample(w, h, vga_w, vga_h);
+        bus.write_reg8(self.slv_addr, 0xFE, 0x00)?;
+        bus.write_reg8(self.slv_addr, ROW_START_H, h8(row_s))?;
+        bus.write_reg8(self.slv_addr, ROW_START_L, l8(row_s))?;
+        bus.write_reg8(self.slv_addr, COL_START_H, h8(col_s))?;
+        bus.write_reg8(self.slv_addr, COL_START_L, l8(col_s))?;
+        bus.write_reg8(self.slv_addr, WIN_HEIGHT_H, h8(win_h + 8))?;
+        bus.write_reg8(self.slv_addr, WIN_HEIGHT_L, l8(win_h + 8))?;
+        bus.write_reg8(self.slv_addr, WIN_WIDTH_H, h8(win_w + 8))?;
+        bus.write_reg8(self.slv_addr, WIN_WIDTH_L, l8(win_w + 8))?;
+        bus.write_reg8(self.slv_addr, 0xFE, 0x01)?;
+        set_reg_bits(bus, self.slv_addr, SUBSAMPLE_EN, 7, 0x01, 1)?;
+        set_reg_bits(bus, self.slv_addr, SUBSAMPLE_EN2, 0, 0x01, 1)?;
+        bus.write_reg8(self.slv_addr, SUBSAMPLE_MODE, chosen.reg0x54)?;
+        bus.write_reg8(self.slv_addr, SUBSAMPLE_Y0, chosen.reg0x56)?;
+        bus.write_reg8(self.slv_addr, SUBSAMPLE_Y1, chosen.reg0x57)?;
+        bus.write_reg8(self.slv_addr, SUBSAMPLE_UV0, chosen.reg0x58)?;
+        bus.write_reg8(self.slv_addr, SUBSAMPLE_UV1, chosen.reg0x59)?;
+        bus.write_reg8(self.slv_addr, 0xFE, 0x00)
+    }
+}
+
+#[inline]
+fn ensure(condition: bool, error: CameraError) -> Result<(), CameraError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+fn select_gc0308_subsample(
+    w: u16,
+    h: u16,
+    vga_w: u16,
+    vga_h: u16,
+) -> (u16, u16, u16, u16, SubsampleCfg) {
+    let mut win_w = vga_w;
+    let mut win_h = vga_h;
+    let mut row_s = (vga_h.saturating_sub(h)) / 2;
+    let mut col_s = (vga_w.saturating_sub(w)) / 2;
+    let mut chosen = SUBSAMPLE_CFGS[SUBSAMPLE_CFGS.len() - 1];
+    for cfg in SUBSAMPLE_CFGS {
+        let num = u32::from(cfg.ratio_numerator);
+        let den = u32::from(cfg.ratio_denominator);
+        if (u32::from(win_w) * num / den) >= u32::from(w)
+            && (u32::from(win_h) * num / den) >= u32::from(h)
+        {
+            win_w = (u32::from(w) * den / num) as u16;
+            win_h = (u32::from(h) * den / num) as u16;
+            row_s = (vga_h.saturating_sub(win_h)) / 2;
+            col_s = (vga_w.saturating_sub(win_w)) / 2;
+            chosen = cfg;
+            break;
+        }
+    }
+    (win_w, win_h, row_s, col_s, chosen)
 }
 
 impl<B: SccbBus> CameraSensor<B> for Gc0308 {
@@ -695,64 +802,18 @@ impl<B: SccbBus> CameraSensor<B> for Gc0308 {
     }
 
     fn set_framesize(&mut self, bus: &mut B, framesize: FrameSize) -> Result<(), CameraError> {
-        // SENS-24: see Gc032a. An oversized request was clamped to VGA and
-        // reported as success; it is refused now, and the size is recorded
-        // only after the writes succeed.
-        if framesize > FrameSize::Vga {
-            return Err(CameraError::FailedToSetFrameSize);
+        ensure(
+            framesize <= FrameSize::Vga,
+            CameraError::FailedToSetFrameSize,
+        )?;
+        let w = framesize.width();
+        let h = framesize.height();
+        ensure(w > 0 && h > 0, CameraError::FailedToSetFrameSize)?;
+        match self.window_mode {
+            crate::GcWindowMode::Subsample => self.set_framesize_subsample(bus, w, h)?,
+            crate::GcWindowMode::Windowing => self.set_framesize_windowing(bus, w, h)?,
         }
-        let fs = framesize;
-        let w = fs.width();
-        let h = fs.height();
-        let vga_w = FrameSize::Vga.width();
-        let vga_h = FrameSize::Vga.height();
-
-        let mut win_w = vga_w;
-        let mut win_h = vga_h;
-        let mut row_s = (vga_h - h) / 2;
-        let mut col_s = (vga_w - w) / 2;
-        let mut chosen = SUBSAMPLE_CFGS[SUBSAMPLE_CFGS.len() - 1];
-
-        for cfg in SUBSAMPLE_CFGS {
-            if (u32::from(win_w) * u32::from(cfg.ratio_numerator)
-                / u32::from(cfg.ratio_denominator))
-                >= u32::from(w)
-                && (u32::from(win_h) * u32::from(cfg.ratio_numerator)
-                    / u32::from(cfg.ratio_denominator))
-                    >= u32::from(h)
-            {
-                win_w = (u32::from(w) * u32::from(cfg.ratio_denominator)
-                    / u32::from(cfg.ratio_numerator)) as u16;
-                win_h = (u32::from(h) * u32::from(cfg.ratio_denominator)
-                    / u32::from(cfg.ratio_numerator)) as u16;
-                row_s = (vga_h.saturating_sub(win_h)) / 2;
-                col_s = (vga_w.saturating_sub(win_w)) / 2;
-                chosen = cfg;
-                break;
-            }
-        }
-
-        bus.write_reg8(self.slv_addr, 0xFE, 0x00)?;
-        bus.write_reg8(self.slv_addr, ROW_START_H, h8(row_s))?;
-        bus.write_reg8(self.slv_addr, ROW_START_L, l8(row_s))?;
-        bus.write_reg8(self.slv_addr, COL_START_H, h8(col_s))?;
-        bus.write_reg8(self.slv_addr, COL_START_L, l8(col_s))?;
-        bus.write_reg8(self.slv_addr, WIN_HEIGHT_H, h8(win_h + 8))?;
-        bus.write_reg8(self.slv_addr, WIN_HEIGHT_L, l8(win_h + 8))?;
-        bus.write_reg8(self.slv_addr, WIN_WIDTH_H, h8(win_w + 8))?;
-        bus.write_reg8(self.slv_addr, WIN_WIDTH_L, l8(win_w + 8))?;
-
-        bus.write_reg8(self.slv_addr, 0xFE, 0x01)?;
-        set_reg_bits(bus, self.slv_addr, SUBSAMPLE_EN, 7, 0x01, 1)?;
-        set_reg_bits(bus, self.slv_addr, SUBSAMPLE_EN2, 0, 0x01, 1)?;
-        bus.write_reg8(self.slv_addr, SUBSAMPLE_MODE, chosen.reg0x54)?;
-        bus.write_reg8(self.slv_addr, SUBSAMPLE_Y0, chosen.reg0x56)?;
-        bus.write_reg8(self.slv_addr, SUBSAMPLE_Y1, chosen.reg0x57)?;
-        bus.write_reg8(self.slv_addr, SUBSAMPLE_UV0, chosen.reg0x58)?;
-        bus.write_reg8(self.slv_addr, SUBSAMPLE_UV1, chosen.reg0x59)?;
-
-        bus.write_reg8(self.slv_addr, 0xFE, 0x00)?;
-        self.status.framesize = fs;
+        self.status.framesize = framesize;
         Ok(())
     }
 

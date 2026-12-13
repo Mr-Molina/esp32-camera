@@ -33,4 +33,18 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "decode_jpeg_scaled"
+path = "fuzz_targets/decode_jpeg_scaled.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode_frame_to_jpeg_cb"
+path = "fuzz_targets/encode_frame_to_jpeg_cb.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

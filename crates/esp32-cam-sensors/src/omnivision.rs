@@ -294,21 +294,10 @@ mod tests {
         assert_eq!(bus.reg16(CameraSccbAddr::OV3640, ov3640::PWCOM1), 0x08);
         assert_eq!(bus.reg16(CameraSccbAddr::OV3640, 0x00FF), 0x00);
 
-        // SENS-04: format and window programming goes through OV3660
-        // registers this part does not have, so these refuse until a
-        // verified OV3640 map is ported.
-        assert_eq!(
-            sensor.set_pixformat(&mut bus, PixelFormat::Jpeg),
-            Err(CameraError::NotSupported)
-        );
-        assert_eq!(
-            sensor.set_framesize(&mut bus, FrameSize::Uxga),
-            Err(CameraError::NotSupported)
-        );
-        assert_eq!(
-            sensor.set_framesize(&mut bus, FrameSize::Svga),
-            Err(CameraError::NotSupported)
-        );
+        // Task 1 / PR #870: format and native window programming now succeed.
+        assert_eq!(sensor.set_pixformat(&mut bus, PixelFormat::Jpeg), Ok(()));
+        assert_eq!(sensor.set_framesize(&mut bus, FrameSize::Uxga), Ok(()));
+        assert_eq!(sensor.set_framesize(&mut bus, FrameSize::Svga), Ok(()));
 
         // Verify mirror and flip update 0x307C, 0x3090, and 0x3023
         assert_eq!(sensor.set_hmirror(&mut bus, true), Ok(()));
@@ -334,17 +323,12 @@ mod tests {
         assert_eq!(sensor.set_agc_gain(&mut bus, 32), Ok(()));
         assert_eq!(sensor.set_aec_value(&mut bus, 500), Ok(()));
 
-        // SENS-04: set_pll programmed SC_PLLS_CTRL0..3, which are OV3660
-        // addresses, so it refuses regardless of the arguments. It used to
-        // bounds-check them and then write the wrong registers.
+        // Task 1: set_pll validates arguments and writes native 0x300E..0x3010.
         assert_eq!(
             sensor.set_pll(&mut bus, 0, 256, 1, 0, 1, 0, 1, 1),
-            Err(CameraError::NotSupported)
+            Err(CameraError::InvalidArg)
         );
-        assert_eq!(
-            sensor.set_pll(&mut bus, 0, 30, 1, 0, 1, 0, 1, 1),
-            Err(CameraError::NotSupported)
-        );
+        assert_eq!(sensor.set_pll(&mut bus, 0, 30, 1, 0, 1, 0, 1, 1), Ok(()));
 
         // init_status sharpness and awb_gain decoding verification
         // negative: -(0x05) = -5

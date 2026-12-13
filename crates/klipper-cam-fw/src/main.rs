@@ -29,6 +29,16 @@ extern crate alloc;
 #[cfg(target_arch = "xtensa")]
 use esp_backtrace as _;
 
+// DEVIATION R8-8: Minimal camera-off OTA recovery build mode (`ota_minimal.c`
+// parity) skips camera peripheral init, Core 1 capture, and Port 81 sockets.
+// Approved by user on 2026-12-13.
+#[cfg(all(target_arch = "xtensa", feature = "ota-only"))]
+const OTA_ONLY_MODE: bool = true;
+// DEVIATION R8-8: Default build enables full camera capture and Port 81 stream.
+// Approved by user on 2026-12-13.
+#[cfg(all(target_arch = "xtensa", not(feature = "ota-only")))]
+const OTA_ONLY_MODE: bool = false;
+
 #[cfg(target_arch = "xtensa")]
 #[repr(C)]
 pub struct EspAppDesc {
@@ -4147,6 +4157,11 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     record_boot_breadcrumb_post_wifi(3, 0, 0);
     feed_rtc_wdt();
 
+    if OTA_ONLY_MODE {
+        println!("[KLIPPER-CAM-RS] [OTA-ONLY] Camera HIL and I2S0 DMA setup skipped");
+        return;
+    }
+
     let check1 = hil_check_pins_and_xclk();
     feed_rtc_wdt();
     println!(
@@ -5236,13 +5251,15 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             TcpSocketBuffer::new(tcp81_tx1),
         )),
     ];
-    for &h81 in &tcp81_handles {
-        let s81 = sockets.get_mut::<TcpSocket>(h81);
-        s81.set_nagle_enabled(false);
-        s81.set_ack_delay(None);
-        s81.set_timeout(None);
-        s81.set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
-        let _ = s81.listen(81);
+    if !OTA_ONLY_MODE {
+        for &h81 in &tcp81_handles {
+            let s81 = sockets.get_mut::<TcpSocket>(h81);
+            s81.set_nagle_enabled(false);
+            s81.set_ack_delay(None);
+            s81.set_timeout(None);
+            s81.set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
+            let _ = s81.listen(81);
+        }
     }
     let Some(p81_req_bufs) = P81_REQ_BUFS.take() else {
         quiesce_psram_and_software_reset();
@@ -5296,7 +5313,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut core1_stack_base: *const u8 = core::ptr::null();
     let mut core1_stack_len: usize = 0;
 
-    if ov2640_dma_ok {
+    if !OTA_ONLY_MODE && ov2640_dma_ok {
         let mut cpu_ctrl = CpuControl::new(cpu_ctrl_peri);
         if let Some(app_stack) = APP_CORE_STACK.take() {
             let stack_bytes = core::mem::size_of::<Stack<8192>>();
@@ -5328,7 +5345,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         }
     }
     // Own fallback `Esp32I2sCamera` locally only when Core 1 was not started.
-    let mut fallback_i2s_cam = if !CORE1_ACTIVE.load(Ordering::Acquire) {
+    let mut fallback_i2s_cam = if !OTA_ONLY_MODE && !CORE1_ACTIVE.load(Ordering::Acquire) {
         HW_I2S_CAM.take()
     } else {
         None
@@ -5337,13 +5354,15 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     loop {
         let loop_t0 = ccount();
         feed_rtc_wdt();
-        drain_core1_spsc_to_triple(
-            &mut spsc_asm,
-            triple_fb,
-            &mut runtime.server.camera,
-            runtime.server.control_state.framesize,
-            p81_stream_owner.is_some(),
-        );
+        if !OTA_ONLY_MODE {
+            drain_core1_spsc_to_triple(
+                &mut spsc_asm,
+                triple_fb,
+                &mut runtime.server.camera,
+                runtime.server.control_state.framesize,
+                p81_stream_owner.is_some(),
+            );
+        }
         let now_u64 = now_millis();
         let now = smoltcp::time::Instant::from_millis(now_u64 as i64);
         let _ = net_device.poll(now_u64);
@@ -6399,8 +6418,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                             && st.tx_len == 0
                         {
                             let mut req_complete = false;
-                            let mut is_setup_post = false;
-                            let mut setup_needs_pause = false;
+                            let mut flash_needs_pause = false;
                             let mut is_snapshot_req = false;
                             let peer_closed_rx = matches!(sock80.state(), TcpState::CloseWait);
                             {
@@ -6412,19 +6430,8 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     };
                                     if parsed.body.len() >= needed_body || peer_closed_rx {
                                         req_complete = true;
-                                        if parsed.method == HttpMethod::Post
-                                            && parsed.path == "/setup"
-                                        {
-                                            is_setup_post = true;
-                                            setup_needs_pause = !runtime
-                                                .server
-                                                .is_reboot_scheduled()
-                                                && runtime.server.is_allowed_host(parsed.host)
-                                                && runtime
-                                                    .server
-                                                    .check_ota_auth(parsed.ota_token.unwrap_or(b""))
-                                                    .is_ok();
-                                        }
+                                        flash_needs_pause =
+                                            runtime.server.request_needs_core1_flash_pause(&parsed);
                                         if parsed.method == HttpMethod::Get
                                             && (parsed.path == "/snapshot"
                                                 || (parsed.path == "/"
@@ -6536,7 +6543,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                         }
                                     }
                                 } else {
-                                    let handle_res = if is_setup_post && setup_needs_pause {
+                                    let handle_res = if flash_needs_pause {
                                         if let Ok(outer_guard) =
                                             klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
                                         {
@@ -6557,19 +6564,19 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                                 }
                                             } else if outer_guard.resume().is_err() {
                                                 println!(
-                                                    "camera: Core 1 resume timed out after aborted /setup"
+                                                    "camera: Core 1 resume timed out after flash request"
                                                 );
                                             }
                                             res
                                         } else {
                                             println!(
-                                                "[KLIPPER-CAM-RS] [CORE1] pause timeout; refusing /setup POST"
+                                                "[KLIPPER-CAM-RS] [CORE1] pause timeout; refusing flash write request"
                                             );
                                             write_http_error(
                                                 p80_resp_bufs[idx],
                                                 503,
                                                 "Service Unavailable",
-                                                "503 Camera core busy; retry setup\n",
+                                                "503 Camera core busy; retry request\n",
                                                 false,
                                             )
                                             .map(|s| s.len())
@@ -6753,271 +6760,32 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         // ============================================================
         // Port 81 2-Socket Symmetric MJPEG Stream Pool (/stream & /)
         // ============================================================
-        let p81_t0 = ccount();
-        if let Some(owner) = p81_stream_owner {
-            let sock = sockets.get_mut::<TcpSocket>(tcp81_handles[owner]);
-            let cur_q = sock.send_queue();
-            if cur_q < p81_last_send_queue || (p81_tx_off == p81_tx_len && cur_q == 0) {
-                p81_last_send_queue = cur_q;
-                p81_last_tx_progress_ms = now_u64;
-            }
-            let tx_stalled = (p81_tx_off < p81_tx_len || cur_q > 0)
-                && (now_u64.saturating_sub(p81_last_tx_progress_ms) >= 10_000);
-            let peer_disconnected = !sock.is_open()
-                || !sock.is_active()
-                || !sock.may_send()
-                || matches!(
-                    sock.state(),
-                    TcpState::CloseWait
-                        | TcpState::TimeWait
-                        | TcpState::Closed
-                        | TcpState::Closing
-                        | TcpState::LastAck
-                )
-                || tx_stalled;
-            if peer_disconnected {
-                sock.abort();
-                p81_states[owner] = Port81WorkerState::default();
-                p81_stream_owner = None;
-                p81_hdr_len = 0;
-                if let Some(tok) = p81_pinned_slot.take() {
-                    triple_fb.unpin_slot(tok);
+        if !OTA_ONLY_MODE {
+            let p81_t0 = ccount();
+            if let Some(owner) = p81_stream_owner {
+                let sock = sockets.get_mut::<TcpSocket>(tcp81_handles[owner]);
+                let cur_q = sock.send_queue();
+                if cur_q < p81_last_send_queue || (p81_tx_off == p81_tx_len && cur_q == 0) {
+                    p81_last_send_queue = cur_q;
+                    p81_last_tx_progress_ms = now_u64;
                 }
-                p81_tx_off = 0;
-                p81_tx_len = 0;
-                p81_last_send_queue = 0;
-                runtime
-                    .server
-                    .stream_active_flag()
-                    .store(false, Ordering::Release);
-            }
-        }
-
-        for idx in 0..PORT81_SOCKET_COUNT {
-            if p81_stream_owner == Some(idx) {
-                let mut enqueued_more = false;
-                let all_enqueued = {
-                    let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                    if sock81.can_recv() {
-                        let _ = sock81.recv_slice(p81_drain_buf);
-                    }
-                    if p81_tx_off < p81_tx_len {
-                        if let Some(ref tok) = p81_pinned_slot {
-                            let prev_off = p81_tx_off;
-                            enqueue_hdr_and_payload_zero_copy(
-                                sock81,
-                                &p81_hdr_buf[..p81_hdr_len],
-                                triple_fb.slot_bytes(tok),
-                                &mut p81_tx_off,
-                            );
-                            if p81_tx_off != prev_off {
-                                p81_last_tx_progress_ms = now_u64;
-                                p81_last_send_queue = sock81.send_queue();
-                                enqueued_more = true;
-                            }
-                        }
-                    }
-                    p81_tx_off >= p81_tx_len
-                };
-
-                if all_enqueued {
-                    if let Some(tok) = p81_pinned_slot.take() {
-                        triple_fb.unpin_slot(tok);
-                    }
-                }
-
-                if enqueued_more {
-                    poll_net_burst(&mut iface, net_device, &mut sockets);
-                    drain_core1_spsc_to_triple(
-                        &mut spsc_asm,
-                        triple_fb,
-                        &mut runtime.server.camera,
-                        runtime.server.control_state.framesize,
-                        true,
-                    );
-                }
-
-                let tx_drained = {
-                    let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                    all_enqueued
-                        && sock81.can_send()
-                        && sock81.send_queue() <= P81_PIPELINE_LOW_WATER_BYTES
-                };
-
-                if tx_drained {
-                    // Release previous frame pin before promoting/capturing
-                    // so `promote_ready_to_active` can swap `read_idx` (`M-018`).
-                    if let Some(tok) = p81_pinned_slot.take() {
-                        triple_fb.unpin_slot(tok);
-                    }
-                    let seq_before_capture = triple_fb.frame_seq();
-                    if !CORE1_ACTIVE.load(Ordering::Acquire)
-                        && ov2640_dma_ok
-                        && !triple_fb.has_new_ready()
-                        && ota_active_owner.is_none()
-                        && !runtime.server.is_reboot_scheduled()
-                    {
-                        if let Some(ref mut hw_i2s_cam) = fallback_i2s_cam {
-                            let _ = capture_live_hd_jpeg_with_diag(
-                                hw_i2s_cam,
-                                triple_fb,
-                                &mut runtime.server.camera,
-                                runtime.server.control_state.framesize,
-                                &mut || {
-                                    poll_net_burst(&mut iface, net_device, &mut sockets);
-                                },
-                            );
-                        }
-                    }
-
-                    let got_fresh = triple_fb.promote_ready_to_active()
-                        || triple_fb.frame_seq() != seq_before_capture;
-                    if got_fresh
-                        || (!ov2640_dma_ok && now_u64.saturating_sub(last_p81_send_ms) >= 200)
-                    {
-                        let tok = triple_fb.pin_active_slot();
-                        let jpeg_len = tok.len();
-                        runtime
-                            .server
-                            .camera
-                            .set_frame_size(runtime.server.control_state.framesize);
-                        if let Ok(part_hdr_len) =
-                            write_mjpeg_part_header(jpeg_len, p81_hdr_buf).map(|h| h.len())
-                        {
-                            FW_STATS.inc_p81_frames_sent();
-                            p81_hdr_len = part_hdr_len;
-                            p81_tx_len = p81_hdr_len + jpeg_len;
-                            p81_tx_off = 0;
-                            {
-                                let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                                enqueue_hdr_and_payload_zero_copy(
-                                    sock81,
-                                    &p81_hdr_buf[..p81_hdr_len],
-                                    triple_fb.slot_bytes(&tok),
-                                    &mut p81_tx_off,
-                                );
-                                let sent_ms = now_millis();
-                                last_p81_send_ms = sent_ms;
-                                p81_last_tx_progress_ms = sent_ms;
-                                p81_last_send_queue = sock81.send_queue();
-                            }
-                            if p81_tx_off < p81_tx_len {
-                                p81_pinned_slot = Some(tok);
-                            } else {
-                                triple_fb.unpin_slot(tok);
-                            }
-                            poll_net_burst(&mut iface, net_device, &mut sockets);
-                            drain_core1_spsc_to_triple(
-                                &mut spsc_asm,
-                                triple_fb,
-                                &mut runtime.server.camera,
-                                runtime.server.control_state.framesize,
-                                true,
-                            );
-                        } else {
-                            triple_fb.unpin_slot(tok);
-                        }
-                    }
-                }
-            } else {
-                let mut preempt_and_start = false;
-                {
-                    let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                    let st = &mut p81_states[idx];
-
-                    if !sock81.is_open() {
-                        *st = Port81WorkerState::default();
-                        sock81.set_ack_delay(None);
-                        sock81.set_timeout(None);
-                        sock81.set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
-                        let _ = sock81.listen(81);
-                    } else {
-                        if sock81.is_active() {
-                            if st.conn_active_ms == 0 {
-                                st.conn_active_ms = now_u64;
-                            }
-                        } else {
-                            st.conn_active_ms = 0;
-                        }
-
-                        if st.closing {
-                            let finished_cleanly =
-                                matches!(sock81.state(), TcpState::TimeWait | TcpState::Closed);
-                            if !sock81.is_active()
-                                || finished_cleanly
-                                || now_u64 >= st.close_deadline_ms
-                            {
-                                sock81.abort();
-                                *st = Port81WorkerState::default();
-                            }
-                        } else {
-                            if sock81.can_recv() {
-                                if st.req_started_ms == 0 {
-                                    st.req_started_ms = now_u64;
-                                }
-                                let avail = p81_req_bufs[idx].len().saturating_sub(st.req_len);
-                                if avail > 0 {
-                                    if let Ok(n) = sock81.recv_slice(
-                                        &mut p81_req_bufs[idx][st.req_len..st.req_len + avail],
-                                    ) {
-                                        st.req_len += n;
-                                    }
-                                }
-                                if let Ok(parsed) =
-                                    parse_http_request(&p81_req_bufs[idx][..st.req_len])
-                                {
-                                    let is_stream_get = parsed.method == HttpMethod::Get
-                                        && (parsed.path == "/stream" || parsed.path == "/");
-                                    if is_stream_get {
-                                        preempt_and_start = true;
-                                    } else {
-                                        if let Ok(resp) = runtime.server.handle_raw_request(
-                                            ServerPort::Stream,
-                                            &p81_req_bufs[idx][..st.req_len],
-                                            p81_err_buf,
-                                        ) {
-                                            match sock81.send_slice(resp) {
-                                                Ok(sent) if sent == resp.len() => {}
-                                                Ok(_) | Err(_) => FW_STATS.inc_send_partial(),
-                                            }
-                                        }
-                                        sock81.close();
-                                        st.closing = true;
-                                        st.close_deadline_ms = now_u64.saturating_add(2_000);
-                                    }
-                                } else if st.req_len >= p81_req_bufs[idx].len()
-                                    || matches!(sock81.state(), TcpState::CloseWait)
-                                {
-                                    sock81.close();
-                                    st.closing = true;
-                                    st.close_deadline_ms = now_u64.saturating_add(2_000);
-                                }
-                            }
-
-                            if !preempt_and_start && !st.closing {
-                                let idle_or_half_closed = (st.conn_active_ms > 0
-                                    && now_u64.saturating_sub(st.conn_active_ms) > 3_000)
-                                    || (matches!(sock81.state(), TcpState::CloseWait)
-                                        && !sock81.can_recv());
-                                if idle_or_half_closed {
-                                    sock81.abort();
-                                    *st = Port81WorkerState::default();
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if preempt_and_start {
-                    // Cleanly preempt any prior/stale Port 81 stream so browser
-                    // reloads or immediate reconnects succeed 100% of the time.
-                    if let Some(prev_owner) = p81_stream_owner {
-                        if prev_owner != idx {
-                            let prev_sock = sockets.get_mut::<TcpSocket>(tcp81_handles[prev_owner]);
-                            prev_sock.abort();
-                            p81_states[prev_owner] = Port81WorkerState::default();
-                        }
-                    }
+                let tx_stalled = (p81_tx_off < p81_tx_len || cur_q > 0)
+                    && (now_u64.saturating_sub(p81_last_tx_progress_ms) >= 10_000);
+                let peer_disconnected = !sock.is_open()
+                    || !sock.is_active()
+                    || !sock.may_send()
+                    || matches!(
+                        sock.state(),
+                        TcpState::CloseWait
+                            | TcpState::TimeWait
+                            | TcpState::Closed
+                            | TcpState::Closing
+                            | TcpState::LastAck
+                    )
+                    || tx_stalled;
+                if peer_disconnected {
+                    sock.abort();
+                    p81_states[owner] = Port81WorkerState::default();
                     p81_stream_owner = None;
                     p81_hdr_len = 0;
                     if let Some(tok) = p81_pinned_slot.take() {
@@ -7030,69 +6798,312 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         .server
                         .stream_active_flag()
                         .store(false, Ordering::Release);
+                }
+            }
 
-                    let _ = triple_fb.promote_ready_to_active();
-                    let tok = triple_fb.pin_active_slot();
-                    let initial_jpeg_len = tok.len();
-                    runtime
-                        .server
-                        .camera
-                        .set_frame_size(runtime.server.control_state.framesize);
-
-                    let mut started_ok = false;
-                    if let Some(mut guard) =
-                        StreamSessionGuard::try_acquire(runtime.server.stream_active_flag())
-                    {
-                        let stream_hdr_res =
-                            guard.write_stream_headers(p81_hdr_buf).map(|b| b.len());
-                        if let Ok(stream_hdr_len) = stream_hdr_res {
-                            let part_hdr_res = guard
-                                .write_next_frame_header_only(
-                                    initial_jpeg_len,
-                                    &mut p81_hdr_buf[stream_hdr_len..],
-                                )
-                                .map(|h| h.len());
-                            if let Ok(part_hdr_len) = part_hdr_res {
-                                p81_hdr_len = stream_hdr_len + part_hdr_len;
-                                p81_tx_len = p81_hdr_len + initial_jpeg_len;
-                                p81_tx_off = 0;
-                                started_ok = true;
+            for idx in 0..PORT81_SOCKET_COUNT {
+                if p81_stream_owner == Some(idx) {
+                    let mut enqueued_more = false;
+                    let all_enqueued = {
+                        let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
+                        if sock81.can_recv() {
+                            let _ = sock81.recv_slice(p81_drain_buf);
+                        }
+                        if p81_tx_off < p81_tx_len {
+                            if let Some(ref tok) = p81_pinned_slot {
+                                let prev_off = p81_tx_off;
+                                enqueue_hdr_and_payload_zero_copy(
+                                    sock81,
+                                    &p81_hdr_buf[..p81_hdr_len],
+                                    triple_fb.slot_bytes(tok),
+                                    &mut p81_tx_off,
+                                );
+                                if p81_tx_off != prev_off {
+                                    p81_last_tx_progress_ms = now_u64;
+                                    p81_last_send_queue = sock81.send_queue();
+                                    enqueued_more = true;
+                                }
                             }
                         }
-                        if started_ok {
-                            core::mem::forget(guard);
+                        p81_tx_off >= p81_tx_len
+                    };
+
+                    if all_enqueued {
+                        if let Some(tok) = p81_pinned_slot.take() {
+                            triple_fb.unpin_slot(tok);
                         }
                     }
 
-                    let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                    if started_ok {
-                        FW_STATS.inc_p81_frames_sent();
-                        p81_stream_owner = Some(idx);
-                        p81_states[idx] = Port81WorkerState::default();
-                        enqueue_hdr_and_payload_zero_copy(
-                            sock81,
-                            &p81_hdr_buf[..p81_hdr_len],
-                            triple_fb.slot_bytes(&tok),
-                            &mut p81_tx_off,
+                    if enqueued_more {
+                        poll_net_burst(&mut iface, net_device, &mut sockets);
+                        drain_core1_spsc_to_triple(
+                            &mut spsc_asm,
+                            triple_fb,
+                            &mut runtime.server.camera,
+                            runtime.server.control_state.framesize,
+                            true,
                         );
-                        if p81_tx_off < p81_tx_len {
-                            p81_pinned_slot = Some(tok);
-                        } else {
+                    }
+
+                    let tx_drained = {
+                        let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
+                        all_enqueued
+                            && sock81.can_send()
+                            && sock81.send_queue() <= P81_PIPELINE_LOW_WATER_BYTES
+                    };
+
+                    if tx_drained {
+                        // Release previous frame pin before promoting/capturing
+                        // so `promote_ready_to_active` can swap `read_idx` (`M-018`).
+                        if let Some(tok) = p81_pinned_slot.take() {
                             triple_fb.unpin_slot(tok);
                         }
-                        last_p81_send_ms = now_u64;
-                        p81_last_tx_progress_ms = now_u64;
-                        p81_last_send_queue = sock81.send_queue();
-                    } else {
-                        triple_fb.unpin_slot(tok);
-                        sock81.close();
-                        p81_states[idx].closing = true;
-                        p81_states[idx].close_deadline_ms = now_u64.saturating_add(2_000);
+                        let seq_before_capture = triple_fb.frame_seq();
+                        if !CORE1_ACTIVE.load(Ordering::Acquire)
+                            && ov2640_dma_ok
+                            && !triple_fb.has_new_ready()
+                            && ota_active_owner.is_none()
+                            && !runtime.server.is_reboot_scheduled()
+                        {
+                            if let Some(ref mut hw_i2s_cam) = fallback_i2s_cam {
+                                let _ = capture_live_hd_jpeg_with_diag(
+                                    hw_i2s_cam,
+                                    triple_fb,
+                                    &mut runtime.server.camera,
+                                    runtime.server.control_state.framesize,
+                                    &mut || {
+                                        poll_net_burst(&mut iface, net_device, &mut sockets);
+                                    },
+                                );
+                            }
+                        }
+
+                        let got_fresh = triple_fb.promote_ready_to_active()
+                            || triple_fb.frame_seq() != seq_before_capture;
+                        if got_fresh
+                            || (!ov2640_dma_ok && now_u64.saturating_sub(last_p81_send_ms) >= 200)
+                        {
+                            let tok = triple_fb.pin_active_slot();
+                            let jpeg_len = tok.len();
+                            runtime
+                                .server
+                                .camera
+                                .set_frame_size(runtime.server.control_state.framesize);
+                            if let Ok(part_hdr_len) =
+                                write_mjpeg_part_header(jpeg_len, p81_hdr_buf).map(|h| h.len())
+                            {
+                                FW_STATS.inc_p81_frames_sent();
+                                p81_hdr_len = part_hdr_len;
+                                p81_tx_len = p81_hdr_len + jpeg_len;
+                                p81_tx_off = 0;
+                                {
+                                    let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
+                                    enqueue_hdr_and_payload_zero_copy(
+                                        sock81,
+                                        &p81_hdr_buf[..p81_hdr_len],
+                                        triple_fb.slot_bytes(&tok),
+                                        &mut p81_tx_off,
+                                    );
+                                    let sent_ms = now_millis();
+                                    last_p81_send_ms = sent_ms;
+                                    p81_last_tx_progress_ms = sent_ms;
+                                    p81_last_send_queue = sock81.send_queue();
+                                }
+                                if p81_tx_off < p81_tx_len {
+                                    p81_pinned_slot = Some(tok);
+                                } else {
+                                    triple_fb.unpin_slot(tok);
+                                }
+                                poll_net_burst(&mut iface, net_device, &mut sockets);
+                                drain_core1_spsc_to_triple(
+                                    &mut spsc_asm,
+                                    triple_fb,
+                                    &mut runtime.server.camera,
+                                    runtime.server.control_state.framesize,
+                                    true,
+                                );
+                            } else {
+                                triple_fb.unpin_slot(tok);
+                            }
+                        }
+                    }
+                } else {
+                    let mut preempt_and_start = false;
+                    {
+                        let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
+                        let st = &mut p81_states[idx];
+
+                        if !sock81.is_open() {
+                            *st = Port81WorkerState::default();
+                            sock81.set_ack_delay(None);
+                            sock81.set_timeout(None);
+                            sock81
+                                .set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
+                            let _ = sock81.listen(81);
+                        } else {
+                            if sock81.is_active() {
+                                if st.conn_active_ms == 0 {
+                                    st.conn_active_ms = now_u64;
+                                }
+                            } else {
+                                st.conn_active_ms = 0;
+                            }
+
+                            if st.closing {
+                                let finished_cleanly =
+                                    matches!(sock81.state(), TcpState::TimeWait | TcpState::Closed);
+                                if !sock81.is_active()
+                                    || finished_cleanly
+                                    || now_u64 >= st.close_deadline_ms
+                                {
+                                    sock81.abort();
+                                    *st = Port81WorkerState::default();
+                                }
+                            } else {
+                                if sock81.can_recv() {
+                                    if st.req_started_ms == 0 {
+                                        st.req_started_ms = now_u64;
+                                    }
+                                    let avail = p81_req_bufs[idx].len().saturating_sub(st.req_len);
+                                    if avail > 0 {
+                                        if let Ok(n) = sock81.recv_slice(
+                                            &mut p81_req_bufs[idx][st.req_len..st.req_len + avail],
+                                        ) {
+                                            st.req_len += n;
+                                        }
+                                    }
+                                    if let Ok(parsed) =
+                                        parse_http_request(&p81_req_bufs[idx][..st.req_len])
+                                    {
+                                        let is_stream_get = parsed.method == HttpMethod::Get
+                                            && (parsed.path == "/stream" || parsed.path == "/");
+                                        if is_stream_get {
+                                            preempt_and_start = true;
+                                        } else {
+                                            if let Ok(resp) = runtime.server.handle_raw_request(
+                                                ServerPort::Stream,
+                                                &p81_req_bufs[idx][..st.req_len],
+                                                p81_err_buf,
+                                            ) {
+                                                match sock81.send_slice(resp) {
+                                                    Ok(sent) if sent == resp.len() => {}
+                                                    Ok(_) | Err(_) => FW_STATS.inc_send_partial(),
+                                                }
+                                            }
+                                            sock81.close();
+                                            st.closing = true;
+                                            st.close_deadline_ms = now_u64.saturating_add(2_000);
+                                        }
+                                    } else if st.req_len >= p81_req_bufs[idx].len()
+                                        || matches!(sock81.state(), TcpState::CloseWait)
+                                    {
+                                        sock81.close();
+                                        st.closing = true;
+                                        st.close_deadline_ms = now_u64.saturating_add(2_000);
+                                    }
+                                }
+
+                                if !preempt_and_start && !st.closing {
+                                    let idle_or_half_closed = (st.conn_active_ms > 0
+                                        && now_u64.saturating_sub(st.conn_active_ms) > 3_000)
+                                        || (matches!(sock81.state(), TcpState::CloseWait)
+                                            && !sock81.can_recv());
+                                    if idle_or_half_closed {
+                                        sock81.abort();
+                                        *st = Port81WorkerState::default();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if preempt_and_start {
+                        // Cleanly preempt any prior/stale Port 81 stream so browser
+                        // reloads or immediate reconnects succeed 100% of the time.
+                        if let Some(prev_owner) = p81_stream_owner {
+                            if prev_owner != idx {
+                                let prev_sock =
+                                    sockets.get_mut::<TcpSocket>(tcp81_handles[prev_owner]);
+                                prev_sock.abort();
+                                p81_states[prev_owner] = Port81WorkerState::default();
+                            }
+                        }
+                        p81_stream_owner = None;
+                        p81_hdr_len = 0;
+                        if let Some(tok) = p81_pinned_slot.take() {
+                            triple_fb.unpin_slot(tok);
+                        }
+                        p81_tx_off = 0;
+                        p81_tx_len = 0;
+                        p81_last_send_queue = 0;
+                        runtime
+                            .server
+                            .stream_active_flag()
+                            .store(false, Ordering::Release);
+
+                        let _ = triple_fb.promote_ready_to_active();
+                        let tok = triple_fb.pin_active_slot();
+                        let initial_jpeg_len = tok.len();
+                        runtime
+                            .server
+                            .camera
+                            .set_frame_size(runtime.server.control_state.framesize);
+
+                        let mut started_ok = false;
+                        if let Some(mut guard) =
+                            StreamSessionGuard::try_acquire(runtime.server.stream_active_flag())
+                        {
+                            let stream_hdr_res =
+                                guard.write_stream_headers(p81_hdr_buf).map(|b| b.len());
+                            if let Ok(stream_hdr_len) = stream_hdr_res {
+                                let part_hdr_res = guard
+                                    .write_next_frame_header_only(
+                                        initial_jpeg_len,
+                                        &mut p81_hdr_buf[stream_hdr_len..],
+                                    )
+                                    .map(|h| h.len());
+                                if let Ok(part_hdr_len) = part_hdr_res {
+                                    p81_hdr_len = stream_hdr_len + part_hdr_len;
+                                    p81_tx_len = p81_hdr_len + initial_jpeg_len;
+                                    p81_tx_off = 0;
+                                    started_ok = true;
+                                }
+                            }
+                            if started_ok {
+                                core::mem::forget(guard);
+                            }
+                        }
+
+                        let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
+                        if started_ok {
+                            FW_STATS.inc_p81_frames_sent();
+                            p81_stream_owner = Some(idx);
+                            p81_states[idx] = Port81WorkerState::default();
+                            enqueue_hdr_and_payload_zero_copy(
+                                sock81,
+                                &p81_hdr_buf[..p81_hdr_len],
+                                triple_fb.slot_bytes(&tok),
+                                &mut p81_tx_off,
+                            );
+                            if p81_tx_off < p81_tx_len {
+                                p81_pinned_slot = Some(tok);
+                            } else {
+                                triple_fb.unpin_slot(tok);
+                            }
+                            last_p81_send_ms = now_u64;
+                            p81_last_tx_progress_ms = now_u64;
+                            p81_last_send_queue = sock81.send_queue();
+                        } else {
+                            triple_fb.unpin_slot(tok);
+                            sock81.close();
+                            p81_states[idx].closing = true;
+                            p81_states[idx].close_deadline_ms = now_u64.saturating_add(2_000);
+                        }
                     }
                 }
             }
+            FW_STATS.add_c0_p81_cycles(ccount().wrapping_sub(p81_t0));
         }
-        FW_STATS.add_c0_p81_cycles(ccount().wrapping_sub(p81_t0));
 
         poll_net_burst(&mut iface, net_device, &mut sockets);
 
@@ -7288,6 +7299,18 @@ impl<'a, B: esp32_cam_sccb::SccbBus> klipper_cam_fw::http::CameraControlApplier
     }
 }
 
+#[cfg(target_arch = "xtensa")]
+fn apply_loaded_camera_settings_if_enabled(
+    rt: &mut FirmwareRuntime<'static>,
+    saved_cam: Option<esp32_cam_hal::SavedCameraSettings>,
+) {
+    if !OTA_ONLY_MODE {
+        if let Some(saved) = saved_cam {
+            rt.server.apply_saved_camera_settings(&saved);
+        }
+    }
+}
+
 /// Bare-metal Xtensa firmware entrypoint for `ESP32-WROVER-DEV`.
 #[cfg(target_arch = "xtensa")]
 #[esp_hal::main]
@@ -7355,41 +7378,49 @@ fn main() -> ! {
 
     let (psram_ptr, psram_len) = psram.raw_parts();
 
-    // 1. Configure physical 20 MHz XCLK on GPIO 21 via LEDC LowSpeed
-    //    Timer0 / Channel0
-    let xclk_hw_ok = configure_xclk(peripherals.LEDC, peripherals.GPIO21);
-    println!(
-        "[KLIPPER-CAM-RS] [HW-1] LEDC 20 MHz XCLK on GPIO 21: {}",
-        if xclk_hw_ok { "PASS" } else { "FAIL" }
-    );
-    delay.delay_millis(25);
-    feed_rtc_wdt();
+    // 1. Configure physical 20 MHz XCLK on GPIO 21 and I2C0/OV2640 unless
+    //    compiled in `ota-only` recovery mode.
+    let (xclk_hw_ok, ov2640_hw_ok, live_ov2640, kept_sccb) = if !OTA_ONLY_MODE {
+        let xclk_ok = configure_xclk(peripherals.LEDC, peripherals.GPIO21);
+        println!(
+            "[KLIPPER-CAM-RS] [HW-1] LEDC 20 MHz XCLK on GPIO 21: {}",
+            if xclk_ok { "PASS" } else { "FAIL" }
+        );
+        delay.delay_millis(25);
+        feed_rtc_wdt();
 
-    // 2. Configure physical I2C0 on GPIO 26 (SDA) / GPIO 27 (SCL) at 200 kHz
-    //    and program OV2640
-    let (ov2640_hw_ok, live_ov2640, kept_sccb) =
-        configure_i2c0_and_ov2640(peripherals.I2C0, peripherals.GPIO26, peripherals.GPIO27);
-    feed_rtc_wdt();
+        // 2. Configure physical I2C0 on GPIO 26 (SDA) / GPIO 27 (SCL) at 200 kHz
+        //    and program OV2640
+        let (ov_ok, ov, sccb) =
+            configure_i2c0_and_ov2640(peripherals.I2C0, peripherals.GPIO26, peripherals.GPIO27);
+        feed_rtc_wdt();
+        (xclk_ok, ov_ok, ov, sccb)
+    } else {
+        println!("[KLIPPER-CAM-RS] [OTA-ONLY] Skipping XCLK, I2C0/OV2640, and camera GPIO init");
+        (false, false, None, None)
+    };
 
     // 3. Carve PSRAM buffers, run 7-crate HIL verification suite, and
-    //    configure I2S0 camera
+    //    configure I2S0 camera (PSRAM carve only under `ota-only`).
     init_psram_and_run_hil(psram_ptr, psram_len, xclk_hw_ok);
 
     // 4. Configure physical camera input pads via esp-hal AFTER `set_pin`
-    configure_camera_inputs(
-        peripherals.GPIO4,
-        peripherals.GPIO5,
-        peripherals.GPIO18,
-        peripherals.GPIO19,
-        peripherals.GPIO36,
-        peripherals.GPIO39,
-        peripherals.GPIO34,
-        peripherals.GPIO35,
-        peripherals.GPIO22,
-        peripherals.GPIO23,
-        peripherals.GPIO25,
-    );
-    delay.delay_millis(80);
+    if !OTA_ONLY_MODE {
+        configure_camera_inputs(
+            peripherals.GPIO4,
+            peripherals.GPIO5,
+            peripherals.GPIO18,
+            peripherals.GPIO19,
+            peripherals.GPIO36,
+            peripherals.GPIO39,
+            peripherals.GPIO34,
+            peripherals.GPIO35,
+            peripherals.GPIO22,
+            peripherals.GPIO23,
+            peripherals.GPIO25,
+        );
+        delay.delay_millis(80);
+    }
 
     // 5. Capture initial 1280x720 JPEG frame and initialize FirmwareRuntime
     let ov2640_dma_ok = capture_boot_dma_and_init_runtime(ov2640_hw_ok, bc_prev);
@@ -7441,8 +7472,10 @@ fn main() -> ! {
     feed_rtc_wdt();
 
     let mut fw_config = KlipperCamConfig::from_build_env();
+    let mut saved_camera_settings = None;
     match ProvStore::load(&mut flash_adapter) {
         Ok(Some(loaded)) => {
+            saved_camera_settings = loaded.camera_settings();
             let prov_ref: &'static ProvisionedConfig = PROV_CONFIG_CELL.init(loaded);
             if let Err(err) = prov_ref.apply_to(&mut fw_config) {
                 println!(
@@ -7474,6 +7507,7 @@ fn main() -> ! {
         rt.config = fw_config;
         rt.server.config = fw_config;
         rt.server.set_device_mac(sta_mac);
+        apply_loaded_camera_settings_if_enabled(rt, saved_camera_settings);
     });
     feed_rtc_wdt();
 

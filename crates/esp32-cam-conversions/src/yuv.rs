@@ -255,6 +255,36 @@ pub(crate) const fn rgb2yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     rgb2yuv_with_range(r, g, b, YuvRange::Full)
 }
 
+/// Input/output byte order for 16-bit `RGB565` pixel buffers (`jpgSetRgb565BE`
+/// parity without global mutable state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum Rgb565Order {
+    /// Big-endian `[high, low]` (default sensor/DMA order).
+    #[default]
+    BigEndian,
+    /// Little-endian `[low, high]` (host/CPU native order on LE targets).
+    LittleEndian,
+}
+
+/// 24-bit channel byte order for RGB888 buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum ColorOrder {
+    /// `[R, G, B]` channel order (default Rust API).
+    #[default]
+    Rgb,
+    /// `[B, G, R]` channel order (C `img_converters.h` compatibility).
+    Bgr,
+}
+
+#[inline]
+fn ensure_yuv(condition: bool, error: CameraError) -> Result<(), CameraError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 /// Unpacks a big-endian RGB565 pixel (`[b0, b1]`) into full-range 8-bit RGB888
 /// `(r, g, b)` using bit-replication (`LOGIC-063`, `CONV-15`).
 ///
@@ -273,6 +303,75 @@ pub const fn unpack_rgb565_be_full(b0: u8, b1: u8) -> (u8, u8, u8) {
     let b = (b5 << 3) | (b5 >> 2);
 
     (r, g, b)
+}
+
+/// Unpacks a little-endian RGB565 pixel (`[lo, hi]`) into full-range 8-bit
+/// `(r, g, b)`.
+#[must_use]
+#[inline]
+pub const fn unpack_rgb565_le_full(b0: u8, b1: u8) -> (u8, u8, u8) {
+    unpack_rgb565_be_full(b1, b0)
+}
+
+/// Unpacks an RGB565 pixel according to `order`.
+#[must_use]
+#[inline]
+pub const fn unpack_rgb565_full(b0: u8, b1: u8, order: Rgb565Order) -> (u8, u8, u8) {
+    match order {
+        Rgb565Order::BigEndian => unpack_rgb565_be_full(b0, b1),
+        Rgb565Order::LittleEndian => unpack_rgb565_le_full(b0, b1),
+    }
+}
+
+/// Swaps `[R, G, B]` <-> `[B, G, R]` in place over a 3-byte-aligned buffer.
+pub fn swap_rgb_bgr_in_place(buf: &mut [u8]) -> Result<(), CameraError> {
+    ensure_yuv(buf.len().is_multiple_of(3), CameraError::InvalidArg)?;
+    ensure_yuv(buf.len() <= i32::MAX as usize, CameraError::Overflow)?;
+    let (pixels, _) = buf.as_chunks_mut::<3>();
+    for px in pixels {
+        px.swap(0, 2);
+    }
+    Ok(())
+}
+
+/// Converts a 16-bit RGB565 buffer into 24-bit `[R, G, B]` RGB888 in `dst`.
+pub fn rgb565_to_rgb888(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+    order: Rgb565Order,
+) -> Result<usize, CameraError> {
+    let pixels = checked_pixel_count(width, height, 3)?;
+    let src_len = pixels.checked_mul(2).ok_or(CameraError::Overflow)?;
+    let dst_len = pixels.checked_mul(3).ok_or(CameraError::Overflow)?;
+    ensure_yuv(src.len() >= src_len, CameraError::InvalidArg)?;
+    ensure_yuv(dst.len() >= dst_len, CameraError::BufferTooSmall)?;
+    let (in_px, _) = src[..src_len].as_chunks::<2>();
+    let (out_px, _) = dst[..dst_len].as_chunks_mut::<3>();
+    for (i, o) in in_px.iter().zip(out_px.iter_mut()) {
+        let (r, g, b) = unpack_rgb565_full(i[0], i[1], order);
+        *o = [r, g, b];
+    }
+    Ok(dst_len)
+}
+
+/// Converts an 8-bit grayscale buffer into 24-bit `[Y, Y, Y]` RGB888 in `dst`.
+pub fn grayscale_to_rgb888(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+) -> Result<usize, CameraError> {
+    let pixels = checked_pixel_count(width, height, 3)?;
+    let dst_len = pixels.checked_mul(3).ok_or(CameraError::Overflow)?;
+    ensure_yuv(src.len() >= pixels, CameraError::InvalidArg)?;
+    ensure_yuv(dst.len() >= dst_len, CameraError::BufferTooSmall)?;
+    let (out_px, _) = dst[..dst_len].as_chunks_mut::<3>();
+    for (&y, o) in src[..pixels].iter().zip(out_px.iter_mut()) {
+        *o = [y, y, y];
+    }
+    Ok(dst_len)
 }
 
 #[inline]
@@ -305,8 +404,8 @@ fn checked_pixel_count(width: u16, height: u16, max_bpp: u32) -> Result<usize, C
 }
 
 /// Converts a packed YUV422 (YUYV: `[Y0, U, Y1, V]`) buffer into
-/// 8-bit grayscale by extracting `Y0` and `Y1` without inner bounds
-/// checks (`LOGIC-061`).
+/// 8-bit grayscale by extracting `Y0` and `Y1` per row, including trailing
+/// `[Y0, U]` odd-width pixels (`LOGIC-061`).
 ///
 /// Returns the number of bytes written to `dst` (`width * height`).
 pub fn yuv422_to_grayscale(
@@ -315,24 +414,27 @@ pub fn yuv422_to_grayscale(
     height: u16,
     dst: &mut [u8],
 ) -> Result<usize, CameraError> {
+    ensure_yuv(width > 0 && height > 0, CameraError::InvalidArg)?;
     let pixels = checked_pixel_count(width, height, 2)?;
-    if (width & 1) != 0 {
-        return Err(CameraError::InvalidArg);
-    }
     let src_len = pixels.checked_mul(2).ok_or(CameraError::Overflow)?;
     let dst_len = pixels;
-    if src.len() < src_len {
-        return Err(CameraError::InvalidArg);
-    }
-    if dst.len() < dst_len {
-        return Err(CameraError::BufferTooSmall);
-    }
+    ensure_yuv(src.len() >= src_len, CameraError::InvalidArg)?;
+    ensure_yuv(dst.len() >= dst_len, CameraError::BufferTooSmall)?;
 
-    let src_chunks = src[..src_len].as_chunks::<4>().0;
-    let dst_chunks = dst[..dst_len].as_chunks_mut::<2>().0;
+    let src_row_bytes = usize::from(width) * 2;
+    let dst_row_bytes = usize::from(width);
+    let src_rows = src[..src_len].chunks_exact(src_row_bytes);
+    let dst_rows = dst[..dst_len].chunks_exact_mut(dst_row_bytes);
 
-    for (chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        *out = [chunk[0], chunk[2]];
+    for (src_row, dst_row) in src_rows.zip(dst_rows) {
+        let (src_chunks, src_tail) = src_row.as_chunks::<4>();
+        let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<2>();
+        for (chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            *out = [chunk[0], chunk[2]];
+        }
+        if let ([y_tail, _u_tail], [out_y]) = (src_tail, dst_tail) {
+            *out_y = *y_tail;
+        }
     }
 
     Ok(dst_len)
@@ -352,7 +454,8 @@ pub fn rgb565_to_yuv422(
 }
 
 /// Converts a big-endian RGB565 buffer into packed YUV422
-/// (YUYV: `[Y0, U, Y1, V]`) using the specified [`YuvRange`].
+/// (YUYV: `[Y0, U, Y1, V]`, with trailing `[Y0, U]` on odd widths) using the
+/// specified [`YuvRange`].
 ///
 /// Returns the number of bytes written to `dst` (`width * height * 2`).
 pub fn rgb565_to_yuv422_with_range(
@@ -362,34 +465,37 @@ pub fn rgb565_to_yuv422_with_range(
     height: u16,
     range: YuvRange,
 ) -> Result<usize, CameraError> {
+    ensure_yuv(width > 0 && height > 0, CameraError::InvalidArg)?;
     let pixels = checked_pixel_count(width, height, 2)?;
-    if (width & 1) != 0 {
-        return Err(CameraError::InvalidArg);
-    }
     let byte_len = pixels.checked_mul(2).ok_or(CameraError::Overflow)?;
-    if src.len() < byte_len {
-        return Err(CameraError::InvalidArg);
-    }
-    if dst.len() < byte_len {
-        return Err(CameraError::BufferTooSmall);
-    }
+    ensure_yuv(src.len() >= byte_len, CameraError::InvalidArg)?;
+    ensure_yuv(dst.len() >= byte_len, CameraError::BufferTooSmall)?;
 
-    let src_chunks = src[..byte_len].as_chunks::<4>().0;
-    let dst_chunks = dst[..byte_len].as_chunks_mut::<4>().0;
+    let row_bytes = usize::from(width) * 2;
+    let src_rows = src[..byte_len].chunks_exact(row_bytes);
+    let dst_rows = dst[..byte_len].chunks_exact_mut(row_bytes);
 
-    for (chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        let (r0, g0, b0) = unpack_rgb565_be_full(chunk[0], chunk[1]);
-        let (r1, g1, b1) = unpack_rgb565_be_full(chunk[2], chunk[3]);
-
-        let (y0, u0, v0) = rgb2yuv_with_range(r0, g0, b0, range);
-        let (y1, u1, v1) = rgb2yuv_with_range(r1, g1, b1, range);
-
-        *out = [
-            y0,
-            ((u16::from(u0) + u16::from(u1)) / 2) as u8,
-            y1,
-            ((u16::from(v0) + u16::from(v1)) / 2) as u8,
-        ];
+    for (src_row, dst_row) in src_rows.zip(dst_rows) {
+        let (src_chunks, src_tail) = src_row.as_chunks::<4>();
+        let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<4>();
+        for (chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let (r0, g0, b0) = unpack_rgb565_be_full(chunk[0], chunk[1]);
+            let (r1, g1, b1) = unpack_rgb565_be_full(chunk[2], chunk[3]);
+            let (y0, u0, v0) = rgb2yuv_with_range(r0, g0, b0, range);
+            let (y1, u1, v1) = rgb2yuv_with_range(r1, g1, b1, range);
+            *out = [
+                y0,
+                ((u16::from(u0) + u16::from(u1)) / 2) as u8,
+                y1,
+                ((u16::from(v0) + u16::from(v1)) / 2) as u8,
+            ];
+        }
+        if let ([hb_tail, lb_tail], [out_y, out_u]) = (src_tail, dst_tail) {
+            let (rt, gt, bt) = unpack_rgb565_be_full(*hb_tail, *lb_tail);
+            let (yt, ut, _vt) = rgb2yuv_with_range(rt, gt, bt, range);
+            *out_y = yt;
+            *out_u = ut;
+        }
     }
 
     Ok(byte_len)
@@ -411,8 +517,9 @@ pub fn yuv422_to_rgb565(
     yuv422_to_rgb565_with_range(src, dst, width, height, byte_swap, YuvRange::Bt601Limited)
 }
 
-/// Converts a packed YUV422 (YUYV: `[Y0, U, Y1, V]`) buffer into RGB565 using
-/// the specified [`YuvRange`].
+/// Converts a packed YUV422 (YUYV: `[Y0, U, Y1, V]`, with trailing `[Y0, U]`
+/// and `V = 128` on odd widths) buffer into RGB565 using the specified
+/// [`YuvRange`].
 ///
 /// When `byte_swap` is `false`, writes big-endian RGB565 (`[hb, lb]`);
 /// when `true`, swaps the byte order (`[lb, hb]`).
@@ -425,36 +532,36 @@ pub fn yuv422_to_rgb565_with_range(
     byte_swap: bool,
     range: YuvRange,
 ) -> Result<usize, CameraError> {
+    ensure_yuv(width > 0 && height > 0, CameraError::InvalidArg)?;
     let pixels = checked_pixel_count(width, height, 2)?;
-    if (width & 1) != 0 {
-        return Err(CameraError::InvalidArg);
-    }
     let byte_len = pixels.checked_mul(2).ok_or(CameraError::Overflow)?;
-    if src.len() < byte_len {
-        return Err(CameraError::InvalidArg);
-    }
-    if dst.len() < byte_len {
-        return Err(CameraError::BufferTooSmall);
-    }
+    ensure_yuv(src.len() >= byte_len, CameraError::InvalidArg)?;
+    ensure_yuv(dst.len() >= byte_len, CameraError::BufferTooSmall)?;
 
-    let src_chunks = src[..byte_len].as_chunks::<4>().0;
-    let dst_chunks = dst[..byte_len].as_chunks_mut::<4>().0;
+    let row_bytes = usize::from(width) * 2;
+    let src_rows = src[..byte_len].chunks_exact(row_bytes);
+    let dst_rows = dst[..byte_len].chunks_exact_mut(row_bytes);
 
-    if byte_swap {
+    for (src_row, dst_row) in src_rows.zip(dst_rows) {
+        let (src_chunks, src_tail) = src_row.as_chunks::<4>();
+        let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<4>();
         for (chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
             let ((r0, g0, b0), (r1, g1, b1)) =
                 yuv422_pair_to_rgb_with_range(chunk[0], chunk[1], chunk[2], chunk[3], range);
             let (hb0, lb0) = pack_rgb565_raw(r0, g0, b0);
             let (hb1, lb1) = pack_rgb565_raw(r1, g1, b1);
-            *out = [lb0, hb0, lb1, hb1];
+            *out = if byte_swap {
+                [lb0, hb0, lb1, hb1]
+            } else {
+                [hb0, lb0, hb1, lb1]
+            };
         }
-    } else {
-        for (chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-            let ((r0, g0, b0), (r1, g1, b1)) =
-                yuv422_pair_to_rgb_with_range(chunk[0], chunk[1], chunk[2], chunk[3], range);
-            let (hb0, lb0) = pack_rgb565_raw(r0, g0, b0);
-            let (hb1, lb1) = pack_rgb565_raw(r1, g1, b1);
-            *out = [hb0, lb0, hb1, lb1];
+        if let ([y_tail, u_tail], [out0, out1]) = (src_tail, dst_tail) {
+            let (rt, gt, bt) = yuv2rgb_with_range(*y_tail, *u_tail, 128, range);
+            let (hbt, lbt) = pack_rgb565_raw(rt, gt, bt);
+            let [b0_out, b1_out] = if byte_swap { [lbt, hbt] } else { [hbt, lbt] };
+            *out0 = b0_out;
+            *out1 = b1_out;
         }
     }
 
@@ -474,8 +581,9 @@ pub fn yuv422_to_rgb888(
     yuv422_to_rgb888_with_range(src, dst, width, height, YuvRange::Bt601Limited)
 }
 
-/// Converts a packed YUV422 (YUYV: `[Y0, U, Y1, V]`) buffer into 24-bit
-/// RGB888 (`[R, G, B]`) using the specified [`YuvRange`].
+/// Converts a packed YUV422 (YUYV: `[Y0, U, Y1, V]`, with trailing `[Y0, U]`
+/// and `V = 128` on odd widths) buffer into 24-bit RGB888 (`[R, G, B]`) using
+/// the specified [`YuvRange`].
 ///
 /// Returns the number of bytes written to `dst` (`width * height * 3`).
 pub fn yuv422_to_rgb888_with_range(
@@ -485,26 +593,32 @@ pub fn yuv422_to_rgb888_with_range(
     height: u16,
     range: YuvRange,
 ) -> Result<usize, CameraError> {
+    ensure_yuv(width > 0 && height > 0, CameraError::InvalidArg)?;
     let pixels = checked_pixel_count(width, height, 3)?;
-    if (width & 1) != 0 {
-        return Err(CameraError::InvalidArg);
-    }
     let src_len = pixels.checked_mul(2).ok_or(CameraError::Overflow)?;
     let dst_len = pixels.checked_mul(3).ok_or(CameraError::Overflow)?;
-    if src.len() < src_len {
-        return Err(CameraError::InvalidArg);
-    }
-    if dst.len() < dst_len {
-        return Err(CameraError::BufferTooSmall);
-    }
+    ensure_yuv(src.len() >= src_len, CameraError::InvalidArg)?;
+    ensure_yuv(dst.len() >= dst_len, CameraError::BufferTooSmall)?;
 
-    let src_chunks = src[..src_len].as_chunks::<4>().0;
-    let dst_chunks = dst[..dst_len].as_chunks_mut::<6>().0;
+    let src_row_bytes = usize::from(width) * 2;
+    let dst_row_bytes = usize::from(width) * 3;
+    let src_rows = src[..src_len].chunks_exact(src_row_bytes);
+    let dst_rows = dst[..dst_len].chunks_exact_mut(dst_row_bytes);
 
-    for (chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        let ((r0, g0, b0), (r1, g1, b1)) =
-            yuv422_pair_to_rgb_with_range(chunk[0], chunk[1], chunk[2], chunk[3], range);
-        *out = [r0, g0, b0, r1, g1, b1];
+    for (src_row, dst_row) in src_rows.zip(dst_rows) {
+        let (src_chunks, src_tail) = src_row.as_chunks::<4>();
+        let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<6>();
+        for (chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let ((r0, g0, b0), (r1, g1, b1)) =
+                yuv422_pair_to_rgb_with_range(chunk[0], chunk[1], chunk[2], chunk[3], range);
+            *out = [r0, g0, b0, r1, g1, b1];
+        }
+        if let ([y_tail, u_tail], [out_r, out_g, out_b]) = (src_tail, dst_tail) {
+            let (rt, gt, bt) = yuv2rgb_with_range(*y_tail, *u_tail, 128, range);
+            *out_r = rt;
+            *out_g = gt;
+            *out_b = bt;
+        }
     }
 
     Ok(dst_len)
@@ -935,19 +1049,38 @@ mod tests {
     }
 
     #[test]
-    fn test_audit_07_yuv_001_odd_width_rejected() {
+    fn test_audit_07_yuv_001_odd_width_parity_and_yuv420_rejected() {
         let mut dst = [0u8; 32];
-        let src = [0u8; 32];
+        let yuv_src = [
+            100u8, 80, 140, 160, 120, 200, // row 0 tail: [120, 200]
+            180, 90, 60, 170, 70, 50, // row 1 tail: [70, 50]
+        ];
+        assert_eq!(yuv422_to_rgb888(&yuv_src, &mut dst, 3, 2), Ok(18));
+        let (r0t, g0t, b0t) = yuv2rgb(120, 200, 128);
+        assert_eq!(&dst[6..9], &[r0t, g0t, b0t]);
+        let (r1t, g1t, b1t) = yuv2rgb(70, 50, 128);
+        assert_eq!(&dst[15..18], &[r1t, g1t, b1t]);
+
+        assert_eq!(yuv422_to_rgb565(&yuv_src, &mut dst, 3, 2, false), Ok(12));
+        assert_eq!(yuv422_to_grayscale(&yuv_src, 3, 2, &mut dst), Ok(6));
+        assert_eq!(&dst[..6], &[100, 140, 120, 180, 60, 70]);
+
+        let rgb565_src = [
+            0xF8u8, 0x00, 0x07, 0xE0, 0x00, 0x1F, 0xFF, 0xFF, 0x00, 0x00, 0xF8, 0x00,
+        ];
+        assert_eq!(rgb565_to_yuv422(&rgb565_src, &mut dst, 3, 2), Ok(12));
+        let (eb_y, eb_u, _) = rgb2yuv_with_range(0, 0, 255, YuvRange::Bt601Limited);
+        assert_eq!(&dst[4..6], &[eb_y, eb_u]);
+        let (er_y, er_u, _) = rgb2yuv_with_range(255, 0, 0, YuvRange::Bt601Limited);
+        assert_eq!(&dst[10..12], &[er_y, er_u]);
+
+        // yuv422_to_yuv420 continues rejecting odd width and odd height.
         assert_eq!(
-            rgb565_to_yuv422(&src, &mut dst, 3, 2),
+            yuv422_to_yuv420(&yuv_src, &mut dst, 3, 2),
             Err(CameraError::InvalidArg)
         );
         assert_eq!(
-            yuv422_to_rgb565(&src, &mut dst, 3, 2, false),
-            Err(CameraError::InvalidArg)
-        );
-        assert_eq!(
-            yuv422_to_rgb888(&src, &mut dst, 3, 2),
+            yuv422_to_yuv420(&yuv_src, &mut dst, 2, 3),
             Err(CameraError::InvalidArg)
         );
     }

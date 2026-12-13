@@ -7,10 +7,10 @@
 
 pub use esp32_cam_sccb::{EmbeddedHalSccb, MockSccbBus, SccbBus, SccbTransaction};
 pub use esp32_cam_types::{
-    esp_camera_sensor_get_info, AspectRatio, CameraConvMode, CameraError, CameraFbLocation,
-    CameraGrabMode, CameraModel, CameraPid, CameraSccbAddr, CameraStatus, FrameSize, GainCeiling,
-    PixelFormat, RatioSettings, ResolutionInfo, SensorId, SensorInfo, CAMERA_SENSOR_INFO,
-    RESOLUTION_TABLE,
+    esp_camera_sensor_get_info, AfConfig, AfMode, AfStatus, AspectRatio, CameraConvMode,
+    CameraError, CameraFbLocation, CameraGrabMode, CameraModel, CameraPid, CameraSccbAddr,
+    CameraStatus, FrameSize, GainCeiling, PixelFormat, RatioSettings, ResolutionInfo, SensorId,
+    SensorInfo, CAMERA_SENSOR_INFO, RESOLUTION_TABLE,
 };
 
 #[cfg(feature = "bf20a6")]
@@ -59,3 +59,4 @@ pub mod vendors;
 
 pub use registry::*;
 pub use traits::*;
+pub use vendors::GcWindowMode;

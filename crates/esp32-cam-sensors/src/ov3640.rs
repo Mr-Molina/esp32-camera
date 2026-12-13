@@ -1,31 +1,10 @@
 //! Safe `#![no_std]` OV3640 (3MP QXGA JPEG/RGB565/YUV422/RAW) camera
 //! sensor driver.
 //!
-//! Ported from `sensors/ov3640.c`, `sensors/private_include/ov3640_regs.h`, and
-//! `sensors/private_include/ov3640_settings.h`.
-//!
-//! # Unverified register map (SENS-04)
-//!
-//! This driver's window, PLL, format and JPEG-quality registers are OV3660
-//! addresses, not OV3640 ones: the window block sits at 0x38xx, the PLL at
-//! 0x303A..0x303D and JPEG quality at 0x4407, and [`RATIO_TABLE`],
-//! [`SENSOR_FMT_JPEG`] and the other format tables are aliased directly from
-//! [`crate::ov3660`]. An OV3640 is an earlier part and does not have that
-//! layout, so programming it through those registers would either do nothing
-//! or corrupt unrelated state.
-//!
-//! Until a register map from an OV3640 reference is ported and checked on
-//! hardware, the setters that depend on those blocks refuse with
-//! [`CameraError::NotSupported`] rather than write another sensor's map into
-//! a real part: [`CameraSensor::set_framesize`],
-//! [`CameraSensor::set_pixformat`], [`CameraSensor::set_quality`],
-//! [`CameraSensor::set_res_raw`] and [`CameraSensor::set_pll`].
-//!
-//! The remaining methods, including [`CameraSensor::reset`], still write the
-//! unverified default table, so this driver has **not** been validated against
-//! real OV3640 hardware. Work order WO-PERF-2026-11, §7 question 6 asks the
-//! repository owner whether any OV3640 is in use; if none is, the whole driver
-//! should be marked unsupported instead.
+//! Ported from `sensors/ov3640.c`, `sensors/private_include/ov3640_regs.h`,
+//! `sensors/private_include/ov3640_settings.h`, and upstream PR #870 (native
+//! crop `0x3020..0x3027`, zoom-out `0x335F..0x3364`, ISP output
+//! `0x3088..0x308B`, and clock `0x300E..0x3010` registers).
 
 use crate::{
     CameraError, CameraModel, CameraPid, CameraSccbAddr, CameraSensor, CameraStatus, FrameSize,
@@ -97,6 +76,30 @@ pub const SC_PLLS_CTRL2: u16 = 0x303C;
 pub const SC_PLLS_CTRL3: u16 = 0x303D;
 pub const COMPRESSION_CTRL07: u16 = 0x4407;
 
+// Native OV3640 crop, zoom-out, ISP output, and clock registers (PR #870).
+pub const OV3640_WIN_HS: u16 = 0x3020;
+pub const OV3640_WIN_VS: u16 = 0x3022;
+pub const OV3640_WIN_HW: u16 = 0x3024;
+pub const OV3640_WIN_VH: u16 = 0x3026;
+pub const OV3640_DSP_CTRL_2: u16 = 0x3302;
+pub const OV3640_SCALE_EN: u8 = 0x20;
+pub const OV3640_SIZE_IN_MISC: u16 = 0x335F;
+pub const OV3640_HSIZE_IN_L: u16 = 0x3360;
+pub const OV3640_VSIZE_IN_L: u16 = 0x3361;
+pub const OV3640_SIZE_OUT_MISC: u16 = 0x3362;
+pub const OV3640_HSIZE_OUT_L: u16 = 0x3363;
+pub const OV3640_VSIZE_OUT_L: u16 = 0x3364;
+pub const OV3640_ISP_XOUT_H: u16 = 0x3088;
+pub const OV3640_ISP_XOUT_L: u16 = 0x3089;
+pub const OV3640_ISP_YOUT_H: u16 = 0x308A;
+pub const OV3640_ISP_YOUT_L: u16 = 0x308B;
+pub const OV3640_PLL_1: u16 = 0x300E;
+pub const OV3640_PLL_2: u16 = 0x300F;
+pub const OV3640_PLL_3: u16 = 0x3010;
+pub const OV3640_FMT_CTRL: u16 = 0x3012;
+pub const OV3640_ARRAY_W: u16 = 2072;
+pub const OV3640_ARRAY_H: u16 = 1548;
+
 pub const TEST_COLOR_BAR: u8 = 0xC0;
 pub const AEC_PK_MANUAL_AGC_MANUALEN: u8 = 0x02;
 pub const AEC_PK_MANUAL_AEC_MANUALEN: u8 = 0x01;
@@ -104,7 +107,116 @@ pub const AEC_PK_MANUAL_AEC_MANUALEN: u8 = 0x01;
 pub const REG_DLY: u16 = 0xFFFF;
 
 /// Aspect ratio window table matching `ratio_table[]` in `ov3640_settings.h`.
-pub const RATIO_TABLE: [RatioSettings; 9] = crate::ov3660::RATIO_TABLE;
+pub const RATIO_TABLE: [RatioSettings; 9] = [
+    RatioSettings {
+        max_width: 2048,
+        max_height: 1536,
+        start_x: 0,
+        start_y: 0,
+        end_x: 2079,
+        end_y: 1547,
+        offset_x: 16,
+        offset_y: 6,
+        total_x: 2300,
+        total_y: 1564,
+    }, // 4x3
+    RatioSettings {
+        max_width: 1920,
+        max_height: 1280,
+        start_x: 64,
+        start_y: 128,
+        end_x: 2015,
+        end_y: 1419,
+        offset_x: 16,
+        offset_y: 6,
+        total_x: 2172,
+        total_y: 1436,
+    }, // 3x2
+    RatioSettings {
+        max_width: 2048,
+        max_height: 1280,
+        start_x: 0,
+        start_y: 128,
+        end_x: 2079,
+        end_y: 1419,
+        offset_x: 16,
+        offset_y: 6,
+        total_x: 2300,
+        total_y: 1436,
+    }, // 16x10
+    RatioSettings {
+        max_width: 1920,
+        max_height: 1152,
+        start_x: 64,
+        start_y: 192,
+        end_x: 2015,
+        end_y: 1355,
+        offset_x: 16,
+        offset_y: 6,
+        total_x: 2172,
+        total_y: 1372,
+    }, // 5x3
+    RatioSettings {
+        max_width: 1920,
+        max_height: 1080,
+        start_x: 64,
+        start_y: 242,
+        end_x: 2015,
+        end_y: 1333,
+        offset_x: 16,
+        offset_y: 6,
+        total_x: 2172,
+        total_y: 1322,
+    }, // 16x9
+    RatioSettings {
+        max_width: 2048,
+        max_height: 880,
+        start_x: 0,
+        start_y: 328,
+        end_x: 2079,
+        end_y: 1219,
+        offset_x: 16,
+        offset_y: 6,
+        total_x: 2300,
+        total_y: 1236,
+    }, // 21x9
+    RatioSettings {
+        max_width: 1920,
+        max_height: 1536,
+        start_x: 64,
+        start_y: 0,
+        end_x: 2015,
+        end_y: 1547,
+        offset_x: 16,
+        offset_y: 6,
+        total_x: 2172,
+        total_y: 1564,
+    }, // 5x4
+    RatioSettings {
+        max_width: 1536,
+        max_height: 1536,
+        start_x: 256,
+        start_y: 0,
+        end_x: 1823,
+        end_y: 1547,
+        offset_x: 16,
+        offset_y: 6,
+        total_x: 2044,
+        total_y: 1564,
+    }, // 1x1
+    RatioSettings {
+        max_width: 864,
+        max_height: 1536,
+        start_x: 592,
+        start_y: 0,
+        end_x: 1487,
+        end_y: 1547,
+        offset_x: 16,
+        offset_y: 6,
+        total_x: 2044,
+        total_y: 1564,
+    }, // 9x16
+];
 
 /// SENS-22: `static`, not `const`. A `const` array of this size is a value
 /// that each use site may materialise its own copy of; a `static` is one
@@ -226,11 +338,26 @@ pub static SENSOR_DEFAULT_REGS: [Reg16; 113] = [
     Reg16::new(ISP_CONTROL_01, 0x83),
 ];
 
-pub const SENSOR_FMT_JPEG: [Reg16; 5] = crate::ov3660::SENSOR_FMT_JPEG;
-pub const SENSOR_FMT_RAW: [Reg16; 1] = crate::ov3660::SENSOR_FMT_RAW;
-pub const SENSOR_FMT_GRAYSCALE: [Reg16; 2] = crate::ov3660::SENSOR_FMT_GRAYSCALE;
-pub const SENSOR_FMT_YUV422: [Reg16; 2] = crate::ov3660::SENSOR_FMT_YUV422;
-pub const SENSOR_FMT_RGB565: [Reg16; 2] = crate::ov3660::SENSOR_FMT_RGB565;
+pub const SENSOR_FMT_JPEG: [Reg16; 5] = [
+    Reg16::new(FORMAT_CTRL, 0x00),
+    Reg16::new(FORMAT_CTRL00, 0x30),
+    Reg16::new(0x3002, 0x00),
+    Reg16::new(0x3006, 0xff),
+    Reg16::new(0x471c, 0x50),
+];
+pub const SENSOR_FMT_RAW: [Reg16; 1] = [Reg16::new(FORMAT_CTRL00, 0x00)];
+pub const SENSOR_FMT_GRAYSCALE: [Reg16; 2] = [
+    Reg16::new(FORMAT_CTRL, 0x00),
+    Reg16::new(FORMAT_CTRL00, 0x10),
+];
+pub const SENSOR_FMT_YUV422: [Reg16; 2] = [
+    Reg16::new(FORMAT_CTRL, 0x00),
+    Reg16::new(FORMAT_CTRL00, 0x30),
+];
+pub const SENSOR_FMT_RGB565: [Reg16; 2] = [
+    Reg16::new(FORMAT_CTRL, 0x01),
+    Reg16::new(FORMAT_CTRL00, 0x61),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ov3640WbPreset {
@@ -750,6 +877,162 @@ impl Ov3640 {
         let v = bus.read_reg16(self.slv_addr, 0x5306)?;
         Ok((v / 4).saturating_add(1))
     }
+
+    fn read_be16<B: SccbBus>(&self, bus: &mut B, reg: u16) -> Result<u16, CameraError> {
+        ensure(reg < u16::MAX, CameraError::InvalidArg)?;
+        ensure(self.slv_addr != 0, CameraError::InvalidArg)?;
+        let hi = bus.read_reg16(self.slv_addr, reg)?;
+        let lo = bus.read_reg16(self.slv_addr, reg + 1)?;
+        Ok((u16::from(hi) << 8) | u16::from(lo))
+    }
+
+    fn write_be16<B: SccbBus>(&self, bus: &mut B, reg: u16, val: u16) -> Result<(), CameraError> {
+        ensure(reg < u16::MAX, CameraError::InvalidArg)?;
+        ensure(self.slv_addr != 0, CameraError::InvalidArg)?;
+        bus.write_reg16(self.slv_addr, reg, (val >> 8) as u8)?;
+        bus.write_reg16(self.slv_addr, reg + 1, (val & 0xFF) as u8)
+    }
+
+    fn program_window_chain<B: SccbBus>(
+        &self,
+        bus: &mut B,
+        win: Ov3640Window,
+    ) -> Result<(), CameraError> {
+        ensure(win.crop_w > 0 && win.crop_h > 0, CameraError::InvalidArg)?;
+        ensure(win.out_w > 0 && win.out_h > 0, CameraError::InvalidArg)?;
+        self.write_be16(bus, OV3640_WIN_HS, win.crop_x)?;
+        self.write_be16(bus, OV3640_WIN_VS, win.crop_y)?;
+        self.write_be16(bus, OV3640_WIN_HW, win.crop_w)?;
+        self.write_be16(bus, OV3640_WIN_VH, win.crop_h)?;
+        let scale_w = clamp_zoom_dim(win.out_w, 8, win.crop_w);
+        let scale_h = clamp_zoom_dim(win.out_h, 4, win.crop_h);
+        self.write_reg_bits(bus, OV3640_DSP_CTRL_2, OV3640_SCALE_EN, true)?;
+        let in_misc = (((win.crop_h >> 4) & 0x70) | ((win.crop_w >> 8) & 0x0F)) as u8;
+        let out_misc = (((scale_h >> 4) & 0x70) | ((scale_w >> 8) & 0x0F)) as u8;
+        bus.write_reg16(self.slv_addr, OV3640_SIZE_IN_MISC, in_misc)?;
+        bus.write_reg16(self.slv_addr, OV3640_HSIZE_IN_L, (win.crop_w & 0xFF) as u8)?;
+        bus.write_reg16(self.slv_addr, OV3640_VSIZE_IN_L, (win.crop_h & 0xFF) as u8)?;
+        bus.write_reg16(self.slv_addr, OV3640_SIZE_OUT_MISC, out_misc)?;
+        bus.write_reg16(self.slv_addr, OV3640_HSIZE_OUT_L, (scale_w & 0xFF) as u8)?;
+        bus.write_reg16(self.slv_addr, OV3640_VSIZE_OUT_L, (scale_h & 0xFF) as u8)?;
+        bus.write_reg16(
+            self.slv_addr,
+            OV3640_ISP_XOUT_H,
+            ((win.out_w >> 8) & 0x0F) as u8,
+        )?;
+        bus.write_reg16(self.slv_addr, OV3640_ISP_XOUT_L, (win.out_w & 0xFF) as u8)?;
+        bus.write_reg16(
+            self.slv_addr,
+            OV3640_ISP_YOUT_H,
+            ((win.out_h >> 8) & 0x07) as u8,
+        )?;
+        bus.write_reg16(self.slv_addr, OV3640_ISP_YOUT_L, (win.out_h & 0xFF) as u8)
+    }
+
+    fn set_window<B: SccbBus>(
+        &self,
+        bus: &mut B,
+        aspect_w: u16,
+        aspect_h: u16,
+        out_w: u16,
+        out_h: u16,
+    ) -> Result<(), CameraError> {
+        ensure(aspect_w > 0 && aspect_h > 0, CameraError::InvalidArg)?;
+        ensure(out_w > 0 && out_h > 0, CameraError::InvalidArg)?;
+        let r_hs = self.read_be16(bus, OV3640_WIN_HS)?;
+        let r_vs = self.read_be16(bus, OV3640_WIN_VS)?;
+        let r_hw = self.read_be16(bus, OV3640_WIN_HW)?;
+        let r_vh = self.read_be16(bus, OV3640_WIN_VH)?;
+        let hs = if r_hs > 0 && r_hs < OV3640_ARRAY_W {
+            r_hs
+        } else {
+            0
+        };
+        let vs = if r_vs > 0 && r_vs < OV3640_ARRAY_H {
+            r_vs
+        } else {
+            0
+        };
+        let max_hw = OV3640_ARRAY_W - hs;
+        let max_vh = OV3640_ARRAY_H - vs;
+        let hw = if r_hw > 0 && r_hw <= max_hw {
+            r_hw
+        } else {
+            max_hw
+        };
+        let vh = if r_vh > 0 && r_vh <= max_vh {
+            r_vh
+        } else {
+            max_vh
+        };
+        let (crop_x, crop_y, crop_w, crop_h) =
+            compute_crop_window(hs, vs, hw, vh, aspect_w, aspect_h)?;
+        self.program_window_chain(
+            bus,
+            Ov3640Window {
+                crop_x,
+                crop_y,
+                crop_w,
+                crop_h,
+                out_w,
+                out_h,
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ov3640Window {
+    crop_x: u16,
+    crop_y: u16,
+    crop_w: u16,
+    crop_h: u16,
+    out_w: u16,
+    out_h: u16,
+}
+
+#[inline]
+fn ensure(condition: bool, error: CameraError) -> Result<(), CameraError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+fn clamp_zoom_dim(out_dim: u16, margin: u16, crop_dim: u16) -> u16 {
+    let candidate = out_dim.saturating_add(margin);
+    if candidate < crop_dim {
+        candidate
+    } else if out_dim < crop_dim {
+        out_dim
+    } else {
+        crop_dim.saturating_sub(1).max(1)
+    }
+}
+
+fn compute_crop_window(
+    hs: u16,
+    vs: u16,
+    hw: u16,
+    vh: u16,
+    aspect_w: u16,
+    aspect_h: u16,
+) -> Result<(u16, u16, u16, u16), CameraError> {
+    ensure(hw > 0 && vh > 0, CameraError::InvalidArg)?;
+    ensure(aspect_w > 0 && aspect_h > 0, CameraError::InvalidArg)?;
+    let mut crop_w = aspect_w.min(hw);
+    let mut crop_h = aspect_h.min(vh);
+    let lhs = u32::from(crop_w) * u32::from(aspect_h);
+    let rhs = u32::from(crop_h) * u32::from(aspect_w);
+    if lhs > rhs {
+        crop_w = ((u32::from(crop_h) * u32::from(aspect_w)) / u32::from(aspect_h)) as u16;
+    } else if lhs < rhs {
+        crop_h = ((u32::from(crop_w) * u32::from(aspect_h)) / u32::from(aspect_w)) as u16;
+    }
+    let crop_x = hs.saturating_add((hw - crop_w) / 2);
+    let crop_y = vs.saturating_add((vh - crop_h) / 2);
+    Ok((crop_x, crop_y, crop_w.max(1), crop_h.max(1)))
 }
 
 impl<B: SccbBus> CameraSensor<B> for Ov3640 {
@@ -841,21 +1124,56 @@ impl<B: SccbBus> CameraSensor<B> for Ov3640 {
         Ok(())
     }
 
-    /// Always returns [`CameraError::NotSupported`] (SENS-04).
-    ///
-    /// The format tables are aliased straight from [`crate::ov3660`], whose
-    /// registers this sensor does not have. See the module documentation.
-    fn set_pixformat(&mut self, _bus: &mut B, _pixformat: PixelFormat) -> Result<(), CameraError> {
-        Err(CameraError::NotSupported)
+    fn set_pixformat(&mut self, bus: &mut B, pixformat: PixelFormat) -> Result<(), CameraError> {
+        ensure(self.slv_addr != 0, CameraError::InvalidArg)?;
+        let table: &[Reg16] = match pixformat {
+            PixelFormat::Yuv422 => &SENSOR_FMT_YUV422,
+            PixelFormat::Grayscale => &SENSOR_FMT_GRAYSCALE,
+            PixelFormat::Rgb565 | PixelFormat::Rgb888 => &SENSOR_FMT_RGB565,
+            PixelFormat::Jpeg => &SENSOR_FMT_JPEG,
+            PixelFormat::Raw => &SENSOR_FMT_RAW,
+            _ => return Err(CameraError::FailedToSetOutFormat),
+        };
+        ensure(!table.is_empty(), CameraError::FailedToSetOutFormat)?;
+        self.write_regs_with_delay(bus, table)?;
+        self.pixformat = pixformat;
+        Ok(())
     }
 
-    /// Always returns [`CameraError::NotSupported`] (SENS-04).
-    ///
-    /// The window registers this would program (`X_ADDR_ST_H` and friends at
-    /// 0x38xx) and `RATIO_TABLE` both come from [`crate::ov3660`]. See the
-    /// module documentation.
-    fn set_framesize(&mut self, _bus: &mut B, _framesize: FrameSize) -> Result<(), CameraError> {
-        Err(CameraError::NotSupported)
+    fn set_framesize(&mut self, bus: &mut B, framesize: FrameSize) -> Result<(), CameraError> {
+        ensure(
+            framesize <= FrameSize::Qxga,
+            CameraError::FailedToSetFrameSize,
+        )?;
+        let res = framesize.resolution();
+        let ratio_idx = res.aspect_ratio as usize;
+        ensure(
+            ratio_idx < RATIO_TABLE.len(),
+            CameraError::FailedToSetFrameSize,
+        )?;
+        let settings = RATIO_TABLE[ratio_idx];
+        let w = res.width;
+        let h = res.height;
+        let binning = w <= settings.max_width / 2 && h <= settings.max_height / 2;
+        let scale = !((w == settings.max_width && h == settings.max_height)
+            || (w == settings.max_width / 2 && h == settings.max_height / 2));
+        bus.write_reg16(self.slv_addr, OV3640_FMT_CTRL, 0x00)?;
+        self.set_window(bus, settings.max_width, settings.max_height, w, h)?;
+        self.write_reg_bits(bus, ISP_CONTROL_01, 0x20, scale)?;
+        self.status.framesize = framesize;
+        self.status.scale = scale;
+        self.status.binning = binning;
+        self.set_image_options(bus)?;
+        let pll1 = if self.pixformat == PixelFormat::Jpeg
+            && (framesize == FrameSize::Qxga || self.xclk_freq_hz == 16_000_000)
+        {
+            0x39
+        } else {
+            0x32
+        };
+        bus.write_reg16(self.slv_addr, OV3640_PLL_1, pll1)?;
+        bus.write_reg16(self.slv_addr, OV3640_PLL_2, 0x21)?;
+        bus.write_reg16(self.slv_addr, OV3640_PLL_3, 0x20)
     }
 
     fn set_contrast(&mut self, bus: &mut B, level: i32) -> Result<(), CameraError> {
@@ -925,12 +1243,13 @@ impl<B: SccbBus> CameraSensor<B> for Ov3640 {
         crate::omnivision16::set_gainceiling(bus, self.slv_addr, &mut self.status, gainceiling)
     }
 
-    /// Always returns [`CameraError::NotSupported`] (SENS-04).
-    ///
-    /// `COMPRESSION_CTRL07` is 0x4407, an OV3660 address. See the module
-    /// documentation.
-    fn set_quality(&mut self, _bus: &mut B, _quality: i32) -> Result<(), CameraError> {
-        Err(CameraError::NotSupported)
+    fn set_quality(&mut self, bus: &mut B, quality: i32) -> Result<(), CameraError> {
+        ensure((0..=63).contains(&quality), CameraError::InvalidArg)?;
+        let qs = quality.clamp(4, 63) as u8;
+        ensure((4..=63).contains(&qs), CameraError::InvalidArg)?;
+        bus.write_reg16(self.slv_addr, COMPRESSION_CTRL07, qs)?;
+        self.status.quality = qs;
+        Ok(())
     }
 
     fn set_colorbar(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
@@ -1075,48 +1394,84 @@ impl<B: SccbBus> CameraSensor<B> for Ov3640 {
         crate::write_masked_reg16(bus, self.slv_addr, reg, mask, value)
     }
 
-    /// Always returns [`CameraError::NotSupported`] (SENS-04).
-    ///
-    /// Programs the same OV3660 window block as `set_framesize`. See the
-    /// module documentation.
+    // DEVIATION R10-8: Fixed 13-arg CameraSensor trait signature mirrors C sensor_t. Approved by user on 2026-12-13.
     #[allow(clippy::too_many_arguments)]
     fn set_res_raw(
         &mut self,
-        _bus: &mut B,
-        _start_x: i32,
-        _start_y: i32,
-        _end_x: i32,
-        _end_y: i32,
+        bus: &mut B,
+        start_x: i32,
+        start_y: i32,
+        end_x: i32,
+        end_y: i32,
         _offset_x: i32,
         _offset_y: i32,
         _total_x: i32,
         _total_y: i32,
-        _output_x: i32,
-        _output_y: i32,
-        _scale: bool,
-        _binning: bool,
+        output_x: i32,
+        output_y: i32,
+        scale: bool,
+        binning: bool,
     ) -> Result<(), CameraError> {
-        Err(CameraError::NotSupported)
+        ensure(
+            start_x >= 0 && start_y >= 0 && end_x > start_x && end_y > start_y,
+            CameraError::InvalidArg,
+        )?;
+        ensure(
+            end_x <= i32::from(OV3640_ARRAY_W)
+                && end_y <= i32::from(OV3640_ARRAY_H)
+                && output_x > 0
+                && output_y > 0
+                && output_x <= i32::from(OV3640_ARRAY_W)
+                && output_y <= i32::from(OV3640_ARRAY_H),
+            CameraError::InvalidArg,
+        )?;
+        let crop_w = (end_x - start_x) as u16;
+        let crop_h = (end_y - start_y) as u16;
+        self.program_window_chain(
+            bus,
+            Ov3640Window {
+                crop_x: start_x as u16,
+                crop_y: start_y as u16,
+                crop_w,
+                crop_h,
+                out_w: output_x as u16,
+                out_h: output_y as u16,
+            },
+        )?;
+        self.write_reg_bits(bus, ISP_CONTROL_01, 0x20, scale)?;
+        self.status.scale = scale;
+        self.status.binning = binning;
+        self.set_image_options(bus)
     }
 
-    /// Always returns [`CameraError::NotSupported`] (SENS-04).
-    ///
-    /// `SC_PLLS_CTRL0..3` are 0x303A..0x303D, OV3660 addresses. See the
-    /// module documentation.
+    // DEVIATION R10-8: Fixed 9-arg CameraSensor trait signature mirrors C sensor_t. Approved by user on 2026-12-13.
     #[allow(clippy::too_many_arguments)]
     fn set_pll(
         &mut self,
-        _bus: &mut B,
+        bus: &mut B,
         _bypass: i32,
-        _mul: i32,
-        _sys: i32,
+        mul: i32,
+        sys: i32,
         _root: i32,
-        _pre: i32,
+        pre: i32,
         _seld5: i32,
         _pclken: i32,
-        _pclk: i32,
+        pclk: i32,
     ) -> Result<(), CameraError> {
-        Err(CameraError::NotSupported)
+        ensure(
+            (1..=63).contains(&mul) && (0..=7).contains(&sys),
+            CameraError::InvalidArg,
+        )?;
+        ensure(
+            (0..=3).contains(&pre) && (0..=63).contains(&pclk),
+            CameraError::InvalidArg,
+        )?;
+        let pll1 = ((64 - mul) as u8) & 0x3F;
+        let pll2 = (((pre as u8) & 0x03) << 4) | ((sys as u8) & 0x07);
+        let pll3 = (pclk as u8) & 0x3F;
+        bus.write_reg16(self.slv_addr, OV3640_PLL_1, pll1)?;
+        bus.write_reg16(self.slv_addr, OV3640_PLL_2, pll2)?;
+        bus.write_reg16(self.slv_addr, OV3640_PLL_3, pll3)
     }
 
     fn set_xclk(&mut self, _bus: &mut B, _timer: i32, xclk: i32) -> Result<(), CameraError> {

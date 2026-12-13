@@ -743,6 +743,39 @@ fn find_jpeg_eoi_tail_by<F: FnMut(usize) -> u8>(
     }
 }
 
+/// Returns the bounded EOI probe window length (`dma_node_size + 1` clamped
+/// to `frame_len`, matching `esp32_cam_conversions::eoi_probe_window`).
+#[inline]
+#[must_use]
+pub const fn eoi_probe_window(dma_node_size: usize, frame_len: usize) -> usize {
+    let window = dma_node_size.saturating_add(1);
+    if window < frame_len {
+        window
+    } else {
+        frame_len
+    }
+}
+
+/// Finds the JPEG end-of-frame length (`eoi_offset + 2`) using the fast tail
+/// probe first, then falling back to a full-frame reverse scan when sensors
+/// like OV3660 append more than one DMA node of zero padding after `FF D9`
+/// (upstream PR #871).
+#[must_use]
+pub fn find_jpeg_eoi_with_fallback(buf: &[u8], dma_node_size: usize) -> Option<usize> {
+    if buf.len() < 2 {
+        return None;
+    }
+    if let Some(off) = find_jpeg_eoi_tail(buf, dma_node_size) {
+        return Some(off + 2);
+    }
+    for i in (0..=buf.len() - 2).rev() {
+        if buf[i] == 0xFF && buf[i + 1] == 0xD9 {
+            return Some(i + 2);
+        }
+    }
+    None
+}
+
 /// Outcome of one [`PolledJpegCapture::poll`] step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureStep {
@@ -2107,5 +2140,35 @@ mod tests {
         }
         assert_eq!(step, CaptureStep::FrameEnded);
         assert_eq!(h.finish(&mut cap), Ok(7));
+    }
+
+    #[test]
+    fn test_pr871_ov3660_padded_eoi_recovered_by_full_frame_fallback() {
+        const EOI_OFFSET: usize = 1024;
+        const PADDING_BYTES: usize = 8192;
+        const DMA_NODE_SIZE: usize = 2048;
+
+        let mut frame = [0u8; EOI_OFFSET + 2 + PADDING_BYTES];
+        frame[0] = 0xFF;
+        frame[1] = 0xD8;
+        frame[2] = 0xFF;
+        frame[3] = 0xE0;
+        for byte in &mut frame[4..EOI_OFFSET] {
+            *byte = 0x5A;
+        }
+        frame[EOI_OFFSET] = 0xFF;
+        frame[EOI_OFFSET + 1] = 0xD9;
+
+        // Tail-only probe window (`dma_node_size + 1 = 2049` bytes) falls
+        // entirely inside the trailing zero padding and must miss the EOI.
+        let probe_len = eoi_probe_window(DMA_NODE_SIZE, frame.len());
+        assert_eq!(probe_len, DMA_NODE_SIZE + 1);
+        assert_eq!(find_jpeg_eoi_tail(&frame, DMA_NODE_SIZE), None);
+
+        // Upstream PR #871 fallback scans the full frame and recovers `eoi + 2`.
+        assert_eq!(
+            find_jpeg_eoi_with_fallback(&frame, DMA_NODE_SIZE),
+            Some(EOI_OFFSET + 2)
+        );
     }
 }

@@ -25,8 +25,11 @@ use xtask::serial_passive::{
 };
 use xtask::sha256::Sha256;
 use xtask::verify_invariants::{
-    strip_rust_comments, verify_bootloader_bin, verify_bootloader_sources, verify_mmio_registers,
-    AUTHORITATIVE_MMIO_REGISTERS,
+    strip_rust_comments, verify_bootloader_bin, verify_bootloader_sources,
+    verify_cam_ll_soc_sources, verify_mmio_registers, verify_mmio_registers_for_chip, SocTarget,
+    AUTHORITATIVE_MMIO_REGISTERS, AUTHORITATIVE_MMIO_REGISTERS_ESP32,
+    AUTHORITATIVE_MMIO_REGISTERS_ESP32S2, AUTHORITATIVE_MMIO_REGISTERS_ESP32S3,
+    AUTHORITATIVE_MMIO_REGISTERS_ESP32S31,
 };
 
 /// RAII helper for managing unique temporary directories with guaranteed
@@ -565,6 +568,171 @@ fn test_authoritative_mmio_registers_table_integrity() {
         );
         assert!(addr >= 0x3FF0_0000, "MMIO address {addr:#X} out of range");
     }
+}
+
+#[test]
+fn test_per_chip_authoritative_mmio_tables_integrity() {
+    type ChipTableSpec = (SocTarget, &'static [(&'static str, u32)], u32, u32);
+    let tables: [ChipTableSpec; 4] = [
+        (
+            SocTarget::Esp32,
+            AUTHORITATIVE_MMIO_REGISTERS_ESP32,
+            0x3FF0_0000,
+            0x3FFA_0000,
+        ),
+        (
+            SocTarget::Esp32S2,
+            AUTHORITATIVE_MMIO_REGISTERS_ESP32S2,
+            0x3F40_0000,
+            0x3F4E_0000,
+        ),
+        (
+            SocTarget::Esp32S3,
+            AUTHORITATIVE_MMIO_REGISTERS_ESP32S3,
+            0x6000_0000,
+            0x600E_0000,
+        ),
+        (
+            SocTarget::Esp32S31,
+            AUTHORITATIVE_MMIO_REGISTERS_ESP32S31,
+            0x2010_0000,
+            0x2090_0000,
+        ),
+    ];
+
+    for (chip, table, min_addr, max_addr) in tables {
+        assert!(
+            !table.is_empty(),
+            "Per-chip MMIO table for {chip:?} must not be empty"
+        );
+        assert_eq!(
+            chip.authoritative_mmio_registers(),
+            table,
+            "SocTarget::{chip:?} accessor mismatch"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for &(name, addr) in table {
+            assert!(
+                name.ends_with("_REG") || name.ends_with("_MMU_TABLE"),
+                "{chip:?}: invalid MMIO name format: {name}"
+            );
+            assert!(
+                (min_addr..max_addr).contains(&addr),
+                "{chip:?}: MMIO address {name} = {addr:#010X} outside [{min_addr:#010X}, {max_addr:#010X})"
+            );
+            assert!(
+                seen.insert(name),
+                "{chip:?}: duplicate MMIO register entry: {name}"
+            );
+        }
+    }
+
+    assert!(AUTHORITATIVE_MMIO_REGISTERS_ESP32S2.contains(&("I2S_CONF_REG", 0x3F40_F008)));
+    assert!(
+        AUTHORITATIVE_MMIO_REGISTERS_ESP32S2.contains(&("DPORT_PERIP_CLK_EN0_REG", 0x3F4C_0040))
+    );
+    assert!(AUTHORITATIVE_MMIO_REGISTERS_ESP32S3.contains(&("LCD_CAM_CAM_CTRL_REG", 0x6004_1004)));
+    assert!(AUTHORITATIVE_MMIO_REGISTERS_ESP32S3.contains(&("GDMA_IN_CONF0_CH0_REG", 0x6003_F000)));
+    assert!(
+        AUTHORITATIVE_MMIO_REGISTERS_ESP32S3.contains(&("SYSTEM_PERIP_CLK_EN1_REG", 0x600C_001C))
+    );
+    assert!(AUTHORITATIVE_MMIO_REGISTERS_ESP32S31.contains(&("LCDCAM_CAM_CTRL_REG", 0x2039_6004)));
+    assert!(
+        AUTHORITATIVE_MMIO_REGISTERS_ESP32S31.contains(&("AXI_DMA_IN_CONF0_CH0_REG", 0x2034_8010))
+    );
+    assert!(AUTHORITATIVE_MMIO_REGISTERS_ESP32S31
+        .contains(&("HP_SYS_CLKRST_LCDCAM_CTRL0_REG", 0x2058_714C)));
+}
+
+#[test]
+fn test_verify_cam_ll_soc_sources_audits_s2_s3_s31_and_rejects_bad_regs() {
+    // 1. Existing workspace files pass cleanly.
+    let repo_errs = verify_cam_ll_soc_sources(&xtask::ota_deploy::repo_root());
+    assert!(
+        repo_errs.is_empty(),
+        "Real esp32-cam-ll SoC sources failed verification: {repo_errs:?}"
+    );
+
+    // 2. Direct per-chip base+offset valid declarations pass, and cross-chip registers fail.
+    let s2_clean = r#"
+        pub const ESP32S2_I2S0_BASE_ADDR: usize = 0x3F40_F000;
+        pub const I2S_CONF_REG: usize = ESP32S2_I2S0_BASE_ADDR + 0x08;
+    "#;
+    assert!(
+        verify_mmio_registers_for_chip("esp32s2_i2s.rs", s2_clean, SocTarget::Esp32S2).is_empty()
+    );
+    let s2_cross_chip = r#"
+        pub const LCD_CAM_CAM_CTRL_REG: usize = 0x6004_1004;
+    "#;
+    assert!(
+        !verify_mmio_registers_for_chip("esp32s2_i2s.rs", s2_cross_chip, SocTarget::Esp32S2)
+            .is_empty(),
+        "ESP32-S3 register inside esp32s2_i2s.rs must be rejected"
+    );
+
+    let s31_clean = r#"
+        pub const ESP32S31_LCDCAM_BASE_ADDR: usize = 0x2039_6000;
+        pub const LCDCAM_CAM_CTRL_REG: usize = ESP32S31_LCDCAM_BASE_ADDR + 0x04;
+        pub const LCDCAM_CAM_UPDATE_REG: u32 = 1 << 4;
+    "#;
+    assert!(
+        verify_mmio_registers_for_chip("esp32s31_lcd_cam.rs", s31_clean, SocTarget::Esp32S31)
+            .is_empty()
+    );
+
+    // 3. Synthetic workspace with unregistered and mismatched *_REG across S2, S3, and S31.
+    let tmp = TestTempDir::new("cam_ll_soc_mmio");
+    let ll_src = tmp.path().join("crates").join("esp32-cam-ll").join("src");
+    fs::create_dir_all(&ll_src).expect("mkdir esp32-cam-ll/src");
+
+    fs::write(
+        ll_src.join("esp32s2_i2s.rs"),
+        "pub const I2S_CONF_REG: usize = 0x3F40_F008;\n\
+         pub const FAKE_S2_REG: usize = 0x3F49_9999;\n\
+         pub const I2S_CONF2_REG: usize = 0x3F40_FFFF;\n",
+    )
+    .expect("write esp32s2_i2s.rs");
+
+    fs::write(
+        ll_src.join("esp32s3_lcd_cam.rs"),
+        "pub const LCD_CAM_CAM_CTRL1_REG: usize = 0x6004_1008;\n\
+         pub const FAKE_S3_REG: usize = 0x6004_1FFF;\n\
+         pub const GDMA_IN_CONF0_CH0_REG: usize = 0x6003_FFFF;\n",
+    )
+    .expect("write esp32s3_lcd_cam.rs");
+
+    fs::write(
+        ll_src.join("esp32s31_lcd_cam.rs"),
+        "pub const LCDCAM_CAM_CTRL_REG: usize = 0x2039_6004;\n\
+         pub const FAKE_S31_REG: usize = 0x2039_6FFF;\n\
+         pub const AXI_DMA_IN_CONF0_CH0_REG: usize = 0x2034_8FFF;\n",
+    )
+    .expect("write esp32s31_lcd_cam.rs");
+
+    let errs = verify_cam_ll_soc_sources(tmp.path());
+    for (file, sym, needle) in [
+        ("esp32s2_i2s.rs", "FAKE_S2_REG", "missing from"),
+        ("esp32s2_i2s.rs", "I2S_CONF2_REG", "mismatch"),
+        ("esp32s3_lcd_cam.rs", "FAKE_S3_REG", "missing from"),
+        ("esp32s3_lcd_cam.rs", "GDMA_IN_CONF0_CH0_REG", "mismatch"),
+        ("esp32s31_lcd_cam.rs", "FAKE_S31_REG", "missing from"),
+        (
+            "esp32s31_lcd_cam.rs",
+            "AXI_DMA_IN_CONF0_CH0_REG",
+            "mismatch",
+        ),
+    ] {
+        assert!(
+            errs.iter()
+                .any(|e| e.contains(file) && e.contains(sym) && e.contains(needle)),
+            "Expected {file} error for {sym} ({needle}), got: {errs:?}"
+        );
+    }
+    assert_eq!(
+        errs.len(),
+        6,
+        "Expected exactly 6 MMIO errors across S2/S3/S31, got: {errs:?}"
+    );
 }
 
 // ============================================================================

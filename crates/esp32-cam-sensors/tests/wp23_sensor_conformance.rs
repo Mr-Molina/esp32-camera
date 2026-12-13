@@ -133,43 +133,154 @@ fn test_sens11_brightness_in_range_levels_are_monotonic() {
 // SENS-04: OV3640 window / format / PLL / JPEG registers are OV3660's
 // ---------------------------------------------------------------------------
 
-/// `ov3640.rs` addresses the window block at 0x38xx, the PLL at 0x303A..0x303D
-/// and JPEG quality at 0x4407, and aliases OV3660's ratio and format tables
-/// outright. Those are OV3660-generation registers; an OV3640 does not have
-/// them. Rather than write another sensor's map into real hardware, the
-/// setters that depend on those blocks refuse until a verified OV3640 map is
-/// ported (work order §7, question 6).
+/// Task 1 / PR #870: `Ov3640` uses its native crop (`0x3020..0x3027`),
+/// zoom-out (`0x335F..0x3364`), ISP output (`0x3088..0x308B`), and clock
+/// (`0x300E..0x3010`) registers instead of OV3660 `0x3800..0x3811` or
+/// `0x303A..0x303D`.
 #[test]
-fn test_sens04_ov3640_window_format_setters_refuse() {
-    let mut bus: MockSccbBus<256> = MockSccbBus::new();
+fn test_ov3640_pr870_window_chain_96x96_and_qvga() {
+    let mut bus: MockSccbBus<512> = MockSccbBus::new();
+    let addr = CameraSccbAddr::OV3640;
+    // Preset sensor readout window (0, 0, 2072, 1548).
+    bus.preset_reg16(addr, 0x3020, 0x00);
+    bus.preset_reg16(addr, 0x3021, 0x00);
+    bus.preset_reg16(addr, 0x3022, 0x00);
+    bus.preset_reg16(addr, 0x3023, 0x00);
+    bus.preset_reg16(addr, 0x3024, (2072u16 >> 8) as u8);
+    bus.preset_reg16(addr, 0x3025, (2072u16 & 0xFF) as u8);
+    bus.preset_reg16(addr, 0x3026, (1548u16 >> 8) as u8);
+    bus.preset_reg16(addr, 0x3027, (1548u16 & 0xFF) as u8);
+
+    let mut sensor = Ov3640::new();
+    assert_eq!(sensor.set_pixformat(&mut bus, PixelFormat::Rgb565), Ok(()));
+    assert_eq!(sensor.set_framesize(&mut bus, FrameSize::Size96x96), Ok(()));
+
+    assert_eq!(bus.reg16(addr, 0x3012), 0x00);
+    assert_eq!(bus.reg16(addr, 0x3302) & 0x20, 0x20);
+    let out_w = ((bus.reg16(addr, 0x3088) as u16) << 8) | (bus.reg16(addr, 0x3089) as u16);
+    let out_h = ((bus.reg16(addr, 0x308A) as u16) << 8) | (bus.reg16(addr, 0x308B) as u16);
+    assert_eq!((out_w, out_h), (96, 96));
+    assert_eq!(bus.reg16(addr, 0x3363), 104);
+    assert_eq!(bus.reg16(addr, 0x3364), 100);
+    assert_eq!(bus.reg16(addr, 0x300E), 0x32);
+    assert_eq!(bus.reg16(addr, 0x300F), 0x21);
+    assert_eq!(bus.reg16(addr, 0x3010), 0x20);
+
+    // Preset full readout window again and verify QVGA (320x240).
+    bus.preset_reg16(addr, 0x3020, 0x00);
+    bus.preset_reg16(addr, 0x3021, 0x00);
+    bus.preset_reg16(addr, 0x3022, 0x00);
+    bus.preset_reg16(addr, 0x3023, 0x00);
+    bus.preset_reg16(addr, 0x3024, (2072u16 >> 8) as u8);
+    bus.preset_reg16(addr, 0x3025, (2072u16 & 0xFF) as u8);
+    bus.preset_reg16(addr, 0x3026, (1548u16 >> 8) as u8);
+    bus.preset_reg16(addr, 0x3027, (1548u16 & 0xFF) as u8);
+    assert_eq!(sensor.set_framesize(&mut bus, FrameSize::Qvga), Ok(()));
+    let qvga_w = ((bus.reg16(addr, 0x3088) as u16) << 8) | (bus.reg16(addr, 0x3089) as u16);
+    let qvga_h = ((bus.reg16(addr, 0x308A) as u16) << 8) | (bus.reg16(addr, 0x308B) as u16);
+    assert_eq!((qvga_w, qvga_h), (320, 240));
+}
+
+#[test]
+fn test_ov3640_never_writes_ov3660_aec_or_missing_regs() {
+    let mut bus: MockSccbBus<512> = MockSccbBus::new();
     let mut sensor = Ov3640::new();
 
+    assert_eq!(sensor.set_pixformat(&mut bus, PixelFormat::Jpeg), Ok(()));
+    assert_eq!(sensor.set_framesize(&mut bus, FrameSize::Qvga), Ok(()));
+    assert_eq!(sensor.set_quality(&mut bus, 12), Ok(()));
     assert_eq!(
-        sensor.set_framesize(&mut bus, FrameSize::Vga),
-        Err(CameraError::NotSupported)
+        sensor.set_res_raw(&mut bus, 0, 0, 1600, 1200, 0, 0, 2048, 1536, 320, 240, true, false),
+        Ok(())
     );
-    assert_eq!(
-        sensor.set_pixformat(&mut bus, PixelFormat::Jpeg),
-        Err(CameraError::NotSupported)
-    );
-    assert_eq!(
-        sensor.set_quality(&mut bus, 10),
-        Err(CameraError::NotSupported)
-    );
-    assert_eq!(
-        sensor.set_pll(&mut bus, 0, 288, 1, 0, 0, 0, 1, 16),
-        Err(CameraError::NotSupported)
-    );
-    assert_eq!(
-        sensor.set_res_raw(&mut bus, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
-        Err(CameraError::NotSupported)
-    );
+    assert_eq!(sensor.set_pll(&mut bus, 0, 14, 1, 0, 2, 0, 1, 32), Ok(()));
 
+    for tx in bus.transactions() {
+        if let esp32_cam_sccb::SccbTransaction::Write16 { reg, .. } = *tx {
+            assert!(
+                !(0x303A..=0x303D).contains(&reg),
+                "OV3640 must never clobber AEC metering window 0x{reg:04X}"
+            );
+            assert!(
+                !(0x3800..=0x3811).contains(&reg),
+                "OV3640 must never write non-existent OV3660 window reg 0x{reg:04X}"
+            );
+            assert_ne!(reg, 0x3824, "OV3640 has no 0x3824 PCLK_RATIO register");
+            assert_ne!(reg, 0x460C, "OV3640 has no 0x460C VFIFO_CTRL0C register");
+        }
+    }
+}
+
+#[test]
+fn test_ov3640_rejects_framesize_above_qxga() {
+    let mut bus: MockSccbBus<256> = MockSccbBus::new();
+    let mut sensor = Ov3640::new();
     assert_eq!(
-        bus.transaction_count(),
-        0,
-        "a refusing setter must not touch the bus"
+        sensor.set_framesize(&mut bus, FrameSize::Size5Mp),
+        Err(CameraError::FailedToSetFrameSize)
     );
+}
+
+#[test]
+fn test_gc0308_windowing_mode_writes_crop_without_page1_subsample() {
+    let mut bus: MockSccbBus<256> = MockSccbBus::new();
+    let mut sensor = Gc0308::new();
+    sensor.set_window_mode(esp32_cam_sensors::GcWindowMode::Windowing);
+    assert_eq!(
+        sensor.window_mode(),
+        esp32_cam_sensors::GcWindowMode::Windowing
+    );
+    assert_eq!(sensor.set_framesize(&mut bus, FrameSize::Qvga), Ok(()));
+
+    let addr = CameraSccbAddr::GC0308;
+    assert_eq!(bus.reg8(addr, esp32_cam_sensors::gc0308::SUB_COL_N), 40);
+    assert_eq!(bus.reg8(addr, esp32_cam_sensors::gc0308::SUB_ROW_N), 30);
+    assert_eq!(bus.reg8(addr, esp32_cam_sensors::gc0308::SUB_COL_N1), 120);
+    assert_eq!(bus.reg8(addr, esp32_cam_sensors::gc0308::SUB_ROW_N1), 90);
+    for tx in bus.transactions() {
+        if let esp32_cam_sccb::SccbTransaction::Write8 { reg: 0xFE, val, .. } = *tx {
+            assert_ne!(
+                val, 0x01,
+                "windowing mode must not switch to subsample page 1"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_gc2145_windowing_mode_omits_subsample_regs() {
+    let mut bus: MockSccbBus<256> = MockSccbBus::new();
+    let mut sensor = Gc2145::new();
+    sensor.set_window_mode(esp32_cam_sensors::GcWindowMode::Windowing);
+    assert_eq!(
+        sensor.window_mode(),
+        esp32_cam_sensors::GcWindowMode::Windowing
+    );
+    assert_eq!(sensor.set_framesize(&mut bus, FrameSize::Vga), Ok(()));
+
+    let addr = CameraSccbAddr::GC2145;
+    let win_h = ((bus.reg8(addr, 0x0D) as u16) << 8) | (bus.reg8(addr, 0x0E) as u16);
+    let win_w = ((bus.reg8(addr, 0x0F) as u16) << 8) | (bus.reg8(addr, 0x10) as u16);
+    assert_eq!((win_w, win_h), (648, 488));
+    for tx in bus.transactions() {
+        if let esp32_cam_sccb::SccbTransaction::Write8 { reg, .. } = *tx {
+            assert!(
+                !(0x99..=0xA2).contains(&reg),
+                "GC2145 windowing mode must not write subsample reg 0x{reg:02X}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_nt99141_set_res_raw_refuses_foreign_ov5640_regs() {
+    let mut bus: MockSccbBus<64> = MockSccbBus::new();
+    let mut sensor = Nt99141::new();
+    assert_eq!(
+        sensor.set_res_raw(&mut bus, 0, 0, 640, 480, 0, 0, 800, 500, 640, 480, false, false),
+        Err(CameraError::NotSupported)
+    );
+    assert_eq!(bus.transaction_count(), 0);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,29 @@
 //! Automatic camera sensor detection registry.
 
 use esp32_cam_sccb::SccbBus;
-use esp32_cam_types::{CameraError, CameraModel, CameraSccbAddr, SensorId};
+use esp32_cam_types::{CameraError, CameraModel, SensorId};
+// DEVIATION R8-8: Sensor driver feature gate mirrors SENS-22 per-driver selection. Approved by user on 2026-12-13.
+#[cfg(any(
+    feature = "bf20a6",
+    feature = "bf3005",
+    feature = "gc0308",
+    feature = "gc032a",
+    feature = "gc2145",
+    feature = "hm0360",
+    feature = "hm1055",
+    feature = "mega_ccm",
+    feature = "nt99141",
+    feature = "ov2640",
+    feature = "ov3640",
+    feature = "ov3660",
+    feature = "ov5640",
+    feature = "ov7670",
+    feature = "ov7725",
+    feature = "sc030iot",
+    feature = "sc031gs",
+    feature = "sc101iot"
+))]
+use esp32_cam_types::CameraSccbAddr;
 
 #[cfg(feature = "bf20a6")]
 use crate::bf20a6;
@@ -43,6 +65,29 @@ use crate::sc101iot;
 /// Automatically detects an attached camera sensor by querying each of
 /// the 18 supported sensor models at their canonical SCCB addresses in order.
 pub fn detect_sensor<B: SccbBus>(bus: &mut B) -> Result<(CameraModel, u8, SensorId), CameraError> {
+    // R7-7: Retain `bus` in zero-sensor feature builds to preserve `detect_sensor`'s public signature.
+    let _ = &bus;
+    // DEVIATION R8-8: Sensor driver feature gate mirrors SENS-22 per-driver selection. Approved by user on 2026-12-13.
+    #[cfg(any(
+        feature = "bf20a6",
+        feature = "bf3005",
+        feature = "gc0308",
+        feature = "gc032a",
+        feature = "gc2145",
+        feature = "hm0360",
+        feature = "hm1055",
+        feature = "mega_ccm",
+        feature = "nt99141",
+        feature = "ov2640",
+        feature = "ov3640",
+        feature = "ov3660",
+        feature = "ov5640",
+        feature = "ov7670",
+        feature = "ov7725",
+        feature = "sc030iot",
+        feature = "sc031gs",
+        feature = "sc101iot"
+    ))]
     macro_rules! probe {
         ($res:expr, $model:expr, $addr:expr) => {
             match $res {

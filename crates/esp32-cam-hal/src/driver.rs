@@ -7,8 +7,10 @@
 
 use core::marker::PhantomData;
 use esp32_cam_ll::{
-    calc_dma_sizes, DmaSizeConfig, Esp32I2sCamera, XclkConfig, XclkController,
-    DEFAULT_CAMERA_DMA_BUFFER_SIZE_MAX,
+    calc_dma_sizes, find_jpeg_eoi_with_fallback, select_sample_mode, CameraLlBackend, DmaRing,
+    DmaSizeConfig, Esp32I2sCamera, Esp32S2I2sCamera, Esp32S31LcdCam, Esp32S3LcdCam, RunningCapture,
+    SocCameraBackend, XclkConfig, XclkController, DEFAULT_CAMERA_DMA_BUFFER_SIZE_MAX,
+    MAX_XCLK_FREQ_HZ,
 };
 use esp32_cam_sccb::SccbBus;
 use esp32_cam_types::{
@@ -18,6 +20,8 @@ use esp32_cam_types::{
 
 use crate::board_pins::{BoardPins, TargetChip};
 use crate::frame_pool::{FrameGuard, FramePool};
+use crate::settings_store::CameraSettingsStore;
+pub use crate::settings_store::SavedCameraSettings;
 
 /// JPEG Start-Of-Image (`SOI`) 3-byte marker (`0xFF, 0xD8, 0xFF` in
 /// `driver/cam_hal.c:161`).
@@ -133,6 +137,96 @@ pub trait HalCameraSensor<B: SccbBus> {
     fn set_vflip(&mut self, _bus: &mut B, _enable: bool) -> Result<(), CameraError> {
         Err(CameraError::NotSupported)
     }
+
+    /// Sets image contrast level (`sensor_t::set_contrast`).
+    fn set_contrast(&mut self, _bus: &mut B, _level: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets image brightness level (`sensor_t::set_brightness`).
+    fn set_brightness(&mut self, _bus: &mut B, _level: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets color saturation level (`sensor_t::set_saturation`).
+    fn set_saturation(&mut self, _bus: &mut B, _level: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets edge sharpness level (`sensor_t::set_sharpness`).
+    fn set_sharpness(&mut self, _bus: &mut B, _level: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets denoise strength (`sensor_t::set_denoise`).
+    fn set_denoise(&mut self, _bus: &mut B, _level: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Enables or disables internal colorbar test pattern (`sensor_t::set_colorbar`).
+    fn set_colorbar(&mut self, _bus: &mut B, _enable: bool) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Enables or disables automatic white balance (`sensor_t::set_whitebal`).
+    fn set_whitebal(&mut self, _bus: &mut B, _enable: bool) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Enables or disables automatic gain control (`sensor_t::set_gain_ctrl`).
+    fn set_gain_ctrl(&mut self, _bus: &mut B, _enable: bool) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Enables or disables automatic exposure control (`sensor_t::set_exposure_ctrl`).
+    fn set_exposure_ctrl(&mut self, _bus: &mut B, _enable: bool) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Enables or disables DSP night-mode / AEC2 (`sensor_t::set_aec2`).
+    fn set_aec2(&mut self, _bus: &mut B, _enable: bool) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Enables or disables advanced AWB gain (`sensor_t::set_awb_gain`).
+    fn set_awb_gain(&mut self, _bus: &mut B, _enable: bool) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets manual AGC gain (`sensor_t::set_agc_gain`).
+    fn set_agc_gain(&mut self, _bus: &mut B, _gain: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets manual AEC exposure value (`sensor_t::set_aec_value`).
+    fn set_aec_value(&mut self, _bus: &mut B, _gain: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets special color effect mode (`sensor_t::set_special_effect`).
+    fn set_special_effect(&mut self, _bus: &mut B, _effect: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets white balance preset mode (`sensor_t::set_wb_mode`).
+    fn set_wb_mode(&mut self, _bus: &mut B, _mode: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets auto-exposure target level (`sensor_t::set_ae_level`).
+    fn set_ae_level(&mut self, _bus: &mut B, _level: i32) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Enables or disables downsize/DCW (`sensor_t::set_dcw`).
+    fn set_dcw(&mut self, _bus: &mut B, _enable: bool) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Enables or disables raw gamma correction (`sensor_t::set_raw_gma`).
+    fn set_raw_gma(&mut self, _bus: &mut B, _enable: bool) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
 }
 
 #[cfg(feature = "sensors")]
@@ -214,6 +308,96 @@ impl<B: SccbBus, S: esp32_cam_sensors::CameraSensor<B>> HalCameraSensor<B> for S
     #[inline]
     fn set_vflip(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
         esp32_cam_sensors::CameraSensor::set_vflip(self, bus, enable)
+    }
+
+    #[inline]
+    fn set_contrast(&mut self, bus: &mut B, level: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_contrast(self, bus, level)
+    }
+
+    #[inline]
+    fn set_brightness(&mut self, bus: &mut B, level: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_brightness(self, bus, level)
+    }
+
+    #[inline]
+    fn set_saturation(&mut self, bus: &mut B, level: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_saturation(self, bus, level)
+    }
+
+    #[inline]
+    fn set_sharpness(&mut self, bus: &mut B, level: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_sharpness(self, bus, level)
+    }
+
+    #[inline]
+    fn set_denoise(&mut self, bus: &mut B, level: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_denoise(self, bus, level)
+    }
+
+    #[inline]
+    fn set_colorbar(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_colorbar(self, bus, enable)
+    }
+
+    #[inline]
+    fn set_whitebal(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_whitebal(self, bus, enable)
+    }
+
+    #[inline]
+    fn set_gain_ctrl(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_gain_ctrl(self, bus, enable)
+    }
+
+    #[inline]
+    fn set_exposure_ctrl(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_exposure_ctrl(self, bus, enable)
+    }
+
+    #[inline]
+    fn set_aec2(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_aec2(self, bus, enable)
+    }
+
+    #[inline]
+    fn set_awb_gain(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_awb_gain(self, bus, enable)
+    }
+
+    #[inline]
+    fn set_agc_gain(&mut self, bus: &mut B, gain: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_agc_gain(self, bus, gain)
+    }
+
+    #[inline]
+    fn set_aec_value(&mut self, bus: &mut B, gain: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_aec_value(self, bus, gain)
+    }
+
+    #[inline]
+    fn set_special_effect(&mut self, bus: &mut B, effect: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_special_effect(self, bus, effect)
+    }
+
+    #[inline]
+    fn set_wb_mode(&mut self, bus: &mut B, mode: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_wb_mode(self, bus, mode)
+    }
+
+    #[inline]
+    fn set_ae_level(&mut self, bus: &mut B, level: i32) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_ae_level(self, bus, level)
+    }
+
+    #[inline]
+    fn set_dcw(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_dcw(self, bus, enable)
+    }
+
+    #[inline]
+    fn set_raw_gma(&mut self, bus: &mut B, enable: bool) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::set_raw_gma(self, bus, enable)
     }
 }
 
@@ -560,48 +744,16 @@ impl Default for CameraConfig {
     }
 }
 
-/// Persisted camera state record (`esp_camera_save_to_nvs` /
-/// `esp_camera_load_from_nvs` in `driver/esp_camera.c`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SavedCameraSettings {
-    pub status: CameraStatus,
-    pub pixformat: PixelFormat,
-}
+pub use esp32_cam_types::{AfConfig, AfMode, AfStatus};
 
-/// Autofocus operating mode (`esp_camera_af_mode_t` in
-/// `driver/include/esp_camera_af.h`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub enum AfMode {
-    #[default]
-    Auto = 0,
-    Single = 1,
-    Continuous = 2,
-    Manual = 3,
-}
+/// Monotonic millisecond clock used for bounded HAL polling (`af_wait`,
+/// `FramePool::take_timeout`).
+pub trait MonotonicClock {
+    /// Returns monotonic elapsed milliseconds.
+    fn now_ms(&self) -> u64;
 
-/// Autofocus configuration (`esp_camera_af_config_t` in
-/// `driver/esp_camera_af.c`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AfConfig {
-    pub mode: AfMode,
-    pub timeout_ms: u32,
-}
-
-impl Default for AfConfig {
-    fn default() -> Self {
-        Self {
-            mode: AfMode::Single,
-            timeout_ms: 2000,
-        }
-    }
-}
-
-/// Autofocus status (`esp_camera_af_status_t` in `driver/esp_camera_af.c`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AfStatus {
-    pub raw: u8,
-    pub focused: bool,
-    pub busy: bool,
+    /// Sleeps or busy-waits for `ms` milliseconds.
+    fn delay_ms(&mut self, ms: u32);
 }
 
 /// Optional autofocus extension trait (`driver/esp_camera_af.c`).
@@ -626,6 +778,44 @@ pub trait CameraAutofocus<B: SccbBus>: HalCameraSensor<B> {
     }
 }
 
+// DEVIATION R8-8: SENS-22 blanket bridge forwarding CameraSensor AF methods without naming concrete sensors. Approved by user on 2026-12-13.
+#[cfg(feature = "sensors")]
+impl<B: SccbBus, S: esp32_cam_sensors::CameraSensor<B>> CameraAutofocus<B> for S {
+    #[inline]
+    fn af_is_supported(&self) -> bool {
+        esp32_cam_sensors::CameraSensor::af_is_supported(self)
+    }
+    #[inline]
+    fn af_init(&mut self, bus: &mut B, config: &AfConfig) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::af_init(self, bus, config)
+    }
+    #[inline]
+    fn af_set_mode(&mut self, bus: &mut B, mode: AfMode) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::af_set_mode(self, bus, mode)
+    }
+    #[inline]
+    fn af_trigger(&mut self, bus: &mut B) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::af_trigger(self, bus)
+    }
+    #[inline]
+    fn af_get_status(&mut self, bus: &mut B) -> Result<AfStatus, CameraError> {
+        esp32_cam_sensors::CameraSensor::af_get_status(self, bus)
+    }
+    #[inline]
+    fn af_set_manual_position(&mut self, bus: &mut B, position: u16) -> Result<(), CameraError> {
+        esp32_cam_sensors::CameraSensor::af_set_manual_position(self, bus, position)
+    }
+}
+
+#[inline]
+fn ensure_hal(condition: bool, error: CameraError) -> Result<(), CameraError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 #[inline]
 fn ignore_not_supported(res: Result<(), CameraError>) -> Result<(), CameraError> {
     match res {
@@ -634,10 +824,230 @@ fn ignore_not_supported(res: Result<(), CameraError>) -> Result<(), CameraError>
     }
 }
 
+/// Applies controls 1..=14 of `esp_camera_load_from_nvs`
+/// (`driver/esp_camera.c:488-501`), returning whether `set_framesize` applied.
+fn apply_status_controls_part1<B: SccbBus, S: HalCameraSensor<B>>(
+    sensor: &mut S,
+    bus: &mut B,
+    st: &CameraStatus,
+    max_frame_size: FrameSize,
+) -> Result<bool, CameraError> {
+    ensure_hal(st.framesize <= max_frame_size, CameraError::InvalidArg)?;
+    ensure_hal(
+        st.quality <= CameraStatus::MAX_QUALITY,
+        CameraError::InvalidArg,
+    )?;
+    ignore_not_supported(sensor.set_ae_level(bus, i32::from(st.ae_level)))?;
+    ignore_not_supported(sensor.set_aec2(bus, st.aec2))?;
+    ignore_not_supported(sensor.set_aec_value(bus, i32::from(st.aec_value)))?;
+    ignore_not_supported(sensor.set_agc_gain(bus, i32::from(st.agc_gain)))?;
+    ignore_not_supported(sensor.set_awb_gain(bus, st.awb_gain))?;
+    ignore_not_supported(sensor.set_bpc(bus, st.bpc))?;
+    ignore_not_supported(sensor.set_brightness(bus, i32::from(st.brightness)))?;
+    ignore_not_supported(sensor.set_colorbar(bus, st.colorbar))?;
+    ignore_not_supported(sensor.set_contrast(bus, i32::from(st.contrast)))?;
+    ignore_not_supported(sensor.set_dcw(bus, st.dcw))?;
+    ignore_not_supported(sensor.set_denoise(bus, i32::from(st.denoise)))?;
+    ignore_not_supported(sensor.set_exposure_ctrl(bus, st.aec))?;
+    let fs_applied = match sensor.set_framesize(bus, st.framesize) {
+        Ok(()) => true,
+        Err(CameraError::NotSupported) => false,
+        Err(err) => return Err(err),
+    };
+    ignore_not_supported(sensor.set_gain_ctrl(bus, st.agc))?;
+    Ok(fs_applied)
+}
+
+/// Applies controls 15..=26 of `esp_camera_load_from_nvs`
+/// (`driver/esp_camera.c:502-513`), returning whether `set_quality` applied.
+fn apply_status_controls_part2<B: SccbBus, S: HalCameraSensor<B>>(
+    sensor: &mut S,
+    bus: &mut B,
+    st: &CameraStatus,
+    gainceiling: GainCeiling,
+) -> Result<bool, CameraError> {
+    ensure_hal(
+        st.quality <= CameraStatus::MAX_QUALITY,
+        CameraError::InvalidArg,
+    )?;
+    ensure_hal(
+        st.gainceiling == (gainceiling as u8),
+        CameraError::InvalidArg,
+    )?;
+    ignore_not_supported(sensor.set_gainceiling(bus, gainceiling))?;
+    ignore_not_supported(sensor.set_hmirror(bus, st.hmirror))?;
+    ignore_not_supported(sensor.set_lenc(bus, st.lenc))?;
+    let quality_applied = match sensor.set_quality(bus, i32::from(st.quality)) {
+        Ok(()) => true,
+        Err(CameraError::NotSupported) => false,
+        Err(err) => return Err(err),
+    };
+    ignore_not_supported(sensor.set_raw_gma(bus, st.raw_gma))?;
+    ignore_not_supported(sensor.set_saturation(bus, i32::from(st.saturation)))?;
+    ignore_not_supported(sensor.set_sharpness(bus, i32::from(st.sharpness)))?;
+    ignore_not_supported(sensor.set_special_effect(bus, i32::from(st.special_effect)))?;
+    ignore_not_supported(sensor.set_vflip(bus, st.vflip))?;
+    ignore_not_supported(sensor.set_wb_mode(bus, i32::from(st.wb_mode)))?;
+    ignore_not_supported(sensor.set_whitebal(bus, st.awb))?;
+    ignore_not_supported(sensor.set_wpc(bus, st.wpc))?;
+    Ok(quality_applied)
+}
+
+fn recompute_dma_for_format(
+    backend: &mut SocCameraBackend,
+    pixel_format: PixelFormat,
+    frame_size: FrameSize,
+    xclk_freq_hz: u32,
+    sensor_pid: u16,
+) -> Result<DmaSizeConfig, CameraError> {
+    ensure_hal(!backend.is_running(), CameraError::InvalidState)?;
+    ensure_hal(xclk_freq_hz > 0, CameraError::InvalidArg)?;
+    // R7-7: Sample byte-per-pixel ratios are stored inside `backend` for `dma_sizes`; return tuple is unused here.
+    let _ = backend.set_sample_mode(pixel_format, xclk_freq_hz, sensor_pid)?;
+    let res = frame_size.resolution();
+    backend.dma_sizes(
+        pixel_format,
+        res.width,
+        res.height,
+        DEFAULT_CAMERA_DMA_BUFFER_SIZE_MAX,
+    )
+}
+
+fn probe_soc_backend_dma(
+    probe: &mut SocCameraBackend,
+    config: &CameraConfig,
+    sensor_pid: u16,
+) -> Result<DmaSizeConfig, CameraError> {
+    ensure_hal(!probe.is_running(), CameraError::InvalidState)?;
+    ensure_hal(
+        config.xclk_freq_hz > 0 && config.xclk_freq_hz <= MAX_XCLK_FREQ_HZ,
+        CameraError::InvalidArg,
+    )?;
+    probe.set_psram_mode(config.psram_dma_mode);
+    let (in_bpp, _fb_bpp) =
+        probe.set_sample_mode(config.pixel_format, config.xclk_freq_hz, sensor_pid)?;
+    ensure_hal(in_bpp > 0, CameraError::HardwareError)?;
+    let res = config.frame_size.resolution();
+    probe.dma_sizes(
+        config.pixel_format,
+        res.width,
+        res.height,
+        DEFAULT_CAMERA_DMA_BUFFER_SIZE_MAX,
+    )
+}
+
+fn validate_backend_dma(
+    active: &SocCameraBackend,
+    config: &CameraConfig,
+    sensor_pid: u16,
+) -> Result<DmaSizeConfig, CameraError> {
+    ensure_hal(!active.is_running(), CameraError::InvalidState)?;
+    ensure_hal(
+        config.xclk_freq_hz > 0 && config.xclk_freq_hz <= MAX_XCLK_FREQ_HZ,
+        CameraError::InvalidArg,
+    )?;
+    match active {
+        SocCameraBackend::Esp32(_) => {
+            // ESP32 I2S0 is a hardware singleton on Xtensa (LL-13); validate
+            // non-mutatingly with the exact ESP32 sample/DMA formulas.
+            let sample_cfg =
+                select_sample_mode(config.pixel_format, config.xclk_freq_hz, sensor_pid)?;
+            let res = config.frame_size.resolution();
+            calc_dma_sizes(
+                config.pixel_format == PixelFormat::Jpeg,
+                sample_cfg.sampling_mode,
+                res.width,
+                res.height,
+                sample_cfg.in_bytes_per_pixel,
+                DEFAULT_CAMERA_DMA_BUFFER_SIZE_MAX,
+            )
+        }
+        SocCameraBackend::Esp32S2(_) => {
+            let mut probe = SocCameraBackend::Esp32S2(Esp32S2I2sCamera::new());
+            probe_soc_backend_dma(&mut probe, config, sensor_pid)
+        }
+        SocCameraBackend::Esp32S3(_) => {
+            let mut probe = SocCameraBackend::Esp32S3(Esp32S3LcdCam::new());
+            probe_soc_backend_dma(&mut probe, config, sensor_pid)
+        }
+        SocCameraBackend::Esp32S31(_) => {
+            let mut probe = SocCameraBackend::Esp32S31(Esp32S31LcdCam::new());
+            probe_soc_backend_dma(&mut probe, config, sensor_pid)
+        }
+    }
+}
+
+fn validate_reconfigure_config<
+    Board: BoardPins,
+    Sccb: SccbBus,
+    Sensor: HalCameraSensor<Sccb>,
+    const COUNT: usize,
+    const BUF_CAP: usize,
+>(
+    inner: &CameraDriverInner<Board, Sccb, Sensor, COUNT, BUF_CAP>,
+    config: &CameraConfig,
+) -> Result<DmaSizeConfig, CameraError> {
+    ensure_hal(
+        config.fb_count > 0 && config.fb_count <= COUNT && COUNT > 0 && BUF_CAP > 0,
+        CameraError::InvalidArg,
+    )?;
+    ensure_hal(
+        config.jpeg_quality <= CameraStatus::MAX_QUALITY,
+        CameraError::InvalidArg,
+    )?;
+    ensure_hal(
+        config.xclk_freq_hz > 0 && config.xclk_freq_hz <= MAX_XCLK_FREQ_HZ,
+        CameraError::InvalidArg,
+    )?;
+    inner.board.validate_pins()?;
+    let pins = inner.board.pins();
+    let probe_xclk_cfg = XclkConfig {
+        pin_xclk: pins.xclk,
+        ledc_timer: config.ledc_timer,
+        ledc_channel: config.ledc_channel,
+        xclk_freq_hz: config.xclk_freq_hz,
+    };
+    let mut probe_xclk = XclkController::new();
+    probe_xclk.enable_out_clock(&probe_xclk_cfg)?;
+    let model_info = inner.sensor.model().info();
+    ensure_hal(
+        config.pixel_format != PixelFormat::Jpeg || model_info.support_jpeg,
+        CameraError::NotSupported,
+    )?;
+    ensure_hal(
+        (config.frame_size as u8) <= (model_info.max_size as u8),
+        CameraError::InvalidArg,
+    )?;
+    let Some(backend) = inner.backend.as_ref() else {
+        return Err(CameraError::InvalidState);
+    };
+    ensure_hal(!backend.is_running(), CameraError::InvalidState)?;
+    validate_backend_dma(backend, config, inner.sensor.id().pid)
+}
+
+fn apply_sensor_reconfigure<B: SccbBus, S: HalCameraSensor<B>>(
+    sensor: &mut S,
+    bus: &mut B,
+    config: &CameraConfig,
+) -> Result<(), CameraError> {
+    ensure_hal(
+        config.jpeg_quality <= CameraStatus::MAX_QUALITY,
+        CameraError::InvalidArg,
+    )?;
+    ensure_hal(config.xclk_freq_hz > 0, CameraError::InvalidArg)?;
+    ignore_not_supported(sensor.set_pixformat(bus, config.pixel_format))?;
+    ignore_not_supported(sensor.set_framesize(bus, config.frame_size))?;
+    if config.pixel_format == PixelFormat::Jpeg {
+        ignore_not_supported(sensor.set_quality(bus, i32::from(config.jpeg_quality)))?;
+    }
+    Ok(())
+}
+
 mod private {
     pub trait Sealed {}
     impl Sealed for super::Uninitialized {}
     impl Sealed for super::Initialized {}
+    impl Sealed for super::Streaming {}
 }
 
 /// Marker trait for driver states where DMA is stopped and mutating the sensor
@@ -646,6 +1056,12 @@ mod private {
 pub trait NonStreamingState: private::Sealed {}
 impl NonStreamingState for Uninitialized {}
 impl NonStreamingState for Initialized {}
+
+/// Marker trait for driver states after initialization ([`Initialized`] and
+/// [`Streaming`]).
+pub trait ActiveState: private::Sealed {}
+impl ActiveState for Initialized {}
+impl ActiveState for Streaming {}
 
 #[derive(Debug)]
 struct CameraDriverInner<
@@ -660,9 +1076,9 @@ struct CameraDriverInner<
     sensor: Sensor,
     config: CameraConfig,
     xclk: XclkController,
-    /// The I2S0 controller: `None` when another owner holds I2S0 (LL-13,
-    /// Xtensa only), in which case `init` fails with `InvalidState`.
-    i2s: Option<Esp32I2sCamera>,
+    /// Low-level SoC camera backend (`None` only when original ESP32 I2S0
+    /// singleton is already held by another owner on Xtensa, `LL-13`).
+    backend: Option<SocCameraBackend>,
     i2s_active: bool,
     stop_failed: bool,
     dma_cfg: Option<DmaSizeConfig>,
@@ -671,6 +1087,7 @@ struct CameraDriverInner<
     pwdn_pin: Option<u8>,
     reset_pin: Option<u8>,
     max_frame_size: FrameSize,
+    af_default_timeout_ms: u32,
 }
 
 impl<
@@ -685,11 +1102,13 @@ impl<
     /// all frame pool slots (`M-116`). Idempotent so repeated teardown or
     /// `Drop` after explicit `deinit()` is a clean no-op.
     fn teardown_hardware(&mut self) {
-        if let Some(i2s) = self.i2s.as_mut() {
-            if self.i2s_active || i2s.is_running() {
-                i2s.vsync_intr_enable(false);
-                let _ = i2s.stop();
-                let _ = i2s.deinit();
+        if let Some(backend) = self.backend.as_mut() {
+            if self.i2s_active || backend.is_running() {
+                backend.vsync_intr_enable(false);
+                // R7-7: Best-effort teardown ignores stop failure during Drop or init rollback; `deinit_hardware` surfaces it.
+                let _ = backend.stop();
+                // R7-7: Best-effort teardown ignores secondary deinit errors during Drop or init rollback.
+                let _ = backend.deinit();
             }
         }
         self.i2s_active = false;
@@ -702,19 +1121,19 @@ impl<
     }
 
     /// Stops active capture (disabling VSYNC before `stop()`), deinitializes
-    /// I2S0, disables XCLK, and clears the pool (`M-116`, `M-199`).
+    /// the SoC backend, disables XCLK, and clears the pool (`M-116`, `M-199`).
     fn deinit_hardware(&mut self) -> Result<(), CameraError> {
         let mut first_err = if self.stop_failed {
             Some(CameraError::HardwareError)
         } else {
             None
         };
-        if let Some(i2s) = self.i2s.as_mut() {
-            i2s.vsync_intr_enable(false);
-            if !i2s.stop() && first_err.is_none() {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.vsync_intr_enable(false);
+            if !backend.stop() && first_err.is_none() {
                 first_err = Some(CameraError::HardwareError);
             }
-            if let Err(e) = i2s.deinit() {
+            if let Err(e) = backend.deinit() {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -811,6 +1230,98 @@ impl<
 impl<
         Board: BoardPins,
         Sccb: SccbBus,
+        State: ActiveState,
+        Sensor: CameraAutofocus<Sccb>,
+        const COUNT: usize,
+        const BUF_CAP: usize,
+    > CameraDriver<Board, Sccb, State, Sensor, COUNT, BUF_CAP>
+{
+    /// Reports whether the active sensor supports autofocus (`esp_camera_af_is_supported`).
+    pub fn af_is_supported(&self) -> bool {
+        self.inner().sensor.af_is_supported()
+    }
+
+    /// Initializes autofocus and saves non-zero default timeout (`esp_camera_af_init`).
+    pub fn af_init(&mut self, config: AfConfig) -> Result<(), CameraError> {
+        let inner = self.inner_mut();
+        ensure_hal(inner.sensor.af_is_supported(), CameraError::NotSupported)?;
+        if config.timeout_ms > 0 {
+            inner.af_default_timeout_ms = config.timeout_ms;
+        }
+        ensure_hal(inner.af_default_timeout_ms > 0, CameraError::InvalidArg)?;
+        inner.sensor.af_init(&mut inner.bus, &config)
+    }
+
+    /// Sets autofocus operating mode (`esp_camera_af_set_mode`).
+    pub fn af_set_mode(&mut self, mode: AfMode) -> Result<(), CameraError> {
+        let inner = self.inner_mut();
+        ensure_hal(inner.sensor.af_is_supported(), CameraError::NotSupported)?;
+        ensure_hal(
+            (mode as u8) <= (AfMode::Manual as u8),
+            CameraError::InvalidArg,
+        )?;
+        inner.sensor.af_set_mode(&mut inner.bus, mode)
+    }
+
+    /// Triggers single-shot autofocus (`esp_camera_af_trigger`).
+    pub fn af_trigger(&mut self) -> Result<(), CameraError> {
+        let inner = self.inner_mut();
+        ensure_hal(inner.sensor.af_is_supported(), CameraError::NotSupported)?;
+        ensure_hal(inner.af_default_timeout_ms > 0, CameraError::InvalidState)?;
+        inner.sensor.af_trigger(&mut inner.bus)
+    }
+
+    /// Reads current autofocus status (`esp_camera_af_get_status`).
+    pub fn af_get_status(&mut self) -> Result<AfStatus, CameraError> {
+        let inner = self.inner_mut();
+        ensure_hal(inner.sensor.af_is_supported(), CameraError::NotSupported)?;
+        ensure_hal(inner.af_default_timeout_ms > 0, CameraError::InvalidState)?;
+        inner.sensor.af_get_status(&mut inner.bus)
+    }
+
+    /// Polls autofocus status every 5 ms until idle or timeout (`esp_camera_af_wait`).
+    pub fn af_wait<C: MonotonicClock>(
+        &mut self,
+        timeout_ms: Option<u32>,
+        clock: &mut C,
+    ) -> Result<AfStatus, CameraError> {
+        const POLL_STEP_MS: u32 = 5;
+        const MAX_AF_POLL_ITERS: u32 = 120_000;
+        let inner = self.inner_mut();
+        ensure_hal(inner.sensor.af_is_supported(), CameraError::NotSupported)?;
+        let effective = match timeout_ms {
+            Some(ms) if ms > 0 => ms,
+            _ => inner.af_default_timeout_ms,
+        };
+        ensure_hal(effective > 0, CameraError::InvalidArg)?;
+        let start = clock.now_ms();
+        for _ in 0..MAX_AF_POLL_ITERS {
+            let status = inner.sensor.af_get_status(&mut inner.bus)?;
+            if !status.busy {
+                return Ok(status);
+            }
+            if clock.now_ms().saturating_sub(start) >= u64::from(effective) {
+                return Err(CameraError::Timeout);
+            }
+            clock.delay_ms(POLL_STEP_MS);
+        }
+        Err(CameraError::Timeout)
+    }
+
+    /// Sets manual lens position (`esp_camera_af_set_manual_position`).
+    pub fn af_set_manual_position(&mut self, position: u16) -> Result<(), CameraError> {
+        let inner = self.inner_mut();
+        ensure_hal(inner.sensor.af_is_supported(), CameraError::NotSupported)?;
+        ensure_hal(inner.af_default_timeout_ms > 0, CameraError::InvalidState)?;
+        inner
+            .sensor
+            .af_set_manual_position(&mut inner.bus, position)
+    }
+}
+
+impl<
+        Board: BoardPins,
+        Sccb: SccbBus,
         Sensor: HalCameraSensor<Sccb>,
         const COUNT: usize,
         const BUF_CAP: usize,
@@ -819,6 +1330,7 @@ impl<
     /// Creates a new [`CameraDriver`] in the [`Uninitialized`] type-state.
     pub fn new(board: Board, bus: Sccb, sensor: Sensor, config: CameraConfig) -> Self {
         let grab_mode = config.grab_mode;
+        let chip = board.pins().chip;
         Self {
             inner: Some(CameraDriverInner {
                 board,
@@ -826,7 +1338,7 @@ impl<
                 sensor,
                 config,
                 xclk: XclkController::new(),
-                i2s: new_i2s(),
+                backend: new_backend(chip),
                 i2s_active: false,
                 stop_failed: false,
                 dma_cfg: None,
@@ -835,6 +1347,7 @@ impl<
                 pwdn_pin: None,
                 reset_pin: None,
                 max_frame_size: config.frame_size,
+                af_default_timeout_ms: 2000,
             }),
             _state: PhantomData,
         }
@@ -894,19 +1407,18 @@ impl<
             };
             inner.xclk.enable_out_clock(&xclk_cfg)?;
 
-            // 3. Configure low-level I2S0 pins on original ESP32 targets
-            //    (HAL-003). ESP32-S2/S3 use LCD_CAM whose GPIO/flash/PSRAM
-            //    maps differ from original ESP32 I2S0 (already validated by
-            //    `board.validate_pins()`).
-            let i2s = inner.i2s.as_mut().ok_or(CameraError::InvalidState)?;
+            // 3. Configure low-level SoC backend pins and peripheral registers
+            //    through `CameraLlBackend` across ESP32/S2/S3/S31.
+            let backend = inner.backend.as_mut().ok_or(CameraError::InvalidState)?;
             inner.i2s_active = true;
-            if pins.chip == TargetChip::Esp32 {
-                let ll_pins = pins.to_ll_pin_config(true);
-                i2s.set_pin(&ll_pins)?;
-            } else if cfg!(target_arch = "xtensa") {
-                return Err(CameraError::NotSupported);
-            }
-            i2s.config()?;
+            backend.set_psram_mode(inner.config.psram_dma_mode);
+            let ll_pins = pins.to_ll_pin_config(true);
+            backend.set_pin(&ll_pins)?;
+            backend.configure(
+                inner.config.xclk_freq_hz,
+                inner.config.pixel_format,
+                inner.config.conv_mode,
+            )?;
 
             // 4. Check sensor capabilities against requested format and
             // resolution (`esp_camera.c:337-346`)
@@ -925,22 +1437,18 @@ impl<
             // 5. Configure sampling mode and DMA sizes (`cam_config` in
             // `driver/cam_hal.c:595-666`)
             let sensor_pid = inner.sensor.id().pid;
-            let sample_cfg = inner
-                .i2s
-                .as_mut()
-                .ok_or(CameraError::InvalidState)?
-                .set_sample_mode(
-                    inner.config.pixel_format,
-                    inner.config.xclk_freq_hz,
-                    sensor_pid,
-                )?;
+            let backend = inner.backend.as_mut().ok_or(CameraError::InvalidState)?;
+            // R7-7: Sample byte-per-pixel ratios are stored inside `backend` for `dma_sizes`; return tuple is unused here.
+            let _ = backend.set_sample_mode(
+                inner.config.pixel_format,
+                inner.config.xclk_freq_hz,
+                sensor_pid,
+            )?;
             let res = frame_size.resolution();
-            let dma_cfg = calc_dma_sizes(
-                inner.config.pixel_format == PixelFormat::Jpeg,
-                sample_cfg.sampling_mode,
+            let dma_cfg = backend.dma_sizes(
+                inner.config.pixel_format,
                 res.width,
                 res.height,
-                sample_cfg.in_bytes_per_pixel,
                 DEFAULT_CAMERA_DMA_BUFFER_SIZE_MAX,
             )?;
 
@@ -1025,6 +1533,14 @@ impl<
         &self.inner().config
     }
 
+    /// Returns the active [`CameraConfig::psram_dma_mode`] setting
+    /// (`esp_camera_get_psram_mode`).
+    #[inline]
+    #[must_use]
+    pub const fn psram_mode(&self) -> bool {
+        self.inner().config.psram_dma_mode
+    }
+
     /// Returns the computed [`DmaSizeConfig`], if initialized.
     #[inline]
     pub const fn dma_config(&self) -> Option<&DmaSizeConfig> {
@@ -1073,12 +1589,28 @@ impl<
         (inner.board, inner.bus, inner.sensor)
     }
 
+    /// Returns the active low-level [`SocCameraBackend`] for this driver.
+    #[inline]
+    pub const fn backend(&self) -> Option<&SocCameraBackend> {
+        self.inner().backend.as_ref()
+    }
+
+    /// Returns the original ESP32 [`Esp32I2sCamera`] backend if this driver
+    /// targets [`TargetChip::Esp32`].
+    #[inline]
+    pub const fn i2s(&self) -> Option<&Esp32I2sCamera> {
+        match self.inner().backend.as_ref() {
+            Some(backend) => backend.as_esp32(),
+            None => None,
+        }
+    }
+
     #[cfg(test)]
     fn i2s_running(&self) -> bool {
         self.inner()
-            .i2s
+            .backend
             .as_ref()
-            .is_some_and(Esp32I2sCamera::is_running)
+            .is_some_and(CameraLlBackend::is_running)
     }
 
     #[cfg(test)]
@@ -1172,17 +1704,121 @@ impl<
             let Some(dma_cfg) = inner.dma_cfg else {
                 return Err(CameraError::InvalidState);
             };
-            let Some(i2s) = inner.i2s.as_mut() else {
+            let Some(backend) = inner.backend.as_mut() else {
                 return Err(CameraError::InvalidState);
             };
-            i2s.vsync_intr_enable(true);
-            start_dma(i2s, &dma_cfg)
+            backend.vsync_intr_enable(true);
+            backend.start_simulated(&dma_cfg)
         })();
         if let Err(e) = start_res {
             self.inner_mut().teardown_hardware();
             return Err((self, e));
         }
         Ok(self.transition())
+    }
+
+    /// Starts real ESP32 I2S0 DMA capture into a validated `'static`
+    /// [`DmaRing`], returning an RAII [`RunningCapture`] guard that borrows
+    /// both this driver and `ring` until stopped or dropped (`LL-01`).
+    pub fn start_streaming_with_ring<'r>(
+        &'r mut self,
+        ring: &'r mut DmaRing<'static>,
+    ) -> Result<RunningCapture<'r>, CameraError> {
+        let inner = self.inner_mut();
+        ensure_hal(!inner.stop_failed, CameraError::HardwareError)?;
+        ensure_hal(!ring.is_armed(), CameraError::InvalidState)?;
+        let Some(dma_cfg) = inner.dma_cfg else {
+            return Err(CameraError::InvalidState);
+        };
+        let half = dma_cfg.dma_half_buffer_size;
+        let node = ring.node_size();
+        let valid_ring = half >= 4
+            && half.is_multiple_of(4)
+            && node > 0
+            && half.is_multiple_of(node)
+            && half <= ring.len_bytes()
+            && ring.len_bytes().is_multiple_of(half);
+        ensure_hal(valid_ring, CameraError::InvalidArg)?;
+        let Some(i2s) = inner
+            .backend
+            .as_mut()
+            .and_then(SocCameraBackend::as_esp32_mut)
+        else {
+            return Err(CameraError::NotSupported);
+        };
+        ensure_hal(!i2s.is_running(), CameraError::InvalidState)?;
+        i2s.vsync_intr_enable(true);
+        i2s.start(&dma_cfg, ring)
+    }
+
+    /// Reconfigures format, resolution, JPEG quality, DMA sizing, and grab
+    /// policy while [`Initialized`], clearing queued frames and leaving the
+    /// prior configuration untouched on any validation or sensor error
+    /// (`esp_camera_reconfigure`).
+    pub fn reconfigure(&mut self, config: CameraConfig) -> Result<(), CameraError> {
+        let inner = self.inner_mut();
+        let next_dma = validate_reconfigure_config(inner, &config)?;
+        ensure_hal(!inner.stop_failed, CameraError::HardwareError)?;
+
+        let prev_xclk = inner.xclk;
+        let xclk_changed = config.xclk_freq_hz != inner.config.xclk_freq_hz
+            || config.ledc_timer != inner.config.ledc_timer
+            || config.ledc_channel != inner.config.ledc_channel;
+        if xclk_changed {
+            let pins = inner.board.pins();
+            let xclk_cfg = XclkConfig {
+                pin_xclk: pins.xclk,
+                ledc_timer: config.ledc_timer,
+                ledc_channel: config.ledc_channel,
+                xclk_freq_hz: config.xclk_freq_hz,
+            };
+            inner.xclk.enable_out_clock(&xclk_cfg)?;
+        }
+
+        if let Err(err) = apply_sensor_reconfigure(&mut inner.sensor, &mut inner.bus, &config) {
+            inner.xclk = prev_xclk;
+            return Err(err);
+        }
+
+        let sensor_pid = inner.sensor.id().pid;
+        let Some(backend) = inner.backend.as_mut() else {
+            inner.xclk = prev_xclk;
+            return Err(CameraError::InvalidState);
+        };
+        backend.set_psram_mode(config.psram_dma_mode);
+        let (in_bpp, _fb_bpp) =
+            backend.set_sample_mode(config.pixel_format, config.xclk_freq_hz, sensor_pid)?;
+        ensure_hal(in_bpp > 0, CameraError::HardwareError)?;
+        let res = config.frame_size.resolution();
+        let backend_dma = backend.dma_sizes(
+            config.pixel_format,
+            res.width,
+            res.height,
+            DEFAULT_CAMERA_DMA_BUFFER_SIZE_MAX,
+        )?;
+        ensure_hal(backend_dma == next_dma, CameraError::InvalidState)?;
+
+        inner.pool.return_all();
+        inner.pool.set_grab_mode(config.grab_mode);
+        inner.dma_cfg = Some(backend_dma);
+        inner.config = config;
+        inner.max_frame_size = config.frame_size;
+        ensure_hal(
+            inner.pool.available_frames() == 0,
+            CameraError::InvalidState,
+        )?;
+        Ok(())
+    }
+
+    /// Toggles PSRAM DMA mode and re-applies configuration (`esp_camera_set_psram_mode`
+    /// in `driver/esp_camera.c:560-567`).
+    pub fn set_psram_mode(&mut self, enable: bool) -> Result<(), CameraError> {
+        ensure_hal(self.inner().backend.is_some(), CameraError::InvalidState)?;
+        let mut next_cfg = self.inner().config;
+        next_cfg.psram_dma_mode = enable;
+        self.reconfigure(next_cfg)?;
+        ensure_hal(self.psram_mode() == enable, CameraError::InvalidState)?;
+        Ok(())
     }
 
     /// Assembles a frame from DMA half-buffers, performs JPEG `SOI`/`EOI`
@@ -1194,7 +1830,7 @@ impl<
     ) -> Result<FrameGuard<'_>, CameraError> {
         let inner = self.inner_mut();
         assemble_and_lease_frame(
-            inner.i2s.as_mut().ok_or(CameraError::InvalidState)?,
+            inner.backend.as_mut().ok_or(CameraError::InvalidState)?,
             &inner.dma_cfg,
             &inner.config,
             &inner.sensor,
@@ -1214,82 +1850,91 @@ impl<
         }
     }
 
-    /// Restores sensor settings from a [`SavedCameraSettings`] snapshot,
-    /// enforcing the DMA overflow and pixel format compatibility guards from
-    /// `driver/esp_camera.c:514-548` and recomputing I2S sample mode and DMA
-    /// sizes on accepted format/size changes (`M-117`).
+    /// Persists the current sensor status and pixel format into `store` under
+    /// `namespace` (`esp_camera_save_to_nvs`).
+    pub fn save_to_store(
+        &self,
+        store: &mut impl CameraSettingsStore,
+        namespace: &str,
+    ) -> Result<(), CameraError> {
+        ensure_hal(!namespace.is_empty(), CameraError::InvalidArg)?;
+        ensure_hal(self.inner().dma_cfg.is_some(), CameraError::InvalidState)?;
+        let settings = self.save_settings();
+        store.save(namespace, &settings)
+    }
+
+    /// Loads persisted settings from `store` under `namespace` and applies all
+    /// 26 controls (`esp_camera_load_from_nvs`).
+    pub fn load_from_store(
+        &mut self,
+        store: &impl CameraSettingsStore,
+        namespace: &str,
+    ) -> Result<(), CameraError> {
+        ensure_hal(!namespace.is_empty(), CameraError::InvalidArg)?;
+        ensure_hal(self.inner().dma_cfg.is_some(), CameraError::InvalidState)?;
+        let saved = store.load(namespace)?;
+        self.load_settings(&saved)
+    }
+
+    /// Restores sensor settings from a [`SavedCameraSettings`] snapshot in the
+    /// exact 26-control order of `driver/esp_camera.c:488-518`, ignoring
+    /// [`CameraError::NotSupported`] per control, aborting immediately on bus
+    /// errors, and recomputing DMA sizes on format/size changes (`M-117`).
     pub fn load_settings(&mut self, saved: &SavedCameraSettings) -> Result<(), CameraError> {
         let inner = self.inner_mut();
         let target_fs = saved.status.framesize;
-        if target_fs > inner.max_frame_size {
+        ensure_hal(target_fs <= inner.max_frame_size, CameraError::InvalidArg)?;
+        ensure_hal(inner.backend.is_some(), CameraError::InvalidState)?;
+        let Some(gainceiling) = GainCeiling::from_u8(saved.status.gainceiling) else {
             return Err(CameraError::InvalidArg);
-        }
-        if inner.i2s.is_none() {
-            return Err(CameraError::InvalidState);
-        }
+        };
 
-        let mut next_frame_size = inner.config.frame_size;
-        if target_fs != inner.config.frame_size {
-            match inner.sensor.set_framesize(&mut inner.bus, target_fs) {
-                Ok(()) => next_frame_size = target_fs,
-                Err(CameraError::NotSupported) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        let fs_applied = apply_status_controls_part1(
+            &mut inner.sensor,
+            &mut inner.bus,
+            &saved.status,
+            inner.max_frame_size,
+        )?;
+        let quality_applied = apply_status_controls_part2(
+            &mut inner.sensor,
+            &mut inner.bus,
+            &saved.status,
+            gainceiling,
+        )?;
+        let next_frame_size = if fs_applied {
+            target_fs
+        } else {
+            inner.config.frame_size
+        };
 
         let mut next_pixel_format = inner.config.pixel_format;
         let cur_jpeg = inner.config.pixel_format == PixelFormat::Jpeg;
         let new_jpeg = saved.pixformat == PixelFormat::Jpeg;
-        if cur_jpeg == new_jpeg && saved.pixformat != inner.config.pixel_format {
+        if cur_jpeg == new_jpeg {
             match inner.sensor.set_pixformat(&mut inner.bus, saved.pixformat) {
                 Ok(()) => next_pixel_format = saved.pixformat,
                 Err(CameraError::NotSupported) => {}
-                Err(e) => return Err(e),
+                Err(err) => return Err(err),
             }
         }
 
-        let quality_applied = match inner
-            .sensor
-            .set_quality(&mut inner.bus, saved.status.quality as i32)
-        {
-            Ok(()) => true,
-            Err(CameraError::NotSupported) => false,
-            Err(e) => return Err(e),
-        };
-        ignore_not_supported(
-            inner
-                .sensor
-                .set_hmirror(&mut inner.bus, saved.status.hmirror),
-        )?;
-        ignore_not_supported(inner.sensor.set_vflip(&mut inner.bus, saved.status.vflip))?;
-
-        let recomputed_dma_cfg = if next_frame_size != inner.config.frame_size
+        if next_frame_size != inner.config.frame_size
             || next_pixel_format != inner.config.pixel_format
         {
             let sensor_pid = inner.sensor.id().pid;
-            let sample_cfg = inner
-                .i2s
-                .as_mut()
-                .ok_or(CameraError::InvalidState)?
-                .set_sample_mode(next_pixel_format, inner.config.xclk_freq_hz, sensor_pid)?;
-            let res = next_frame_size.resolution();
-            Some(calc_dma_sizes(
-                next_pixel_format == PixelFormat::Jpeg,
-                sample_cfg.sampling_mode,
-                res.width,
-                res.height,
-                sample_cfg.in_bytes_per_pixel,
-                DEFAULT_CAMERA_DMA_BUFFER_SIZE_MAX,
-            )?)
-        } else {
-            None
-        };
-
-        // Commit config and DMA sizing only after all sensor and LL steps
-        // succeeded (M-117).
-        if let Some(dma_cfg) = recomputed_dma_cfg {
-            inner.dma_cfg = Some(dma_cfg);
+            let Some(backend) = inner.backend.as_mut() else {
+                return Err(CameraError::InvalidState);
+            };
+            let next_dma = recompute_dma_for_format(
+                backend,
+                next_pixel_format,
+                next_frame_size,
+                inner.config.xclk_freq_hz,
+                sensor_pid,
+            )?;
+            inner.dma_cfg = Some(next_dma);
         }
+
         inner.config.frame_size = next_frame_size;
         inner.config.pixel_format = next_pixel_format;
         if quality_applied {
@@ -1341,7 +1986,7 @@ impl<
     ) -> Result<FrameGuard<'_>, CameraError> {
         let inner = self.inner_mut();
         assemble_and_lease_frame(
-            inner.i2s.as_mut().ok_or(CameraError::InvalidState)?,
+            inner.backend.as_mut().ok_or(CameraError::InvalidState)?,
             &inner.dma_cfg,
             &inner.config,
             &inner.sensor,
@@ -1354,7 +1999,7 @@ impl<
     /// Stops active DMA streaming and transitions back to [`Initialized`]
     /// (`cam_stop`).
     ///
-    /// If `i2s.stop()` fails, the error is recorded and surfaced by subsequent
+    /// If `backend.stop()` fails, the error is recorded and surfaced by subsequent
     /// [`CameraDriver::start_streaming`] or [`CameraDriver::deinit`] calls
     /// rather than silently discarded (`M-199`). Use
     /// [`Self::try_stop_streaming`] or [`Self::try_stop_streaming_recover`] to
@@ -1363,9 +2008,9 @@ impl<
         mut self,
     ) -> CameraDriver<Board, Sccb, Initialized, Sensor, COUNT, BUF_CAP> {
         let inner = self.inner_mut();
-        if let Some(i2s) = inner.i2s.as_mut() {
-            i2s.vsync_intr_enable(false);
-            if !i2s.stop() {
+        if let Some(backend) = inner.backend.as_mut() {
+            backend.vsync_intr_enable(false);
+            if !backend.stop() {
                 inner.stop_failed = true;
             }
         }
@@ -1373,7 +2018,7 @@ impl<
     }
 
     /// Fallible counterpart to [`Self::stop_streaming`] that immediately
-    /// propagates `i2s.stop()` failure (`M-199`).
+    /// propagates `backend.stop()` failure (`M-199`).
     ///
     /// Use [`Self::try_stop_streaming_recover`] to preserve `self` on failure
     /// and reclaim `(Board, Sccb, Sensor)` via [`CameraDriver::into_parts`]
@@ -1388,7 +2033,7 @@ impl<
     /// Handle-preserving counterpart to [`Self::try_stop_streaming`] (`M-116`,
     /// `M-199`).
     ///
-    /// On `i2s.stop()` failure, runs hardware teardown and returns
+    /// On `backend.stop()` failure, runs hardware teardown and returns
     /// `Err((self, CameraError::HardwareError))` so `(Board, Sccb, Sensor)`
     /// remain recoverable via [`CameraDriver::into_parts`].
     #[allow(clippy::result_large_err)]
@@ -1398,9 +2043,9 @@ impl<
     {
         let stop_failed = {
             let inner = self.inner_mut();
-            if let Some(i2s) = inner.i2s.as_mut() {
-                i2s.vsync_intr_enable(false);
-                !i2s.stop()
+            if let Some(backend) = inner.backend.as_mut() {
+                backend.vsync_intr_enable(false);
+                !backend.stop()
             } else {
                 false
             }
@@ -1451,26 +2096,81 @@ fn new_i2s() -> Option<Esp32I2sCamera> {
     }
 }
 
-/// Starts the DMA for the HAL's capture pipeline.
-///
-/// HAL-01 (WP-08): the HAL owns no DMA ring yet (WP-20 gives it a
-/// `DmaRing<'static>`), and the low-level API no longer starts DMA at an
-/// unchecked address, so on Xtensa streaming and one-shot capture return
-/// [`CameraError::NotSupported`]. On the host the start is simulated on the
-/// shadow registers; frames come from the caller's half-buffers.
-fn start_dma(i2s: &mut Esp32I2sCamera, dma_cfg: &DmaSizeConfig) -> Result<(), CameraError> {
-    #[cfg(target_arch = "xtensa")]
-    {
-        let _ = (i2s, dma_cfg);
-        Err(CameraError::NotSupported)
+fn new_backend(chip: TargetChip) -> Option<SocCameraBackend> {
+    match chip {
+        TargetChip::Esp32 => new_i2s().map(SocCameraBackend::Esp32),
+        TargetChip::Esp32S2 => Some(SocCameraBackend::Esp32S2(Esp32S2I2sCamera::new())),
+        TargetChip::Esp32S3 => Some(SocCameraBackend::Esp32S3(Esp32S3LcdCam::new())),
+        TargetChip::Esp32S31 => Some(SocCameraBackend::Esp32S31(Esp32S31LcdCam::new())),
     }
-    #[cfg(not(target_arch = "xtensa"))]
-    {
-        if i2s.simulate_start(dma_cfg) {
-            Ok(())
-        } else {
-            Err(CameraError::HardwareError)
+}
+
+fn locate_jpeg_frame_len(
+    frame: &[u8],
+    last_half_len: usize,
+    psram_mode: bool,
+) -> Result<usize, CameraError> {
+    ensure_hal(
+        frame.len() >= JPEG_SOI_MARKER.len() && frame.starts_with(&JPEG_SOI_MARKER),
+        CameraError::CorruptedFrame,
+    )?;
+    // Locate JPEG EOI marker (`0xFF, 0xD9`) in the bounded tail window first,
+    // then fall back to full-frame reverse scan for OV3660 padded frames
+    // (DMA-101 / upstream PR #871).
+    let probe_len = eoi_probe_window(last_half_len, frame.len());
+    let probe_start = frame.len().saturating_sub(probe_len);
+    let tail_len = verify_jpeg_eoi(&frame[probe_start..], psram_mode)
+        .map(|off| probe_start + off + JPEG_EOI_MARKER.len());
+    let frame_len = match tail_len {
+        Some(len) => len,
+        None => {
+            find_jpeg_eoi_with_fallback(frame, last_half_len).ok_or(CameraError::CorruptedFrame)?
         }
+    };
+    ensure_hal(
+        frame_len > JPEG_SOI_MARKER.len() && frame_len <= frame.len(),
+        CameraError::CorruptedFrame,
+    )?;
+    Ok(frame_len)
+}
+
+fn unpack_dma_halves(
+    backend: &SocCameraBackend,
+    fb_buf: &mut [u8],
+    dma_half_buffers: &[&[u8]],
+    dma_half_buffer_size: usize,
+    is_jpeg: bool,
+    psram_mode: bool,
+) -> Result<usize, CameraError> {
+    ensure_hal(!dma_half_buffers.is_empty(), CameraError::Timeout)?;
+    ensure_hal(!fb_buf.is_empty(), CameraError::BufferTooSmall)?;
+    let mut total_written = 0usize;
+    let mut soi_checked = false;
+
+    for half_buf in dma_half_buffers {
+        let written =
+            backend.unpack_dma_chunk(&mut fb_buf[total_written..], half_buf, psram_mode)?;
+        total_written = total_written
+            .checked_add(written)
+            .ok_or(CameraError::BufferTooSmall)?;
+
+        // M-115: validate JPEG SOI strictly against `&fb_buf[..total_written]`
+        // once enough bytes have been written, never against unzeroed slack.
+        if is_jpeg && !soi_checked && total_written >= JPEG_SOI_MARKER.len() {
+            if !fb_buf[..total_written].starts_with(&JPEG_SOI_MARKER) {
+                return Err(CameraError::CorruptedFrame);
+            }
+            soi_checked = true;
+        }
+    }
+
+    if is_jpeg {
+        let last_half_len = dma_half_buffers
+            .last()
+            .map_or(dma_half_buffer_size, |b| b.len());
+        locate_jpeg_frame_len(&fb_buf[..total_written], last_half_len, psram_mode)
+    } else {
+        Ok(total_written)
     }
 }
 
@@ -1481,7 +2181,7 @@ fn assemble_and_lease_frame<
     const COUNT: usize,
     const BUF_CAP: usize,
 >(
-    i2s: &mut Esp32I2sCamera,
+    backend: &mut SocCameraBackend,
     dma_cfg_opt: &Option<DmaSizeConfig>,
     config: &CameraConfig,
     sensor: &Sensor,
@@ -1489,24 +2189,19 @@ fn assemble_and_lease_frame<
     timestamp_counter_us: &mut u64,
     dma_half_buffers: &[&[u8]],
 ) -> Result<FrameGuard<'a>, CameraError> {
-    if dma_half_buffers.is_empty() {
-        return Err(CameraError::Timeout);
-    }
+    ensure_hal(!dma_half_buffers.is_empty(), CameraError::Timeout)?;
     let dma_cfg = dma_cfg_opt.ok_or(CameraError::InvalidState)?;
 
-    // HAL-004 / M-199: align one-shot VSYNC and DMA start/stop lifecycle with
-    // streaming mode; only start if !i2s.is_running().
-    let was_running = i2s.is_running();
+    let was_running = backend.is_running();
     if !was_running {
-        i2s.vsync_intr_enable(true);
-        if let Err(e) = start_dma(i2s, &dma_cfg) {
-            i2s.vsync_intr_enable(false);
+        backend.vsync_intr_enable(true);
+        if let Err(e) = backend.start_simulated(&dma_cfg) {
+            backend.vsync_intr_enable(false);
             return Err(e);
         }
     }
 
-    let fs = sensor.status().framesize;
-    let res = fs.resolution();
+    let res = sensor.status().framesize.resolution();
     let format = config.pixel_format;
     let is_jpeg = format == PixelFormat::Jpeg;
     let psram_mode = config.psram_dma_mode;
@@ -1514,101 +2209,28 @@ fn assemble_and_lease_frame<
     // M-198: defer timestamp increment until frame assembly succeeds.
     let next_ts = timestamp_counter_us.wrapping_add(33_333);
 
-    let filter = i2s.filter();
-
     let result = pool.write_and_lease(res.width, res.height, format, next_ts, |fb_buf| {
-        let mut total_written = 0usize;
-        let mut soi_checked = false;
-
-        for half_buf in dma_half_buffers {
-            let written = if psram_mode {
-                let Some(end) = total_written.checked_add(half_buf.len()) else {
-                    return Err(CameraError::BufferTooSmall);
-                };
-                if end > fb_buf.len() {
-                    return Err(CameraError::BufferTooSmall);
-                }
-                fb_buf[total_written..end].copy_from_slice(half_buf);
-                half_buf.len()
-            } else {
-                let rem_cap = fb_buf.len().saturating_sub(total_written);
-                let expected_out = match filter {
-                    esp32_cam_ll::DmaFilterKind::Jpeg
-                    | esp32_cam_ll::DmaFilterKind::YuyvHighspeed => half_buf.len() / 4,
-                    esp32_cam_ll::DmaFilterKind::Grayscale | esp32_cam_ll::DmaFilterKind::Yuyv => {
-                        half_buf.len() / 2
-                    }
-                    esp32_cam_ll::DmaFilterKind::GrayscaleHighspeed => half_buf.len() / 8,
-                };
-                // M-198: a non-empty fragment shorter than one DMA stride is a
-                // malformed/truncated DMA chunk, not an output buffer overflow.
-                if expected_out == 0 && !half_buf.is_empty() {
-                    return Err(CameraError::CorruptedFrame);
-                }
-                if rem_cap < expected_out {
-                    return Err(CameraError::BufferTooSmall);
-                }
-                let unpacked = filter.apply(&mut fb_buf[total_written..], half_buf);
-                if unpacked == 0 && !half_buf.is_empty() {
-                    return Err(CameraError::CorruptedFrame);
-                }
-                unpacked
-            };
-
-            total_written = total_written
-                .checked_add(written)
-                .ok_or(CameraError::BufferTooSmall)?;
-
-            // M-115: validate JPEG SOI strictly against `&fb_buf[..total_written]`
-            // once enough bytes have been written, never against unzeroed slack.
-            if is_jpeg && !soi_checked && total_written >= JPEG_SOI_MARKER.len() {
-                if !fb_buf[..total_written].starts_with(&JPEG_SOI_MARKER) {
-                    return Err(CameraError::CorruptedFrame);
-                }
-                soi_checked = true;
-            }
-        }
-
-        if is_jpeg {
-            if total_written < JPEG_SOI_MARKER.len()
-                || !fb_buf[..total_written].starts_with(&JPEG_SOI_MARKER)
-            {
-                return Err(CameraError::CorruptedFrame);
-            }
-
-            // Locate JPEG EOI marker (`0xFF, 0xD9`) and trim trailing padding
-            // bytes (DMA-101 / PSRAM garbage, `cam_hal.c:787-817`)
-            let last_half_len = dma_half_buffers
-                .last()
-                .map(|b| b.len())
-                .unwrap_or(dma_cfg.dma_half_buffer_size);
-            let probe_len = eoi_probe_window(last_half_len, total_written);
-            let probe_start = total_written.saturating_sub(probe_len);
-
-            let offset_e = if psram_mode {
-                verify_jpeg_eoi(&fb_buf[probe_start..total_written], true)
-                    .map(|off| probe_start + off)
-            } else {
-                verify_jpeg_eoi(&fb_buf[probe_start..total_written], false)
-                    .map(|off| probe_start + off)
-            };
-
-            match offset_e {
-                Some(eoi_pos) => Ok(eoi_pos + JPEG_EOI_MARKER.len()),
-                None => Err(CameraError::CorruptedFrame),
-            }
-        } else {
-            Ok(total_written)
-        }
+        unpack_dma_halves(
+            backend,
+            fb_buf,
+            dma_half_buffers,
+            dma_cfg.dma_half_buffer_size,
+            is_jpeg,
+            psram_mode,
+        )
     });
 
     if !was_running {
-        i2s.vsync_intr_enable(false);
-        if !i2s.stop() {
+        backend.vsync_intr_enable(false);
+        if !backend.stop() {
             drop(result);
             return Err(CameraError::HardwareError);
         }
     }
+    ensure_hal(
+        was_running || !backend.is_running(),
+        CameraError::HardwareError,
+    )?;
     if result.is_ok() {
         *timestamp_counter_us = next_ts;
     }

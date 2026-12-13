@@ -8,6 +8,21 @@ use core::ops::Deref;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use esp32_cam_types::{CameraError, GrabMode, PixelFormat};
 
+use crate::driver::MonotonicClock;
+
+/// Maximum bounded GDMA/I2S reset attempts permitted during
+/// [`FramePool::take_timeout_with_reset`] recovery (`driver/cam_hal.c`).
+pub const MAX_GDMA_RESETS: u8 = 3;
+
+#[inline]
+fn ensure_pool(condition: bool, error: CameraError) -> Result<(), CameraError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 /// A 4-byte aligned byte buffer for DMA controllers and hardware peripherals
 /// (`Invariant 68`).
 #[repr(C, align(4))]
@@ -138,6 +153,25 @@ pub struct FrameGuard<'a> {
 }
 
 impl<'a> FrameGuard<'a> {
+    // DEVIATION R8-8: alloc / target_arch feature gating isolates heap and Xtensa hardware code paths. Approved by user on 2026-12-13.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn from_parts(
+        data: &'a mut [u8],
+        len: usize,
+        meta: FrameMetadata,
+        slot_index: usize,
+        state_flag: &'a AtomicU8,
+    ) -> Self {
+        Self {
+            data,
+            len,
+            meta,
+            slot_index,
+            state_flag,
+        }
+    }
+
     /// Returns the valid captured frame payload slice (`&[u8]` of length
     /// `self.len()`).
     #[inline]
@@ -649,6 +683,79 @@ impl<const COUNT: usize, const BUF_CAP: usize> FramePool<COUNT, BUF_CAP> {
             slot_index: idx,
             state_flag: &self.states[idx],
         })
+    }
+
+    /// Waits for a [`SLOT_READY`] frame up to `timeout_ms` using `clock`,
+    /// invoking `on_poll()` while the pool is empty, and returns
+    /// [`CameraError::Timeout`] once elapsed time reaches `timeout_ms`.
+    pub fn take_timeout<C: MonotonicClock, F: FnMut() -> Result<(), CameraError>>(
+        &mut self,
+        timeout_ms: u32,
+        clock: &mut C,
+        mut on_poll: F,
+    ) -> Result<FrameGuard<'_>, CameraError> {
+        const POLL_STEP_MS: u32 = 1;
+        const MAX_TAKE_POLL_ITERS: u32 = 60_000;
+
+        ensure_pool(COUNT > 0 && BUF_CAP > 0, CameraError::NoMem)?;
+        let start_ms = clock.now_ms();
+        for _ in 0..MAX_TAKE_POLL_ITERS {
+            if self.available_frames() > 0 {
+                break;
+            }
+            if clock.now_ms().saturating_sub(start_ms) >= u64::from(timeout_ms) {
+                return Err(CameraError::Timeout);
+            }
+            on_poll()?;
+            clock.delay_ms(POLL_STEP_MS);
+        }
+        ensure_pool(self.available_frames() > 0, CameraError::Timeout)?;
+        self.take()
+    }
+
+    /// Waits for a [`SLOT_READY`] frame up to `timeout_ms` per window, polling
+    /// `on_poll(self)` while empty and invoking `on_gdma_reset()` at most
+    /// [`MAX_GDMA_RESETS`] times on stall before returning
+    /// [`CameraError::Timeout`].
+    pub fn take_timeout_with_reset<
+        C: MonotonicClock,
+        P: FnMut(&mut Self) -> Result<(), CameraError>,
+        R: FnMut() -> Result<(), CameraError>,
+    >(
+        &mut self,
+        timeout_ms: u32,
+        clock: &mut C,
+        mut on_poll: P,
+        mut on_gdma_reset: R,
+    ) -> Result<FrameGuard<'_>, CameraError> {
+        const POLL_STEP_MS: u32 = 1;
+        const MAX_TAKE_POLL_ITERS: u32 = 60_000;
+
+        ensure_pool(COUNT > 0 && BUF_CAP > 0, CameraError::NoMem)?;
+        for reset_idx in 0..=MAX_GDMA_RESETS {
+            let window_start = clock.now_ms();
+            for _ in 0..MAX_TAKE_POLL_ITERS {
+                if self.available_frames() > 0 {
+                    break;
+                }
+                if clock.now_ms().saturating_sub(window_start) >= u64::from(timeout_ms) {
+                    break;
+                }
+                on_poll(self)?;
+                if self.available_frames() > 0 {
+                    break;
+                }
+                clock.delay_ms(POLL_STEP_MS);
+            }
+            if self.available_frames() > 0 {
+                break;
+            }
+            if reset_idx < MAX_GDMA_RESETS {
+                on_gdma_reset()?;
+            }
+        }
+        ensure_pool(self.available_frames() > 0, CameraError::Timeout)?;
+        self.take()
     }
 }
 

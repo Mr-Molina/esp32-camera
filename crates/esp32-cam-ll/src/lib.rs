@@ -6,18 +6,24 @@
 
 pub use esp32_cam_types::{CameraConvMode, CameraError, CameraPid, FrameSize, PixelFormat};
 
+pub mod backend;
+pub mod cache;
 pub mod dma_drain;
 pub mod dma_filter;
 pub mod dma_ring;
 pub mod esp32_i2s;
 pub mod esp32s2_i2s;
+pub mod esp32s31_lcd_cam;
 pub mod esp32s3_lcd_cam;
 pub mod xclk;
 
+pub use backend::{CameraLlBackend, SocCameraBackend};
+
+pub use cache::{AlignedCacheSync, CacheSync, NoopCacheSync};
 pub use dma_drain::{
-    find_jpeg_eoi_tail, jpeg_eoi_tail_start, CaptureDiag, CaptureHooks, CaptureStep, DmaStatus,
-    DrainGate, HalfDrain, NoCaptureHooks, PolledJpegCapture, DMA_POISON_BYTE, JPEG_EOI_TAIL_MARGIN,
-    MAX_DRAIN_HALVES,
+    eoi_probe_window, find_jpeg_eoi_tail, find_jpeg_eoi_with_fallback, jpeg_eoi_tail_start,
+    CaptureDiag, CaptureHooks, CaptureStep, DmaStatus, DrainGate, HalfDrain, NoCaptureHooks,
+    PolledJpegCapture, DMA_POISON_BYTE, JPEG_EOI_TAIL_MARGIN, MAX_DRAIN_HALVES,
 };
 pub use dma_filter::{
     filter_grayscale, filter_grayscale_highspeed, filter_jpeg, filter_yuyv, filter_yuyv_highspeed,
@@ -49,16 +55,24 @@ pub use esp32_i2s::{
 pub use esp32s2_i2s::{
     Esp32S2I2sCamera, Esp32S2I2sRegisterBlock, ESP32S2_DMA_ALIGN, ESP32S2_GPIO_NUM_MAX,
     ESP32S2_I2S0I_DATA_IN0_IDX, ESP32S2_I2S0I_H_ENABLE_IDX, ESP32S2_I2S0I_H_SYNC_IDX,
-    ESP32S2_I2S0I_V_SYNC_IDX,
+    ESP32S2_I2S0I_V_SYNC_IDX, ESP32S2_I2S0I_WS_IN_IDX,
+};
+pub use esp32s31_lcd_cam::{
+    AxiDmaDesc, Esp32S31LcdCam, Esp32S31LcdCamRegisterBlock, AXI_DMA_PERI_SEL_CAM0,
+    ESP32S31_AXI_DMA_BASE_ADDR, ESP32S31_CAM_CLK_PAD_OUT_IDX, ESP32S31_CAM_DATA0_IN_PAD_IN_IDX,
+    ESP32S31_CAM_H_ENABLE_PAD_IN_IDX, ESP32S31_CAM_H_SYNC_PAD_IN_IDX, ESP32S31_CAM_PCLK_PAD_IN_IDX,
+    ESP32S31_CAM_V_SYNC_PAD_IN_IDX, ESP32S31_DMA_ALIGN, ESP32S31_GPIO_NUM_MAX,
+    ESP32S31_HP_SYS_CLKRST_BASE_ADDR, ESP32S31_LCDCAM_BASE_ADDR, LCDCAM_CAM_CONV_ENABLE_BIT,
+    LCDCAM_CAM_UPDATE_REG_BIT, LCDCAM_CAM_VSYNC_INT_BIT,
 };
 pub use esp32s3_lcd_cam::{
-    Esp32S3LcdCam, Esp32S3LcdCamRegisterBlock, CAM_CLK_IDX, CAM_DATA_IN0_IDX, CAM_H_ENABLE_IDX,
-    CAM_H_SYNC_IDX, CAM_PCLK_IDX, CAM_V_SYNC_IDX, ESP32S3_GDMA_BASE_ADDR, ESP32S3_GPIO_NUM_MAX,
-    ESP32S3_LCD_CAM_BASE_ADDR, GDMA_PERI_SEL_LCD_CAM, LCD_CAM_CAM_CTRL1_REG,
-    LCD_CAM_CAM_VH_DE_MODE_EN,
+    is_psram_frame_complete, Esp32S3LcdCam, Esp32S3LcdCamRegisterBlock, CAM_CLK_IDX,
+    CAM_DATA_IN0_IDX, CAM_H_ENABLE_IDX, CAM_H_SYNC_IDX, CAM_PCLK_IDX, CAM_V_SYNC_IDX,
+    ESP32S3_GDMA_BASE_ADDR, ESP32S3_GPIO_NUM_MAX, ESP32S3_LCD_CAM_BASE_ADDR, GDMA_PERI_SEL_LCD_CAM,
+    LCD_CAM_CAM_CTRL1_REG, LCD_CAM_CAM_VH_DE_MODE_EN,
 };
 pub use xclk::{
-    align_cache_region, XclkConfig, XclkController, DEFAULT_DCACHE_LINE_SIZE,
-    LEDC_DUTY_50_PERCENT_1BIT, LEDC_LOW_SPEED_MODE, LEDC_TIMER_1_BIT, MAX_XCLK_FREQ_HZ,
-    NO_CAMERA_LEDC_CHANNEL, NO_CAMERA_LEDC_TIMER,
+    align_cache_region, MockXclkHardware, XclkConfig, XclkController, XclkHardware,
+    DEFAULT_DCACHE_LINE_SIZE, LEDC_DUTY_50_PERCENT_1BIT, LEDC_LOW_SPEED_MODE, LEDC_TIMER_1_BIT,
+    MAX_XCLK_FREQ_HZ, NO_CAMERA_LEDC_CHANNEL, NO_CAMERA_LEDC_TIMER,
 };

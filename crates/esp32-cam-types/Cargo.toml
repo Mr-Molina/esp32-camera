@@ -3,6 +3,10 @@ name = "esp32-cam-types"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["esp32", "camera", "no-std", "embedded", "ov2640"]
+categories = ["embedded", "hardware-support", "no-std"]
 description = "Core no_std types, sensor metadata, resolution tables, and error definitions for esp32-camera"
 
 [lints]

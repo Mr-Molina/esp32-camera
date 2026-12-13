@@ -3,6 +3,10 @@ name = "esp32-cam-conversions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["esp32", "jpeg", "bmp", "yuv", "no-std"]
+categories = ["embedded", "multimedia::images", "no-std"]
 description = "Safe no_std JPEG SOI/EOI SWAR scanner, YUV/RGB color conversion, BMP serializer, and baseline JPEG codec"
 
 [dependencies]

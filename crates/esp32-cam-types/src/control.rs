@@ -380,6 +380,43 @@ pub enum CameraConvMode {
 /// Alias for [`CameraConvMode`].
 pub type ConvMode = CameraConvMode;
 
+/// Autofocus operating mode (`esp_camera_af_mode_t` in
+/// `driver/include/esp_camera_af.h`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum AfMode {
+    #[default]
+    Auto = 0,
+    Single = 1,
+    Continuous = 2,
+    Manual = 3,
+}
+
+/// Autofocus configuration (`esp_camera_af_config_t` in
+/// `driver/esp_camera_af.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfConfig {
+    pub mode: AfMode,
+    pub timeout_ms: u32,
+}
+
+impl Default for AfConfig {
+    fn default() -> Self {
+        Self {
+            mode: AfMode::Single,
+            timeout_ms: 2000,
+        }
+    }
+}
+
+/// Autofocus status (`esp_camera_af_status_t` in `driver/esp_camera_af.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AfStatus {
+    pub raw: u8,
+    pub focused: bool,
+    pub busy: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

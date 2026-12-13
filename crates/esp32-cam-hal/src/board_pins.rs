@@ -17,6 +17,8 @@ pub enum TargetChip {
     Esp32S2,
     /// ESP32-S3 (`GPIO 0..=48`).
     Esp32S3,
+    /// ESP32-S31 (`GPIO 0..=62`, upstream PR #872).
+    Esp32S31,
 }
 
 impl TargetChip {
@@ -27,6 +29,7 @@ impl TargetChip {
             Self::Esp32 => 39,
             Self::Esp32S2 => 46,
             Self::Esp32S3 => 48,
+            Self::Esp32S31 => 62,
         }
     }
 
@@ -37,7 +40,7 @@ impl TargetChip {
         match self {
             Self::Esp32 => gpio >= 34 && gpio <= 39,
             Self::Esp32S2 => gpio == 46,
-            Self::Esp32S3 => false,
+            Self::Esp32S3 | Self::Esp32S31 => false,
         }
     }
 
@@ -48,15 +51,23 @@ impl TargetChip {
         match self {
             Self::Esp32 => gpio == 20 || gpio == 24 || (gpio >= 28 && gpio <= 31),
             Self::Esp32S2 | Self::Esp32S3 => gpio >= 22 && gpio <= 25,
+            Self::Esp32S31 => false,
         }
     }
 
     /// Returns `true` if `gpio` is reserved for integrated SPI flash/PSRAM bus.
+    ///
+    /// For [`TargetChip::Esp32S31`], SPI flash/PSRAM pin reservations are
+    /// package-dependent and are not hardcoded to a fixed GPIO range, so this
+    /// returns `false`.
     #[inline]
     pub const fn is_reserved_flash(self, gpio: u8) -> bool {
         match self {
             Self::Esp32 => gpio >= 6 && gpio <= 11,
             Self::Esp32S2 | Self::Esp32S3 => gpio >= 26 && gpio <= 32,
+            // ESP32-S31 SPI flash/PSRAM pin reservations are package-dependent
+            // and are not hardcoded to a fixed GPIO range.
+            Self::Esp32S31 => false,
         }
     }
 

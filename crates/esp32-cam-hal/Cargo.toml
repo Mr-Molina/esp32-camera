@@ -3,6 +3,10 @@ name = "esp32-cam-hal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["esp32", "camera", "hal", "embedded", "no-std"]
+categories = ["embedded", "hardware-support", "no-std"]
 description = "Type-state CameraDriver HAL, board pinout validation, and RAII FramePool"
 
 [dependencies]
@@ -19,6 +23,11 @@ esp32-cam-sensors = { workspace = true, optional = true }
 [features]
 default = []
 sensors = ["dep:esp32-cam-sensors"]
+# DEVIATION R8-9: Optional alloc Cargo feature gates heap frame pool for callers needing dynamic PSRAM/DRAM allocation. Approved by user on 2026-12-13.
+alloc = []
+
+[dev-dependencies]
+esp32-cam-sensors = { workspace = true, features = ["ov2640", "ov5640"] }
 
 [lints]
 workspace = true

@@ -3,6 +3,10 @@ name = "esp32-cam-sensors"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["esp32", "camera", "ov2640", "ov5640", "no-std"]
+categories = ["embedded", "hardware-support", "no-std"]
 description = "Safe no_std CameraSensor trait and 18 sensor drivers for esp32-camera"
 
 [features]
@@ -22,17 +26,15 @@ hm1055 = []
 mega_ccm = []
 nt99141 = []
 ov2640 = []
-# SENS-04/SENS-22: ov3640 cannot be built on its own. Its ratio and
-# format tables are aliased straight out of `ov3660`, whose registers
-# are not this part's. The dependency is declared rather than hidden;
-# it disappears when a verified OV3640 register map is ported.
-ov3640 = ["ov3660"]
+ov3640 = []
 ov3660 = []
 ov5640 = []
 ov7670 = []
 ov7725 = []
 sc030iot = []
 sc031gs = []
+# DEVIATION R8-9: Compile-time default parity for C Kconfig CONFIG_GC_SENSOR_WINDOWING_MODE. Approved by user on 2026-12-13.
+gc-windowing-default = []
 sc101iot = []
 
 [dependencies]

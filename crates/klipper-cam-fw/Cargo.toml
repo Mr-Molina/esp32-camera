@@ -15,6 +15,10 @@ allow-open-wifi = []
 # Allows unset/empty compile-time WIFI_PASS and WIFI_OTA_TOKEN on Xtensa
 # release builds while still rejecting any invalid non-empty values in build.rs.
 provisioning-ap = []
+# DEVIATION R8-9: Minimal camera-off OTA recovery build mode (`ota_minimal.c`
+# parity) requires a Cargo feature flag to skip camera peripheral init and
+# Port 81 streaming. Approved by user on 2026-12-13.
+ota-only = []
 
 [dependencies]
 esp32-cam-types.workspace = true

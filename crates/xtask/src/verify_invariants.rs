@@ -183,6 +183,455 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("LCD_CAM_LC_REG_DATE_REG", 0x6004_10FC),
 ];
 
+/// Supported ESP32-family SoC targets for per-chip Invariant 72 MMIO audits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocTarget {
+    /// Original Xtensa LX6 ESP32 (`0x3FF0_0000..0x3FFA_0000`).
+    Esp32,
+    /// Xtensa LX7 ESP32-S2 (`0x3F40_0000..0x3F4E_0000`).
+    Esp32S2,
+    /// Xtensa LX7 ESP32-S3 (`0x6000_0000..0x600E_0000`).
+    Esp32S3,
+    /// RISC-V ESP32-S31 (`0x2030_0000..0x2090_0000`).
+    Esp32S31,
+}
+
+impl SocTarget {
+    /// Returns the authoritative MMIO register table for this SoC target.
+    #[must_use]
+    pub const fn authoritative_mmio_registers(self) -> &'static [(&'static str, u32)] {
+        match self {
+            Self::Esp32 => AUTHORITATIVE_MMIO_REGISTERS_ESP32,
+            Self::Esp32S2 => AUTHORITATIVE_MMIO_REGISTERS_ESP32S2,
+            Self::Esp32S3 => AUTHORITATIVE_MMIO_REGISTERS_ESP32S3,
+            Self::Esp32S31 => AUTHORITATIVE_MMIO_REGISTERS_ESP32S31,
+        }
+    }
+
+    /// Returns the Rust constant name of this SoC target's MMIO table.
+    #[must_use]
+    pub const fn table_name(self) -> &'static str {
+        match self {
+            Self::Esp32 => "AUTHORITATIVE_MMIO_REGISTERS_ESP32",
+            Self::Esp32S2 => "AUTHORITATIVE_MMIO_REGISTERS_ESP32S2",
+            Self::Esp32S3 => "AUTHORITATIVE_MMIO_REGISTERS_ESP32S3",
+            Self::Esp32S31 => "AUTHORITATIVE_MMIO_REGISTERS_ESP32S31",
+        }
+    }
+
+    /// Returns the SDK header provenance label for error messages.
+    #[must_use]
+    const fn provenance_label(self) -> &'static str {
+        match self {
+            Self::Esp32 => "ESP-IDF v5.5.4 / esp-idf@2ef4b3a soc/esp32/register/soc/*_reg.h",
+            Self::Esp32S2 => "esp-idf@2ef4b3a soc/esp32s2/register/soc/*_reg.h",
+            Self::Esp32S3 => "esp-idf@2ef4b3a soc/esp32s3/register/soc/*_reg.h",
+            Self::Esp32S31 => "esp-idf@2ef4b3a soc/esp32s31/register/soc/*_reg.h",
+        }
+    }
+
+    /// Returns `true` if `addr` falls within this SoC's peripheral MMIO space.
+    #[must_use]
+    const fn is_mmio_addr(self, addr: u32) -> bool {
+        match self {
+            Self::Esp32 => {
+                (addr >= 0x3FF0_0000 && addr < 0x3FFA_0000)
+                    || (addr >= 0x6000_0000 && addr < 0x6005_0000)
+            }
+            Self::Esp32S2 => {
+                (addr >= 0x3F40_0000 && addr < 0x3F4E_0000)
+                    || (addr >= 0x6000_0000 && addr < 0x6005_0000)
+            }
+            Self::Esp32S3 => addr >= 0x6000_0000 && addr < 0x600E_0000,
+            Self::Esp32S31 => addr >= 0x2030_0000 && addr < 0x2090_0000,
+        }
+    }
+}
+
+/// Returns `true` if `addr` falls within any supported ESP32-family MMIO range.
+#[must_use]
+const fn is_any_soc_mmio_addr(addr: u32) -> bool {
+    SocTarget::Esp32.is_mmio_addr(addr)
+        || SocTarget::Esp32S2.is_mmio_addr(addr)
+        || SocTarget::Esp32S3.is_mmio_addr(addr)
+        || SocTarget::Esp32S31.is_mmio_addr(addr)
+}
+
+/// Authoritative ESP32 MMIO Register Address Map (`ESP-IDF v5.5.4` /
+/// `esp-idf @ 2ef4b3a`, `components/soc/esp32/register/soc/*_reg.h`).
+pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32: &[(&str, u32)] = &[
+    ("DPORT_PERI_CLK_EN_REG", 0x3FF0_001C),
+    ("DPORT_PERI_RST_EN_REG", 0x3FF0_0020),
+    ("DPORT_APPCPU_CTRL_A_REG", 0x3FF0_002C),
+    ("DPORT_APPCPU_CTRL_B_REG", 0x3FF0_0030),
+    ("DPORT_CPU_PER_CONF_REG", 0x3FF0_003C),
+    ("DPORT_PRO_CACHE_CTRL_REG", 0x3FF0_0040),
+    ("DPORT_PRO_CACHE_CTRL1_REG", 0x3FF0_0044),
+    ("DPORT_APP_CACHE_CTRL_REG", 0x3FF0_0058),
+    ("DPORT_APP_CACHE_CTRL1_REG", 0x3FF0_005C),
+    ("DPORT_HOST_INF_SEL_REG", 0x3FF0_00BC),
+    ("DPORT_WIFI_CLK_EN_REG", 0x3FF0_00CC),
+    ("DPORT_CORE_RST_EN_REG", 0x3FF0_00D0),
+    ("DPORT_RSA_PD_CTRL_REG", 0x3FF0_0490),
+    ("RSA_M_DASH_REG", 0x3FF0_2800),
+    ("RSA_MODEXP_MODE_REG", 0x3FF0_2804),
+    ("RSA_MODEXP_START_REG", 0x3FF0_2808),
+    ("RSA_INTERRUPT_REG", 0x3FF0_2814),
+    ("RSA_CLEAN_REG", 0x3FF0_2818),
+    ("DPORT_PRO_FLASH_MMU_TABLE", 0x3FF1_0000),
+    ("DPORT_APP_FLASH_MMU_TABLE", 0x3FF1_2000),
+    ("UART0_CLKDIV_REG", 0x3FF4_0014),
+    ("UART0_STATUS_REG", 0x3FF4_001C),
+    ("SPI1_CMD_REG", 0x3FF4_2000),
+    ("SPI1_ADDR_REG", 0x3FF4_2004),
+    ("SPI1_CTRL_REG", 0x3FF4_2008),
+    ("SPI1_CTRL2_REG", 0x3FF4_2014),
+    ("SPI1_CLOCK_REG", 0x3FF4_2018),
+    ("SPI1_USER_REG", 0x3FF4_201C),
+    ("SPI1_USER1_REG", 0x3FF4_2020),
+    ("SPI1_USER2_REG", 0x3FF4_2024),
+    ("SPI1_MOSI_DLEN_REG", 0x3FF4_2028),
+    ("SPI1_MISO_DLEN_REG", 0x3FF4_202C),
+    ("SPI1_PIN_REG", 0x3FF4_2034),
+    ("SPI1_W0_REG", 0x3FF4_2080),
+    ("SPI1_EXT2_REG", 0x3FF4_20F8),
+    ("SPI0_CTRL_REG", 0x3FF4_3008),
+    ("SPI0_CTRL2_REG", 0x3FF4_3014),
+    ("SPI0_CLOCK_REG", 0x3FF4_3018),
+    ("SPI0_USER_REG", 0x3FF4_301C),
+    ("SPI0_USER1_REG", 0x3FF4_3020),
+    ("SPI0_PIN_REG", 0x3FF4_3034),
+    ("SPI0_EXT2_REG", 0x3FF4_30F8),
+    ("GPIO_OUT_W1TS_REG", 0x3FF4_4008),
+    ("GPIO_OUT_W1TC_REG", 0x3FF4_400C),
+    ("GPIO_ENABLE_W1TS_REG", 0x3FF4_4024),
+    ("GPIO_ENABLE_W1TC_REG", 0x3FF4_4028),
+    ("GPIO_ENABLE1_W1TC_REG", 0x3FF4_4034),
+    ("GPIO_IN_REG", 0x3FF4_403C),
+    ("GPIO_IN1_REG", 0x3FF4_4040),
+    ("GPIO_FUNC16_OUT_SEL_CFG_REG", 0x3FF4_4570),
+    ("GPIO_FUNC17_OUT_SEL_CFG_REG", 0x3FF4_4574),
+    ("RTC_CNTL_OPTIONS0_REG", 0x3FF4_8000),
+    ("RTC_CNTL_RESET_STATE_REG", 0x3FF4_8034),
+    ("RTC_CNTL_INT_ENA_REG", 0x3FF4_8040),
+    ("RTC_CNTL_INT_CLR_REG", 0x3FF4_8048),
+    ("BOOT_BREADCRUMB_REG", 0x3FF4_804C),
+    ("RTC_CNTL_STORE0_REG", 0x3FF4_804C),
+    ("RTC_CNTL_STORE1_REG", 0x3FF4_8050),
+    ("RTC_CNTL_STORE2_REG", 0x3FF4_8054),
+    ("RTC_CNTL_STORE3_REG", 0x3FF4_8058),
+    ("RTC_CNTL_CLK_CONF_REG", 0x3FF4_8070),
+    ("RTC_CNTL_SDIO_CONF_REG", 0x3FF4_8074),
+    ("RTC_CNTL_REG", 0x3FF4_807C),
+    ("RTC_CNTL_DIG_PWC_REG", 0x3FF4_8084),
+    ("RTC_CNTL_DIG_ISO_REG", 0x3FF4_8088),
+    ("RTC_CNTL_WDTCONFIG0_REG", 0x3FF4_808C),
+    ("RTC_CNTL_WDTCONFIG1_REG", 0x3FF4_8090),
+    ("RTC_CNTL_WDTFEED_REG", 0x3FF4_80A0),
+    ("RTC_CNTL_WDTWPROTECT_REG", 0x3FF4_80A4),
+    ("RTC_CNTL_SW_CPU_STALL_REG", 0x3FF4_80AC),
+    ("RTC_CNTL_STORE4_REG", 0x3FF4_80B0),
+    ("RTC_CNTL_STORE5_REG", 0x3FF4_80B4),
+    ("RTC_CNTL_STORE6_REG", 0x3FF4_80B8),
+    ("RTC_ENTRY_ADDR_REG", 0x3FF4_80B8),
+    ("RTC_CNTL_STORE7_REG", 0x3FF4_80BC),
+    ("RTC_MEMORY_CRC_REG", 0x3FF4_80BC),
+    ("RTC_CNTL_HOLD_FORCE_REG", 0x3FF4_80C8),
+    ("RTC_CNTL_BROWN_OUT_REG", 0x3FF4_80D4),
+    ("RTC_IO_DIG_PAD_HOLD_REG", 0x3FF4_8474),
+    ("SENS_SAR_SLAVE_ADDR3_REG", 0x3FF4_8844),
+    ("SENS_SAR_TSENS_CTRL_REG", 0x3FF4_884C),
+    ("IO_MUX_GPIO16_REG", 0x3FF4_904C),
+    ("IO_MUX_GPIO17_REG", 0x3FF4_9050),
+    ("IO_MUX_GPIO9_REG", 0x3FF4_9054),
+    ("IO_MUX_GPIO10_REG", 0x3FF4_9058),
+    ("IO_MUX_GPIO11_REG", 0x3FF4_905C),
+    ("IO_MUX_GPIO6_REG", 0x3FF4_9060),
+    ("IO_MUX_GPIO7_REG", 0x3FF4_9064),
+    ("IO_MUX_GPIO8_REG", 0x3FF4_9068),
+    ("I2S_INT_RAW_REG", 0x3FF4_F00C),
+    ("I2S_INT_CLR_REG", 0x3FF4_F018),
+    ("EFUSE_BLK0_RDATA0_REG", 0x3FF5_A000),
+    ("EFUSE_BLK0_RDATA1_REG", 0x3FF5_A004),
+    ("EFUSE_BLK0_RDATA2_REG", 0x3FF5_A008),
+    ("EFUSE_BLK0_RDATA3_REG", 0x3FF5_A00C),
+    ("EFUSE_BLK0_RDATA5_REG", 0x3FF5_A014),
+    ("EFUSE_BLK0_RDATA6_REG", 0x3FF5_A018),
+    ("EFUSE_BLK0_WDATA0_REG", 0x3FF5_A01C),
+    ("EFUSE_BLK0_WDATA5_REG", 0x3FF5_A030),
+    ("EFUSE_BLK2_RDATA0_REG", 0x3FF5_A058),
+    ("EFUSE_BLK3_RDATA4_REG", 0x3FF5_A088),
+    ("EFUSE_BLK3_WDATA0_REG", 0x3FF5_A0D8),
+    ("EFUSE_CONF_REG", 0x3FF5_A0FC),
+    ("EFUSE_CMD_REG", 0x3FF5_A104),
+    ("TIMG0_WDTCONFIG0_REG", 0x3FF5_F048),
+    ("TIMG0_WDTWPROTECT_REG", 0x3FF5_F064),
+    ("SYSCON_XTAL_TICK_CONF_REG", 0x3FF6_6004),
+    ("SYSCON_PLL_TICK_CONF_REG", 0x3FF6_6008),
+    ("APB_CTRL_DATE_REG", 0x3FF6_607C),
+    ("RNG_DATA_REG", 0x3FF7_5144),
+];
+
+/// Authoritative ESP32-S2 MMIO Register Address Map (`esp-idf @ 2ef4b3a`,
+/// `components/soc/esp32s2/register/soc/{reg_base,gpio,io_mux,i2s,ledc,system}_reg.h`).
+pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32S2: &[(&str, u32)] = &[
+    // GPIO (esp32s2/register/soc/gpio_reg.h, DR_REG_GPIO_BASE = 0x3F40_4000)
+    ("GPIO_OUT_REG", 0x3F40_4004),
+    ("GPIO_OUT_W1TS_REG", 0x3F40_4008),
+    ("GPIO_OUT_W1TC_REG", 0x3F40_400C),
+    ("GPIO_OUT1_REG", 0x3F40_4010),
+    ("GPIO_OUT1_W1TS_REG", 0x3F40_4014),
+    ("GPIO_OUT1_W1TC_REG", 0x3F40_4018),
+    ("GPIO_ENABLE_REG", 0x3F40_4020),
+    ("GPIO_ENABLE_W1TS_REG", 0x3F40_4024),
+    ("GPIO_ENABLE_W1TC_REG", 0x3F40_4028),
+    ("GPIO_ENABLE1_REG", 0x3F40_402C),
+    ("GPIO_ENABLE1_W1TS_REG", 0x3F40_4030),
+    ("GPIO_ENABLE1_W1TC_REG", 0x3F40_4034),
+    ("GPIO_IN_REG", 0x3F40_403C),
+    ("GPIO_IN1_REG", 0x3F40_4040),
+    ("GPIO_PIN0_REG", 0x3F40_4074),
+    ("GPIO_FUNC0_IN_SEL_CFG_REG", 0x3F40_4154),
+    ("GPIO_FUNC0_OUT_SEL_CFG_REG", 0x3F40_4554),
+    // IO_MUX (esp32s2/register/soc/io_mux_reg.h, DR_REG_IO_MUX_BASE = 0x3F40_9000)
+    ("IO_MUX_GPIO0_REG", 0x3F40_9004),
+    ("IO_MUX_GPIO1_REG", 0x3F40_9008),
+    ("IO_MUX_GPIO46_REG", 0x3F40_90BC),
+    // I2S0 (esp32s2/register/soc/i2s_reg.h, DR_REG_I2S_BASE = 0x3F40_F000)
+    ("I2S_CONF_REG", 0x3F40_F008),
+    ("I2S_INT_RAW_REG", 0x3F40_F00C),
+    ("I2S_INT_ST_REG", 0x3F40_F010),
+    ("I2S_INT_ENA_REG", 0x3F40_F014),
+    ("I2S_INT_CLR_REG", 0x3F40_F018),
+    ("I2S_TIMING_REG", 0x3F40_F01C),
+    ("I2S_FIFO_CONF_REG", 0x3F40_F020),
+    ("I2S_RXEOF_NUM_REG", 0x3F40_F024),
+    ("I2S_CONF_CHAN_REG", 0x3F40_F02C),
+    ("I2S_IN_LINK_REG", 0x3F40_F034),
+    ("I2S_IN_EOF_DES_ADDR_REG", 0x3F40_F03C),
+    ("I2S_LC_CONF_REG", 0x3F40_F060),
+    ("I2S_LC_STATE1_REG", 0x3F40_F070),
+    ("I2S_PD_CONF_REG", 0x3F40_F0A4),
+    ("I2S_CONF2_REG", 0x3F40_F0A8),
+    ("I2S_CLKM_CONF_REG", 0x3F40_F0AC),
+    ("I2S_SAMPLE_RATE_CONF_REG", 0x3F40_F0B0),
+    // LEDC (esp32s2/register/soc/ledc_reg.h, DR_REG_LEDC_BASE = 0x3F41_9000)
+    ("LEDC_LSCH0_CONF0_REG", 0x3F41_9000),
+    ("LEDC_LSCH0_HPOINT_REG", 0x3F41_9004),
+    ("LEDC_LSCH0_DUTY_REG", 0x3F41_9008),
+    ("LEDC_LSCH0_CONF1_REG", 0x3F41_900C),
+    ("LEDC_LSCH0_DUTY_R_REG", 0x3F41_9010),
+    ("LEDC_LSCH1_CONF0_REG", 0x3F41_9014),
+    ("LEDC_LSCH1_HPOINT_REG", 0x3F41_9018),
+    ("LEDC_LSCH1_DUTY_REG", 0x3F41_901C),
+    ("LEDC_LSCH1_CONF1_REG", 0x3F41_9020),
+    ("LEDC_LSCH1_DUTY_R_REG", 0x3F41_9024),
+    ("LEDC_LSTIMER0_CONF_REG", 0x3F41_90A0),
+    ("LEDC_LSTIMER0_VALUE_REG", 0x3F41_90A4),
+    ("LEDC_LSTIMER1_CONF_REG", 0x3F41_90A8),
+    ("LEDC_LSTIMER1_VALUE_REG", 0x3F41_90AC),
+    ("LEDC_CONF_REG", 0x3F41_90D0),
+    // SYSTEM / DPORT (esp32s2/register/soc/system_reg.h, DR_REG_SYSTEM_BASE = 0x3F4C_0000)
+    ("DPORT_PERIP_CLK_EN_REG", 0x3F4C_0040),
+    ("DPORT_PERIP_CLK_EN0_REG", 0x3F4C_0040),
+    ("DPORT_PERIP_CLK_EN1_REG", 0x3F4C_0044),
+    ("DPORT_PERIP_RST_EN0_REG", 0x3F4C_0048),
+    ("DPORT_PERIP_RST_EN1_REG", 0x3F4C_004C),
+    ("SYSTEM_PERIP_CLK_EN0_REG", 0x3F4C_0040),
+    ("SYSTEM_PERIP_RST_EN0_REG", 0x3F4C_0048),
+];
+
+/// Authoritative ESP32-S3 MMIO Register Address Map (`esp-idf @ 2ef4b3a`,
+/// `components/soc/esp32s3/register/soc/{reg_base,gpio,io_mux,ledc,gdma,lcd_cam,system}_reg.h`).
+pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32S3: &[(&str, u32)] = &[
+    // GPIO (esp32s3/register/soc/gpio_reg.h, DR_REG_GPIO_BASE = 0x6000_4000)
+    ("GPIO_OUT_REG", 0x6000_4004),
+    ("GPIO_OUT_W1TS_REG", 0x6000_4008),
+    ("GPIO_OUT_W1TC_REG", 0x6000_400C),
+    ("GPIO_OUT1_REG", 0x6000_4010),
+    ("GPIO_OUT1_W1TS_REG", 0x6000_4014),
+    ("GPIO_OUT1_W1TC_REG", 0x6000_4018),
+    ("GPIO_ENABLE_REG", 0x6000_4020),
+    ("GPIO_ENABLE_W1TS_REG", 0x6000_4024),
+    ("GPIO_ENABLE_W1TC_REG", 0x6000_4028),
+    ("GPIO_ENABLE1_REG", 0x6000_402C),
+    ("GPIO_ENABLE1_W1TS_REG", 0x6000_4030),
+    ("GPIO_ENABLE1_W1TC_REG", 0x6000_4034),
+    ("GPIO_IN_REG", 0x6000_403C),
+    ("GPIO_IN1_REG", 0x6000_4040),
+    ("GPIO_PIN0_REG", 0x6000_4074),
+    ("GPIO_FUNC0_IN_SEL_CFG_REG", 0x6000_4154),
+    ("GPIO_FUNC0_OUT_SEL_CFG_REG", 0x6000_4554),
+    // IO_MUX (esp32s3/register/soc/io_mux_reg.h, DR_REG_IO_MUX_BASE = 0x6000_9000)
+    ("IO_MUX_GPIO0_REG", 0x6000_9004),
+    ("IO_MUX_GPIO1_REG", 0x6000_9008),
+    ("IO_MUX_GPIO2_REG", 0x6000_900C),
+    // LEDC (esp32s3/register/soc/ledc_reg.h, DR_REG_LEDC_BASE = 0x6001_9000)
+    ("LEDC_LSCH0_CONF0_REG", 0x6001_9000),
+    ("LEDC_LSCH0_HPOINT_REG", 0x6001_9004),
+    ("LEDC_LSCH0_DUTY_REG", 0x6001_9008),
+    ("LEDC_LSCH0_CONF1_REG", 0x6001_900C),
+    ("LEDC_LSCH0_DUTY_R_REG", 0x6001_9010),
+    ("LEDC_LSCH1_CONF0_REG", 0x6001_9014),
+    ("LEDC_LSTIMER1_CONF_REG", 0x6001_90A8),
+    ("LEDC_LSTIMER1_VALUE_REG", 0x6001_90AC),
+    ("LEDC_LSTIMER2_CONF_REG", 0x6001_90B0),
+    ("LEDC_LSTIMER3_CONF_REG", 0x6001_90B8),
+    ("LEDC_INT_RAW_REG", 0x6001_90C0),
+    ("LEDC_INT_ST_REG", 0x6001_90C4),
+    ("LEDC_INT_ENA_REG", 0x6001_90C8),
+    ("LEDC_INT_CLR_REG", 0x6001_90CC),
+    ("LEDC_CONF_REG", 0x6001_90D0),
+    // GDMA (esp32s3/register/soc/gdma_reg.h, DR_REG_GDMA_BASE = 0x6003_F000, stride 0xC0)
+    ("GDMA_IN_CONF0_CH0_REG", 0x6003_F000),
+    ("GDMA_IN_CONF1_CH0_REG", 0x6003_F004),
+    ("GDMA_IN_INT_RAW_CH0_REG", 0x6003_F008),
+    ("GDMA_IN_INT_ST_CH0_REG", 0x6003_F00C),
+    ("GDMA_IN_INT_ENA_CH0_REG", 0x6003_F010),
+    ("GDMA_IN_INT_CLR_CH0_REG", 0x6003_F014),
+    ("GDMA_INFIFO_STATUS_CH0_REG", 0x6003_F018),
+    ("GDMA_IN_POP_CH0_REG", 0x6003_F01C),
+    ("GDMA_IN_LINK_CH0_REG", 0x6003_F020),
+    ("GDMA_IN_STATE_CH0_REG", 0x6003_F024),
+    ("GDMA_IN_SUC_EOF_DES_ADDR_CH0_REG", 0x6003_F028),
+    ("GDMA_IN_ERR_EOF_DES_ADDR_CH0_REG", 0x6003_F02C),
+    ("GDMA_IN_DSCR_CH0_REG", 0x6003_F030),
+    ("GDMA_IN_PRI_CH0_REG", 0x6003_F044),
+    ("GDMA_IN_PERI_SEL_CH0_REG", 0x6003_F048),
+    ("GDMA_IN_CONF0_CH1_REG", 0x6003_F0C0),
+    ("GDMA_IN_CONF0_CH2_REG", 0x6003_F180),
+    ("GDMA_IN_CONF0_CH3_REG", 0x6003_F240),
+    ("GDMA_IN_CONF0_CH4_REG", 0x6003_F300),
+    ("GDMA_MISC_CONF_REG", 0x6003_F3C8),
+    // LCD_CAM (esp32s3/register/soc/lcd_cam_reg.h, DR_REG_LCD_CAM_BASE = 0x6004_1000)
+    ("LCD_CAM_LCD_CLOCK_REG", 0x6004_1000),
+    ("LCD_CAM_CAM_CTRL_REG", 0x6004_1004),
+    ("LCD_CAM_CAM_CTRL1_REG", 0x6004_1008),
+    ("LCD_CAM_CAM_RGB_YUV_REG", 0x6004_100C),
+    ("LCD_CAM_LCD_RGB_YUV_REG", 0x6004_1010),
+    ("LCD_CAM_LCD_USER_REG", 0x6004_1014),
+    ("LCD_CAM_LCD_MISC_REG", 0x6004_1018),
+    ("LCD_CAM_LCD_CTRL_REG", 0x6004_101C),
+    ("LCD_CAM_LCD_CTRL1_REG", 0x6004_1020),
+    ("LCD_CAM_LCD_CTRL2_REG", 0x6004_1024),
+    ("LCD_CAM_LCD_CMD_VAL_REG", 0x6004_1028),
+    ("LCD_CAM_LCD_DLY_MODE_REG", 0x6004_1030),
+    ("LCD_CAM_LCD_DATA_DOUT_MODE_REG", 0x6004_1038),
+    ("LCD_CAM_LC_DMA_INT_ENA_REG", 0x6004_1064),
+    ("LCD_CAM_LC_DMA_INT_RAW_REG", 0x6004_1068),
+    ("LCD_CAM_LC_DMA_INT_ST_REG", 0x6004_106C),
+    ("LCD_CAM_LC_DMA_INT_CLR_REG", 0x6004_1070),
+    ("LCD_CAM_LC_REG_DATE_REG", 0x6004_10FC),
+    // SYSTEM (esp32s3/register/soc/system_reg.h, DR_REG_SYSTEM_BASE = 0x600C_0000)
+    ("SYSTEM_PERIP_CLK_EN0_REG", 0x600C_0018),
+    ("SYSTEM_PERIP_CLK_EN1_REG", 0x600C_001C),
+    ("SYSTEM_PERIP_RST_EN0_REG", 0x600C_0020),
+    ("SYSTEM_PERIP_RST_EN1_REG", 0x600C_0024),
+];
+
+/// Authoritative ESP32-S31 MMIO Register Address Map (`esp-idf @ 2ef4b3a`,
+/// `components/soc/esp32s31/register/soc/{reg_base,axi_dma,ledc,lcd_cam,io_mux,gpio,hp_sys_clkrst}_reg.h`).
+pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32S31: &[(&str, u32)] = &[
+    // AXI_DMA (esp32s31/register/soc/axi_dma_reg.h, DR_REG_AXI_DMA_BASE = 0x2034_8000, stride 0x68)
+    ("AXI_DMA_IN_INT_RAW_CH0_REG", 0x2034_8000),
+    ("AXI_DMA_IN_INT_ST_CH0_REG", 0x2034_8004),
+    ("AXI_DMA_IN_INT_ENA_CH0_REG", 0x2034_8008),
+    ("AXI_DMA_IN_INT_CLR_CH0_REG", 0x2034_800C),
+    ("AXI_DMA_IN_CONF0_CH0_REG", 0x2034_8010),
+    ("AXI_DMA_IN_CONF1_CH0_REG", 0x2034_8014),
+    ("AXI_DMA_INFIFO_STATUS_CH0_REG", 0x2034_8018),
+    ("AXI_DMA_IN_POP_CH0_REG", 0x2034_801C),
+    ("AXI_DMA_IN_LINK1_CH0_REG", 0x2034_8020),
+    ("AXI_DMA_IN_LINK2_CH0_REG", 0x2034_8024),
+    ("AXI_DMA_IN_STATE_CH0_REG", 0x2034_8028),
+    ("AXI_DMA_IN_SUC_EOF_DES_ADDR_CH0_REG", 0x2034_802C),
+    ("AXI_DMA_IN_ERR_EOF_DES_ADDR_CH0_REG", 0x2034_8030),
+    ("AXI_DMA_IN_DSCR_CH0_REG", 0x2034_8034),
+    ("AXI_DMA_IN_PRI_CH0_REG", 0x2034_8040),
+    ("AXI_DMA_IN_PERI_SEL_CH0_REG", 0x2034_8044),
+    ("AXI_DMA_IN_INT_RAW_CH1_REG", 0x2034_8068),
+    ("AXI_DMA_IN_CONF0_CH1_REG", 0x2034_8078),
+    ("AXI_DMA_IN_INT_RAW_CH2_REG", 0x2034_80D0),
+    ("AXI_DMA_IN_CONF0_CH2_REG", 0x2034_80E0),
+    ("AXI_DMA_IN_RESET_AVAIL_CH0_REG", 0x2034_828C),
+    ("AXI_DMA_MISC_CONF_REG", 0x2034_82A8),
+    ("AXI_DMA_INFIFO_STATUS1_CH0_REG", 0x2034_82C0),
+    // LEDC0 (esp32s31/register/soc/ledc_reg.h, DR_REG_LEDC0_BASE = 0x2039_2000)
+    ("LEDC_CH0_CONF0_REG", 0x2039_2000),
+    ("LEDC_CH0_HPOINT_REG", 0x2039_2004),
+    ("LEDC_CH0_DUTY_REG", 0x2039_2008),
+    ("LEDC_CH0_CONF1_REG", 0x2039_200C),
+    ("LEDC_CH0_DUTY_R_REG", 0x2039_2010),
+    ("LEDC_CH1_CONF0_REG", 0x2039_2014),
+    ("LEDC_TIMER0_CONF_REG", 0x2039_20A0),
+    ("LEDC_TIMER0_VALUE_REG", 0x2039_20A4),
+    ("LEDC_TIMER1_CONF_REG", 0x2039_20A8),
+    ("LEDC_CONF_REG", 0x2039_2170),
+    // LCDCAM (esp32s31/register/soc/lcd_cam_reg.h, DR_REG_LCDCAM_BASE = 0x2039_6000)
+    ("LCDCAM_LCD_CLOCK_REG", 0x2039_6000),
+    ("LCDCAM_CAM_CTRL_REG", 0x2039_6004),
+    ("LCDCAM_CAM_CTRL1_REG", 0x2039_6008),
+    ("LCDCAM_CAM_RGB_YUV_REG", 0x2039_600C),
+    ("LCDCAM_LCD_RGB_YUV_REG", 0x2039_6010),
+    ("LCDCAM_LCD_USER_REG", 0x2039_6014),
+    ("LCDCAM_LCD_MISC_REG", 0x2039_6018),
+    ("LCDCAM_LCD_RGB_VERTICAL_REG", 0x2039_601C),
+    ("LCDCAM_LCD_RGB_HORIZONTAL_REG", 0x2039_6020),
+    ("LCDCAM_LCD_RGB_BLANK_REG", 0x2039_6024),
+    ("LCDCAM_LCD_RGB_CTRL_REG", 0x2039_6028),
+    ("LCDCAM_LCD_FIRST_CMD_VAL_REG", 0x2039_602C),
+    ("LCDCAM_LCD_LATTER_CMD_VAL_REG", 0x2039_6030),
+    ("LCDCAM_LCD_DLY_MODE_CFG1_REG", 0x2039_6034),
+    ("LCDCAM_LCD_DLY_MODE_CFG2_REG", 0x2039_6038),
+    ("LCDCAM_LCD_TRANS_BUFF_CFG_REG", 0x2039_603C),
+    ("LCDCAM_LCD_DATA_DBG_REG", 0x2039_6040),
+    ("LCDCAM_LCD_BW_MONITOR_DBG_REG", 0x2039_6044),
+    ("LCDCAM_CAM_DATA_DBG_REG", 0x2039_6048),
+    ("LCDCAM_LC_DMA_INT_ENA_REG", 0x2039_6064),
+    ("LCDCAM_LC_DMA_INT_RAW_REG", 0x2039_6068),
+    ("LCDCAM_LC_DMA_INT_ST_REG", 0x2039_606C),
+    ("LCDCAM_LC_DMA_INT_CLR_REG", 0x2039_6070),
+    ("LCDCAM_LC_REG_DATE_REG", 0x2039_60FC),
+    // IO_MUX (esp32s31/register/soc/io_mux_reg.h, DR_REG_IO_MUX_BASE = 0x2058_2000)
+    ("IO_MUX_GPIO0_REG", 0x2058_2000),
+    ("IO_MUX_GPIO1_REG", 0x2058_2004),
+    ("IO_MUX_GPIO2_REG", 0x2058_2008),
+    ("IO_MUX_GPIO62_REG", 0x2058_20F8),
+    // GPIO (esp32s31/register/soc/gpio_reg.h, DR_REG_GPIO_BASE = 0x2058_3000)
+    ("GPIO_OUT_REG", 0x2058_3004),
+    ("GPIO_OUT_W1TS_REG", 0x2058_3008),
+    ("GPIO_OUT_W1TC_REG", 0x2058_300C),
+    ("GPIO_OUT1_REG", 0x2058_3010),
+    ("GPIO_OUT1_W1TS_REG", 0x2058_3014),
+    ("GPIO_OUT1_W1TC_REG", 0x2058_3018),
+    ("GPIO_OUT2_REG", 0x2058_301C),
+    ("GPIO_OUT2_W1TS_REG", 0x2058_3020),
+    ("GPIO_OUT2_W1TC_REG", 0x2058_3024),
+    ("GPIO_ENABLE_REG", 0x2058_3034),
+    ("GPIO_ENABLE_W1TS_REG", 0x2058_3038),
+    ("GPIO_ENABLE_W1TC_REG", 0x2058_303C),
+    ("GPIO_ENABLE1_REG", 0x2058_3040),
+    ("GPIO_ENABLE1_W1TS_REG", 0x2058_3044),
+    ("GPIO_ENABLE1_W1TC_REG", 0x2058_3048),
+    ("GPIO_ENABLE2_REG", 0x2058_304C),
+    ("GPIO_ENABLE2_W1TS_REG", 0x2058_3050),
+    ("GPIO_ENABLE2_W1TC_REG", 0x2058_3054),
+    ("GPIO_IN_REG", 0x2058_3064),
+    ("GPIO_IN1_REG", 0x2058_3068),
+    ("GPIO_IN2_REG", 0x2058_306C),
+    ("GPIO_PIN0_REG", 0x2058_30F4),
+    ("GPIO_FUNC0_IN_SEL_CFG_REG", 0x2058_32F4),
+    ("GPIO_FUNC0_OUT_SEL_CFG_REG", 0x2058_3AF4),
+    // HP_SYS_CLKRST (esp32s31/register/soc/hp_sys_clkrst_reg.h, DR_REG_HP_SYS_CLKRST_BASE = 0x2058_7000)
+    ("HP_SYS_CLKRST_GDMA_CTRL0_REG", 0x2058_7074),
+    ("HP_SYS_CLKRST_AXI_PDMA_CTRL0_REG", 0x2058_7078),
+    ("HP_SYS_CLKRST_LEDC_CTRL0_REG", 0x2058_7148),
+    ("HP_SYS_CLKRST_LCDCAM_CTRL0_REG", 0x2058_714C),
+    ("HP_SYS_CLKRST_LCDCAM_LCD_CTRL0_REG", 0x2058_7150),
+    ("HP_SYS_CLKRST_LCDCAM_LCDCAM_CTRL0_REG", 0x2058_7154),
+    ("HP_SYS_CLKRST_LCDCAM_CAM_CTRL0_REG", 0x2058_7158),
+];
+
 /// REA-proven proprietary RF coexistence MMIO registers (`librtc.a:bt_bb.o`).
 ///
 /// Permitted exclusively inside `crates/esp32-cam-rf-clock/src/rtc_rf.rs`.
@@ -1341,6 +1790,186 @@ pub fn verify_mmio_registers(src: &str) -> Vec<String> {
     }
     let mut errors = verify_mmio_declarations_from_matches("main.rs", &matches);
     errors.extend(check_raw_mmio_pointer_casts("main.rs", src, None));
+    errors
+}
+
+fn lookup_chip_reg(table: &[(&str, u32)], name: &str) -> Option<u32> {
+    for &(entry_name, addr) in table {
+        if entry_name == name {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+fn chip_table_has_addr(table: &[(&str, u32)], addr: u32) -> bool {
+    for &(_, entry_addr) in table {
+        if entry_addr == addr {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_mmio_decl_at<'a>(
+    src: &'a str,
+    decl_start: usize,
+    consts: &BTreeMap<String, u32>,
+    chip: SocTarget,
+) -> Option<(&'a str, u32, String)> {
+    let rest = src.get(decl_start..)?.trim_start();
+    let body = rest.strip_prefix("mut ").map_or(rest, str::trim_start);
+    let name_end = body.find(|c: char| c.is_whitespace() || c == ':')?;
+    let name = &body[..name_end];
+    if !name.ends_with("_REG") && !name.ends_with("_MMU_TABLE") {
+        return None;
+    }
+    let after_name = &body[name_end..];
+    let colon_pos = after_name.find(':')?;
+    let after_colon = &after_name[colon_pos + 1..];
+    let semi_pos = after_colon.find(';')?;
+    let decl_tail = &after_colon[..semi_pos];
+    let eq_pos = decl_tail.find('=')?;
+    let after_eq = decl_tail[eq_pos + 1..].trim();
+    let addr = eval_const_u32_expr(after_eq, consts)?;
+    let is_hex_lit = after_eq.starts_with("0x") || after_eq.starts_with("0X");
+    if !is_hex_lit && !chip.is_mmio_addr(addr) && !is_any_soc_mmio_addr(addr) {
+        return None;
+    }
+    let raw_hex = if is_hex_lit {
+        let hex_slice = &after_eq[2..];
+        let hex_end = hex_slice
+            .find(|c: char| !c.is_ascii_hexdigit() && c != '_')
+            .unwrap_or(hex_slice.len());
+        format!("0x{}", &hex_slice[..hex_end])
+    } else {
+        format!("0x{addr:08X}")
+    };
+    Some((name, addr, raw_hex))
+}
+
+fn parse_mmio_declarations_for_chip(src: &str, chip: SocTarget) -> Vec<(&str, u32, String)> {
+    const MAX_DECL_SCANS: usize = 4_096;
+    let mut results = Vec::new();
+    let consts = collect_u32_consts(src);
+    let bytes = src.as_bytes();
+    for kw in ["const ", "static "] {
+        let mut cursor = 0usize;
+        for _ in 0..MAX_DECL_SCANS {
+            let Some(rel) = src.get(cursor..).and_then(|s| s.find(kw)) else {
+                break;
+            };
+            let kw_start = cursor + rel;
+            let decl_start = kw_start + kw.len();
+            cursor = decl_start;
+            let prev_ident = kw_start > 0
+                && (bytes[kw_start - 1].is_ascii_alphanumeric() || bytes[kw_start - 1] == b'_');
+            if prev_ident {
+                continue;
+            }
+            if let Some(entry) = parse_mmio_decl_at(src, decl_start, &consts, chip) {
+                results.push(entry);
+            }
+        }
+    }
+    results
+}
+
+fn check_raw_mmio_casts_for_chip(file_label: &str, src: &str, chip: SocTarget) -> Vec<String> {
+    const MAX_CAST_SCANS: usize = 4_096;
+    let mut errors = Vec::new();
+    let table = chip.authoritative_mmio_registers();
+    let table_name = chip.table_name();
+    let consts = collect_u32_consts(src);
+    let bytes = src.as_bytes();
+    for needle in ["as *mut", "as *const"] {
+        let mut cursor = 0usize;
+        for _ in 0..MAX_CAST_SCANS {
+            let Some(rel) = src.get(cursor..).and_then(|s| s.find(needle)) else {
+                break;
+            };
+            let pos = cursor + rel;
+            cursor = pos + needle.len();
+            let prev_ident =
+                pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+            if prev_ident {
+                continue;
+            }
+            let lhs = extract_cast_lhs(src, pos);
+            if lhs.is_empty() {
+                continue;
+            }
+            let env = collect_local_let_u32_bindings(&src[..pos], &consts);
+            if let Some(addr) = eval_const_u32_expr(lhs, &env) {
+                if is_any_soc_mmio_addr(addr) && !chip_table_has_addr(table, addr) {
+                    errors.push(format!(
+                        "{file_label}: unverified raw MMIO pointer cast 0x{addr:08X} \
+                         missing from {table_name}"
+                    ));
+                }
+            }
+        }
+    }
+    errors
+}
+
+/// Verifies MMIO register constants and raw MMIO pointer casts in `src`
+/// against a specific SoC target's authoritative SDK register table.
+#[must_use]
+pub fn verify_mmio_registers_for_chip(file_label: &str, src: &str, chip: SocTarget) -> Vec<String> {
+    let code = strip_string_literals(&strip_comments_and_tests(src));
+    let decls = parse_mmio_declarations_for_chip(&code, chip);
+    let table = chip.authoritative_mmio_registers();
+    let table_name = chip.table_name();
+    let provenance = chip.provenance_label();
+    let mut errors = Vec::new();
+    for (reg_name, actual_addr, hex_literal) in &decls {
+        match lookup_chip_reg(table, reg_name) {
+            None => errors.push(format!(
+                "{file_label}: unverified MMIO register `{reg_name}` ({hex_literal}) \
+                 missing from {table_name}"
+            )),
+            Some(expected_addr) if *actual_addr != expected_addr => errors.push(format!(
+                "{file_label}: MMIO address mismatch for `{reg_name}`: \
+                 found 0x{actual_addr:08X}, expected 0x{expected_addr:08X} per {provenance}"
+            )),
+            Some(_) => {}
+        }
+    }
+    errors.extend(check_raw_mmio_casts_for_chip(file_label, &code, chip));
+    errors
+}
+
+/// Audits `esp32-cam-ll` multi-SoC backends (`esp32s2_i2s.rs`,
+/// `esp32s3_lcd_cam.rs`, and `esp32s31_lcd_cam.rs`) against
+/// their respective authoritative SDK MMIO register tables (Invariant 72).
+#[must_use]
+pub fn verify_cam_ll_soc_sources(repo_root: &Path) -> Vec<String> {
+    const SOC_MODULES: [(&str, SocTarget, bool); 3] = [
+        ("esp32s2_i2s.rs", SocTarget::Esp32S2, true),
+        ("esp32s3_lcd_cam.rs", SocTarget::Esp32S3, true),
+        ("esp32s31_lcd_cam.rs", SocTarget::Esp32S31, true),
+    ];
+    let ll_src = repo_root.join("crates").join("esp32-cam-ll").join("src");
+    let mut errors = Vec::new();
+    for (file_name, chip, required) in SOC_MODULES {
+        let path = ll_src.join(file_name);
+        if !path.is_file() {
+            if required {
+                errors.push(format!("Missing {file_name} at {}", path.display()));
+            }
+            continue;
+        }
+        let raw_src = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!("Failed to read {}: {e}", path.display()));
+                continue;
+            }
+        };
+        let file_label = format!("esp32-cam-ll/{file_name}");
+        errors.extend(verify_mmio_registers_for_chip(&file_label, &raw_src, chip));
+    }
     errors
 }
 
@@ -2561,102 +3190,76 @@ pub fn verify_live_status(url: &str) -> Vec<String> {
     errors
 }
 
-/// Executes the full invariant verification gate suite.
-///
-/// # Errors
-/// Returns an error string containing all failures if any invariant checks
-/// fail.
-pub fn run(args: &[String]) -> Result<(), String> {
-    let mut allow_missing_bootloader = false;
-    let mut live_status_url: Option<String> = std::env::var("CAM_STATUS_URL").ok().or_else(|| {
-        std::env::var("CAM_HOST")
-            .ok()
-            .map(|h| format!("http://{h}/status"))
-    });
-    let mut repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+struct VerifyRunOptions {
+    allow_missing_bootloader: bool,
+    live_status_url: Option<String>,
+    repo_root: PathBuf,
+    show_help: bool,
+}
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+fn parse_run_options(args: &[String]) -> Result<VerifyRunOptions, String> {
+    const MAX_CLI_ARGS: usize = 64;
+    let mut opts = VerifyRunOptions {
+        allow_missing_bootloader: false,
+        live_status_url: std::env::var("CAM_STATUS_URL").ok().or_else(|| {
+            std::env::var("CAM_HOST")
+                .ok()
+                .map(|h| format!("http://{h}/status"))
+        }),
+        repo_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        show_help: false,
+    };
+    let mut idx = 0usize;
+    for _ in 0..MAX_CLI_ARGS {
+        let Some(arg) = args.get(idx) else {
+            break;
+        };
+        match arg.as_str() {
             "--allow-missing-bootloader" => {
-                allow_missing_bootloader = true;
-                i += 1;
+                opts.allow_missing_bootloader = true;
+                idx += 1;
             }
             "--live-status-url" => {
-                if i + 1 < args.len() {
-                    live_status_url = Some(args[i + 1].clone());
-                    i += 2;
-                } else {
+                let Some(val) = args.get(idx + 1) else {
                     return Err("Missing value for --live-status-url".to_string());
-                }
+                };
+                opts.live_status_url = Some(val.clone());
+                idx += 2;
             }
             "--repo-root" => {
-                if i + 1 < args.len() {
-                    repo_root = PathBuf::from(&args[i + 1]);
-                    i += 2;
-                } else {
+                let Some(val) = args.get(idx + 1) else {
                     return Err("Missing value for --repo-root".to_string());
-                }
+                };
+                opts.repo_root = PathBuf::from(val);
+                idx += 2;
+            }
+            "-h" | "--help" => {
+                opts.show_help = true;
+                return Ok(opts);
             }
             other => {
                 if let Some(url) = other.strip_prefix("--live-status-url=") {
-                    live_status_url = Some(url.to_string());
+                    opts.live_status_url = Some(url.to_string());
                 } else if let Some(path) = other.strip_prefix("--repo-root=") {
-                    repo_root = PathBuf::from(path);
-                } else if other == "-h" || other == "--help" {
-                    println!(
-                        "Usage: cargo xtask verify-invariants \
-                         [--allow-missing-bootloader] [--live-status-url <URL>] \
-                         [--repo-root <PATH>]"
-                    );
-                    return Ok(());
+                    opts.repo_root = PathBuf::from(path);
                 } else {
                     return Err(format!("Unknown option '{other}' for verify-invariants"));
                 }
-                i += 1;
+                idx += 1;
             }
         }
     }
-
-    // Ensure repo_root points to the workspace root containing Cargo.toml.
-    if !repo_root.join("Cargo.toml").is_file() && repo_root.join("..").join("Cargo.toml").is_file()
-    {
-        if let Some(parent) = repo_root.parent() {
-            repo_root = parent.to_path_buf();
-        }
+    if idx < args.len() {
+        return Err("Too many arguments for verify-invariants".to_string());
     }
+    Ok(opts)
+}
 
-    let mut all_errors = Vec::new();
-    all_errors.extend(verify_udev_rules(&repo_root));
-    all_errors.extend(verify_main_rs(&repo_root));
-    all_errors.extend(verify_bootloader_sources(&repo_root));
-    all_errors.extend(verify_rf_clock_sources(&repo_root));
-    all_errors.extend(verify_wifi_mac_sources(&repo_root));
-
-    let bootloader_path = repo_root
-        .join("target")
-        .join("xtensa-esp32-none-elf")
-        .join("release")
-        .join("esp32-cam-bootloader.bin");
-    let (boot_errs, boot_size) = verify_bootloader_bin(&bootloader_path, allow_missing_bootloader);
-    all_errors.extend(boot_errs);
-
-    all_errors.extend(verify_esp32_i2s_rs(&repo_root));
-
-    if let Some(url) = &live_status_url {
-        all_errors.extend(verify_live_status(url));
-    }
-
-    if !all_errors.is_empty() {
-        for err in &all_errors {
-            eprintln!("[FAIL] {err}");
-        }
-        return Err(format!(
-            "Verification failed with {} error(s)",
-            all_errors.len()
-        ));
-    }
-
+fn print_run_pass_summary(
+    bootloader_path: &Path,
+    boot_size: Option<usize>,
+    live_status_url: Option<&str>,
+) {
     println!(
         "[PASS] Invariant 69: /etc/udev/rules.d/99-esp32-wrover.rules & \
          docs/99-esp32-wrover.rules are clean (zero RUN+=/stty/TIOCM* hooks)."
@@ -2680,6 +3283,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "[PASS] Invariant 70/71/72 (esp32-cam-wifi-mac): regs.rs + modules present, \
          zero GPIO 4/7..10 violations, soc/dport_reg.h + REA Wi-Fi MAC MMIO map verified."
     );
+    println!(
+        "[PASS] Invariant 72 (esp32-cam-ll): ESP32-S2/S3/S31 MMIO register maps \
+         verified against pinned esp-idf@2ef4b3a headers."
+    );
     if let Some(size) = boot_size {
         println!(
             "[PASS] Invariant 70 (bootloader): {} ({size} B) contains \
@@ -2687,10 +3294,66 @@ pub fn run(args: &[String]) -> Result<(), String> {
             bootloader_path.display()
         );
     }
-    if let Some(url) = &live_status_url {
+    if let Some(url) = live_status_url {
         println!("[PASS] Live device cold-boot / runtime status verified via {url}.");
     }
+}
 
+/// Executes the full invariant verification gate suite.
+///
+/// # Errors
+/// Returns an error string containing all failures if any invariant checks
+/// fail.
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut opts = parse_run_options(args)?;
+    if opts.show_help {
+        println!(
+            "Usage: cargo xtask verify-invariants \
+             [--allow-missing-bootloader] [--live-status-url <URL>] \
+             [--repo-root <PATH>]"
+        );
+        return Ok(());
+    }
+    if !opts.repo_root.join("Cargo.toml").is_file()
+        && opts.repo_root.join("..").join("Cargo.toml").is_file()
+    {
+        if let Some(parent) = opts.repo_root.parent() {
+            opts.repo_root = parent.to_path_buf();
+        }
+    }
+
+    let mut all_errors = Vec::new();
+    all_errors.extend(verify_udev_rules(&opts.repo_root));
+    all_errors.extend(verify_main_rs(&opts.repo_root));
+    all_errors.extend(verify_bootloader_sources(&opts.repo_root));
+    all_errors.extend(verify_rf_clock_sources(&opts.repo_root));
+    all_errors.extend(verify_wifi_mac_sources(&opts.repo_root));
+    all_errors.extend(verify_cam_ll_soc_sources(&opts.repo_root));
+
+    let bootloader_path = opts
+        .repo_root
+        .join("target")
+        .join("xtensa-esp32-none-elf")
+        .join("release")
+        .join("esp32-cam-bootloader.bin");
+    let (boot_errs, boot_size) =
+        verify_bootloader_bin(&bootloader_path, opts.allow_missing_bootloader);
+    all_errors.extend(boot_errs);
+    all_errors.extend(verify_esp32_i2s_rs(&opts.repo_root));
+    if let Some(url) = opts.live_status_url.as_deref() {
+        all_errors.extend(verify_live_status(url));
+    }
+
+    if !all_errors.is_empty() {
+        for err in &all_errors {
+            eprintln!("[FAIL] {err}");
+        }
+        return Err(format!(
+            "Verification failed with {} error(s)",
+            all_errors.len()
+        ));
+    }
+    print_run_pass_summary(&bootloader_path, boot_size, opts.live_status_url.as_deref());
     Ok(())
 }
 
@@ -3156,6 +3819,37 @@ mod tests {
             errs.iter()
                 .any(|e| e.contains("PsramCacheSpeed::PsramCacheF40mS40m")),
             "expected scoped PsramCacheF40mS40m in main() error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn test_verify_cam_ll_soc_sources_rejects_missing_esp32s31() {
+        let temp_root = unique_temp_root("cam_ll_missing_s31");
+        let _guard = TempDirGuard(temp_root.clone());
+        let ll_src = temp_root.join("crates").join("esp32-cam-ll").join("src");
+        std::fs::create_dir_all(&ll_src).expect("mkdir esp32-cam-ll/src");
+
+        std::fs::write(
+            ll_src.join("esp32s2_i2s.rs"),
+            "pub const I2S_CONF_REG: usize = 0x3F40_F008;\n",
+        )
+        .expect("write esp32s2_i2s.rs");
+        std::fs::write(
+            ll_src.join("esp32s3_lcd_cam.rs"),
+            "pub const LCD_CAM_CAM_CTRL1_REG: usize = 0x6004_1008;\n",
+        )
+        .expect("write esp32s3_lcd_cam.rs");
+
+        let errs = verify_cam_ll_soc_sources(&temp_root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("Missing esp32s31_lcd_cam.rs")),
+            "expected missing esp32s31_lcd_cam.rs error, got: {errs:?}"
+        );
+        assert_eq!(
+            errs.len(),
+            1,
+            "expected only the missing esp32s31_lcd_cam.rs error, got: {errs:?}"
         );
     }
 }

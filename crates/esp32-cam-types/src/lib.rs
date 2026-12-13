@@ -11,8 +11,8 @@ pub mod pixel_format;
 pub mod sensor;
 
 pub use crate::control::{
-    clamp_level, CameraConvMode, CameraFbLocation, CameraGrabMode, CameraStatus, ConvMode,
-    FbLocation, GainCeiling, GrabMode, RatioSettings,
+    clamp_level, AfConfig, AfMode, AfStatus, CameraConvMode, CameraFbLocation, CameraGrabMode,
+    CameraStatus, ConvMode, FbLocation, GainCeiling, GrabMode, RatioSettings,
 };
 pub use crate::error::{CameraError, SccbPhase};
 pub use crate::frame_size::{

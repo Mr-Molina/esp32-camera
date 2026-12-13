@@ -2,6 +2,38 @@
 //! `gc032a`, `bf3005`, `bf20a6`, `sc101iot`, `sc030iot`, `sc031gs`,
 //! `mega_ccm`, `hm1055`, `hm0360`).
 
+/// GalaxyCore (`GC0308` / `GC2145`) output-sizing mode matching C Kconfig
+/// `CONFIG_GC_SENSOR_SUBSAMPLE_MODE` vs. `CONFIG_GC_SENSOR_WINDOWING_MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GcWindowMode {
+    /// Subsample mode (default in C Kconfig unless `gc-windowing-default` is active).
+    Subsample,
+    /// Pure window-crop mode without page-1 / `0x99..0xA2` subsample scaling.
+    Windowing,
+}
+
+impl GcWindowMode {
+    /// Returns the compile-time default [`GcWindowMode`].
+    #[must_use]
+    pub const fn default_mode() -> Self {
+        // DEVIATION R8-8: Compile-time default parity for C Kconfig GC_SENSOR_WINDOWING_MODE. Approved by user on 2026-12-13.
+        #[cfg(feature = "gc-windowing-default")]
+        {
+            Self::Windowing
+        }
+        #[cfg(not(feature = "gc-windowing-default"))]
+        {
+            Self::Subsample
+        }
+    }
+}
+
+impl Default for GcWindowMode {
+    fn default() -> Self {
+        Self::default_mode()
+    }
+}
+
 #[cfg(feature = "bf20a6")]
 pub use crate::bf20a6;
 #[cfg(feature = "bf20a6")]

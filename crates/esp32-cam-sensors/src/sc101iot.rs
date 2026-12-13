@@ -2,6 +2,12 @@
 //!
 //! Ported from `sensors/sc101iot.c` and
 //! `sensors/private_include/sc101iot_settings.h`.
+//!
+//! Note on C Kconfig `CONFIG_SC101IOT_VGA_25FPS_ENABLED`: in the C predecessor
+//! (`ad60e5a:sensors/private_include/sc101iot_settings.h`), only the
+//! `CONFIG_SC101IOT_720P_15FPS_ENABLED` register table was populated; the VGA
+//! 25 fps option expanded to an empty array. Consequently, the 720p/15fps
+//! register table is the sole functional default table here.
 
 use crate::{
     write_regs8, CameraError, CameraModel, CameraPid, CameraSccbAddr, CameraSensor, CameraStatus,

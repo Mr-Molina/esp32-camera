@@ -437,30 +437,146 @@ static HUFF_AC_LUM: EncHuffTable = build_enc_huff_table(&AC_LUM_BITS, &AC_LUM_VA
 static HUFF_DC_CHROM: EncHuffTable = build_enc_huff_table(&DC_CHROMA_BITS, &DC_CHROMA_VAL);
 static HUFF_AC_CHROM: EncHuffTable = build_enc_huff_table(&AC_CHROMA_BITS, &AC_CHROMA_VAL);
 
-struct JpegBitWriter<'a> {
+/// Streaming output sink for zero-allocation JPEG encoding (`fmt2jpg_cb` /
+/// `frame2jpg_cb` parity).
+pub trait JpegOutputSink {
+    /// Writes a chunk of encoded JPEG bytes to the sink.
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CameraError>;
+}
+
+/// Fixed-slice [`JpegOutputSink`] writing directly into a caller `&mut [u8]`.
+pub struct SliceSink<'a> {
     dst: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> SliceSink<'a> {
+    /// Wraps `dst` as a [`JpegOutputSink`].
+    #[must_use]
+    pub fn new(dst: &'a mut [u8]) -> Self {
+        Self { dst, pos: 0 }
+    }
+
+    /// Returns total bytes written so far.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.pos
+    }
+
+    /// Returns `true` when zero bytes have been written.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.pos == 0
+    }
+}
+
+impl JpegOutputSink for SliceSink<'_> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CameraError> {
+        let end = self
+            .pos
+            .checked_add(bytes.len())
+            .ok_or(CameraError::Overflow)?;
+        ensure_codec(end <= self.dst.len(), CameraError::BufferTooSmall)?;
+        ensure_codec(self.pos <= end, CameraError::Overflow)?;
+        self.dst[self.pos..end].copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
+}
+
+/// Closure-backed [`JpegOutputSink`] for streaming callbacks (`jpg_out_cb`).
+pub struct CallbackSink<F> {
+    cb: F,
+    total: usize,
+}
+
+impl<F: FnMut(&[u8]) -> Result<(), CameraError>> CallbackSink<F> {
+    /// Wraps `cb` as a streaming [`JpegOutputSink`].
+    #[must_use]
+    pub const fn new(cb: F) -> Self {
+        Self { cb, total: 0 }
+    }
+
+    /// Returns total bytes delivered to `cb`.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.total
+    }
+
+    /// Returns `true` when zero bytes have been delivered.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+}
+
+impl<F: FnMut(&[u8]) -> Result<(), CameraError>> JpegOutputSink for CallbackSink<F> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CameraError> {
+        ensure_codec(!bytes.is_empty(), CameraError::InvalidArg)?;
+        let next = self
+            .total
+            .checked_add(bytes.len())
+            .ok_or(CameraError::Overflow)?;
+        ensure_codec(next >= self.total, CameraError::Overflow)?;
+        (self.cb)(bytes)?;
+        self.total = next;
+        Ok(())
+    }
+}
+
+#[inline]
+fn ensure_codec(condition: bool, error: CameraError) -> Result<(), CameraError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+const BIT_WRITER_CHUNK_BYTES: usize = 64;
+
+struct JpegBitWriter<S: JpegOutputSink> {
+    sink: S,
+    buf: [u8; BIT_WRITER_CHUNK_BYTES],
+    buf_len: usize,
     pos: usize,
     bit_buf: u32,
     bits_in: u32,
 }
 
-impl<'a> JpegBitWriter<'a> {
-    fn new(dst: &'a mut [u8]) -> Self {
+impl<S: JpegOutputSink> JpegBitWriter<S> {
+    fn new(sink: S) -> Self {
         Self {
-            dst,
+            sink,
+            buf: [0u8; BIT_WRITER_CHUNK_BYTES],
+            buf_len: 0,
             pos: 0,
             bit_buf: 0,
             bits_in: 0,
         }
     }
 
+    fn flush_chunk(&mut self) -> Result<(), CameraError> {
+        ensure_codec(
+            self.buf_len <= BIT_WRITER_CHUNK_BYTES,
+            CameraError::Overflow,
+        )?;
+        if self.buf_len == 0 {
+            return Ok(());
+        }
+        let n = self.buf_len;
+        ensure_codec(n > 0, CameraError::InvalidState)?;
+        self.buf_len = 0;
+        self.sink.write_bytes(&self.buf[..n])
+    }
+
     #[inline]
     fn emit_byte(&mut self, b: u8) -> Result<(), CameraError> {
-        let slot = self
-            .dst
-            .get_mut(self.pos)
-            .ok_or(CameraError::BufferTooSmall)?;
-        *slot = b;
+        if self.buf_len == BIT_WRITER_CHUNK_BYTES {
+            self.flush_chunk()?;
+        }
+        self.buf[self.buf_len] = b;
+        self.buf_len += 1;
         self.pos += 1;
         Ok(())
     }
@@ -482,11 +598,15 @@ impl<'a> JpegBitWriter<'a> {
         if len == 0 {
             return Ok(());
         }
-        debug_assert!(len <= 24, "put_bits len must be <= 24: {len}");
+        ensure_codec(len <= 24, CameraError::CodecError)?;
+        ensure_codec(self.bits_in <= 8, CameraError::CodecError)?;
         let mask = (1u32 << len) - 1;
         self.bit_buf = (self.bit_buf << len) | (bits & mask);
         self.bits_in += len;
-        while self.bits_in >= 8 {
+        for _ in 0..4 {
+            if self.bits_in < 8 {
+                break;
+            }
             self.bits_in -= 8;
             let c = ((self.bit_buf >> self.bits_in) & 0xFF) as u8;
             self.emit_byte(c)?;
@@ -504,40 +624,27 @@ impl<'a> JpegBitWriter<'a> {
         code_len: u32,
         mut mag: u32,
         mag_len: u32,
-        fast_room: bool,
     ) -> Result<(), CameraError> {
-        debug_assert!(
-            code_len <= 16 && mag_len <= 16,
-            "code_len ({code_len}) and mag_len ({mag_len}) must be <= 16"
-        );
+        ensure_codec(code_len <= 16 && mag_len <= 16, CameraError::CodecError)?;
         mag &= (1u32 << mag_len) - 1;
         let total_len = code_len + mag_len;
         if total_len == 0 {
             return Ok(());
         }
+        ensure_codec(total_len <= 32, CameraError::CodecError)?;
         if self.bits_in + total_len <= 32 {
             let combined = (u32::from(code) << mag_len) | mag;
             self.bit_buf = self.bit_buf.checked_shl(total_len).unwrap_or(0) | combined;
             self.bits_in += total_len;
-            if fast_room {
-                while self.bits_in >= 8 {
-                    self.bits_in -= 8;
-                    let c = ((self.bit_buf >> self.bits_in) & 0xFF) as u8;
-                    self.dst[self.pos] = c;
-                    self.pos += 1;
-                    if c == 0xFF {
-                        self.dst[self.pos] = 0x00;
-                        self.pos += 1;
-                    }
+            for _ in 0..4 {
+                if self.bits_in < 8 {
+                    break;
                 }
-            } else {
-                while self.bits_in >= 8 {
-                    self.bits_in -= 8;
-                    let c = ((self.bit_buf >> self.bits_in) & 0xFF) as u8;
-                    self.emit_byte(c)?;
-                    if c == 0xFF {
-                        self.emit_byte(0x00)?;
-                    }
+                self.bits_in -= 8;
+                let c = ((self.bit_buf >> self.bits_in) & 0xFF) as u8;
+                self.emit_byte(c)?;
+                if c == 0xFF {
+                    self.emit_byte(0x00)?;
                 }
             }
             Ok(())
@@ -553,6 +660,15 @@ impl<'a> JpegBitWriter<'a> {
             self.put_bits((1u32 << pad_len) - 1, pad_len)?;
         }
         Ok(())
+    }
+
+    fn finish_eoi(mut self) -> Result<usize, CameraError> {
+        self.flush_bits()?;
+        self.emit_marker(M_EOI)?;
+        self.flush_chunk()?;
+        ensure_codec(self.buf_len == 0, CameraError::CodecError)?;
+        ensure_codec(self.pos >= 2, CameraError::CodecError)?;
+        Ok(self.pos)
     }
 
     fn emit_headers(
@@ -668,7 +784,6 @@ impl<'a> JpegBitWriter<'a> {
         ac_huff: &EncHuffTable,
         last_dc: &mut i32,
     ) -> Result<(), CameraError> {
-        let fast_room = self.dst.len().saturating_sub(self.pos) >= 520;
         fdct_2d(sample_block);
 
         let mut zz_coeffs = [0i32; 64];
@@ -708,7 +823,6 @@ impl<'a> JpegBitWriter<'a> {
             u32::from(dc_huff.sizes[sym]),
             dc_bits,
             nbits,
-            fast_room,
         )?;
 
         // AC coefficients RLE + Huffman encoding
@@ -717,13 +831,15 @@ impl<'a> JpegBitWriter<'a> {
             if ac == 0 {
                 run_len += 1;
             } else {
-                while run_len >= 16 {
+                for _ in 0..4 {
+                    if run_len < 16 {
+                        break;
+                    }
                     self.put_code_and_mag(
                         ac_huff.codes[0xF0],
                         u32::from(ac_huff.sizes[0xF0]),
                         0,
                         0,
-                        fast_room,
                     )?;
                     run_len -= 16;
                 }
@@ -739,19 +855,12 @@ impl<'a> JpegBitWriter<'a> {
                     u32::from(ac_huff.sizes[ac_sym]),
                     ac_bits,
                     ac_nbits,
-                    fast_room,
                 )?;
                 run_len = 0;
             }
         }
         if run_len > 0 {
-            self.put_code_and_mag(
-                ac_huff.codes[0x00],
-                u32::from(ac_huff.sizes[0x00]),
-                0,
-                0,
-                fast_room,
-            )?;
+            self.put_code_and_mag(ac_huff.codes[0x00], u32::from(ac_huff.sizes[0x00]), 0, 0)?;
         }
 
         Ok(())
@@ -930,22 +1039,79 @@ fn gather_grayscale_mcu(
     }
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn gather_yuv422_h1v1_mcu(
-    src: &[u8],
+const MAX_MCU_DIM_8: usize = 8192;
+const MAX_MCU_DIM_16: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct YuvPlane<'a> {
+    src: &'a [u8],
     w: usize,
     h: usize,
+}
+
+#[inline]
+fn sample_yuv422_row_pixel(row: &[u8], w: usize, px: usize) -> Result<(u8, u8, u8), CameraError> {
+    let req_row = w.checked_mul(2).ok_or(CameraError::Overflow)?;
+    ensure_codec(w > 0 && px < w, CameraError::InvalidArg)?;
+    ensure_codec(row.len() >= req_row, CameraError::InvalidArg)?;
+    let pair_col = px & !1;
+    let off = pair_col * 2;
+    if pair_col + 1 < w {
+        let y_val = if (px & 1) == 0 {
+            row[off]
+        } else {
+            row[off + 2]
+        };
+        Ok((y_val, row[off + 1], row[off + 3]))
+    } else {
+        Ok((row[off], row[off + 1], 128))
+    }
+}
+
+#[inline]
+fn sample_yuv422_row_pair(
+    row: &[u8],
+    w: usize,
+    pair_x: usize,
+) -> Result<(u8, u8, u8, u8), CameraError> {
+    let req_row = w.checked_mul(2).ok_or(CameraError::Overflow)?;
+    ensure_codec(w > 0 && (pair_x & 1) == 0, CameraError::InvalidArg)?;
+    ensure_codec(row.len() >= req_row, CameraError::InvalidArg)?;
+    if pair_x.checked_add(1).is_some_and(|next_x| next_x < w) {
+        let off = pair_x * 2;
+        Ok((row[off], row[off + 2], row[off + 1], row[off + 3]))
+    } else if (w & 1) != 0 {
+        let tail_off = (w - 1) * 2;
+        let y_tail = row[tail_off];
+        Ok((y_tail, y_tail, row[tail_off + 1], 128))
+    } else {
+        let last_off = (w - 2) * 2;
+        let y_last = row[last_off + 2];
+        Ok((y_last, y_last, row[last_off + 1], row[last_off + 3]))
+    }
+}
+
+#[inline]
+fn gather_yuv422_h1v1_mcu(
+    plane: YuvPlane<'_>,
     bx: usize,
     by: usize,
     y_block: &mut [i32; 64],
     cb_block: &mut [i32; 64],
     cr_block: &mut [i32; 64],
-) {
-    if by * 8 + 8 <= h && bx * 8 + 8 <= w {
+) -> Result<(), CameraError> {
+    let req = plane
+        .w
+        .checked_mul(plane.h)
+        .and_then(|p| p.checked_mul(2))
+        .ok_or(CameraError::Overflow)?;
+    ensure_codec(plane.w > 0 && plane.h > 0, CameraError::InvalidArg)?;
+    ensure_codec(plane.src.len() >= req, CameraError::InvalidArg)?;
+    let row_bytes = plane.w * 2;
+    if by * 8 + 8 <= plane.h && bx * 8 + 8 <= plane.w {
         for dy in 0..8usize {
-            let row_start = ((by * 8 + dy) * w + bx * 8) * 2;
-            let (pairs, _) = src[row_start..row_start + 16].as_chunks::<4>();
+            let row_start = ((by * 8 + dy) * plane.w + bx * 8) * 2;
+            let (pairs, _) = plane.src[row_start..row_start + 16].as_chunks::<4>();
             let row_base = dy * 8;
             for (pair_i, &[y0, u, y1, v]) in pairs.iter().enumerate() {
                 let b0 = row_base + pair_i * 2;
@@ -961,42 +1127,44 @@ fn gather_yuv422_h1v1_mcu(
         }
     } else {
         for dy in 0..8usize {
-            let py = (by * 8 + dy).min(h - 1);
-            let row_off = py * w;
+            let py = (by * 8 + dy).min(plane.h - 1);
+            let row_slice = &plane.src[py * row_bytes..(py + 1) * row_bytes];
             for dx in 0..8usize {
-                let px = (bx * 8 + dx).min(w - 1);
-                let pair_idx = (row_off + (px & !1)) * 2;
-                let pair = &src[pair_idx..pair_idx + 4];
-                let y = if (px & 1) == 0 { pair[0] } else { pair[2] };
-                let u = pair[1];
-                let v = pair[3];
+                let px = (bx * 8 + dx).min(plane.w - 1);
+                let (y_val, u_val, v_val) = sample_yuv422_row_pixel(row_slice, plane.w, px)?;
                 let b_idx = dy * 8 + dx;
-                y_block[b_idx] = i32::from(y) - 128;
-                cb_block[b_idx] = i32::from(u) - 128;
-                cr_block[b_idx] = i32::from(v) - 128;
+                y_block[b_idx] = i32::from(y_val) - 128;
+                cb_block[b_idx] = i32::from(u_val) - 128;
+                cr_block[b_idx] = i32::from(v_val) - 128;
             }
         }
     }
+    Ok(())
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn gather_yuv422_h2v1_mcu(
-    src: &[u8],
-    w: usize,
-    h: usize,
+    plane: YuvPlane<'_>,
     mcu_x: usize,
     mcu_y: usize,
     y_blocks: &mut [[i32; 64]; 2],
     cb_block: &mut [i32; 64],
     cr_block: &mut [i32; 64],
-) {
+) -> Result<(), CameraError> {
+    let req = plane
+        .w
+        .checked_mul(plane.h)
+        .and_then(|p| p.checked_mul(2))
+        .ok_or(CameraError::Overflow)?;
+    ensure_codec(plane.w > 0 && plane.h > 0, CameraError::InvalidArg)?;
+    ensure_codec(plane.src.len() >= req, CameraError::InvalidArg)?;
     let x0 = mcu_x * 16;
     let y0 = mcu_y * 8;
-    if y0 + 8 <= h && x0 + 16 <= w {
+    let row_bytes = plane.w * 2;
+    if y0 + 8 <= plane.h && x0 + 16 <= plane.w {
         for dy in 0..8usize {
-            let row_start = ((y0 + dy) * w + x0) * 2;
-            let (pairs, _) = src[row_start..row_start + 32].as_chunks::<4>();
+            let row_start = ((y0 + dy) * plane.w + x0) * 2;
+            let (pairs, _) = plane.src[row_start..row_start + 32].as_chunks::<4>();
             let row_base = dy * 8;
             for (cx, &[l0, u, l1, v]) in pairs.iter().enumerate() {
                 let blk = cx >> 2;
@@ -1009,26 +1177,22 @@ fn gather_yuv422_h2v1_mcu(
         }
     } else {
         for dy in 0..8usize {
-            let py = (y0 + dy).min(h - 1);
-            let row_off = py * w;
+            let py = (y0 + dy).min(plane.h - 1);
+            let row_slice = &plane.src[py * row_bytes..(py + 1) * row_bytes];
             let row_base = dy * 8;
             for cx in 0..8usize {
-                let px_even = (x0 + cx * 2).min(w - 2);
-                let p_off = (row_off + px_even) * 2;
-                let pair = &src[p_off..p_off + 4];
-                let px0 = (x0 + cx * 2).min(w - 1);
-                let px1 = (x0 + cx * 2 + 1).min(w - 1);
-                let l0 = if (px0 & 1) == 0 { pair[0] } else { pair[2] };
-                let l1 = if (px1 & 1) == 0 { pair[0] } else { pair[2] };
+                let (l0, l1, u_val, v_val) =
+                    sample_yuv422_row_pair(row_slice, plane.w, x0 + cx * 2)?;
                 let blk = cx >> 2;
                 let lx = (cx & 3) * 2;
                 y_blocks[blk][row_base + lx] = i32::from(l0) - 128;
                 y_blocks[blk][row_base + lx + 1] = i32::from(l1) - 128;
-                cb_block[row_base + cx] = i32::from(pair[1]) - 128;
-                cr_block[row_base + cx] = i32::from(pair[3]) - 128;
+                cb_block[row_base + cx] = i32::from(u_val) - 128;
+                cr_block[row_base + cx] = i32::from(v_val) - 128;
             }
         }
     }
+    Ok(())
 }
 
 #[inline]
@@ -1046,72 +1210,109 @@ fn expand_bt601_chroma_block(block: &mut [i32; 64]) {
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+fn gather_yuv422_h2v2_interior(
+    plane: YuvPlane<'_>,
+    x0: usize,
+    y0: usize,
+    y_blocks: &mut [[i32; 64]; 4],
+    cb_block: &mut [i32; 64],
+    cr_block: &mut [i32; 64],
+) -> Result<(), CameraError> {
+    ensure_codec(
+        x0 + 16 <= plane.w && y0 + 16 <= plane.h,
+        CameraError::InvalidArg,
+    )?;
+    let req = plane
+        .w
+        .checked_mul(plane.h)
+        .and_then(|p| p.checked_mul(2))
+        .ok_or(CameraError::Overflow)?;
+    ensure_codec(plane.src.len() >= req, CameraError::InvalidArg)?;
+    for cy in 0..8usize {
+        let off0 = ((y0 + cy * 2) * plane.w + x0) * 2;
+        let off1 = ((y0 + cy * 2 + 1) * plane.w + x0) * 2;
+        let (row0, _) = plane.src[off0..off0 + 32].as_chunks::<4>();
+        let (row1, _) = plane.src[off1..off1 + 32].as_chunks::<4>();
+        let v_blk = (cy >> 2) * 2;
+        let r0 = ((cy & 3) * 2) * 8;
+        let r1 = r0 + 8;
+        let c_row = cy * 8;
+        for cx in 0..8usize {
+            let [y00, u0, y01, v0] = row0[cx];
+            let [y10, u1, y11, v1] = row1[cx];
+            let blk = v_blk + (cx >> 2);
+            let lx = (cx & 3) * 2;
+            y_blocks[blk][r0 + lx] = i32::from(y00) - 128;
+            y_blocks[blk][r0 + lx + 1] = i32::from(y01) - 128;
+            y_blocks[blk][r1 + lx] = i32::from(y10) - 128;
+            y_blocks[blk][r1 + lx + 1] = i32::from(y11) - 128;
+            cb_block[c_row + cx] = ((i32::from(u0) + i32::from(u1) + 1) >> 1) - 128;
+            cr_block[c_row + cx] = ((i32::from(v0) + i32::from(v1) + 1) >> 1) - 128;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn gather_yuv422_h2v2_edge(
+    plane: YuvPlane<'_>,
+    x0: usize,
+    y0: usize,
+    y_blocks: &mut [[i32; 64]; 4],
+    cb_block: &mut [i32; 64],
+    cr_block: &mut [i32; 64],
+) -> Result<(), CameraError> {
+    let req = plane
+        .w
+        .checked_mul(plane.h)
+        .and_then(|p| p.checked_mul(2))
+        .ok_or(CameraError::Overflow)?;
+    ensure_codec(plane.w > 0 && plane.h > 0, CameraError::InvalidArg)?;
+    ensure_codec(plane.src.len() >= req, CameraError::InvalidArg)?;
+    let row_bytes = plane.w * 2;
+    for cy in 0..8usize {
+        let py0 = (y0 + cy * 2).min(plane.h - 1);
+        let py1 = (y0 + cy * 2 + 1).min(plane.h - 1);
+        let row0 = &plane.src[py0 * row_bytes..(py0 + 1) * row_bytes];
+        let row1 = &plane.src[py1 * row_bytes..(py1 + 1) * row_bytes];
+        let v_blk = (cy >> 2) * 2;
+        let r0 = ((cy & 3) * 2) * 8;
+        let r1 = r0 + 8;
+        let c_row = cy * 8;
+        for cx in 0..8usize {
+            let pair_x = x0 + cx * 2;
+            let (y00, y01, u0, v0) = sample_yuv422_row_pair(row0, plane.w, pair_x)?;
+            let (y10, y11, u1, v1) = sample_yuv422_row_pair(row1, plane.w, pair_x)?;
+            let blk = v_blk + (cx >> 2);
+            let lx = (cx & 3) * 2;
+            y_blocks[blk][r0 + lx] = i32::from(y00) - 128;
+            y_blocks[blk][r0 + lx + 1] = i32::from(y01) - 128;
+            y_blocks[blk][r1 + lx] = i32::from(y10) - 128;
+            y_blocks[blk][r1 + lx + 1] = i32::from(y11) - 128;
+            cb_block[c_row + cx] = ((i32::from(u0) + i32::from(u1) + 1) >> 1) - 128;
+            cr_block[c_row + cx] = ((i32::from(v0) + i32::from(v1) + 1) >> 1) - 128;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
 fn gather_yuv422_h2v2_mcu(
-    src: &[u8],
-    w: usize,
-    h: usize,
+    plane: YuvPlane<'_>,
     mcu_x: usize,
     mcu_y: usize,
     y_blocks: &mut [[i32; 64]; 4],
     cb_block: &mut [i32; 64],
     cr_block: &mut [i32; 64],
-) {
-    let x0 = mcu_x * 16;
-    let y0 = mcu_y * 16;
-    if x0 + 16 <= w && y0 + 16 <= h {
-        for cy in 0..8usize {
-            let off0 = ((y0 + cy * 2) * w + x0) * 2;
-            let off1 = ((y0 + cy * 2 + 1) * w + x0) * 2;
-            let (row0, _) = src[off0..off0 + 32].as_chunks::<4>();
-            let (row1, _) = src[off1..off1 + 32].as_chunks::<4>();
-            let v_blk = (cy >> 2) * 2;
-            let r0 = ((cy & 3) * 2) * 8;
-            let r1 = r0 + 8;
-            let c_row = cy * 8;
-            for cx in 0..8usize {
-                let [y00, u0, y01, v0] = row0[cx];
-                let [y10, u1, y11, v1] = row1[cx];
-                let blk = v_blk + (cx >> 2);
-                let lx = (cx & 3) * 2;
-                y_blocks[blk][r0 + lx] = i32::from(y00) - 128;
-                y_blocks[blk][r0 + lx + 1] = i32::from(y01) - 128;
-                y_blocks[blk][r1 + lx] = i32::from(y10) - 128;
-                y_blocks[blk][r1 + lx + 1] = i32::from(y11) - 128;
-                cb_block[c_row + cx] = ((i32::from(u0) + i32::from(u1) + 1) >> 1) - 128;
-                cr_block[c_row + cx] = ((i32::from(v0) + i32::from(v1) + 1) >> 1) - 128;
-            }
-        }
+) -> Result<(), CameraError> {
+    ensure_codec(plane.w > 0 && plane.h > 0, CameraError::InvalidArg)?;
+    let x0 = mcu_x.checked_mul(16).ok_or(CameraError::Overflow)?;
+    let y0 = mcu_y.checked_mul(16).ok_or(CameraError::Overflow)?;
+    ensure_codec(!plane.src.is_empty(), CameraError::InvalidArg)?;
+    if x0 + 16 <= plane.w && y0 + 16 <= plane.h {
+        gather_yuv422_h2v2_interior(plane, x0, y0, y_blocks, cb_block, cr_block)
     } else {
-        for cy in 0..8usize {
-            let py0 = (y0 + cy * 2).min(h - 1);
-            let py1 = (y0 + cy * 2 + 1).min(h - 1);
-            let v_blk = (cy >> 2) * 2;
-            let r0 = ((cy & 3) * 2) * 8;
-            let r1 = r0 + 8;
-            let c_row = cy * 8;
-            for cx in 0..8usize {
-                let px_even = (x0 + cx * 2).min(w - 2);
-                let off0 = (py0 * w + px_even) * 2;
-                let off1 = (py1 * w + px_even) * 2;
-                let p0 = &src[off0..off0 + 4];
-                let p1 = &src[off1..off1 + 4];
-                let px0 = (x0 + cx * 2).min(w - 1);
-                let px1 = (x0 + cx * 2 + 1).min(w - 1);
-                let blk = v_blk + (cx >> 2);
-                let lx = (cx & 3) * 2;
-                y_blocks[blk][r0 + lx] =
-                    i32::from(if (px0 & 1) == 0 { p0[0] } else { p0[2] }) - 128;
-                y_blocks[blk][r0 + lx + 1] =
-                    i32::from(if (px1 & 1) == 0 { p0[0] } else { p0[2] }) - 128;
-                y_blocks[blk][r1 + lx] =
-                    i32::from(if (px0 & 1) == 0 { p1[0] } else { p1[2] }) - 128;
-                y_blocks[blk][r1 + lx + 1] =
-                    i32::from(if (px1 & 1) == 0 { p1[0] } else { p1[2] }) - 128;
-                cb_block[c_row + cx] = ((i32::from(p0[1]) + i32::from(p1[1]) + 1) >> 1) - 128;
-                cr_block[c_row + cx] = ((i32::from(p0[3]) + i32::from(p1[3]) + 1) >> 1) - 128;
-            }
-        }
+        gather_yuv422_h2v2_edge(plane, x0, y0, y_blocks, cb_block, cr_block)
     }
 }
 
@@ -1127,52 +1328,196 @@ pub enum Subsampling {
     H2V2,
 }
 
-/// Encodes a 24-bit RGB888 image (`[R, G, B]`) into a baseline JFIF JPEG
-/// stream in `dst`.
-///
-/// Performs zero heap allocations and returns the total JPEG byte length
-/// written to `dst`.
-pub fn encode_rgb888_to_jpeg(
+/// Options controlling unified [`encode_frame_to_jpeg`] /
+/// [`encode_frame_to_jpeg_cb`] encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JpegEncodeOptions {
+    pub quality: u8,
+    pub subsampling: Subsampling,
+    pub yuv_range: YuvRange,
+    pub rgb565_order: crate::yuv::Rgb565Order,
+    pub rgb888_order: crate::yuv::ColorOrder,
+}
+
+impl Default for JpegEncodeOptions {
+    fn default() -> Self {
+        Self {
+            quality: 80,
+            subsampling: Subsampling::H2V1,
+            yuv_range: YuvRange::Full,
+            rgb565_order: crate::yuv::Rgb565Order::BigEndian,
+            rgb888_order: crate::yuv::ColorOrder::Rgb,
+        }
+    }
+}
+
+struct Rgb565McuCtx<'a> {
+    src: &'a [u8],
+    w: usize,
+    h: usize,
+    order: crate::yuv::Rgb565Order,
+}
+
+fn gather_rgb565_mcu(
+    ctx: &Rgb565McuCtx<'_>,
+    bx: usize,
+    by: usize,
+    y_block: &mut [i32; 64],
+    cb_block: &mut [i32; 64],
+    cr_block: &mut [i32; 64],
+) {
+    let base_x = bx * 8;
+    let base_y = by * 8;
+    for py in 0..8usize {
+        let sy = (base_y + py).min(ctx.h - 1);
+        let row_off = sy * ctx.w * 2;
+        let dst_row = py * 8;
+        for px in 0..8usize {
+            let sx = (base_x + px).min(ctx.w - 1);
+            let off = row_off + sx * 2;
+            let (r, g, b) =
+                crate::yuv::unpack_rgb565_full(ctx.src[off], ctx.src[off + 1], ctx.order);
+            let (y, cb, cr) = rgb2yuv(r, g, b);
+            y_block[dst_row + px] = i32::from(y) - 128;
+            cb_block[dst_row + px] = i32::from(cb) - 128;
+            cr_block[dst_row + px] = i32::from(cr) - 128;
+        }
+    }
+}
+
+struct Rgb888McuCtx<'a> {
+    src: &'a [u8],
+    w: usize,
+    h: usize,
+}
+
+fn gather_bgr888_mcu(
+    ctx: &Rgb888McuCtx<'_>,
+    bx: usize,
+    by: usize,
+    y_block: &mut [i32; 64],
+    cb_block: &mut [i32; 64],
+    cr_block: &mut [i32; 64],
+) {
+    let base_x = bx * 8;
+    let base_y = by * 8;
+    for py in 0..8usize {
+        let sy = (base_y + py).min(ctx.h - 1);
+        let row_off = sy * ctx.w * 3;
+        let dst_row = py * 8;
+        for px in 0..8usize {
+            let sx = (base_x + px).min(ctx.w - 1);
+            let off = row_off + sx * 3;
+            let (y, cb, cr) = rgb2yuv(ctx.src[off + 2], ctx.src[off + 1], ctx.src[off]);
+            y_block[dst_row + px] = i32::from(y) - 128;
+            cb_block[dst_row + px] = i32::from(cb) - 128;
+            cr_block[dst_row + px] = i32::from(cr) - 128;
+        }
+    }
+}
+
+fn encode_rgb888_mcu_grid<S: JpegOutputSink>(
+    ctx: &Rgb888McuCtx<'_>,
+    order: crate::yuv::ColorOrder,
+    lum_q: &QuantTable,
+    chroma_q: &QuantTable,
+    writer: &mut JpegBitWriter<S>,
+) -> Result<(), CameraError> {
+    ensure_codec(
+        ctx.w > 0 && ctx.h > 0 && ctx.w <= usize::from(u16::MAX) && ctx.h <= usize::from(u16::MAX),
+        CameraError::InvalidArg,
+    )?;
+    let req = ctx
+        .w
+        .checked_mul(ctx.h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or(CameraError::Overflow)?;
+    ensure_codec(ctx.src.len() >= req, CameraError::InvalidArg)?;
+    let mut last_dc = [0i32; 3];
+    let mut y_blocks = [[0i32; 64]; 1];
+    let mut cb_block = [0i32; 64];
+    let mut cr_block = [0i32; 64];
+    for by in (0..ctx.h.div_ceil(8)).take(MAX_MCU_DIM_8) {
+        for bx in (0..ctx.w.div_ceil(8)).take(MAX_MCU_DIM_8) {
+            if order == crate::yuv::ColorOrder::Bgr {
+                gather_bgr888_mcu(ctx, bx, by, &mut y_blocks[0], &mut cb_block, &mut cr_block);
+            } else {
+                gather_rgb888_mcu(
+                    ctx.src,
+                    ctx.w,
+                    ctx.h,
+                    bx,
+                    by,
+                    &mut y_blocks[0],
+                    &mut cb_block,
+                    &mut cr_block,
+                );
+            }
+            writer.encode_yuv_mcu(
+                &mut y_blocks,
+                &mut cb_block,
+                &mut cr_block,
+                lum_q,
+                chroma_q,
+                &mut last_dc,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_rgb888_to_sink_with_order<S: JpegOutputSink>(
     src: &[u8],
-    dst: &mut [u8],
+    sink: S,
     width: u16,
     height: u16,
     quality: u8,
+    order: crate::yuv::ColorOrder,
 ) -> Result<usize, CameraError> {
-    validate_encode_dims(src.len(), width, height, 3)?;
-    if dst.len() < min_encoded_header_len(3) {
-        return Err(CameraError::BufferTooSmall);
-    }
-
+    let req = validate_encode_dims(src.len(), width, height, 3)?;
+    ensure_codec(src.len() >= req, CameraError::InvalidArg)?;
+    ensure_codec(width > 0 && height > 0, CameraError::InvalidArg)?;
     let lum_q = compute_quant_table(&STD_LUM_QUANT, quality);
     let chroma_q = compute_quant_table(&STD_CHROMA_QUANT, quality);
-
-    let mut writer = JpegBitWriter::new(dst);
+    let mut writer = JpegBitWriter::new(sink);
     writer.emit_headers(width, height, 3, Subsampling::H1V1, &lum_q.q, &chroma_q.q)?;
+    let ctx = Rgb888McuCtx {
+        src,
+        w: usize::from(width),
+        h: usize::from(height),
+    };
+    encode_rgb888_mcu_grid(&ctx, order, &lum_q, &chroma_q, &mut writer)?;
+    writer.finish_eoi()
+}
 
-    let w = width as usize;
-    let h = height as usize;
-    let mcu_cols = w.div_ceil(8);
-    let mcu_rows = h.div_ceil(8);
-
+fn encode_rgb565_to_sink<S: JpegOutputSink>(
+    src: &[u8],
+    sink: S,
+    width: u16,
+    height: u16,
+    quality: u8,
+    order: crate::yuv::Rgb565Order,
+) -> Result<usize, CameraError> {
+    let req = validate_encode_dims(src.len(), width, height, 2)?;
+    ensure_codec(src.len() >= req, CameraError::InvalidArg)?;
+    ensure_codec(width > 0 && height > 0, CameraError::InvalidArg)?;
+    let lum_q = compute_quant_table(&STD_LUM_QUANT, quality);
+    let chroma_q = compute_quant_table(&STD_CHROMA_QUANT, quality);
+    let mut writer = JpegBitWriter::new(sink);
+    writer.emit_headers(width, height, 3, Subsampling::H1V1, &lum_q.q, &chroma_q.q)?;
+    let ctx = Rgb565McuCtx {
+        src,
+        w: usize::from(width),
+        h: usize::from(height),
+        order,
+    };
     let mut last_dc = [0i32; 3];
     let mut y_block = [0i32; 64];
     let mut cb_block = [0i32; 64];
     let mut cr_block = [0i32; 64];
-
-    for by in 0..mcu_rows {
-        for bx in 0..mcu_cols {
-            gather_rgb888_mcu(
-                src,
-                w,
-                h,
-                bx,
-                by,
-                &mut y_block,
-                &mut cb_block,
-                &mut cr_block,
-            );
-
+    for by in 0..ctx.h.div_ceil(8) {
+        for bx in 0..ctx.w.div_ceil(8) {
+            gather_rgb565_mcu(&ctx, bx, by, &mut y_block, &mut cb_block, &mut cr_block);
             writer.encode_block(
                 &mut y_block,
                 &lum_q,
@@ -1196,10 +1541,191 @@ pub fn encode_rgb888_to_jpeg(
             )?;
         }
     }
+    writer.finish_eoi()
+}
 
-    writer.flush_bits()?;
-    writer.emit_marker(M_EOI)?;
-    Ok(writer.pos)
+/// Encodes a 16-bit RGB565 image into baseline JFIF JPEG in `dst`.
+pub fn encode_rgb565_to_jpeg(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+    quality: u8,
+    order: crate::yuv::Rgb565Order,
+) -> Result<usize, CameraError> {
+    validate_encode_dims(src.len(), width, height, 2)?;
+    ensure_codec(
+        dst.len() >= min_encoded_header_len(3),
+        CameraError::BufferTooSmall,
+    )?;
+    encode_rgb565_to_sink(src, SliceSink::new(dst), width, height, quality, order)
+}
+
+/// Streams a 16-bit RGB565 image as baseline JFIF JPEG chunks to callback `cb`.
+pub fn encode_rgb565_to_jpeg_cb<F: FnMut(&[u8]) -> Result<(), CameraError>>(
+    src: &[u8],
+    width: u16,
+    height: u16,
+    quality: u8,
+    order: crate::yuv::Rgb565Order,
+    cb: F,
+) -> Result<usize, CameraError> {
+    encode_rgb565_to_sink(src, CallbackSink::new(cb), width, height, quality, order)
+}
+
+fn encode_frame_to_sink<S: JpegOutputSink>(
+    src: &[u8],
+    mut sink: S,
+    width: u16,
+    height: u16,
+    format: esp32_cam_types::PixelFormat,
+    opts: JpegEncodeOptions,
+) -> Result<usize, CameraError> {
+    ensure_codec(!src.is_empty(), CameraError::InvalidArg)?;
+    ensure_codec(width > 0 && height > 0, CameraError::InvalidArg)?;
+    match format {
+        esp32_cam_types::PixelFormat::Rgb888 => encode_rgb888_to_sink_with_order(
+            src,
+            sink,
+            width,
+            height,
+            opts.quality,
+            opts.rgb888_order,
+        ),
+        esp32_cam_types::PixelFormat::Rgb565 => {
+            encode_rgb565_to_sink(src, sink, width, height, opts.quality, opts.rgb565_order)
+        }
+        esp32_cam_types::PixelFormat::Grayscale => {
+            encode_grayscale_to_sink(src, sink, width, height, opts.quality)
+        }
+        esp32_cam_types::PixelFormat::Yuv422 => encode_yuv422_to_sink(
+            src,
+            sink,
+            width,
+            height,
+            opts.quality,
+            opts.subsampling,
+            opts.yuv_range,
+        ),
+        esp32_cam_types::PixelFormat::Jpeg => {
+            let payload =
+                crate::jpeg_scan::extract_jpeg_payload(src).ok_or(CameraError::CorruptedFrame)?;
+            sink.write_bytes(payload)?;
+            Ok(payload.len())
+        }
+        _ => Err(CameraError::NotSupported),
+    }
+}
+
+/// Unified [`esp32_cam_types::PixelFormat`]-dispatched JPEG encoder
+/// (`fmt2jpg` / `frame2jpg` parity, including validated `Jpeg` passthrough).
+pub fn encode_frame_to_jpeg(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+    format: esp32_cam_types::PixelFormat,
+    opts: JpegEncodeOptions,
+) -> Result<usize, CameraError> {
+    ensure_codec(!dst.is_empty(), CameraError::BufferTooSmall)?;
+    ensure_codec(!src.is_empty(), CameraError::InvalidArg)?;
+    encode_frame_to_sink(src, SliceSink::new(dst), width, height, format, opts)
+}
+
+/// Unified [`esp32_cam_types::PixelFormat`]-dispatched callback JPEG encoder
+/// (`fmt2jpg_cb` / `frame2jpg_cb` parity, including validated `Jpeg` passthrough).
+pub fn encode_frame_to_jpeg_cb<F: FnMut(&[u8]) -> Result<(), CameraError>>(
+    src: &[u8],
+    width: u16,
+    height: u16,
+    format: esp32_cam_types::PixelFormat,
+    opts: JpegEncodeOptions,
+    cb: F,
+) -> Result<usize, CameraError> {
+    ensure_codec(!src.is_empty(), CameraError::InvalidArg)?;
+    ensure_codec(width > 0 && height > 0, CameraError::InvalidArg)?;
+    encode_frame_to_sink(src, CallbackSink::new(cb), width, height, format, opts)
+}
+
+fn encode_rgb888_to_sink<S: JpegOutputSink>(
+    src: &[u8],
+    sink: S,
+    width: u16,
+    height: u16,
+    quality: u8,
+) -> Result<usize, CameraError> {
+    encode_rgb888_to_sink_with_order(
+        src,
+        sink,
+        width,
+        height,
+        quality,
+        crate::yuv::ColorOrder::Rgb,
+    )
+}
+
+/// Encodes a 24-bit RGB888 image (`[R, G, B]`) into a baseline JFIF JPEG
+/// stream in `dst`.
+///
+/// Performs zero heap allocations and returns the total JPEG byte length
+/// written to `dst`.
+pub fn encode_rgb888_to_jpeg(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u16,
+    height: u16,
+    quality: u8,
+) -> Result<usize, CameraError> {
+    validate_encode_dims(src.len(), width, height, 3)?;
+    ensure_codec(
+        dst.len() >= min_encoded_header_len(3),
+        CameraError::BufferTooSmall,
+    )?;
+    encode_rgb888_to_sink(src, SliceSink::new(dst), width, height, quality)
+}
+
+/// Streams a 24-bit RGB888 image (`[R, G, B]`) as baseline JFIF JPEG chunks
+/// to callback `cb` (`fmt2jpg_cb` parity), with zero heap allocations.
+pub fn encode_rgb888_to_jpeg_cb<F: FnMut(&[u8]) -> Result<(), CameraError>>(
+    src: &[u8],
+    width: u16,
+    height: u16,
+    quality: u8,
+    cb: F,
+) -> Result<usize, CameraError> {
+    encode_rgb888_to_sink(src, CallbackSink::new(cb), width, height, quality)
+}
+
+fn encode_grayscale_to_sink<S: JpegOutputSink>(
+    src: &[u8],
+    sink: S,
+    width: u16,
+    height: u16,
+    quality: u8,
+) -> Result<usize, CameraError> {
+    let req = validate_encode_dims(src.len(), width, height, 1)?;
+    ensure_codec(src.len() >= req, CameraError::InvalidArg)?;
+    ensure_codec(width > 0 && height > 0, CameraError::InvalidArg)?;
+    let lum_q = compute_quant_table(&STD_LUM_QUANT, quality);
+    let mut writer = JpegBitWriter::new(sink);
+    writer.emit_headers(width, height, 1, Subsampling::H1V1, &lum_q.q, &[1i32; 64])?;
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let mut last_dc = 0i32;
+    let mut y_block = [0i32; 64];
+    for by in 0..h.div_ceil(8) {
+        for bx in 0..w.div_ceil(8) {
+            gather_grayscale_mcu(src, w, h, bx, by, &mut y_block);
+            writer.encode_block(
+                &mut y_block,
+                &lum_q,
+                &HUFF_DC_LUM,
+                &HUFF_AC_LUM,
+                &mut last_dc,
+            )?;
+        }
+    }
+    writer.finish_eoi()
 }
 
 /// Encodes an 8-bit grayscale image into a single-component baseline JFIF
@@ -1215,39 +1741,23 @@ pub fn encode_grayscale_to_jpeg(
     quality: u8,
 ) -> Result<usize, CameraError> {
     validate_encode_dims(src.len(), width, height, 1)?;
-    if dst.len() < min_encoded_header_len(1) {
-        return Err(CameraError::BufferTooSmall);
-    }
+    ensure_codec(
+        dst.len() >= min_encoded_header_len(1),
+        CameraError::BufferTooSmall,
+    )?;
+    encode_grayscale_to_sink(src, SliceSink::new(dst), width, height, quality)
+}
 
-    let lum_q = compute_quant_table(&STD_LUM_QUANT, quality);
-
-    let mut writer = JpegBitWriter::new(dst);
-    writer.emit_headers(width, height, 1, Subsampling::H1V1, &lum_q.q, &[1i32; 64])?;
-
-    let w = width as usize;
-    let h = height as usize;
-    let mcu_cols = w.div_ceil(8);
-    let mcu_rows = h.div_ceil(8);
-
-    let mut last_dc = 0i32;
-    let mut y_block = [0i32; 64];
-
-    for by in 0..mcu_rows {
-        for bx in 0..mcu_cols {
-            gather_grayscale_mcu(src, w, h, bx, by, &mut y_block);
-            writer.encode_block(
-                &mut y_block,
-                &lum_q,
-                &HUFF_DC_LUM,
-                &HUFF_AC_LUM,
-                &mut last_dc,
-            )?;
-        }
-    }
-
-    writer.flush_bits()?;
-    writer.emit_marker(M_EOI)?;
-    Ok(writer.pos)
+/// Streams an 8-bit grayscale image as baseline JFIF JPEG chunks to callback
+/// `cb` (`fmt2jpg_cb` parity), with zero heap allocations.
+pub fn encode_grayscale_to_jpeg_cb<F: FnMut(&[u8]) -> Result<(), CameraError>>(
+    src: &[u8],
+    width: u16,
+    height: u16,
+    quality: u8,
+    cb: F,
+) -> Result<usize, CameraError> {
+    encode_grayscale_to_sink(src, CallbackSink::new(cb), width, height, quality)
 }
 
 /// Encodes a full-range packed YUV422 (YUYV: `[Y0, U, Y1, V]`) image into a
@@ -1271,8 +1781,189 @@ pub fn encode_yuv422_to_jpeg_subsampled(
     )
 }
 
-/// Encodes a packed YUV422 (YUYV: `[Y0, U, Y1, V]`) image into a baseline
-/// JFIF JPEG stream in `dst` using `subsampling` and input `range`.
+fn encode_yuv422_to_sink<S: JpegOutputSink>(
+    src: &[u8],
+    sink: S,
+    width: u16,
+    height: u16,
+    quality: u8,
+    subsampling: Subsampling,
+    range: YuvRange,
+) -> Result<usize, CameraError> {
+    ensure_codec(width > 0 && height > 0, CameraError::InvalidArg)?;
+    let req = validate_encode_dims(src.len(), width, height, 2)?;
+    ensure_codec(src.len() >= req, CameraError::InvalidArg)?;
+    let lum_q = compute_quant_table(&STD_LUM_QUANT, quality);
+    let chroma_q = compute_quant_table(&STD_CHROMA_QUANT, quality);
+    let mut writer = JpegBitWriter::new(sink);
+    writer.emit_headers(width, height, 3, subsampling, &lum_q.q, &chroma_q.q)?;
+    let mut last_dc = [0i32; 3];
+    let mut cb_block = [0i32; 64];
+    let mut cr_block = [0i32; 64];
+    let ctx = YuvGridCtx {
+        src,
+        w: usize::from(width),
+        h: usize::from(height),
+        range,
+        lum_q: &lum_q,
+        chroma_q: &chroma_q,
+    };
+    match subsampling {
+        Subsampling::H1V1 => {
+            encode_yuv422_h1v1_ctx(
+                &ctx,
+                &mut last_dc,
+                &mut cb_block,
+                &mut cr_block,
+                &mut writer,
+            )?;
+        }
+        Subsampling::H2V1 => {
+            encode_yuv422_h2v1_ctx(
+                &ctx,
+                &mut last_dc,
+                &mut cb_block,
+                &mut cr_block,
+                &mut writer,
+            )?;
+        }
+        Subsampling::H2V2 => {
+            encode_yuv422_h2v2_ctx(
+                &ctx,
+                &mut last_dc,
+                &mut cb_block,
+                &mut cr_block,
+                &mut writer,
+            )?;
+        }
+    }
+    writer.finish_eoi()
+}
+
+struct YuvGridCtx<'a> {
+    src: &'a [u8],
+    w: usize,
+    h: usize,
+    range: YuvRange,
+    lum_q: &'a QuantTable,
+    chroma_q: &'a QuantTable,
+}
+
+fn encode_yuv422_h1v1_ctx<S: JpegOutputSink>(
+    ctx: &YuvGridCtx<'_>,
+    last_dc: &mut [i32; 3],
+    cb_block: &mut [i32; 64],
+    cr_block: &mut [i32; 64],
+    writer: &mut JpegBitWriter<S>,
+) -> Result<(), CameraError> {
+    ensure_codec(ctx.w > 0 && ctx.h > 0, CameraError::InvalidArg)?;
+    ensure_codec(!ctx.src.is_empty(), CameraError::InvalidArg)?;
+    let plane = YuvPlane {
+        src: ctx.src,
+        w: ctx.w,
+        h: ctx.h,
+    };
+    let mut y_block = [[0i32; 64]; 1];
+    for by in (0..ctx.h.div_ceil(8)).take(MAX_MCU_DIM_8) {
+        for bx in (0..ctx.w.div_ceil(8)).take(MAX_MCU_DIM_8) {
+            gather_yuv422_h1v1_mcu(plane, bx, by, &mut y_block[0], cb_block, cr_block)?;
+            if matches!(ctx.range, YuvRange::Bt601Limited) {
+                expand_bt601_luma_block(&mut y_block[0]);
+                expand_bt601_chroma_block(cb_block);
+                expand_bt601_chroma_block(cr_block);
+            }
+            writer.encode_yuv_mcu(
+                &mut y_block,
+                cb_block,
+                cr_block,
+                ctx.lum_q,
+                ctx.chroma_q,
+                last_dc,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_yuv422_h2v1_ctx<S: JpegOutputSink>(
+    ctx: &YuvGridCtx<'_>,
+    last_dc: &mut [i32; 3],
+    cb_block: &mut [i32; 64],
+    cr_block: &mut [i32; 64],
+    writer: &mut JpegBitWriter<S>,
+) -> Result<(), CameraError> {
+    ensure_codec(ctx.w > 0 && ctx.h > 0, CameraError::InvalidArg)?;
+    ensure_codec(!ctx.src.is_empty(), CameraError::InvalidArg)?;
+    let plane = YuvPlane {
+        src: ctx.src,
+        w: ctx.w,
+        h: ctx.h,
+    };
+    let mut y2 = [[0i32; 64]; 2];
+    for by in (0..ctx.h.div_ceil(8)).take(MAX_MCU_DIM_8) {
+        for bx in (0..ctx.w.div_ceil(16)).take(MAX_MCU_DIM_16) {
+            gather_yuv422_h2v1_mcu(plane, bx, by, &mut y2, cb_block, cr_block)?;
+            if matches!(ctx.range, YuvRange::Bt601Limited) {
+                for blk in &mut y2 {
+                    expand_bt601_luma_block(blk);
+                }
+                expand_bt601_chroma_block(cb_block);
+                expand_bt601_chroma_block(cr_block);
+            }
+            writer.encode_yuv_mcu(
+                &mut y2,
+                cb_block,
+                cr_block,
+                ctx.lum_q,
+                ctx.chroma_q,
+                last_dc,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_yuv422_h2v2_ctx<S: JpegOutputSink>(
+    ctx: &YuvGridCtx<'_>,
+    last_dc: &mut [i32; 3],
+    cb_block: &mut [i32; 64],
+    cr_block: &mut [i32; 64],
+    writer: &mut JpegBitWriter<S>,
+) -> Result<(), CameraError> {
+    ensure_codec(ctx.w > 0 && ctx.h > 0, CameraError::InvalidArg)?;
+    ensure_codec(!ctx.src.is_empty(), CameraError::InvalidArg)?;
+    let plane = YuvPlane {
+        src: ctx.src,
+        w: ctx.w,
+        h: ctx.h,
+    };
+    let mut y_blocks = [[0i32; 64]; 4];
+    for by in (0..ctx.h.div_ceil(16)).take(MAX_MCU_DIM_16) {
+        for bx in (0..ctx.w.div_ceil(16)).take(MAX_MCU_DIM_16) {
+            gather_yuv422_h2v2_mcu(plane, bx, by, &mut y_blocks, cb_block, cr_block)?;
+            if matches!(ctx.range, YuvRange::Bt601Limited) {
+                for blk in &mut y_blocks {
+                    expand_bt601_luma_block(blk);
+                }
+                expand_bt601_chroma_block(cb_block);
+                expand_bt601_chroma_block(cr_block);
+            }
+            writer.encode_yuv_mcu(
+                &mut y_blocks,
+                cb_block,
+                cr_block,
+                ctx.lum_q,
+                ctx.chroma_q,
+                last_dc,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Encodes a packed YUV422 (YUYV: `[Y0, U, Y1, V]`, with trailing `[Y0, U]`
+/// and `V = 128` on odd widths) image into a baseline JFIF JPEG stream in `dst`
+/// using `subsampling` and input `range`.
 ///
 /// When `range` is [`YuvRange::Bt601Limited`], limited-range studio YCbCr
 /// (`Y` in `16..=235`, `Cb`/`Cr` in `16..=240`) is expanded to full-range
@@ -1291,126 +1982,45 @@ pub fn encode_yuv422_to_jpeg_with_range(
     subsampling: Subsampling,
     range: YuvRange,
 ) -> Result<usize, CameraError> {
-    if (width & 1) != 0 {
-        return Err(CameraError::InvalidArg);
-    }
-    validate_encode_dims(src.len(), width, height, 2)?;
-    if dst.len() < min_encoded_header_len(3) {
-        return Err(CameraError::BufferTooSmall);
-    }
+    ensure_codec(width > 0 && height > 0, CameraError::InvalidArg)?;
+    let req = validate_encode_dims(src.len(), width, height, 2)?;
+    ensure_codec(src.len() >= req, CameraError::InvalidArg)?;
+    ensure_codec(
+        dst.len() >= min_encoded_header_len(3),
+        CameraError::BufferTooSmall,
+    )?;
+    encode_yuv422_to_sink(
+        src,
+        SliceSink::new(dst),
+        width,
+        height,
+        quality,
+        subsampling,
+        range,
+    )
+}
 
-    let lum_q = compute_quant_table(&STD_LUM_QUANT, quality);
-    let chroma_q = compute_quant_table(&STD_CHROMA_QUANT, quality);
-
-    let mut writer = JpegBitWriter::new(dst);
-    writer.emit_headers(width, height, 3, subsampling, &lum_q.q, &chroma_q.q)?;
-
-    let w = width as usize;
-    let h = height as usize;
-    let mut last_dc = [0i32; 3];
-    let mut cb_block = [0i32; 64];
-    let mut cr_block = [0i32; 64];
-
-    match subsampling {
-        Subsampling::H1V1 => {
-            let mut y_block = [[0i32; 64]; 1];
-            for by in 0..h.div_ceil(8) {
-                for bx in 0..w.div_ceil(8) {
-                    gather_yuv422_h1v1_mcu(
-                        src,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        &mut y_block[0],
-                        &mut cb_block,
-                        &mut cr_block,
-                    );
-                    if matches!(range, YuvRange::Bt601Limited) {
-                        expand_bt601_luma_block(&mut y_block[0]);
-                        expand_bt601_chroma_block(&mut cb_block);
-                        expand_bt601_chroma_block(&mut cr_block);
-                    }
-                    writer.encode_yuv_mcu(
-                        &mut y_block,
-                        &mut cb_block,
-                        &mut cr_block,
-                        &lum_q,
-                        &chroma_q,
-                        &mut last_dc,
-                    )?;
-                }
-            }
-        }
-        Subsampling::H2V1 => {
-            let mut y2 = [[0i32; 64]; 2];
-            for by in 0..h.div_ceil(8) {
-                for bx in 0..w.div_ceil(16) {
-                    gather_yuv422_h2v1_mcu(
-                        src,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        &mut y2,
-                        &mut cb_block,
-                        &mut cr_block,
-                    );
-                    if matches!(range, YuvRange::Bt601Limited) {
-                        for blk in &mut y2 {
-                            expand_bt601_luma_block(blk);
-                        }
-                        expand_bt601_chroma_block(&mut cb_block);
-                        expand_bt601_chroma_block(&mut cr_block);
-                    }
-                    writer.encode_yuv_mcu(
-                        &mut y2,
-                        &mut cb_block,
-                        &mut cr_block,
-                        &lum_q,
-                        &chroma_q,
-                        &mut last_dc,
-                    )?;
-                }
-            }
-        }
-        Subsampling::H2V2 => {
-            let mut y_blocks = [[0i32; 64]; 4];
-            for by in 0..h.div_ceil(16) {
-                for bx in 0..w.div_ceil(16) {
-                    gather_yuv422_h2v2_mcu(
-                        src,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        &mut y_blocks,
-                        &mut cb_block,
-                        &mut cr_block,
-                    );
-                    if matches!(range, YuvRange::Bt601Limited) {
-                        for blk in &mut y_blocks {
-                            expand_bt601_luma_block(blk);
-                        }
-                        expand_bt601_chroma_block(&mut cb_block);
-                        expand_bt601_chroma_block(&mut cr_block);
-                    }
-                    writer.encode_yuv_mcu(
-                        &mut y_blocks,
-                        &mut cb_block,
-                        &mut cr_block,
-                        &lum_q,
-                        &chroma_q,
-                        &mut last_dc,
-                    )?;
-                }
-            }
-        }
-    }
-
-    writer.flush_bits()?;
-    writer.emit_marker(M_EOI)?;
-    Ok(writer.pos)
+/// Streams a packed YUV422 (YUYV: `[Y0, U, Y1, V]`) image as baseline JFIF
+/// JPEG chunks to callback `cb` (`fmt2jpg_cb` parity), with zero heap
+/// allocations.
+pub fn encode_yuv422_to_jpeg_cb<F: FnMut(&[u8]) -> Result<(), CameraError>>(
+    src: &[u8],
+    width: u16,
+    height: u16,
+    quality: u8,
+    subsampling: Subsampling,
+    range: YuvRange,
+    cb: F,
+) -> Result<usize, CameraError> {
+    encode_yuv422_to_sink(
+        src,
+        CallbackSink::new(cb),
+        width,
+        height,
+        quality,
+        subsampling,
+        range,
+    )
 }
 
 /// Encodes a packed YUV422 (YUYV: `[Y0, U, Y1, V]`) image into a baseline
@@ -1901,12 +2511,103 @@ impl<'a> JpegBitReader<'a> {
         }
         Ok(())
     }
+
+    fn skip_ac_block(&mut self, ac_huff: &DecHuffTable) -> Result<(), CameraError> {
+        ensure_codec(ac_huff.valid, CameraError::CodecError)?;
+        let mut k = 1usize;
+        for _ in 0..64 {
+            if k >= 64 {
+                break;
+            }
+            let rs = self.decode_huff(ac_huff)?;
+            let r = (rs >> 4) as usize;
+            let s = (rs & 0x0F) as u32;
+            if s == 0 {
+                if r == 0 {
+                    k = 64;
+                    break;
+                }
+                if r == 15 {
+                    ensure_codec(k + 16 <= 64, CameraError::CorruptedFrame)?;
+                    k += 16;
+                    continue;
+                }
+                return Err(CameraError::CodecError);
+            }
+            ensure_codec(s <= 10, CameraError::CodecError)?;
+            ensure_codec(k + r < 64, CameraError::CodecError)?;
+            // R7-7: Discard decoded AC coefficient bits while advancing the bitstream cursor.
+            let _ = self.get_bits(s)?;
+            k += r + 1;
+        }
+        ensure_codec(k == 64, CameraError::CodecError)?;
+        Ok(())
+    }
+
+    fn decode_block_dc_only(
+        &mut self,
+        qtable: &[u8; 64],
+        dc_huff: &DecDcHuffTable,
+        ac_huff: &DecHuffTable,
+        last_dc: &mut i32,
+        out_pixels: &mut [u8; 64],
+    ) -> Result<(), CameraError> {
+        ensure_codec(dc_huff.valid, CameraError::CodecError)?;
+        let dc_nbits = self.decode_huff_dc(dc_huff)? as u32;
+        ensure_codec(dc_nbits <= 11, CameraError::CodecError)?;
+        let dc_diff = self.receive_extend(dc_nbits)?;
+        let dc_val = last_dc.saturating_add(dc_diff).clamp(-2048, 2047);
+        *last_dc = dc_val;
+        let f0 = dc_val
+            .saturating_mul(i32::from(qtable[0]))
+            .clamp(-2047, 2047);
+        self.skip_ac_block(ac_huff)?;
+        let w0 = (f0 << ROW_BITS).clamp(-16384, 16384);
+        let shift = (CONST_BITS + ROW_BITS + 3) as u32;
+        out_pixels[0] = (dct_descale_i32(w0 << CONST_BITS, shift) + 128).clamp(0, 255) as u8;
+        Ok(())
+    }
+}
+
+/// Power-of-two downscale factor for baseline JPEG decoding (`jpg_scale_t` parity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JpegScale {
+    /// Full resolution (`1:1`).
+    #[default]
+    None = 0,
+    /// Half resolution (`1:2`).
+    Half = 1,
+    /// Quarter resolution (`1:4`).
+    Quarter = 2,
+    /// Eighth resolution (`1:8`, DC-only fast path skipping `idct_2d`).
+    Eighth = 3,
+}
+
+impl JpegScale {
+    /// Returns the bit shift for this scale factor (`0..=3`).
+    #[inline]
+    pub const fn shift(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Half => 1,
+            Self::Quarter => 2,
+            Self::Eighth => 3,
+        }
+    }
+
+    /// Computes the scaled output `(width, height)` (`div_ceil(1 << shift)`).
+    #[inline]
+    pub const fn scaled_dims(self, width: u16, height: u16) -> (u16, u16) {
+        let div = 1u16 << self.shift();
+        (width.div_ceil(div), height.div_ceil(div))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeOutputFormat {
     Rgb888,
     Rgb565,
+    Rgb565Le,
     Bmp24,
 }
 
@@ -1937,6 +2638,18 @@ impl PixelSink for Rgb565Sink {
     fn write_rgb(chunk: &mut [u8], r: u8, g: u8, b: u8) {
         chunk[0] = (r & 0xF8) | (g >> 5);
         chunk[1] = ((g & 0x1C) << 3) | (b >> 3);
+    }
+}
+
+struct Rgb565LeSink;
+
+impl PixelSink for Rgb565LeSink {
+    const BPP: usize = 2;
+
+    #[inline(always)]
+    fn write_rgb(chunk: &mut [u8], r: u8, g: u8, b: u8) {
+        chunk[0] = ((g & 0x1C) << 3) | (b >> 3);
+        chunk[1] = (r & 0xF8) | (g >> 5);
     }
 }
 
@@ -1997,11 +2710,209 @@ fn write_mcu_pixels<S: PixelSink>(
     }
 }
 
+struct ScaledMcuCtx<'a> {
+    out_w: usize,
+    out_h: usize,
+    img_x0: usize,
+    img_y0: usize,
+    mcu_w: usize,
+    mcu_h: usize,
+    valid_w: usize,
+    valid_h: usize,
+    num_components: usize,
+    h_shift: usize,
+    v_shift: usize,
+    scale: JpegScale,
+    y_blocks: &'a [[u8; 64]; 4],
+    cb_block: &'a [u8; 64],
+    cr_block: &'a [u8; 64],
+}
+
+#[inline]
+fn sample_scaled_ycbcr(ctx: &ScaledMcuCtx<'_>, sx: usize, sy: usize) -> (u8, u8, u8) {
+    let shift = ctx.scale.shift() as usize;
+    let x0 = sx << shift;
+    let x1 = ((sx + 1) << shift).min(ctx.valid_w);
+    let y0 = sy << shift;
+    let y1 = ((sy + 1) << shift).min(ctx.valid_h);
+    let mut sum_y = 0u32;
+    let mut sum_cb = 0u32;
+    let mut sum_cr = 0u32;
+    let mut count = 0u32;
+    for py in y0..y1 {
+        let y_row_blk = (py >> 3) << ctx.h_shift;
+        let y_sub_row = (py & 7) << 3;
+        let cy_row = (py >> ctx.v_shift) << 3;
+        for px in x0..x1 {
+            let y_blk_idx = y_row_blk + (px >> 3);
+            let y_sub_idx = y_sub_row + (px & 7);
+            sum_y += u32::from(ctx.y_blocks[y_blk_idx][y_sub_idx]);
+            if ctx.num_components > 1 {
+                let c_idx = cy_row + (px >> ctx.h_shift);
+                sum_cb += u32::from(ctx.cb_block[c_idx]);
+                sum_cr += u32::from(ctx.cr_block[c_idx]);
+            }
+            count += 1;
+        }
+    }
+    let half = count >> 1;
+    let y_avg = ((sum_y + half) / count) as u8;
+    if ctx.num_components == 1 {
+        (y_avg, 128, 128)
+    } else {
+        (
+            y_avg,
+            ((sum_cb + half) / count) as u8,
+            ((sum_cr + half) / count) as u8,
+        )
+    }
+}
+
+fn write_mcu_pixels_scaled<S: PixelSink>(
+    dst: &mut [u8],
+    base_offset: usize,
+    row_stride_bytes: usize,
+    ctx: &ScaledMcuCtx<'_>,
+) -> Result<(), CameraError> {
+    let shift = ctx.scale.shift() as usize;
+    let out_x0 = ctx.img_x0 >> shift;
+    let out_y0 = ctx.img_y0 >> shift;
+    ensure_codec(
+        out_x0 < ctx.out_w && out_y0 < ctx.out_h,
+        CameraError::CodecError,
+    )?;
+    let scaled_w = (ctx.out_w - out_x0).min(ctx.mcu_w >> shift);
+    let scaled_h = (ctx.out_h - out_y0).min(ctx.mcu_h >> shift);
+    ensure_codec(scaled_w > 0 && scaled_h > 0, CameraError::CodecError)?;
+    for sy in 0..scaled_h {
+        let row_start = base_offset + (out_y0 + sy) * row_stride_bytes + out_x0 * S::BPP;
+        let row_slice = &mut dst[row_start..row_start + scaled_w * S::BPP];
+        for (sx, chunk) in row_slice.chunks_exact_mut(S::BPP).enumerate() {
+            let (y_val, cb_val, cr_val) = if ctx.scale == JpegScale::Eighth {
+                let y_blk_idx = (sy << ctx.h_shift) + sx;
+                (ctx.y_blocks[y_blk_idx][0], ctx.cb_block[0], ctx.cr_block[0])
+            } else {
+                sample_scaled_ycbcr(ctx, sx, sy)
+            };
+            if ctx.num_components == 1 {
+                S::write_rgb(chunk, y_val, y_val, y_val);
+            } else {
+                let (r, g, b) = jfif_ycbcr_to_rgb(y_val, cb_val, cr_val);
+                S::write_rgb(chunk, r, g, b);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compute_decode_dst_layout(
+    out_w: u16,
+    out_h: u16,
+    out_fmt: DecodeOutputFormat,
+) -> Result<(usize, usize), CameraError> {
+    ensure_codec(out_w > 0 && out_h > 0, CameraError::CodecError)?;
+    let w32 = u32::from(out_w);
+    let h32 = u32::from(out_h);
+    let pixels32 = w32.checked_mul(h32).ok_or(CameraError::Overflow)?;
+    ensure_codec(pixels32 > 0, CameraError::CodecError)?;
+    match out_fmt {
+        DecodeOutputFormat::Rgb888 => {
+            let bytes = pixels32.checked_mul(3).ok_or(CameraError::Overflow)?;
+            Ok((
+                usize::try_from(bytes).map_err(|_| CameraError::Overflow)?,
+                0usize,
+            ))
+        }
+        DecodeOutputFormat::Rgb565 | DecodeOutputFormat::Rgb565Le => {
+            let bytes = pixels32.checked_mul(2).ok_or(CameraError::Overflow)?;
+            Ok((
+                usize::try_from(bytes).map_err(|_| CameraError::Overflow)?,
+                0usize,
+            ))
+        }
+        DecodeOutputFormat::Bmp24 => {
+            let row_bytes = w32.checked_mul(3).ok_or(CameraError::Overflow)?;
+            let stride = row_bytes.checked_add(3).ok_or(CameraError::Overflow)? & !3u32;
+            let img_size = stride.checked_mul(h32).ok_or(CameraError::Overflow)?;
+            let total = (BMP_HEADER_LEN as u32)
+                .checked_add(img_size)
+                .ok_or(CameraError::Overflow)?;
+            ensure_codec(total <= i32::MAX as u32, CameraError::Overflow)?;
+            Ok((
+                usize::try_from(total).map_err(|_| CameraError::Overflow)?,
+                usize::try_from(stride).map_err(|_| CameraError::Overflow)?,
+            ))
+        }
+    }
+}
+
+#[inline]
+fn write_mcu_full<S: PixelSink>(
+    dst: &mut [u8],
+    base_offset: usize,
+    row_stride_bytes: usize,
+    ctx: &ScaledMcuCtx<'_>,
+) {
+    write_mcu_pixels::<S>(
+        dst,
+        base_offset,
+        row_stride_bytes,
+        ctx.img_x0,
+        ctx.img_y0,
+        ctx.valid_w,
+        ctx.valid_h,
+        ctx.num_components,
+        ctx.h_shift,
+        ctx.v_shift,
+        ctx.y_blocks,
+        ctx.cb_block,
+        ctx.cr_block,
+    );
+}
+
+fn emit_mcu_output(
+    dst: &mut [u8],
+    out_fmt: DecodeOutputFormat,
+    bmp_row_stride: usize,
+    ctx: &ScaledMcuCtx<'_>,
+) -> Result<(), CameraError> {
+    ensure_codec(ctx.out_w > 0 && ctx.out_h > 0, CameraError::CodecError)?;
+    ensure_codec(!dst.is_empty(), CameraError::BufferTooSmall)?;
+    if ctx.scale == JpegScale::None {
+        match out_fmt {
+            DecodeOutputFormat::Rgb888 => write_mcu_full::<Rgb888Sink>(dst, 0, ctx.out_w * 3, ctx),
+            DecodeOutputFormat::Rgb565 => write_mcu_full::<Rgb565Sink>(dst, 0, ctx.out_w * 2, ctx),
+            DecodeOutputFormat::Rgb565Le => {
+                write_mcu_full::<Rgb565LeSink>(dst, 0, ctx.out_w * 2, ctx);
+            }
+            DecodeOutputFormat::Bmp24 => {
+                write_mcu_full::<Bmp24Sink>(dst, BMP_HEADER_LEN, bmp_row_stride, ctx);
+            }
+        }
+        return Ok(());
+    }
+    match out_fmt {
+        DecodeOutputFormat::Rgb888 => {
+            write_mcu_pixels_scaled::<Rgb888Sink>(dst, 0, ctx.out_w * 3, ctx)
+        }
+        DecodeOutputFormat::Rgb565 => {
+            write_mcu_pixels_scaled::<Rgb565Sink>(dst, 0, ctx.out_w * 2, ctx)
+        }
+        DecodeOutputFormat::Rgb565Le => {
+            write_mcu_pixels_scaled::<Rgb565LeSink>(dst, 0, ctx.out_w * 2, ctx)
+        }
+        DecodeOutputFormat::Bmp24 => {
+            write_mcu_pixels_scaled::<Bmp24Sink>(dst, BMP_HEADER_LEN, bmp_row_stride, ctx)
+        }
+    }
+}
+
 fn decode_jpeg_internal(
     src: &[u8],
     dst: &mut [u8],
     out_fmt: DecodeOutputFormat,
     expected_dims: Option<(u16, u16)>,
+    scale: JpegScale,
 ) -> Result<(u16, u16, usize), CameraError> {
     if src.len() < 4 || src[0] != 0xFF || src[1] != M_SOI {
         return Err(CameraError::CorruptedFrame);
@@ -2228,41 +3139,8 @@ fn decode_jpeg_internal(
     }
 
     let scan_start = sos_payload_pos.ok_or(CameraError::CorruptedFrame)?;
-    let w32 = width as u32;
-    let h32 = height as u32;
-    let pixels32 = w32.checked_mul(h32).ok_or(CameraError::Overflow)?;
-
-    let (required_dst_len, bmp_row_stride) = match out_fmt {
-        DecodeOutputFormat::Rgb888 => {
-            let bytes = pixels32.checked_mul(3).ok_or(CameraError::Overflow)?;
-            (
-                usize::try_from(bytes).map_err(|_| CameraError::Overflow)?,
-                0usize,
-            )
-        }
-        DecodeOutputFormat::Rgb565 => {
-            let bytes = pixels32.checked_mul(2).ok_or(CameraError::Overflow)?;
-            (
-                usize::try_from(bytes).map_err(|_| CameraError::Overflow)?,
-                0usize,
-            )
-        }
-        DecodeOutputFormat::Bmp24 => {
-            let row_bytes = w32.checked_mul(3).ok_or(CameraError::Overflow)?;
-            let stride = row_bytes.checked_add(3).ok_or(CameraError::Overflow)? & !3u32;
-            let img_size = stride.checked_mul(h32).ok_or(CameraError::Overflow)?;
-            let total = (BMP_HEADER_LEN as u32)
-                .checked_add(img_size)
-                .ok_or(CameraError::Overflow)?;
-            if total > i32::MAX as u32 {
-                return Err(CameraError::Overflow);
-            }
-            (
-                usize::try_from(total).map_err(|_| CameraError::Overflow)?,
-                usize::try_from(stride).map_err(|_| CameraError::Overflow)?,
-            )
-        }
-    };
+    let (out_w, out_h) = scale.scaled_dims(width, height);
+    let (required_dst_len, bmp_row_stride) = compute_decode_dst_layout(out_w, out_h, out_fmt)?;
 
     if dst.len() < required_dst_len {
         return Err(CameraError::BufferTooSmall);
@@ -2270,10 +3148,10 @@ fn decode_jpeg_internal(
 
     if out_fmt == DecodeOutputFormat::Bmp24 {
         let img_size = (required_dst_len - BMP_HEADER_LEN) as u32;
-        write_bmp_header(dst, width, height, 24, img_size, 0)?;
-        let row_stride = (width as usize) * 3;
+        write_bmp_header(dst, out_w, out_h, 24, img_size, 0)?;
+        let row_stride = (out_w as usize) * 3;
         if bmp_row_stride > row_stride {
-            for y in 0..(height as usize) {
+            for y in 0..(out_h as usize) {
                 let row_start = BMP_HEADER_LEN + y * bmp_row_stride;
                 dst[row_start + row_stride..row_start + bmp_row_stride].fill(0);
             }
@@ -2341,34 +3219,36 @@ fn decode_jpeg_internal(
             }
 
             let y_count = max_h_samp * max_v_samp;
+            let dc_only = scale == JpegScale::Eighth;
             for &comp_idx in sos_order.iter().take(num_components) {
                 let comp = &comps[comp_idx];
+                let qt = &qtables[comp.quant_idx as usize];
+                let dch = &dc_tables[comp.dc_idx as usize];
+                let ach = &ac_tables[comp.ac_idx as usize];
                 if comp_idx == 0 {
                     for y_blk in y_blocks.iter_mut().take(y_count) {
-                        reader.decode_block(
-                            &qtables[comp.quant_idx as usize],
-                            &dc_tables[comp.dc_idx as usize],
-                            &ac_tables[comp.ac_idx as usize],
-                            &mut last_dc[0],
-                            y_blk,
-                        )?;
+                        if dc_only {
+                            reader.decode_block_dc_only(qt, dch, ach, &mut last_dc[0], y_blk)?;
+                        } else {
+                            reader.decode_block(qt, dch, ach, &mut last_dc[0], y_blk)?;
+                        }
                     }
                 } else if comp_idx == 1 {
-                    reader.decode_block(
-                        &qtables[comp.quant_idx as usize],
-                        &dc_tables[comp.dc_idx as usize],
-                        &ac_tables[comp.ac_idx as usize],
-                        &mut last_dc[1],
-                        &mut cb_block,
-                    )?;
+                    if dc_only {
+                        reader.decode_block_dc_only(
+                            qt,
+                            dch,
+                            ach,
+                            &mut last_dc[1],
+                            &mut cb_block,
+                        )?;
+                    } else {
+                        reader.decode_block(qt, dch, ach, &mut last_dc[1], &mut cb_block)?;
+                    }
+                } else if dc_only {
+                    reader.decode_block_dc_only(qt, dch, ach, &mut last_dc[2], &mut cr_block)?;
                 } else {
-                    reader.decode_block(
-                        &qtables[comp.quant_idx as usize],
-                        &dc_tables[comp.dc_idx as usize],
-                        &ac_tables[comp.ac_idx as usize],
-                        &mut last_dc[2],
-                        &mut cr_block,
-                    )?;
+                    reader.decode_block(qt, dch, ach, &mut last_dc[2], &mut cr_block)?;
                 }
             }
 
@@ -2376,54 +3256,24 @@ fn decode_jpeg_internal(
             let img_y0 = mcu_y * mcu_h;
             let valid_w = (w - img_x0).min(mcu_w);
             let valid_h = (h - img_y0).min(mcu_h);
-
-            match out_fmt {
-                DecodeOutputFormat::Rgb888 => write_mcu_pixels::<Rgb888Sink>(
-                    dst,
-                    0,
-                    w * 3,
-                    img_x0,
-                    img_y0,
-                    valid_w,
-                    valid_h,
-                    num_components,
-                    h_shift,
-                    v_shift,
-                    &y_blocks,
-                    &cb_block,
-                    &cr_block,
-                ),
-                DecodeOutputFormat::Rgb565 => write_mcu_pixels::<Rgb565Sink>(
-                    dst,
-                    0,
-                    w * 2,
-                    img_x0,
-                    img_y0,
-                    valid_w,
-                    valid_h,
-                    num_components,
-                    h_shift,
-                    v_shift,
-                    &y_blocks,
-                    &cb_block,
-                    &cr_block,
-                ),
-                DecodeOutputFormat::Bmp24 => write_mcu_pixels::<Bmp24Sink>(
-                    dst,
-                    BMP_HEADER_LEN,
-                    bmp_row_stride,
-                    img_x0,
-                    img_y0,
-                    valid_w,
-                    valid_h,
-                    num_components,
-                    h_shift,
-                    v_shift,
-                    &y_blocks,
-                    &cb_block,
-                    &cr_block,
-                ),
-            }
+            let mcu_ctx = ScaledMcuCtx {
+                out_w: usize::from(out_w),
+                out_h: usize::from(out_h),
+                img_x0,
+                img_y0,
+                mcu_w,
+                mcu_h,
+                valid_w,
+                valid_h,
+                num_components,
+                h_shift,
+                v_shift,
+                scale,
+                y_blocks: &y_blocks,
+                cb_block: &cb_block,
+                cr_block: &cr_block,
+            };
+            emit_mcu_output(dst, out_fmt, bmp_row_stride, &mcu_ctx)?;
 
             mcu_counter = mcu_counter.wrapping_add(1);
         }
@@ -2450,7 +3300,40 @@ fn decode_jpeg_internal(
         }
     }
 
-    Ok((width, height, required_dst_len))
+    Ok((out_w, out_h, required_dst_len))
+}
+
+/// Decodes a baseline JPEG image from `src` into 24-bit RGB888 (`[R, G, B]`)
+/// in `dst` at the requested power-of-two [`JpegScale`] (`jpg2rgb888` parity).
+///
+/// Returns `(out_width, out_height, bytes_written)`.
+pub fn decode_jpeg_to_rgb888_scaled(
+    src: &[u8],
+    dst: &mut [u8],
+    scale: JpegScale,
+) -> Result<(u16, u16, usize), CameraError> {
+    ensure_codec(src.len() >= 4, CameraError::CorruptedFrame)?;
+    ensure_codec(!dst.is_empty(), CameraError::BufferTooSmall)?;
+    decode_jpeg_internal(src, dst, DecodeOutputFormat::Rgb888, None, scale)
+}
+
+/// Decodes a baseline JPEG image from `src` into 16-bit RGB565 in `dst` at the
+/// requested power-of-two [`JpegScale`] and byte `order` (`jpg2rgb565` parity).
+///
+/// Returns `(out_width, out_height, bytes_written)`.
+pub fn decode_jpeg_to_rgb565_scaled(
+    src: &[u8],
+    dst: &mut [u8],
+    scale: JpegScale,
+    order: crate::yuv::Rgb565Order,
+) -> Result<(u16, u16, usize), CameraError> {
+    ensure_codec(src.len() >= 4, CameraError::CorruptedFrame)?;
+    ensure_codec(!dst.is_empty(), CameraError::BufferTooSmall)?;
+    let fmt = match order {
+        crate::yuv::Rgb565Order::BigEndian => DecodeOutputFormat::Rgb565,
+        crate::yuv::Rgb565Order::LittleEndian => DecodeOutputFormat::Rgb565Le,
+    };
+    decode_jpeg_internal(src, dst, fmt, None, scale)
 }
 
 /// Decodes a baseline JPEG image from `src` into 24-bit RGB888 (`[R, G, B]`)
@@ -2459,7 +3342,8 @@ fn decode_jpeg_internal(
 /// Performs zero heap allocations and returns the number of bytes written
 /// to `dst` (`width * height * 3`).
 pub fn decode_jpeg_to_rgb888(src: &[u8], dst: &mut [u8]) -> Result<usize, CameraError> {
-    let (_w, _h, written) = decode_jpeg_internal(src, dst, DecodeOutputFormat::Rgb888, None)?;
+    let (_w, _h, written) =
+        decode_jpeg_internal(src, dst, DecodeOutputFormat::Rgb888, None, JpegScale::None)?;
     Ok(written)
 }
 
@@ -2469,7 +3353,8 @@ pub fn decode_jpeg_to_rgb888(src: &[u8], dst: &mut [u8]) -> Result<usize, Camera
 /// Performs zero heap allocations and returns the number of bytes written
 /// to `dst` (`width * height * 2`).
 pub fn decode_jpeg_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize, CameraError> {
-    let (_w, _h, written) = decode_jpeg_internal(src, dst, DecodeOutputFormat::Rgb565, None)?;
+    let (_w, _h, written) =
+        decode_jpeg_internal(src, dst, DecodeOutputFormat::Rgb565, None, JpegScale::None)?;
     Ok(written)
 }
 
@@ -2479,7 +3364,7 @@ pub fn decode_jpeg_to_rgb565(src: &[u8], dst: &mut [u8]) -> Result<usize, Camera
 /// Returns `(width, height, written_len)`.
 #[cfg(test)]
 pub(crate) fn jpeg_to_bmp(src: &[u8], dst: &mut [u8]) -> Result<(u16, u16, usize), CameraError> {
-    decode_jpeg_internal(src, dst, DecodeOutputFormat::Bmp24, None)
+    decode_jpeg_internal(src, dst, DecodeOutputFormat::Bmp24, None, JpegScale::None)
 }
 
 /// Decodes a baseline JPEG image from `src` directly into a 24-bit BMP image
@@ -2497,6 +3382,7 @@ pub(crate) fn jpeg_to_bmp_checked(
         dst,
         DecodeOutputFormat::Bmp24,
         Some((expected_width, expected_height)),
+        JpegScale::None,
     )?;
     debug_assert!(expected_width == 0 || expected_width == dec_w);
     debug_assert!(expected_height == 0 || expected_height == dec_h);
@@ -2789,12 +3675,22 @@ mod tests {
     }
 
     #[test]
-    fn test_conv005_yuv422_encode_odd_width_rejected() {
-        // CONV-005: Reject odd widths in encode_yuv422_to_jpeg
-        let mut jpeg_buf = [0u8; 1024];
+    fn test_conv005_yuv422_encode_odd_width_parity() {
+        // Odd-width YUV422 row tail [Y0, U] synthesizes V=128 (to_jpg.cpp:98-106).
+        let mut jpeg_buf = [0u8; 2048];
+        let mut decoded = [0u8; 7 * 8 * 3];
         let yuv_data = [128u8; 7 * 8 * 2];
+        for subsampling in [Subsampling::H1V1, Subsampling::H2V1, Subsampling::H2V2] {
+            let n =
+                encode_yuv422_to_jpeg_subsampled(&yuv_data, &mut jpeg_buf, 7, 8, 85, subsampling)
+                    .expect("odd-width encode_yuv422_to_jpeg_subsampled should succeed");
+            assert_eq!(
+                decode_jpeg_to_rgb888(&jpeg_buf[..n], &mut decoded),
+                Ok(7 * 8 * 3)
+            );
+        }
         assert_eq!(
-            encode_yuv422_to_jpeg(&yuv_data, &mut jpeg_buf, 7, 8, 85),
+            encode_yuv422_to_jpeg(&yuv_data[..7 * 8 * 2 - 1], &mut jpeg_buf, 7, 8, 85),
             Err(CameraError::InvalidArg)
         );
     }
@@ -2802,19 +3698,21 @@ mod tests {
     #[test]
     fn test_logic012_put_bits_u32_max_24_bound() {
         let mut dst = [0u8; 64];
-        let mut writer = JpegBitWriter::new(&mut dst);
+        let mut writer = JpegBitWriter::new(SliceSink::new(&mut dst));
         assert_eq!(writer.put_bits(0x00AB_CDEF, 24), Ok(()));
+        assert_eq!(writer.flush_chunk(), Ok(()));
         assert_eq!(writer.pos, 3);
         assert_eq!(&dst[..3], &[0xAB, 0xCD, 0xEF]);
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "put_bits len must be <= 24")]
-    fn test_logic012_put_bits_len_greater_than_24_debug_panics() {
+    fn test_logic012_put_bits_len_greater_than_24_returns_codec_error() {
         let mut dst = [0u8; 64];
-        let mut writer = JpegBitWriter::new(&mut dst);
-        let _ = writer.put_bits(0x1234_5678, 25);
+        let mut writer = JpegBitWriter::new(SliceSink::new(&mut dst));
+        assert_eq!(
+            writer.put_bits(0x1234_5678, 25),
+            Err(CameraError::CodecError)
+        );
     }
 
     #[test]
@@ -3098,8 +3996,8 @@ mod tests {
             }
         }
 
-        let mut w_fast = JpegBitWriter::new(&mut dst_fast);
-        let mut w_slow = JpegBitWriter::new(&mut dst_slow);
+        let mut w_fast = JpegBitWriter::new(SliceSink::new(&mut dst_fast));
+        let mut w_slow = JpegBitWriter::new(SliceSink::new(&mut dst_slow));
         let mut rng: u64 = 0xD1CE_CAFE_BAAD_F00D;
 
         for _ in 0..512usize {
@@ -3112,11 +4010,11 @@ mod tests {
             let mag = (rng >> 32) as u32;
 
             w_fast
-                .put_code_and_mag(code, code_len, mag, mag_len, true)
-                .expect("fast_room=true write must succeed");
+                .put_code_and_mag(code, code_len, mag, mag_len)
+                .expect("fast write must succeed");
             w_slow
-                .put_code_and_mag(code, code_len, mag, mag_len, false)
-                .expect("fast_room=false write must succeed");
+                .put_code_and_mag(code, code_len, mag, mag_len)
+                .expect("slow write must succeed");
             push_ref(
                 &mut dst_ref,
                 &mut ref_pos,
@@ -3135,7 +4033,9 @@ mod tests {
             );
         }
         w_fast.flush_bits().expect("fast flush must succeed");
+        w_fast.flush_chunk().expect("fast chunk flush must succeed");
         w_slow.flush_bits().expect("slow flush must succeed");
+        w_slow.flush_chunk().expect("slow chunk flush must succeed");
         if ref_bits > 0 {
             let pad = 8 - ref_bits;
             push_ref(
@@ -3619,6 +4519,11 @@ mod tests {
                         dst[d] = (r & 0xF8) | (g >> 5);
                         dst[d + 1] = ((g & 0x1C) << 3) | (b >> 3);
                     }
+                    DecodeOutputFormat::Rgb565Le => {
+                        let d = (img_y * w + img_x) * 2;
+                        dst[d] = ((g & 0x1C) << 3) | (b >> 3);
+                        dst[d + 1] = (r & 0xF8) | (g >> 5);
+                    }
                     DecodeOutputFormat::Bmp24 => {
                         let d = BMP_HEADER_LEN + img_y * bmp_row_stride + img_x * 3;
                         dst[d] = b;
@@ -3978,7 +4883,7 @@ mod tests {
     ) -> usize {
         let lum_q = compute_quant_table(&STD_LUM_QUANT, quality);
         let chroma_q = compute_quant_table(&STD_CHROMA_QUANT, quality);
-        let mut writer = JpegBitWriter::new(dst);
+        let mut writer = JpegBitWriter::new(SliceSink::new(dst));
         writer
             .emit_headers(width, height, 3, Subsampling::H1V1, &lum_q.q, &chroma_q.q)
             .expect("naive RGB888 header emit must succeed");
@@ -4023,12 +4928,8 @@ mod tests {
             }
         }
         writer
-            .flush_bits()
-            .expect("naive RGB888 bit flush must succeed");
-        writer
-            .emit_marker(M_EOI)
-            .expect("naive RGB888 EOI marker must succeed");
-        writer.pos
+            .finish_eoi()
+            .expect("naive RGB888 EOI flush must succeed")
     }
 
     fn naive_encode_grayscale(
@@ -4039,7 +4940,7 @@ mod tests {
         quality: u8,
     ) -> usize {
         let lum_q = compute_quant_table(&STD_LUM_QUANT, quality);
-        let mut writer = JpegBitWriter::new(dst);
+        let mut writer = JpegBitWriter::new(SliceSink::new(dst));
         writer
             .emit_headers(width, height, 1, Subsampling::H1V1, &lum_q.q, &[1i32; 64])
             .expect("naive grayscale header emit must succeed");
@@ -4058,12 +4959,8 @@ mod tests {
             }
         }
         writer
-            .flush_bits()
-            .expect("naive grayscale bit flush must succeed");
-        writer
-            .emit_marker(M_EOI)
-            .expect("naive grayscale EOI marker must succeed");
-        writer.pos
+            .finish_eoi()
+            .expect("naive grayscale EOI flush must succeed")
     }
 
     fn naive_encode_yuv422(
@@ -4075,7 +4972,7 @@ mod tests {
     ) -> usize {
         let lum_q = compute_quant_table(&STD_LUM_QUANT, quality);
         let chroma_q = compute_quant_table(&STD_CHROMA_QUANT, quality);
-        let mut writer = JpegBitWriter::new(dst);
+        let mut writer = JpegBitWriter::new(SliceSink::new(dst));
         writer
             .emit_headers(width, height, 3, Subsampling::H1V1, &lum_q.q, &chroma_q.q)
             .expect("naive YUV422 header emit must succeed");
@@ -4120,12 +5017,8 @@ mod tests {
             }
         }
         writer
-            .flush_bits()
-            .expect("naive YUV422 bit flush must succeed");
-        writer
-            .emit_marker(M_EOI)
-            .expect("naive YUV422 EOI marker must succeed");
-        writer.pos
+            .finish_eoi()
+            .expect("naive YUV422 EOI flush must succeed")
     }
 
     fn verify_rgb888_and_gray_conv13(width: u16, height: u16) {
@@ -4218,7 +5111,15 @@ mod tests {
             for bx in 0..w.div_ceil(8) {
                 let (mut y_got, mut cb_got, mut cr_got) = ([0i32; 64], [0i32; 64], [0i32; 64]);
                 let (mut y_exp, mut cb_exp, mut cr_exp) = ([0i32; 64], [0i32; 64], [0i32; 64]);
-                gather_yuv422_h1v1_mcu(yuv_src, w, h, bx, by, &mut y_got, &mut cb_got, &mut cr_got);
+                gather_yuv422_h1v1_mcu(
+                    YuvPlane { src: yuv_src, w, h },
+                    bx,
+                    by,
+                    &mut y_got,
+                    &mut cb_got,
+                    &mut cr_got,
+                )
+                .expect("CONV-13 gather_yuv422_h1v1_mcu must succeed");
                 naive_gather_yuv422_h1v1_mcu(
                     yuv_src,
                     w,

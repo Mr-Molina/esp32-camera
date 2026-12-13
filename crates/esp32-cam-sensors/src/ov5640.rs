@@ -1641,4 +1641,55 @@ impl<B: SccbBus> CameraSensor<B> for Ov5640 {
         self.xclk_freq_hz = xclk_freq_hz;
         Ok(())
     }
+
+    fn af_is_supported(&self) -> bool {
+        true
+    }
+
+    fn af_init(
+        &mut self,
+        bus: &mut B,
+        config: &esp32_cam_types::AfConfig,
+    ) -> Result<(), CameraError> {
+        let timeout_ms = if config.timeout_ms == 0 {
+            2000
+        } else {
+            config.timeout_ms
+        };
+        Ov5640::af_init(self, bus, timeout_ms)?;
+        CameraSensor::af_set_mode(self, bus, config.mode)
+    }
+
+    fn af_set_mode(
+        &mut self,
+        bus: &mut B,
+        mode: esp32_cam_types::AfMode,
+    ) -> Result<(), CameraError> {
+        match mode {
+            esp32_cam_types::AfMode::Auto | esp32_cam_types::AfMode::Continuous => {
+                Ov5640::af_set_mode(self, bus, OV5640_AF_MODE_AUTO)
+            }
+            esp32_cam_types::AfMode::Single => Ov5640::af_trigger(self, bus),
+            esp32_cam_types::AfMode::Manual => {
+                Ov5640::af_set_mode(self, bus, OV5640_AF_MODE_MANUAL)
+            }
+        }
+    }
+
+    fn af_trigger(&mut self, bus: &mut B) -> Result<(), CameraError> {
+        Ov5640::af_trigger(self, bus)
+    }
+
+    fn af_get_status(&mut self, bus: &mut B) -> Result<esp32_cam_types::AfStatus, CameraError> {
+        let st = Ov5640::af_get_status(self, bus)?;
+        Ok(esp32_cam_types::AfStatus {
+            raw: st.raw,
+            focused: st.focused,
+            busy: st.busy,
+        })
+    }
+
+    fn af_set_manual_position(&mut self, bus: &mut B, position: u16) -> Result<(), CameraError> {
+        Ov5640::af_set_manual_position(self, bus, position)
+    }
 }

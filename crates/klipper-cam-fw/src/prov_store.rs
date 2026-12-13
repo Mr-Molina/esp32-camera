@@ -15,6 +15,12 @@ use core::ptr;
 use core::sync::atomic::compiler_fence;
 use core::sync::atomic::Ordering;
 
+use esp32_cam_hal::CameraSettingsStore;
+use esp32_cam_hal::SavedCameraSettings;
+use esp32_cam_hal::MAX_NAMESPACE_BYTES;
+use esp32_cam_hal::SAVED_CAMERA_SETTINGS_BYTES;
+use esp32_cam_types::CameraError;
+
 use crate::config::{
     is_valid_ota_token, IpMode, Ipv4Addr, KlipperCamConfig, StaticIpConfig, ALLOW_OPEN_WIFI,
 };
@@ -42,6 +48,14 @@ pub const FLAG_PROVISIONED: u16 = 1 << 0;
 /// Record flag indicating static IPv4 addressing (cleared for DHCP).
 pub const FLAG_STATIC_IP: u16 = 1 << 1;
 
+/// Record flag indicating bytes `187..219` hold a valid 32-byte
+/// [`SavedCameraSettings`] payload.
+pub const FLAG_CAMERA_SETTINGS_VALID: u8 = 0x04;
+
+/// Byte offset of the 32-byte [`SavedCameraSettings`] payload inside a v1
+/// `KCFG` record (`187..219`), leaving `219..252` reserved and zeroed.
+pub const OFF_CAMERA_SETTINGS: usize = 187;
+
 /// Maximum Wi-Fi SSID length in bytes (`32`).
 pub const MAX_SSID_LEN: usize = 32;
 
@@ -57,7 +71,8 @@ pub const MIN_STATIC_PREFIX_LEN: u8 = 8;
 /// Maximum allowed CIDR prefix length for static IPv4 (`30`).
 pub const MAX_STATIC_PREFIX_LEN: u8 = 30;
 
-const KNOWN_FLAGS_MASK: u16 = FLAG_PROVISIONED | FLAG_STATIC_IP;
+const FLAG_CAMERA_SETTINGS_VALID_U16: u16 = FLAG_CAMERA_SETTINGS_VALID as u16;
+const KNOWN_FLAGS_MASK: u16 = FLAG_PROVISIONED | FLAG_STATIC_IP | FLAG_CAMERA_SETTINGS_VALID_U16;
 const OFF_MAGIC: usize = 0;
 const OFF_VERSION: usize = 4;
 const OFF_FLAGS: usize = 6;
@@ -73,6 +88,7 @@ const OFF_GATEWAY: usize = 178;
 const OFF_DNS: usize = 182;
 const OFF_PREFIX_LEN: usize = 186;
 const OFF_RESERVED: usize = 187;
+const OFF_RESERVED_TAIL: usize = OFF_CAMERA_SETTINGS + SAVED_CAMERA_SETTINGS_BYTES;
 const OFF_CRC: usize = 252;
 
 const _: () = assert!(PROV_SECTOR_A_OFFSET >= NVS_OFFSET);
@@ -82,7 +98,11 @@ const _: () = assert!((PROV_RECORD_LEN & 3) == 0);
 const _: () = assert!(OFF_SSID + MAX_SSID_LEN == OFF_PASS_LEN);
 const _: () = assert!(OFF_PASS + MAX_PASS_LEN == OFF_TOKEN_LEN);
 const _: () = assert!(OFF_TOKEN + MAX_OTA_TOKEN_LEN == OFF_STATIC_IP);
+const _: () = assert!(OFF_CAMERA_SETTINGS == OFF_RESERVED);
+const _: () = assert!(SAVED_CAMERA_SETTINGS_BYTES == 32);
+const _: () = assert!(OFF_RESERVED_TAIL == 219);
 const _: () = assert!(OFF_CRC - OFF_RESERVED == 65);
+const _: () = assert!(OFF_CRC - OFF_RESERVED_TAIL == 33);
 const _: () = assert!(OFF_CRC + 4 == PROV_RECORD_LEN);
 
 /// Errors returned by [`ProvisionedConfig`] validation and [`ProvStore`]
@@ -281,6 +301,29 @@ const fn copy_bytes_const<const N: usize>(src: &[u8]) -> [u8; N] {
     out
 }
 
+const CAM_SETTINGS_PACKED_LEN: usize = 18;
+const CAM_SETTINGS_PAYLOAD_LEN: usize = 28;
+
+fn pack_camera_settings(settings: Option<SavedCameraSettings>) -> [u8; CAM_SETTINGS_PACKED_LEN] {
+    let mut packed = [0u8; CAM_SETTINGS_PACKED_LEN];
+    if let Some(saved) = settings {
+        let wire = saved.to_bytes();
+        packed.copy_from_slice(&wire[..CAM_SETTINGS_PACKED_LEN]);
+    }
+    packed
+}
+
+fn unpack_camera_settings(packed: &[u8; CAM_SETTINGS_PACKED_LEN]) -> Option<SavedCameraSettings> {
+    if packed[0] == 0 {
+        return None;
+    }
+    let mut wire = [0u8; SAVED_CAMERA_SETTINGS_BYTES];
+    wire[..CAM_SETTINGS_PACKED_LEN].copy_from_slice(packed);
+    let crc = crc32_ieee(&wire[..CAM_SETTINGS_PAYLOAD_LEN]).to_le_bytes();
+    wire[CAM_SETTINGS_PAYLOAD_LEN..].copy_from_slice(&crc);
+    SavedCameraSettings::from_bytes(&wire).ok()
+}
+
 /// Fixed-size, `#![no_std]` provisioned device configuration.
 ///
 /// Secrets (`pass` and `token`) are redacted in [`fmt::Debug`] and scrubbed
@@ -294,6 +337,7 @@ pub struct ProvisionedConfig {
     token: [u8; MAX_OTA_TOKEN_LEN],
     token_len: u8,
     ip_mode: IpMode,
+    camera_settings_packed: [u8; CAM_SETTINGS_PACKED_LEN],
 }
 
 impl ProvisionedConfig {
@@ -332,6 +376,7 @@ impl ProvisionedConfig {
             token: copy_bytes_const::<MAX_OTA_TOKEN_LEN>(token_bytes),
             token_len: token_bytes.len() as u8,
             ip_mode,
+            camera_settings_packed: [0u8; CAM_SETTINGS_PACKED_LEN],
         })
     }
 
@@ -393,6 +438,29 @@ impl ProvisionedConfig {
         self.ip_mode
     }
 
+    /// Returns persisted camera sensor settings when present in this `KCFG`
+    /// record (`FLAG_CAMERA_SETTINGS_VALID`).
+    #[inline]
+    #[must_use]
+    pub fn camera_settings(&self) -> Option<SavedCameraSettings> {
+        unpack_camera_settings(&self.camera_settings_packed)
+    }
+
+    /// Updates or clears the persisted camera sensor settings attached to this
+    /// `KCFG` record without altering Wi-Fi or OTA fields.
+    #[inline]
+    pub fn set_camera_settings(&mut self, settings: Option<SavedCameraSettings>) {
+        self.camera_settings_packed = pack_camera_settings(settings);
+    }
+
+    /// Returns a copy of this configuration with `camera_settings` set.
+    #[inline]
+    #[must_use]
+    pub fn with_camera_settings(mut self, settings: Option<SavedCameraSettings>) -> Self {
+        self.camera_settings_packed = pack_camera_settings(settings);
+        self
+    }
+
     /// Re-validates all fields of this provisioning record.
     pub fn validate(&self) -> Result<(), ProvStoreError> {
         let ssid_len = usize::from(self.ssid_len);
@@ -446,6 +514,10 @@ impl fmt::Debug for ProvisionedConfig {
             .field("ota_token", &"[REDACTED]")
             .field("ota_token_len", &self.token_len)
             .field("ip_mode", &self.ip_mode)
+            .field(
+                "has_camera_settings",
+                &(self.camera_settings_packed[0] != 0),
+            )
             .finish()
     }
 }
@@ -555,6 +627,45 @@ impl ProvStore {
         Ok(())
     }
 
+    /// Persists or clears [`SavedCameraSettings`] inside the dual-sector `KCFG`
+    /// store while preserving existing Wi-Fi and OTA fields.
+    ///
+    /// Returns `Ok(true)` when a record was written to flash and `Ok(false)`
+    /// when clearing on an unprovisioned blank flash.
+    pub fn save_camera_settings<F: OtaFlashStorage>(
+        flash: &mut F,
+        fallback_cfg: &KlipperCamConfig,
+        settings: Option<SavedCameraSettings>,
+    ) -> Result<bool, ProvStoreError> {
+        let existing = Self::load(flash)?;
+        let mut record = match existing {
+            Some(cfg) => cfg,
+            None => {
+                if settings.is_none() {
+                    return Ok(false);
+                }
+                ensure_prov(
+                    !fallback_cfg.network.wifi_ssid.is_empty(),
+                    ProvStoreError::InvalidSsid,
+                )?;
+                ProvisionedConfig::new(
+                    fallback_cfg.network.wifi_ssid,
+                    fallback_cfg.network.wifi_password,
+                    fallback_cfg.ota_token,
+                    fallback_cfg.network.ip_mode,
+                )?
+            }
+        };
+        record.set_camera_settings(settings);
+        ensure_prov(
+            record.camera_settings() == settings,
+            ProvStoreError::ReadbackMismatch,
+        )?;
+        let committed_seq = Self::save(flash, &record)?;
+        ensure_prov(committed_seq > 0, ProvStoreError::ReadbackMismatch)?;
+        Ok(true)
+    }
+
     fn load_active<F: OtaFlashStorage>(
         flash: &mut F,
     ) -> Result<Option<(ActiveSector, u32, ProvisionedConfig)>, ProvStoreError> {
@@ -581,6 +692,135 @@ impl ProvStore {
     }
 }
 
+#[inline]
+fn ensure_prov(condition: bool, err: ProvStoreError) -> Result<(), ProvStoreError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+#[inline]
+fn ensure_cam(condition: bool, err: CameraError) -> Result<(), CameraError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+fn validate_kcfg_namespace(namespace: &str) -> Result<(), CameraError> {
+    let bytes = namespace.as_bytes();
+    ensure_cam(!bytes.is_empty(), CameraError::InvalidArg)?;
+    ensure_cam(bytes.len() <= MAX_NAMESPACE_BYTES, CameraError::InvalidArg)?;
+    ensure_cam(namespace.is_ascii(), CameraError::InvalidArg)?;
+    ensure_cam(!bytes.contains(&0), CameraError::InvalidArg)?;
+    Ok(())
+}
+
+/// [`CameraSettingsStore`] adapter backed by a dual-sector `KCFG` flash record
+/// cached in RAM.
+///
+/// Reads are served from the already-loaded [`ProvisionedConfig`] in RAM with
+/// zero extra boot-time flash I/O (Invariant 70), while writes update the
+/// inactive `KCFG` sector via [`ProvStore::save`] without altering Wi-Fi
+/// credentials.
+#[derive(Debug)]
+pub struct KcfgCameraSettingsStore<F> {
+    flash: F,
+    config: ProvisionedConfig,
+}
+
+impl<F> KcfgCameraSettingsStore<F> {
+    /// Wraps an already-loaded [`ProvisionedConfig`] and flash storage handle.
+    #[inline]
+    #[must_use]
+    pub const fn new(flash: F, config: ProvisionedConfig) -> Self {
+        Self { flash, config }
+    }
+
+    /// Returns a shared reference to the cached [`ProvisionedConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> &ProvisionedConfig {
+        &self.config
+    }
+
+    /// Consumes this store and returns the underlying flash storage handle.
+    #[inline]
+    #[must_use]
+    pub fn into_flash(self) -> F {
+        self.flash
+    }
+}
+
+impl<F: OtaFlashStorage> KcfgCameraSettingsStore<F> {
+    /// Loads the active `KCFG` record from `flash` and returns a ready store,
+    /// or `Ok(None)` when neither provisioning sector holds a valid record.
+    pub fn load_from_flash(mut flash: F) -> Result<Option<Self>, ProvStoreError> {
+        let loaded = ProvStore::load(&mut flash)?;
+        match loaded {
+            Some(cfg) => {
+                ensure_prov(!cfg.ssid_str().is_empty(), ProvStoreError::InvalidSsid)?;
+                ensure_prov(cfg.validate().is_ok(), ProvStoreError::ReadbackMismatch)?;
+                Ok(Some(Self::new(flash, cfg)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Clears persisted camera settings (`FLAG_CAMERA_SETTINGS_VALID = 0`) and
+    /// commits the updated `KCFG` record to the inactive flash sector.
+    pub fn clear(&mut self, namespace: &str) -> Result<(), CameraError> {
+        validate_kcfg_namespace(namespace)?;
+        let mut updated = self.config.clone();
+        updated.set_camera_settings(None);
+        ensure_cam(
+            updated.camera_settings().is_none(),
+            CameraError::InvalidState,
+        )?;
+        let committed_seq =
+            ProvStore::save(&mut self.flash, &updated).map_err(|_| CameraError::InvalidState)?;
+        ensure_cam(committed_seq > 0, CameraError::InvalidState)?;
+        self.config = updated;
+        Ok(())
+    }
+}
+
+impl<F: OtaFlashStorage> CameraSettingsStore for KcfgCameraSettingsStore<F> {
+    fn save(&mut self, namespace: &str, settings: &SavedCameraSettings) -> Result<(), CameraError> {
+        validate_kcfg_namespace(namespace)?;
+        let wire = settings.to_bytes();
+        ensure_cam(
+            SavedCameraSettings::from_bytes(&wire).is_ok(),
+            CameraError::InvalidArg,
+        )?;
+        let mut updated = self.config.clone();
+        updated.set_camera_settings(Some(*settings));
+        let committed_seq =
+            ProvStore::save(&mut self.flash, &updated).map_err(|_| CameraError::InvalidState)?;
+        ensure_cam(committed_seq > 0, CameraError::InvalidState)?;
+        self.config = updated;
+        Ok(())
+    }
+
+    fn load(&self, namespace: &str) -> Result<SavedCameraSettings, CameraError> {
+        validate_kcfg_namespace(namespace)?;
+        let maybe_saved = self.config.camera_settings();
+        ensure_cam(maybe_saved.is_some(), CameraError::InvalidState)?;
+        let Some(saved) = maybe_saved else {
+            return Err(CameraError::InvalidState);
+        };
+        let wire = saved.to_bytes();
+        ensure_cam(
+            SavedCameraSettings::from_bytes(&wire).is_ok(),
+            CameraError::CorruptedFrame,
+        )?;
+        Ok(saved)
+    }
+}
+
 /// Computes `active_seq + 1` while rejecting wrap into `u32::MAX`.
 #[inline]
 const fn next_valid_seq(active_seq: u32) -> Result<u32, ProvStoreError> {
@@ -604,6 +844,11 @@ fn encode_record(cfg: &ProvisionedConfig, seq: u32, out: &mut [u8; PROV_RECORD_L
         out[OFF_DNS..OFF_DNS + 4].copy_from_slice(&static_cfg.dns.octets());
         out[OFF_PREFIX_LEN] = static_cfg.prefix_len;
     }
+    if let Some(saved_cam) = cfg.camera_settings() {
+        flags |= FLAG_CAMERA_SETTINGS_VALID_U16;
+        let cam_bytes = saved_cam.to_bytes();
+        out[OFF_CAMERA_SETTINGS..OFF_RESERVED_TAIL].copy_from_slice(&cam_bytes);
+    }
     out[OFF_FLAGS..OFF_FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
     out[OFF_SEQ..OFF_SEQ + 4].copy_from_slice(&seq.to_le_bytes());
 
@@ -623,41 +868,108 @@ fn encode_record(cfg: &ProvisionedConfig, seq: u32, out: &mut [u8; PROV_RECORD_L
     out[OFF_CRC..OFF_CRC + 4].copy_from_slice(&crc.to_le_bytes());
 }
 
+fn decode_record_camera_settings(
+    raw: &[u8; PROV_RECORD_LEN],
+    flags: u16,
+) -> Result<Option<SavedCameraSettings>, ProvStoreError> {
+    let has_cam = (flags & FLAG_CAMERA_SETTINGS_VALID_U16) != 0;
+    let zero_start = if has_cam {
+        OFF_RESERVED_TAIL
+    } else {
+        OFF_RESERVED
+    };
+    let mut all_reserved_zero = true;
+    for &byte in &raw[zero_start..OFF_CRC] {
+        if byte != 0 {
+            all_reserved_zero = false;
+        }
+    }
+    ensure_prov(all_reserved_zero, ProvStoreError::ReadbackMismatch)?;
+    if !has_cam {
+        return Ok(None);
+    }
+    let mut cam_buf = [0u8; SAVED_CAMERA_SETTINGS_BYTES];
+    cam_buf.copy_from_slice(&raw[OFF_CAMERA_SETTINGS..OFF_RESERVED_TAIL]);
+    let decoded = SavedCameraSettings::from_bytes(&cam_buf);
+    ensure_prov(decoded.is_ok(), ProvStoreError::ReadbackMismatch)?;
+    match decoded {
+        Ok(saved) => Ok(Some(saved)),
+        Err(_) => Err(ProvStoreError::ReadbackMismatch),
+    }
+}
+
+fn decode_record_ip_mode(
+    raw: &[u8; PROV_RECORD_LEN],
+    flags: u16,
+) -> Result<IpMode, ProvStoreError> {
+    if (flags & FLAG_STATIC_IP) == 0 {
+        return Ok(IpMode::Dhcp);
+    }
+    let prefix_len = raw[OFF_PREFIX_LEN];
+    let netmask_opt = netmask_from_prefix(prefix_len);
+    ensure_prov(netmask_opt.is_some(), ProvStoreError::InvalidStaticIp)?;
+    let Some(netmask) = netmask_opt else {
+        return Err(ProvStoreError::InvalidStaticIp);
+    };
+    let static_cfg = StaticIpConfig {
+        ip: Ipv4Addr([
+            raw[OFF_STATIC_IP],
+            raw[OFF_STATIC_IP + 1],
+            raw[OFF_STATIC_IP + 2],
+            raw[OFF_STATIC_IP + 3],
+        ]),
+        netmask,
+        gateway: Ipv4Addr([
+            raw[OFF_GATEWAY],
+            raw[OFF_GATEWAY + 1],
+            raw[OFF_GATEWAY + 2],
+            raw[OFF_GATEWAY + 3],
+        ]),
+        dns: Ipv4Addr([
+            raw[OFF_DNS],
+            raw[OFF_DNS + 1],
+            raw[OFF_DNS + 2],
+            raw[OFF_DNS + 3],
+        ]),
+        prefix_len,
+    };
+    ensure_prov(
+        validate_static_ip(&static_cfg).is_ok(),
+        ProvStoreError::InvalidStaticIp,
+    )?;
+    Ok(IpMode::Static(static_cfg))
+}
+
 /// Decodes and validates a 256-byte flash record, returning `None` on any
 /// structural, reserved-field, CRC32, or semantic validation mismatch.
 fn decode_record(raw: &[u8; PROV_RECORD_LEN]) -> Option<(u32, ProvisionedConfig)> {
-    if raw[OFF_MAGIC..OFF_MAGIC + 4] != PROV_MAGIC {
-        return None;
-    }
     let version = u16::from_le_bytes([raw[OFF_VERSION], raw[OFF_VERSION + 1]]);
-    if version != PROV_VERSION {
-        return None;
-    }
     let flags = u16::from_le_bytes([raw[OFF_FLAGS], raw[OFF_FLAGS + 1]]);
-    if (flags & FLAG_PROVISIONED) == 0 || (flags & !KNOWN_FLAGS_MASK) != 0 {
-        return None;
-    }
     let seq = u32::from_le_bytes([
         raw[OFF_SEQ],
         raw[OFF_SEQ + 1],
         raw[OFF_SEQ + 2],
         raw[OFF_SEQ + 3],
     ]);
-    if seq == 0 || seq == u32::MAX {
-        return None;
-    }
-    if raw[OFF_RESERVED..OFF_CRC].iter().any(|&b| b != 0) {
-        return None;
-    }
     let stored_crc = u32::from_le_bytes([
         raw[OFF_CRC],
         raw[OFF_CRC + 1],
         raw[OFF_CRC + 2],
         raw[OFF_CRC + 3],
     ]);
-    if crc32_ieee(&raw[..OFF_CRC]) != stored_crc {
+    if raw[OFF_MAGIC..OFF_MAGIC + 4] != PROV_MAGIC
+        || version != PROV_VERSION
+        || (flags & FLAG_PROVISIONED) == 0
+        || (flags & !KNOWN_FLAGS_MASK) != 0
+        || seq == 0
+        || seq == u32::MAX
+        || crc32_ieee(&raw[..OFF_CRC]) != stored_crc
+    {
         return None;
     }
+
+    let camera_settings = decode_record_camera_settings(raw, flags).ok()?;
+    let ip_mode = decode_record_ip_mode(raw, flags).ok()?;
 
     let ssid_len = usize::from(raw[OFF_SSID_LEN]);
     let pass_len = usize::from(raw[OFF_PASS_LEN]);
@@ -672,44 +984,10 @@ fn decode_record(raw: &[u8; PROV_RECORD_LEN]) -> Option<(u32, ProvisionedConfig)
 
     let mut ssid = [0u8; MAX_SSID_LEN];
     ssid[..ssid_len].copy_from_slice(&raw[OFF_SSID..OFF_SSID + ssid_len]);
-
     let mut pass = [0u8; MAX_PASS_LEN];
     pass[..pass_len].copy_from_slice(&raw[OFF_PASS..OFF_PASS + pass_len]);
-
     let mut token = [0u8; MAX_OTA_TOKEN_LEN];
     token[..token_len].copy_from_slice(&raw[OFF_TOKEN..OFF_TOKEN + token_len]);
-
-    let ip_mode = if (flags & FLAG_STATIC_IP) != 0 {
-        let prefix_len = raw[OFF_PREFIX_LEN];
-        let netmask = netmask_from_prefix(prefix_len)?;
-        let ip = Ipv4Addr([
-            raw[OFF_STATIC_IP],
-            raw[OFF_STATIC_IP + 1],
-            raw[OFF_STATIC_IP + 2],
-            raw[OFF_STATIC_IP + 3],
-        ]);
-        let gateway = Ipv4Addr([
-            raw[OFF_GATEWAY],
-            raw[OFF_GATEWAY + 1],
-            raw[OFF_GATEWAY + 2],
-            raw[OFF_GATEWAY + 3],
-        ]);
-        let dns = Ipv4Addr([
-            raw[OFF_DNS],
-            raw[OFF_DNS + 1],
-            raw[OFF_DNS + 2],
-            raw[OFF_DNS + 3],
-        ]);
-        IpMode::Static(StaticIpConfig {
-            ip,
-            netmask,
-            gateway,
-            dns,
-            prefix_len,
-        })
-    } else {
-        IpMode::Dhcp
-    };
 
     let cfg = ProvisionedConfig {
         ssid,
@@ -719,6 +997,7 @@ fn decode_record(raw: &[u8; PROV_RECORD_LEN]) -> Option<(u32, ProvisionedConfig)
         token,
         token_len: token_len as u8,
         ip_mode,
+        camera_settings_packed: pack_camera_settings(camera_settings),
     };
     cfg.validate().ok()?;
     Some((seq, cfg))
@@ -1194,6 +1473,7 @@ mod tests {
                 dns: Ipv4Addr::new(192, 168, 10, 1),
                 prefix_len: 24,
             }),
+            camera_settings_packed: [0u8; CAM_SETTINGS_PACKED_LEN],
         };
         static DHCP_PROV: ProvisionedConfig = ProvisionedConfig {
             ssid: copy_bytes_const::<MAX_SSID_LEN>(VALID_SSID.as_bytes()),
@@ -1203,6 +1483,7 @@ mod tests {
             token: copy_bytes_const::<MAX_OTA_TOKEN_LEN>(VALID_TOKEN.as_bytes()),
             token_len: VALID_TOKEN.len() as u8,
             ip_mode: IpMode::Dhcp,
+            camera_settings_packed: [0u8; CAM_SETTINGS_PACKED_LEN],
         };
 
         let mut fw_cfg = KlipperCamConfig::from_build_env();
@@ -1265,5 +1546,108 @@ mod tests {
         encode_record(&cfg, 0, &mut rec);
         flash.sector_a[..PROV_RECORD_LEN].copy_from_slice(&rec);
         assert_eq!(ProvStore::load(&mut flash), Ok(None));
+    }
+
+    #[test]
+    fn test_kcfg_v1_camera_settings_roundtrip_preserves_wifi_fields() {
+        use esp32_cam_hal::{
+            CameraSettingsStore, SavedCameraSettings, SAVED_CAMERA_SETTINGS_BYTES,
+        };
+        use esp32_cam_types::{CameraStatus, FrameSize, PixelFormat};
+
+        assert_eq!(FLAG_CAMERA_SETTINGS_VALID, 0x04);
+        assert_eq!(OFF_CAMERA_SETTINGS, 187);
+
+        let mut flash = MockProvFlash::new();
+        let status = CameraStatus {
+            framesize: FrameSize::Svga,
+            quality: 10,
+            brightness: 1,
+            contrast: -1,
+            saturation: 2,
+            special_effect: 3,
+            hmirror: true,
+            vflip: true,
+            awb: false,
+            agc: false,
+            aec: false,
+            ae_level: -2,
+            ..CameraStatus::default()
+        };
+        let saved = SavedCameraSettings {
+            status,
+            pixformat: PixelFormat::Jpeg,
+        };
+
+        let mut cfg = ProvisionedConfig::new_static(
+            VALID_SSID,
+            VALID_PASS,
+            VALID_TOKEN,
+            Ipv4Addr::new(172, 22, 1, 52),
+            Ipv4Addr::new(172, 22, 1, 1),
+            Ipv4Addr::new(1, 1, 1, 1),
+            24,
+        )
+        .expect("valid static config");
+        cfg.set_camera_settings(Some(saved));
+
+        assert_eq!(ProvStore::save(&mut flash, &cfg), Ok(1));
+        assert_eq!(
+            &flash.sector_a[OFF_CAMERA_SETTINGS..OFF_CAMERA_SETTINGS + SAVED_CAMERA_SETTINGS_BYTES],
+            &saved.to_bytes()
+        );
+        assert!(
+            flash.sector_a[OFF_CAMERA_SETTINGS + SAVED_CAMERA_SETTINGS_BYTES..OFF_CRC]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        let loaded = ProvStore::load(&mut flash)
+            .expect("load succeeds")
+            .expect("record present");
+        assert_eq!(loaded.ssid_str(), VALID_SSID);
+        assert_eq!(loaded.pass_str(), VALID_PASS);
+        assert_eq!(loaded.ota_token_str(), VALID_TOKEN);
+        assert_eq!(loaded.ip_mode(), cfg.ip_mode());
+        assert_eq!(loaded.camera_settings(), Some(saved));
+
+        // Verify KcfgCameraSettingsStore implements CameraSettingsStore cleanly.
+        let mut store = KcfgCameraSettingsStore::new(flash, loaded);
+        assert_eq!(store.load("camera"), Ok(saved));
+
+        let mut updated = saved;
+        updated.status.quality = 16;
+        updated.status.hmirror = false;
+        assert_eq!(store.save("camera", &updated), Ok(()));
+        assert_eq!(store.load("camera"), Ok(updated));
+
+        let mut flash_back = store.into_flash();
+        let reloaded = ProvStore::load(&mut flash_back)
+            .expect("reload succeeds")
+            .expect("record present");
+        assert_eq!(reloaded.ssid_str(), VALID_SSID);
+        assert_eq!(reloaded.camera_settings(), Some(updated));
+    }
+
+    #[test]
+    fn test_kcfg_v1_without_camera_flag_loads_wifi_cleanly() {
+        let mut flash = MockProvFlash::new();
+        let cfg =
+            ProvisionedConfig::new_dhcp(VALID_SSID, VALID_PASS, VALID_TOKEN).expect("valid config");
+        let mut rec = [0u8; PROV_RECORD_LEN];
+        encode_record(&cfg, 1, &mut rec);
+        let flags = u16::from_le_bytes([rec[OFF_FLAGS], rec[OFF_FLAGS + 1]]);
+        assert_eq!(flags & u16::from(FLAG_CAMERA_SETTINGS_VALID), 0);
+        assert!(rec[OFF_CAMERA_SETTINGS..OFF_CRC].iter().all(|&b| b == 0));
+
+        flash.sector_a[..PROV_RECORD_LEN].copy_from_slice(&rec);
+        let loaded = ProvStore::load(&mut flash)
+            .expect("load succeeds")
+            .expect("legacy v1 record loads");
+        assert_eq!(loaded.ssid_str(), VALID_SSID);
+        assert_eq!(loaded.pass_str(), VALID_PASS);
+        assert_eq!(loaded.ota_token_str(), VALID_TOKEN);
+        assert_eq!(loaded.ip_mode(), IpMode::Dhcp);
+        assert_eq!(loaded.camera_settings(), None);
     }
 }

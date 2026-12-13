@@ -45,8 +45,26 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Feature Matrix Clippy & Example Check
+        run: |
+          cargo clippy -p esp32-cam-sensors --no-default-features --features ov3640 --locked -- -D warnings
+          cargo clippy -p esp32-cam-sensors --all-targets --features gc-windowing-default --locked -- -D warnings
+          cargo clippy -p esp32-cam-ll --all-targets --all-features --locked -- -D warnings
+          cargo clippy -p esp32-cam-hal --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy -p esp32-cam-hal --all-targets --all-features --locked -- -D warnings
+          cargo clippy -p klipper-cam-fw --all-targets --features ota-only --locked -- -D warnings
+          cargo run -p esp32-cam-hal --features sensors --example take_picture --locked
+
       - name: Unit & Integration tests
         run: cargo test --workspace --locked
+
+      - name: Feature Matrix Tests
+        run: |
+          cargo test -p esp32-cam-sensors --features gc-windowing-default --locked
+          cargo test -p esp32-cam-ll --all-features --locked
+          cargo test -p esp32-cam-hal --no-default-features --locked
+          cargo test -p esp32-cam-hal --all-features --locked
+          cargo test -p klipper-cam-fw --features ota-only --locked
 
       - name: Cargo deny check
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
@@ -117,6 +135,9 @@ jobs:
 
       - name: Xtensa Clippy
         run: cargo clippy --locked --target xtensa-esp32-none-elf -Zbuild-std=core,alloc --workspace --release -- -D warnings
+
+      - name: Xtensa Clippy (ota-only recovery mode)
+        run: cargo clippy --locked --target xtensa-esp32-none-elf -Zbuild-std=core,alloc -p klipper-cam-fw --features ota-only --release -- -D warnings
 
       - name: Xtensa Release Build
         run: cargo build --locked --target xtensa-esp32-none-elf -Zbuild-std=core,alloc -p klipper-cam-fw --release

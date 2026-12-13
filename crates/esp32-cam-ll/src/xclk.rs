@@ -36,6 +36,9 @@ pub const MIN_XCLK_FREQ_HZ: u32 = 40_000;
 /// clock).
 pub const MAX_XCLK_FREQ_HZ: u32 = 40_000_000;
 
+/// Maximum valid XCLK GPIO pin across ESP32/S2/S3/S31 (`GPIO 0..=62` on ESP32-S31).
+pub const MAX_XCLK_PIN: u8 = 62;
+
 /// Default ESP32/S2/S3 external memory DCache line size in bytes (`32` bytes).
 pub const DEFAULT_DCACHE_LINE_SIZE: usize = 32;
 
@@ -82,6 +85,117 @@ impl Default for XclkConfig {
             ledc_channel: 0,
             xclk_freq_hz: 20_000_000,
         }
+    }
+}
+
+/// Hardware abstraction for programming the physical `XCLK` peripheral
+/// (LEDC on ESP32/ESP32-S2 or `LCD_CAM` `CAM_CLK` on ESP32-S3/ESP32-S31).
+pub trait XclkHardware {
+    /// Starts the `XCLK` output clock on `pin` at `freq_hz`.
+    fn enable_out_clock(
+        &mut self,
+        pin: u8,
+        freq_hz: u32,
+        timer: u8,
+        channel: u8,
+    ) -> Result<(), CameraError>;
+
+    /// Stops the `XCLK` output clock and detaches `pin` driven low (upstream
+    /// PR #873).
+    fn disable_out_clock(&mut self, pin: u8, channel: u8) -> Result<(), CameraError>;
+}
+
+#[inline]
+fn ensure_xclk(cond: bool, err: CameraError) -> Result<(), CameraError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+/// Deterministic mock [`XclkHardware`] recording enable/disable transitions
+/// and final pin detach state for host tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MockXclkHardware {
+    running: bool,
+    pin_detached_low: bool,
+    enable_calls: u32,
+    disable_calls: u32,
+    last_pin: Option<u8>,
+    last_freq_hz: u32,
+}
+
+impl MockXclkHardware {
+    /// Creates an idle [`MockXclkHardware`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            running: false,
+            pin_detached_low: false,
+            enable_calls: 0,
+            disable_calls: 0,
+            last_pin: None,
+            last_freq_hz: 0,
+        }
+    }
+
+    /// Returns `true` if the mock clock is currently active.
+    #[inline]
+    pub const fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Returns `true` if the pin was detached low on disable (PR #873).
+    #[inline]
+    pub const fn pin_detached_low(&self) -> bool {
+        self.pin_detached_low
+    }
+
+    /// Returns the total number of `enable_out_clock` invocations.
+    #[inline]
+    pub const fn enable_calls(&self) -> u32 {
+        self.enable_calls
+    }
+
+    /// Returns the total number of `disable_out_clock` invocations.
+    #[inline]
+    pub const fn disable_calls(&self) -> u32 {
+        self.disable_calls
+    }
+}
+
+impl XclkHardware for MockXclkHardware {
+    fn enable_out_clock(
+        &mut self,
+        pin: u8,
+        freq_hz: u32,
+        timer: u8,
+        channel: u8,
+    ) -> Result<(), CameraError> {
+        ensure_xclk(
+            pin <= MAX_XCLK_PIN && timer <= 3 && channel <= 7,
+            CameraError::InvalidArg,
+        )?;
+        ensure_xclk(
+            (MIN_XCLK_FREQ_HZ..=MAX_XCLK_FREQ_HZ).contains(&freq_hz),
+            CameraError::InvalidArg,
+        )?;
+        self.running = true;
+        self.pin_detached_low = false;
+        self.enable_calls = self.enable_calls.saturating_add(1);
+        self.last_pin = Some(pin);
+        self.last_freq_hz = freq_hz;
+        Ok(())
+    }
+
+    fn disable_out_clock(&mut self, pin: u8, channel: u8) -> Result<(), CameraError> {
+        ensure_xclk(pin <= MAX_XCLK_PIN, CameraError::InvalidArg)?;
+        ensure_xclk(channel <= 7, CameraError::InvalidArg)?;
+        self.running = false;
+        self.pin_detached_low = true;
+        self.disable_calls = self.disable_calls.saturating_add(1);
+        Ok(())
     }
 }
 
@@ -139,7 +253,7 @@ impl XclkController {
     /// Enables the `XCLK` output clock on `config.pin_xclk`
     /// (`camera_enable_out_clock` in `target/xclk.c:43-75`).
     pub fn enable_out_clock(&mut self, config: &XclkConfig) -> Result<(), CameraError> {
-        if config.pin_xclk > 48 || config.ledc_channel > 7 {
+        if config.pin_xclk > MAX_XCLK_PIN || config.ledc_channel > 7 {
             return Err(CameraError::InvalidArg);
         }
         self.timer_conf(config.ledc_timer, config.xclk_freq_hz)?;
@@ -164,6 +278,44 @@ impl XclkController {
         self.active_pin = None;
         self.duty = 0;
         self.enabled = false;
+    }
+
+    /// Enables `XCLK` on `hw` and updates controller bookkeeping atomically.
+    pub fn enable_with_hw<H: XclkHardware>(
+        &mut self,
+        config: &XclkConfig,
+        hw: &mut H,
+    ) -> Result<(), CameraError> {
+        ensure_xclk(
+            config.pin_xclk <= MAX_XCLK_PIN && config.ledc_channel <= 7 && config.ledc_timer <= 3,
+            CameraError::InvalidArg,
+        )?;
+        ensure_xclk(
+            (MIN_XCLK_FREQ_HZ..=MAX_XCLK_FREQ_HZ).contains(&config.xclk_freq_hz),
+            CameraError::InvalidArg,
+        )?;
+        hw.enable_out_clock(
+            config.pin_xclk,
+            config.xclk_freq_hz,
+            config.ledc_timer,
+            config.ledc_channel,
+        )?;
+        self.enable_out_clock(config)
+    }
+
+    /// Disables `XCLK` on `hw` and detaches the output pin low (idempotent on
+    /// repeated calls, upstream PR #873).
+    pub fn disable_with_hw<H: XclkHardware>(&mut self, hw: &mut H) -> Result<(), CameraError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let pin = self.active_pin.ok_or(CameraError::InvalidState)?;
+        let channel = self.active_channel;
+        ensure_xclk(channel != NO_CAMERA_LEDC_CHANNEL, CameraError::InvalidState)?;
+        ensure_xclk(pin <= MAX_XCLK_PIN, CameraError::InvalidState)?;
+        hw.disable_out_clock(pin, channel)?;
+        self.disable_out_clock();
+        Ok(())
     }
 
     /// Returns `true` if the `XCLK` output clock is currently enabled.
@@ -262,5 +414,38 @@ mod tests {
             Err(CameraError::InvalidArg)
         );
         assert_eq!(xclk.timer_conf(0, 80_000_000), Err(CameraError::InvalidArg));
+    }
+
+    #[test]
+    fn test_xclk_disable_detaches_pin_and_stops_clock() {
+        let mut ctrl = XclkController::new();
+        let mut hw = MockXclkHardware::new();
+        let cfg = XclkConfig {
+            pin_xclk: 21,
+            ledc_timer: 0,
+            ledc_channel: 0,
+            xclk_freq_hz: 20_000_000,
+        };
+
+        assert_eq!(ctrl.enable_with_hw(&cfg, &mut hw), Ok(()));
+        assert!(ctrl.is_enabled());
+        assert!(hw.is_running());
+        assert!(!hw.pin_detached_low());
+        assert_eq!(hw.enable_calls(), 1);
+        assert_eq!(hw.disable_calls(), 0);
+
+        assert_eq!(ctrl.disable_with_hw(&mut hw), Ok(()));
+        assert!(!ctrl.is_enabled());
+        assert_eq!(ctrl.active_pin(), None);
+        assert_eq!(ctrl.active_channel(), NO_CAMERA_LEDC_CHANNEL);
+        assert!(!hw.is_running());
+        assert!(hw.pin_detached_low());
+        assert_eq!(hw.disable_calls(), 1);
+
+        // Second disable is idempotent and does not invoke hardware again.
+        assert_eq!(ctrl.disable_with_hw(&mut hw), Ok(()));
+        assert!(!ctrl.is_enabled());
+        assert!(hw.pin_detached_low());
+        assert_eq!(hw.disable_calls(), 1);
     }
 }

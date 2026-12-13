@@ -7,6 +7,9 @@
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use esp32_cam_hal::SavedCameraSettings;
+use esp32_cam_types::CameraStatus;
+use esp32_cam_types::PixelFormat;
 use esp32_cam_types::{CameraError, FrameSize};
 
 use crate::config::{IpMode, Ipv4Addr, KlipperCamConfig};
@@ -18,6 +21,42 @@ use crate::prov_store::{
     ProvStore, ProvStoreError, ProvisionedConfig, MAX_OTA_TOKEN_LEN, MAX_PASS_LEN, MAX_SSID_LEN,
 };
 use crate::telemetry::FwStatsSnapshot;
+
+// DEVIATION R8-8: Minimal camera-off OTA recovery build mode (`ota-only`)
+// disables camera enablement telemetry. Approved by user on 2026-12-13.
+#[cfg(feature = "ota-only")]
+pub const CAMERA_ENABLED: bool = false;
+// DEVIATION R8-8: Default build enables camera telemetry. Approved by user on
+// 2026-12-13.
+#[cfg(not(feature = "ota-only"))]
+pub const CAMERA_ENABLED: bool = true;
+
+#[inline]
+fn ensure_http(condition: bool, err: HttpError) -> Result<(), HttpError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+#[inline]
+fn ensure_ctrl(condition: bool, msg: &'static str) -> Result<(), &'static str> {
+    if condition {
+        Ok(())
+    } else {
+        Err(msg)
+    }
+}
+
+#[inline]
+fn ensure_rej(condition: bool, rej: HttpRejection) -> Result<(), HttpRejection> {
+    if condition {
+        Ok(())
+    } else {
+        Err(rej)
+    }
+}
 
 /// Multipart boundary string used by the Port 81 MJPEG stream (`PART_BOUNDARY`
 /// in `klipper_cam.c`).
@@ -559,6 +598,56 @@ pub fn is_valid_http_host(host: &str) -> bool {
     parse_http_host_port(host).is_some()
 }
 
+/// Validates a `Host` header value for a Port 80 -> Port 81 stream redirect
+/// and returns the bare host portion with any `:port` suffix stripped.
+///
+/// Rejects missing/empty values, CR/LF, whitespace, `/`, `@`, `?`, `#`,
+/// control bytes, or any non-RFC host syntax with [`HttpError::MalformedRequest`].
+pub fn sanitize_redirect_host(host: Option<&str>) -> Result<&str, HttpError> {
+    const MAX_HOST_AUTHORITY_LEN: usize = 259;
+    ensure_http(host.is_some(), HttpError::MalformedRequest)?;
+    let Some(raw) = host else {
+        return Err(HttpError::MalformedRequest);
+    };
+    ensure_http(
+        !raw.is_empty() && raw.len() <= MAX_HOST_AUTHORITY_LEN,
+        HttpError::MalformedRequest,
+    )?;
+    let mut clean_chars = true;
+    for &byte in raw.as_bytes() {
+        if byte <= 0x20 || byte == 0x7F || matches!(byte, b'/' | b'@' | b'?' | b'#') {
+            clean_chars = false;
+        }
+    }
+    ensure_http(clean_chars, HttpError::MalformedRequest)?;
+    let parsed = parse_http_host_port(raw);
+    ensure_http(parsed.is_some(), HttpError::MalformedRequest)?;
+    match parsed {
+        Some((host_only, _port)) => Ok(host_only),
+        None => Err(HttpError::MalformedRequest),
+    }
+}
+
+fn write_stream_redirect_307<'b>(host: &str, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
+    const PREFIX: &[u8] = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://";
+    const SUFFIX: &[u8] =
+        b":81/stream\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+    ensure_http(!host.is_empty(), HttpError::MalformedRequest)?;
+    let total_len = PREFIX
+        .len()
+        .checked_add(host.len())
+        .and_then(|n| n.checked_add(SUFFIX.len()))
+        .ok_or(HttpError::BufferTooSmall)?;
+    ensure_http(out_buf.len() >= total_len, HttpError::BufferTooSmall)?;
+
+    let mut writer = SliceWriter::new(out_buf);
+    writer.write_bytes(PREFIX)?;
+    writer.write_bytes(host.as_bytes())?;
+    writer.write_bytes(SUFFIX)?;
+    Ok(writer.into_bytes())
+}
+
 /// Zero-allocation HTTP/1.1 request parser (`#![no_std]`).
 /// Enforces RFC 9110/9112 request-line and header syntax invariants
 /// (`SEC-201`).
@@ -776,105 +865,138 @@ pub struct HttpResponseView<'a> {
     pub cache_control: Option<&'a str>,
     /// `X-Framerate` header value if present.
     pub x_framerate: Option<&'a str>,
+    /// `Location` header value if present (e.g. `307 Temporary Redirect`).
+    pub location: Option<&'a str>,
     /// Response body bytes following `\r\n\r\n`.
     pub body: &'a [u8],
+}
+
+fn parse_response_status_line(headers_raw: &str) -> Result<(u16, &str, usize), HttpError> {
+    const MAX_STATUS_LINE_LEN: usize = 256;
+    let bytes = headers_raw.as_bytes();
+    let len = bytes.len();
+    ensure_http(len >= 12, HttpError::MalformedRequest)?;
+    let ver_bytes = &bytes[..8];
+    ensure_http(
+        (ver_bytes == b"HTTP/1.1" || ver_bytes == b"HTTP/1.0") && bytes[8] == b' ',
+        HttpError::MalformedRequest,
+    )?;
+    let (d0, d1, d2) = (bytes[9], bytes[10], bytes[11]);
+    ensure_http(
+        (b'1'..=b'5').contains(&d0) && d1.is_ascii_digit() && d2.is_ascii_digit(),
+        HttpError::MalformedRequest,
+    )?;
+    let status_code = ((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16);
+
+    let mut pos = 12usize;
+    let mut end = len;
+    if pos < len && bytes[pos] == b' ' {
+        pos += 1;
+        let mut found_end = false;
+        for _ in 0..MAX_STATUS_LINE_LEN {
+            if pos >= len {
+                found_end = true;
+                break;
+            }
+            let b = bytes[pos];
+            if b == b'\r' {
+                ensure_http(
+                    pos + 1 < len && bytes[pos + 1] == b'\n',
+                    HttpError::MalformedRequest,
+                )?;
+                end = pos;
+                pos += 2;
+                found_end = true;
+                break;
+            }
+            ensure_http((0x20..=0x7E).contains(&b), HttpError::MalformedRequest)?;
+            pos += 1;
+        }
+        ensure_http(found_end, HttpError::MalformedRequest)?;
+    } else if pos < len {
+        ensure_http(
+            bytes[pos] == b'\r' && pos + 1 < len && bytes[pos + 1] == b'\n',
+            HttpError::MalformedRequest,
+        )?;
+        end = pos;
+        pos += 2;
+    }
+    Ok((status_code, &headers_raw[..end], pos))
+}
+
+fn parse_response_headers<'a>(
+    headers_raw: &'a str,
+    start_pos: usize,
+    body: &'a [u8],
+    status_code: u16,
+    status_line: &'a str,
+) -> Result<HttpResponseView<'a>, HttpError> {
+    const MAX_RESPONSE_HEADERS: usize = 128;
+    let len = headers_raw.len();
+    ensure_http(start_pos <= len, HttpError::MalformedRequest)?;
+
+    let mut pos = start_pos;
+    let mut content_type = None;
+    let mut content_disposition = None;
+    let mut access_control_allow_origin = None;
+    let mut cache_control = None;
+    let mut x_framerate = None;
+    let mut location = None;
+
+    for _ in 0..MAX_RESPONSE_HEADERS {
+        if pos >= len {
+            break;
+        }
+        let (name, val) = parse_header_line(headers_raw, &mut pos)?;
+        match name.len() {
+            8 if name.eq_ignore_ascii_case(b"Location") => {
+                set_header_once(&mut location, val)?;
+            }
+            11 if name.eq_ignore_ascii_case(b"X-Framerate") => {
+                set_header_once(&mut x_framerate, val)?;
+            }
+            12 if name.eq_ignore_ascii_case(b"Content-Type") => {
+                set_header_once(&mut content_type, val)?;
+            }
+            13 if name.eq_ignore_ascii_case(b"Cache-Control") => {
+                set_header_once(&mut cache_control, val)?;
+            }
+            19 if name.eq_ignore_ascii_case(b"Content-Disposition") => {
+                set_header_once(&mut content_disposition, val)?;
+            }
+            27 if name.eq_ignore_ascii_case(b"Access-Control-Allow-Origin") => {
+                set_header_once(&mut access_control_allow_origin, val)?;
+            }
+            _ => {}
+        }
+    }
+    ensure_http(pos >= len, HttpError::MalformedRequest)?;
+
+    Ok(HttpResponseView {
+        status_code,
+        status_line,
+        headers_raw,
+        content_type,
+        content_disposition,
+        access_control_allow_origin,
+        cache_control,
+        x_framerate,
+        location,
+        body,
+    })
 }
 
 impl<'a> HttpResponseView<'a> {
     /// Parses a serialized HTTP response buffer into an [`HttpResponseView`].
     pub fn parse(raw: &'a [u8]) -> Result<Self, HttpError> {
+        ensure_http(raw.len() >= 16, HttpError::MalformedRequest)?;
         let hdr_end = find_header_end(raw).ok_or(HttpError::MalformedRequest)?;
+        ensure_http(hdr_end + 4 <= raw.len(), HttpError::MalformedRequest)?;
         let headers_raw =
             core::str::from_utf8(&raw[..hdr_end]).map_err(|_| HttpError::InvalidUtf8)?;
         let body = &raw[hdr_end + 4..];
-
-        let bytes = headers_raw.as_bytes();
-        let len = bytes.len();
-        if len < 12 {
-            return Err(HttpError::MalformedRequest);
-        }
-        let ver_bytes = &bytes[..8];
-        if (ver_bytes != b"HTTP/1.1" && ver_bytes != b"HTTP/1.0") || bytes[8] != b' ' {
-            return Err(HttpError::MalformedRequest);
-        }
-        let (d0, d1, d2) = (bytes[9], bytes[10], bytes[11]);
-        if !(b'1'..=b'5').contains(&d0) || !d1.is_ascii_digit() || !d2.is_ascii_digit() {
-            return Err(HttpError::MalformedRequest);
-        }
-        let status_code =
-            ((d0 - b'0') as u16) * 100 + ((d1 - b'0') as u16) * 10 + ((d2 - b'0') as u16);
-
-        let mut pos = 12usize;
-        let status_line_end = if pos == len {
-            len
-        } else if bytes[pos] == b' ' {
-            pos += 1;
-            let mut end = len;
-            while pos < len {
-                let b = bytes[pos];
-                if b == b'\r' {
-                    if pos + 1 < len && bytes[pos + 1] == b'\n' {
-                        end = pos;
-                        pos += 2;
-                        break;
-                    }
-                    return Err(HttpError::MalformedRequest);
-                }
-                if !(0x20..=0x7E).contains(&b) {
-                    return Err(HttpError::MalformedRequest);
-                }
-                pos += 1;
-            }
-            end
-        } else if bytes[pos] == b'\r' && pos + 1 < len && bytes[pos + 1] == b'\n' {
-            let end = pos;
-            pos += 2;
-            end
-        } else {
-            return Err(HttpError::MalformedRequest);
-        };
-        let status_line = &headers_raw[..status_line_end];
-
-        let mut content_type = None;
-        let mut content_disposition = None;
-        let mut access_control_allow_origin = None;
-        let mut cache_control = None;
-        let mut x_framerate = None;
-
-        while pos < len {
-            let (name, val) = parse_header_line(headers_raw, &mut pos)?;
-            // Length pre-filtering eliminates redundant eq_ignore_ascii_case scans (PERF-054).
-            match name.len() {
-                11 if name.eq_ignore_ascii_case(b"X-Framerate") => {
-                    set_header_once(&mut x_framerate, val)?;
-                }
-                12 if name.eq_ignore_ascii_case(b"Content-Type") => {
-                    set_header_once(&mut content_type, val)?;
-                }
-                13 if name.eq_ignore_ascii_case(b"Cache-Control") => {
-                    set_header_once(&mut cache_control, val)?;
-                }
-                19 if name.eq_ignore_ascii_case(b"Content-Disposition") => {
-                    set_header_once(&mut content_disposition, val)?;
-                }
-                27 if name.eq_ignore_ascii_case(b"Access-Control-Allow-Origin") => {
-                    set_header_once(&mut access_control_allow_origin, val)?;
-                }
-                _ => {}
-            }
-        }
-
-        Ok(Self {
-            status_code,
-            status_line,
-            headers_raw,
-            content_type,
-            content_disposition,
-            access_control_allow_origin,
-            cache_control,
-            x_framerate,
-            body,
-        })
+        let (status_code, status_line, next_pos) = parse_response_status_line(headers_raw)?;
+        parse_response_headers(headers_raw, next_pos, body, status_code, status_line)
     }
 }
 
@@ -1097,10 +1219,60 @@ impl JsonSink for SliceWriter<'_> {
     }
 }
 
+fn write_status_u32_fields<S: JsonSink>(
+    telemetry: &TelemetrySnapshot<'_>,
+    sink: &mut S,
+) -> Result<(), HttpError> {
+    ensure_http(
+        telemetry.app_sha256.len() <= STATUS_JSON_BUF_LEN,
+        HttpError::BufferTooSmall,
+    )?;
+    let st = telemetry.fw_stats;
+    let u32_fields: [(&[u8], u32); 21] = [
+        (b",\"free_dram\":", telemetry.free_dram),
+        (b",\"core1_stack_hwm\":", telemetry.core1_stack_hwm),
+        (b",\"sensor_frame_period_us\":", st.sensor_frame_period_us),
+        (b",\"frame_bytes\":", st.frame_bytes),
+        (b",\"c1_pushed\":", st.c1_pushed),
+        (b",\"c1_dropped\":", st.c1_dropped),
+        (b",\"ring_full_events\":", st.ring_full_events),
+        (b",\"soi_miss\":", st.soi_miss),
+        (b",\"overflow_aborts\":", st.overflow_aborts),
+        (b",\"c0_spsc_cycles\":", st.c0_spsc_cycles),
+        (b",\"c0_net_cycles\":", st.c0_net_cycles),
+        (b",\"c0_p80_cycles\":", st.c0_p80_cycles),
+        (b",\"c0_p81_cycles\":", st.c0_p81_cycles),
+        (b",\"max_loop_latency_us\":", st.max_loop_latency_us),
+        (b",\"p81_frames_sent\":", st.p81_frames_sent),
+        (b",\"p81_frames_superseded\":", st.p81_frames_superseded),
+        (b",\"c0_validation_failures\":", st.c0_validation_failures),
+        (b",\"sccb_errors\":", st.sccb_errors),
+        (b",\"send_partial\":", st.send_partial),
+        (b",\"ring_build_failures\":", st.ring_build_failures),
+        (b",\"i2s_stop_timeouts\":", st.i2s_stop_timeouts),
+    ];
+    let mut emitted: usize = 0;
+    for (key, val) in u32_fields {
+        sink.put_bytes(key)?;
+        sink.put_u32(val)?;
+        emitted += 1;
+    }
+    ensure_http(emitted == u32_fields.len(), HttpError::BufferTooSmall)?;
+    sink.put_bytes(b"}\n")
+}
+
 fn write_status_json_to<S: JsonSink>(
     telemetry: &TelemetrySnapshot<'_>,
     sink: &mut S,
 ) -> Result<(), HttpError> {
+    ensure_http(
+        telemetry.active_partition.len() <= STATUS_JSON_BUF_LEN,
+        HttpError::BufferTooSmall,
+    )?;
+    ensure_http(
+        telemetry.framesize.len() <= STATUS_JSON_BUF_LEN,
+        HttpError::BufferTooSmall,
+    )?;
     sink.put_bytes(b"{\"uptime_ms\":")?;
     sink.put_i64(telemetry.uptime_ms)?;
     sink.put_bytes(b",\"free_heap\":")?;
@@ -1122,6 +1294,8 @@ fn write_status_json_to<S: JsonSink>(
     } else {
         b"false"
     })?;
+    sink.put_bytes(b",\"camera_enabled\":")?;
+    sink.put_bytes(if CAMERA_ENABLED { b"true" } else { b"false" })?;
     let raw_reset = if telemetry.reset_reason.trim().is_empty() {
         "unknown"
     } else {
@@ -1132,56 +1306,7 @@ fn write_status_json_to<S: JsonSink>(
     sink.put_bytes(b"\",\"app_sha256\":\"")?;
     sink.put_sanitized_field(telemetry.app_sha256)?;
     sink.put_bytes(b"\"")?;
-
-    let u32_fields: [(&[u8], u32); 21] = [
-        (b",\"free_dram\":", telemetry.free_dram),
-        (b",\"core1_stack_hwm\":", telemetry.core1_stack_hwm),
-        (
-            b",\"sensor_frame_period_us\":",
-            telemetry.fw_stats.sensor_frame_period_us,
-        ),
-        (b",\"frame_bytes\":", telemetry.fw_stats.frame_bytes),
-        (b",\"c1_pushed\":", telemetry.fw_stats.c1_pushed),
-        (b",\"c1_dropped\":", telemetry.fw_stats.c1_dropped),
-        (
-            b",\"ring_full_events\":",
-            telemetry.fw_stats.ring_full_events,
-        ),
-        (b",\"soi_miss\":", telemetry.fw_stats.soi_miss),
-        (b",\"overflow_aborts\":", telemetry.fw_stats.overflow_aborts),
-        (b",\"c0_spsc_cycles\":", telemetry.fw_stats.c0_spsc_cycles),
-        (b",\"c0_net_cycles\":", telemetry.fw_stats.c0_net_cycles),
-        (b",\"c0_p80_cycles\":", telemetry.fw_stats.c0_p80_cycles),
-        (b",\"c0_p81_cycles\":", telemetry.fw_stats.c0_p81_cycles),
-        (
-            b",\"max_loop_latency_us\":",
-            telemetry.fw_stats.max_loop_latency_us,
-        ),
-        (b",\"p81_frames_sent\":", telemetry.fw_stats.p81_frames_sent),
-        (
-            b",\"p81_frames_superseded\":",
-            telemetry.fw_stats.p81_frames_superseded,
-        ),
-        (
-            b",\"c0_validation_failures\":",
-            telemetry.fw_stats.c0_validation_failures,
-        ),
-        (b",\"sccb_errors\":", telemetry.fw_stats.sccb_errors),
-        (b",\"send_partial\":", telemetry.fw_stats.send_partial),
-        (
-            b",\"ring_build_failures\":",
-            telemetry.fw_stats.ring_build_failures,
-        ),
-        (
-            b",\"i2s_stop_timeouts\":",
-            telemetry.fw_stats.i2s_stop_timeouts,
-        ),
-    ];
-    for (key, val) in u32_fields {
-        sink.put_bytes(key)?;
-        sink.put_u32(val)?;
-    }
-    sink.put_bytes(b"}\n")
+    write_status_u32_fields(telemetry, sink)
 }
 
 /// Formats the JSON telemetry payload directly into a 1536-byte buffer without
@@ -1239,6 +1364,55 @@ impl CameraControlState {
             ae_level: 0,
             dirty: false,
             quality_needs_reapply: false,
+        }
+    }
+
+    /// Converts this live HTTP control state into a 32-byte-serializable
+    /// [`SavedCameraSettings`] record for `KCFG` flash persistence.
+    #[must_use]
+    pub fn to_saved_settings(&self) -> SavedCameraSettings {
+        let status = CameraStatus {
+            framesize: self.framesize,
+            quality: self.quality.clamp(4, 63) as u8,
+            brightness: self.brightness.clamp(-2, 2) as i8,
+            contrast: self.contrast.clamp(-2, 2) as i8,
+            saturation: self.saturation.clamp(-2, 2) as i8,
+            special_effect: self.special_effect.clamp(0, 6) as u8,
+            hmirror: self.hmirror,
+            vflip: self.vflip,
+            awb: self.awb,
+            agc: self.agc,
+            aec: self.aec,
+            ae_level: self.ae_level.clamp(-2, 2) as i8,
+            ..CameraStatus::default()
+        };
+        SavedCameraSettings {
+            status,
+            pixformat: PixelFormat::Jpeg,
+        }
+    }
+
+    /// Restores a [`CameraControlState`] from a `KCFG`-persisted
+    /// [`SavedCameraSettings`] snapshot, marking it dirty for hardware
+    /// reconciliation on the next loop pass.
+    #[must_use]
+    pub fn from_saved_settings(saved: &SavedCameraSettings) -> Self {
+        let st = saved.status;
+        Self {
+            framesize: st.framesize,
+            quality: i32::from(st.quality).clamp(4, 63),
+            brightness: i32::from(st.brightness).clamp(-2, 2),
+            contrast: i32::from(st.contrast).clamp(-2, 2),
+            saturation: i32::from(st.saturation).clamp(-2, 2),
+            special_effect: i32::from(st.special_effect).clamp(0, 6),
+            hmirror: st.hmirror,
+            vflip: st.vflip,
+            awb: st.awb,
+            agc: st.agc,
+            aec: st.aec,
+            ae_level: i32::from(st.ae_level).clamp(-2, 2),
+            dirty: true,
+            quality_needs_reapply: true,
         }
     }
 }
@@ -2215,12 +2389,8 @@ impl<'a> KlipperCamServer<'a> {
         if let Some(ip) = crate::config::Ipv4Addr::parse_ascii(host_name) {
             return ip == self.config.static_ip().ip || self.active_ip == Some(ip);
         }
-        if host_name.len() > 6
+        host_name.len() > 6
             && host_name.as_bytes()[host_name.len() - 6..].eq_ignore_ascii_case(b".local")
-        {
-            return true;
-        }
-        false
     }
 
     /// Authorizes an OTA upload (`X-OTA-Token`, `FW-NET-04` / `FW-NET-08` /
@@ -2251,6 +2421,20 @@ impl<'a> KlipperCamServer<'a> {
             });
         }
         Ok(())
+    }
+
+    /// Returns whether camera capture and streaming are enabled in this build.
+    #[must_use]
+    #[inline]
+    pub const fn camera_enabled(&self) -> bool {
+        CAMERA_ENABLED
+    }
+
+    /// Applies saved camera settings decoded from `KCFG` in RAM onto the live
+    /// control state so the control loop reconciles them onto the sensor.
+    pub fn apply_saved_camera_settings(&mut self, saved: &SavedCameraSettings) {
+        self.control_state = CameraControlState::from_saved_settings(saved);
+        self.camera.set_frame_size(self.control_state.framesize);
     }
 
     /// Returns whether a camera control setting was modified via `/control`
@@ -2454,6 +2638,30 @@ impl<'a> KlipperCamServer<'a> {
         }
     }
 
+    /// Returns `true` when a Port 80 request can erase or write `KCFG` flash
+    /// and therefore must acquire an outer `Core1PauseGuard` on dual-core targets.
+    #[must_use]
+    pub fn request_needs_core1_flash_pause(&self, req: &HttpRequest<'_>) -> bool {
+        if !self.is_allowed_host(req.host) {
+            return false;
+        }
+        if req.method == HttpMethod::Post && req.path == "/setup" {
+            return !self.is_reboot_scheduled()
+                && self.check_ota_auth(req.ota_token.unwrap_or(b"")).is_ok();
+        }
+        if req.method == HttpMethod::Post && req.path == "/control/reset" {
+            return true;
+        }
+        if req.path == "/control" && matches!(req.method, HttpMethod::Post | HttpMethod::Get) {
+            let query_save = req.query.is_some_and(|q| query_has_pair(q, "save=1"));
+            let body_save = core::str::from_utf8(req.body)
+                .ok()
+                .is_some_and(|b| query_has_pair(b, "save=1"));
+            return query_save || body_save;
+        }
+        false
+    }
+
     /// Handles requests arriving on Port 80 (`s_camera_httpd` in `klipper_cam.c`).
     fn handle_port80<'b, F: OtaFlashStorage>(
         &mut self,
@@ -2461,30 +2669,58 @@ impl<'a> KlipperCamServer<'a> {
         out_buf: &'b mut [u8],
         flash: &mut F,
     ) -> Result<&'b [u8], HttpError> {
+        ensure_http(!req.path.is_empty(), HttpError::MalformedRequest)?;
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
         match (req.method, req.path) {
             (HttpMethod::Get, "/") => self.handle_root_p80(req, out_buf),
+            (HttpMethod::Get, "/stream") => self.handle_stream_redirect_p80(req, out_buf),
             (HttpMethod::Get, "/snapshot") => self.handle_snapshot(out_buf),
             (HttpMethod::Get, "/status") => self.handle_status(out_buf),
-            (HttpMethod::Get | HttpMethod::Post, "/control") => self.handle_control(req, out_buf),
+            (HttpMethod::Get | HttpMethod::Post, "/control") => {
+                self.handle_control(req, out_buf, flash)
+            }
+            (HttpMethod::Post, "/control/reset") => self.handle_control_reset(req, out_buf, flash),
+            (HttpMethod::Get, "/control/reset") => write_control_method_not_allowed(out_buf),
             (HttpMethod::Get, "/panel") => self.handle_panel_get(out_buf),
             (HttpMethod::Get, "/setup") => self.handle_setup_get(out_buf),
             (HttpMethod::Post, "/setup") => self.handle_setup_post(req, out_buf, flash),
             (HttpMethod::Get, "/update") => self.handle_ota_get(out_buf),
             (HttpMethod::Post, "/update") => self.handle_ota_post(req, out_buf, flash),
-            // Port 80 explicitly does NOT serve /stream (NET-001 / APP-005 -> 404 Not
-            // Found)
             _ => write_http_error(out_buf, 404, "Not Found", "404 Not Found\n", false),
         }
     }
 
+    /// Redirects legacy Port 80 stream requests (`GET /stream`,
+    /// `GET /?action=stream`) to `http://<sanitized-host>:81/stream` with
+    /// `307 Temporary Redirect`, rejecting invalid or missing `Host` with `400`.
+    fn handle_stream_redirect_p80<'b>(
+        &self,
+        req: &HttpRequest<'_>,
+        out_buf: &'b mut [u8],
+    ) -> Result<&'b [u8], HttpError> {
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
+        ensure_http(req.method == HttpMethod::Get, HttpError::MalformedRequest)?;
+        match sanitize_redirect_host(req.host) {
+            Ok(host_only) => write_stream_redirect_307(host_only, out_buf),
+            Err(_) => write_http_error(
+                out_buf,
+                400,
+                "Bad Request",
+                "Invalid or missing Host header\n",
+                false,
+            ),
+        }
+    }
+
     /// Handles `GET /` on Port 80, including `?action=snapshot` delegation and
-    /// `?action=stream` `400 Bad Request` rejection (`klipper_cam.c` lines
-    /// 232-274).
+    /// `?action=stream` `307 Temporary Redirect` to Port 81.
     fn handle_root_p80<'b>(
         &self,
         req: &HttpRequest<'_>,
         out_buf: &'b mut [u8],
     ) -> Result<&'b [u8], HttpError> {
+        ensure_http(req.path == "/", HttpError::MalformedRequest)?;
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
         if let Some(q) = req.query {
             if q.len() > MAX_URL_QUERY_LEN {
                 return write_http_error(
@@ -2497,14 +2733,9 @@ impl<'a> KlipperCamServer<'a> {
             }
             if query_has_pair(q, "action=snapshot") {
                 return self.handle_snapshot(out_buf);
-            } else if query_has_pair(q, "action=stream") {
-                return write_http_error(
-                    out_buf,
-                    400,
-                    "Bad Request",
-                    "Stream available only on port 81 (/stream)",
-                    false,
-                );
+            }
+            if query_has_pair(q, "action=stream") {
+                return self.handle_stream_redirect_p80(req, out_buf);
             }
         }
 
@@ -2607,314 +2838,132 @@ impl<'a> KlipperCamServer<'a> {
         Ok(writer.into_bytes())
     }
 
-    /// Handles `/control` on Port 80 (`FW-NET-27`).
-    ///
-    /// - `GET /control` is read-only and returns the current JSON with
-    ///   `Access-Control-Allow-Origin: *`.
-    /// - A mutation (`var=<param>&val=<int>` in the query, or in a
-    ///   form-encoded body on `POST`) requires `POST`, or a `GET` carrying
-    ///   `X-Requested-With`; a plain `GET` mutation is `405 Method Not
-    ///   Allowed`. A browser `Origin` that does not match `Host` is `403`.
-    ///   Mutating responses never carry a CORS header.
-    fn handle_control<'b>(
-        &mut self,
+    /// Validates CSRF, `Host`, and `Origin` constraints on mutating `/control`
+    /// endpoints (`FW-NET-27`).
+    fn check_control_mutation_auth(
+        &self,
         req: &HttpRequest<'_>,
+        is_post: bool,
+        has_params: bool,
+    ) -> Result<(), HttpRejection> {
+        ensure_rej(
+            !(has_params && !is_post && !req.x_requested_with),
+            HttpRejection {
+                status: 405,
+                reason: "Method Not Allowed",
+                body: "POST required for /control mutations\n",
+            },
+        )?;
+        ensure_rej(
+            self.is_allowed_host(req.host),
+            HttpRejection {
+                status: 403,
+                reason: "Forbidden",
+                body: "Host header not allowed for /control\n",
+            },
+        )?;
+        let same_origin_ok = match req.origin {
+            Some(origin) => is_same_origin(origin, req.host),
+            None => true,
+        };
+        ensure_rej(
+            same_origin_ok,
+            HttpRejection {
+                status: 403,
+                reason: "Forbidden",
+                body: "Cross-origin /control request refused\n",
+            },
+        )
+    }
+
+    fn apply_control_bool_var(&mut self, var_name: &str, val: isize) -> Result<(), &'static str> {
+        ensure_ctrl(val == 0 || val == 1, "Boolean parameter must be 0 or 1\n")?;
+        let flag = val != 0;
+        let matched = match var_name {
+            "hmirror" => {
+                self.control_state.hmirror = flag;
+                true
+            }
+            "vflip" => {
+                self.control_state.vflip = flag;
+                true
+            }
+            "awb" => {
+                self.control_state.awb = flag;
+                true
+            }
+            "agc" => {
+                self.control_state.agc = flag;
+                true
+            }
+            "aec" => {
+                self.control_state.aec = flag;
+                true
+            }
+            _ => false,
+        };
+        ensure_ctrl(matched, "Unknown camera control variable\n")
+    }
+
+    fn apply_control_var(&mut self, var_name: &str, val: isize) -> Result<(), &'static str> {
+        ensure_ctrl(!var_name.is_empty(), "Missing 'var' parameter\n")?;
+        match var_name {
+            "framesize" => {
+                let parsed = parse_framesize_val(val);
+                ensure_ctrl(parsed.is_some(), "Invalid framesize value\n")?;
+                if let Some(fs) = parsed {
+                    self.control_state.framesize = fs;
+                    self.camera.set_frame_size(fs);
+                }
+                Ok(())
+            }
+            "quality" => {
+                ensure_ctrl((4..=63).contains(&val), "Quality must be in 4..=63\n")?;
+                self.control_state.quality = val as i32;
+                Ok(())
+            }
+            "brightness" => {
+                ensure_ctrl((-2..=2).contains(&val), "Brightness must be in -2..=2\n")?;
+                self.control_state.brightness = val as i32;
+                Ok(())
+            }
+            "contrast" => {
+                ensure_ctrl((-2..=2).contains(&val), "Contrast must be in -2..=2\n")?;
+                self.control_state.contrast = val as i32;
+                Ok(())
+            }
+            "saturation" => {
+                ensure_ctrl((-2..=2).contains(&val), "Saturation must be in -2..=2\n")?;
+                self.control_state.saturation = val as i32;
+                Ok(())
+            }
+            "special_effect" => {
+                ensure_ctrl((0..=6).contains(&val), "Special effect must be in 0..=6\n")?;
+                self.control_state.special_effect = val as i32;
+                Ok(())
+            }
+            "ae_level" => {
+                ensure_ctrl((-2..=2).contains(&val), "AE level must be in -2..=2\n")?;
+                self.control_state.ae_level = val as i32;
+                Ok(())
+            }
+            "hmirror" | "vflip" | "awb" | "agc" | "aec" => {
+                self.apply_control_bool_var(var_name, val)
+            }
+            _ => Err("Unknown camera control variable\n"),
+        }
+    }
+
+    fn write_control_json_response<'b>(
+        &self,
+        cors: bool,
         out_buf: &'b mut [u8],
     ) -> Result<&'b [u8], HttpError> {
-        let is_post = req.method == HttpMethod::Post;
-        let body_params = if is_post && !req.body.is_empty() {
-            let body_str = match core::str::from_utf8(req.body) {
-                Ok(s) => s.trim(),
-                Err(_) => {
-                    return write_http_error(
-                        out_buf,
-                        400,
-                        "Bad Request",
-                        "Invalid UTF-8 in /control body\n",
-                        false,
-                    );
-                }
-            };
-            if body_str.is_empty() {
-                None
-            } else {
-                Some(body_str)
-            }
-        } else {
-            None
-        };
-        let query_params = req.query.filter(|q| !q.is_empty());
-        if query_params.is_some() && body_params.is_some() {
-            return write_http_error(
-                out_buf,
-                400,
-                "Bad Request",
-                "Ambiguous /control parameters in both query and body\n",
-                false,
-            );
-        }
-        let params = query_params.or(body_params);
-        if is_post || params.is_some() {
-            if params.is_some() && !is_post && !req.x_requested_with {
-                return write_control_method_not_allowed(out_buf);
-            }
-            if !self.is_allowed_host(req.host) {
-                return write_http_error(
-                    out_buf,
-                    403,
-                    "Forbidden",
-                    "Host header not allowed for /control\n",
-                    false,
-                );
-            }
-            if let Some(origin) = req.origin {
-                if !is_same_origin(origin, req.host) {
-                    return write_http_error(
-                        out_buf,
-                        403,
-                        "Forbidden",
-                        "Cross-origin /control request refused\n",
-                        false,
-                    );
-                }
-            }
-        }
-        let cors = params.is_none() && !is_post;
-
-        if let Some(q) = params {
-            if q.len() > MAX_URL_QUERY_LEN {
-                return write_http_error(
-                    out_buf,
-                    400,
-                    "Bad Request",
-                    "Query string exceeds maximum length\n",
-                    false,
-                );
-            }
-
-            let mut var_opt: Option<&str> = None;
-            let mut val_str_opt: Option<&str> = None;
-            for pair in q.split('&') {
-                if let Some(eq_idx) = pair.find('=') {
-                    let k = &pair[..eq_idx];
-                    let v = &pair[eq_idx + 1..];
-                    if k == "var" {
-                        if var_opt.is_some() {
-                            return write_http_error(
-                                out_buf,
-                                400,
-                                "Bad Request",
-                                "Duplicate 'var' parameter\n",
-                                false,
-                            );
-                        }
-                        var_opt = Some(v);
-                    } else if k == "val" {
-                        if val_str_opt.is_some() {
-                            return write_http_error(
-                                out_buf,
-                                400,
-                                "Bad Request",
-                                "Duplicate 'val' parameter\n",
-                                false,
-                            );
-                        }
-                        val_str_opt = Some(v);
-                    }
-                }
-            }
-
-            let var_name = match var_opt {
-                Some(v) if !v.is_empty() => v,
-                _ => {
-                    return write_http_error(
-                        out_buf,
-                        400,
-                        "Bad Request",
-                        "Missing 'var' parameter\n",
-                        false,
-                    );
-                }
-            };
-
-            let val = match val_str_opt.and_then(parse_isize_ascii) {
-                Some(v) => v,
-                None => {
-                    return write_http_error(
-                        out_buf,
-                        400,
-                        "Bad Request",
-                        "Missing or invalid integer 'val' parameter\n",
-                        false,
-                    );
-                }
-            };
-
-            match var_name {
-                "framesize" => match parse_framesize_val(val) {
-                    Some(fs) => {
-                        self.control_state.framesize = fs;
-                        self.camera.set_frame_size(fs);
-                    }
-                    None => {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Invalid framesize value\n",
-                            false,
-                        );
-                    }
-                },
-                "quality" => {
-                    if !(4..=63).contains(&val) {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Quality must be in 4..=63\n",
-                            false,
-                        );
-                    }
-                    self.control_state.quality = val as i32;
-                }
-                "brightness" => {
-                    if !(-2..=2).contains(&val) {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Brightness must be in -2..=2\n",
-                            false,
-                        );
-                    }
-                    self.control_state.brightness = val as i32;
-                }
-                "contrast" => {
-                    if !(-2..=2).contains(&val) {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Contrast must be in -2..=2\n",
-                            false,
-                        );
-                    }
-                    self.control_state.contrast = val as i32;
-                }
-                "saturation" => {
-                    if !(-2..=2).contains(&val) {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Saturation must be in -2..=2\n",
-                            false,
-                        );
-                    }
-                    self.control_state.saturation = val as i32;
-                }
-                "special_effect" => {
-                    if !(0..=6).contains(&val) {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Special effect must be in 0..=6\n",
-                            false,
-                        );
-                    }
-                    self.control_state.special_effect = val as i32;
-                }
-                "hmirror" => {
-                    if val != 0 && val != 1 {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Boolean parameter must be 0 or 1\n",
-                            false,
-                        );
-                    }
-                    self.control_state.hmirror = val != 0;
-                }
-                "vflip" => {
-                    if val != 0 && val != 1 {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Boolean parameter must be 0 or 1\n",
-                            false,
-                        );
-                    }
-                    self.control_state.vflip = val != 0;
-                }
-                "awb" => {
-                    if val != 0 && val != 1 {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Boolean parameter must be 0 or 1\n",
-                            false,
-                        );
-                    }
-                    self.control_state.awb = val != 0;
-                }
-                "agc" => {
-                    if val != 0 && val != 1 {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Boolean parameter must be 0 or 1\n",
-                            false,
-                        );
-                    }
-                    self.control_state.agc = val != 0;
-                }
-                "aec" => {
-                    if val != 0 && val != 1 {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "Boolean parameter must be 0 or 1\n",
-                            false,
-                        );
-                    }
-                    self.control_state.aec = val != 0;
-                }
-                "ae_level" => {
-                    if !(-2..=2).contains(&val) {
-                        return write_http_error(
-                            out_buf,
-                            400,
-                            "Bad Request",
-                            "AE level must be in -2..=2\n",
-                            false,
-                        );
-                    }
-                    self.control_state.ae_level = val as i32;
-                }
-                _ => {
-                    return write_http_error(
-                        out_buf,
-                        400,
-                        "Bad Request",
-                        "Unknown camera control variable\n",
-                        false,
-                    );
-                }
-            }
-
-            self.control_state.dirty = true;
-        }
-
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
         let mut counter = ByteCounter(0);
         write_control_json_to(&self.control_state, &mut counter)?;
         let json_len = counter.0;
+        ensure_http(json_len > 0, HttpError::BufferTooSmall)?;
 
         let mut writer = SliceWriter::new(out_buf);
         writer.write_bytes(
@@ -2928,6 +2977,86 @@ impl<'a> KlipperCamServer<'a> {
         writer.write_bytes(b"\r\n\r\n")?;
         write_control_json_to(&self.control_state, &mut writer)?;
         Ok(writer.into_bytes())
+    }
+
+    /// Handles `POST /control/reset` on Port 80: restores default
+    /// [`CameraControlState`], clears `FLAG_CAMERA_SETTINGS_VALID` in `KCFG`
+    /// flash, and returns the reset JSON state.
+    fn handle_control_reset<'b, F: OtaFlashStorage>(
+        &mut self,
+        req: &HttpRequest<'_>,
+        out_buf: &'b mut [u8],
+        flash: &mut F,
+    ) -> Result<&'b [u8], HttpError> {
+        ensure_http(req.method == HttpMethod::Post, HttpError::MalformedRequest)?;
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
+        if let Err(rej) = self.check_control_mutation_auth(req, true, true) {
+            return write_http_error(out_buf, rej.status, rej.reason, rej.body, false);
+        }
+        if ProvStore::save_camera_settings(flash, &self.config, None).is_err() {
+            return write_http_error(
+                out_buf,
+                500,
+                "Internal Server Error",
+                "Failed to reset saved camera settings in flash\n",
+                false,
+            );
+        }
+        self.control_state = CameraControlState::new_default();
+        self.control_state.dirty = true;
+        self.camera.set_frame_size(self.control_state.framesize);
+        self.write_control_json_response(false, out_buf)
+    }
+
+    /// Handles `/control` on Port 80 (`FW-NET-27`), including optional
+    /// `&save=1` flash persistence into the dual-sector `KCFG` store.
+    fn handle_control<'b, F: OtaFlashStorage>(
+        &mut self,
+        req: &HttpRequest<'_>,
+        out_buf: &'b mut [u8],
+        flash: &mut F,
+    ) -> Result<&'b [u8], HttpError> {
+        ensure_http(req.path == "/control", HttpError::MalformedRequest)?;
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
+        let is_post = req.method == HttpMethod::Post;
+        let params = match extract_control_params(req, is_post) {
+            Ok(p) => p,
+            Err(msg) => return write_http_error(out_buf, 400, "Bad Request", msg, false),
+        };
+        if is_post || params.is_some() {
+            if let Err(rej) = self.check_control_mutation_auth(req, is_post, params.is_some()) {
+                if rej.status == 405 {
+                    return write_control_method_not_allowed(out_buf);
+                }
+                return write_http_error(out_buf, rej.status, rej.reason, rej.body, false);
+            }
+        }
+        let cors = params.is_none() && !is_post;
+        if let Some(q) = params {
+            let parsed = match parse_control_query_params(q) {
+                Ok(parsed) => parsed,
+                Err(msg) => return write_http_error(out_buf, 400, "Bad Request", msg, false),
+            };
+            if let (Some(var_name), Some(val)) = (parsed.var, parsed.val) {
+                if let Err(msg) = self.apply_control_var(var_name, val) {
+                    return write_http_error(out_buf, 400, "Bad Request", msg, false);
+                }
+                self.control_state.dirty = true;
+            }
+            if parsed.save {
+                let saved = self.control_state.to_saved_settings();
+                if ProvStore::save_camera_settings(flash, &self.config, Some(saved)).is_err() {
+                    return write_http_error(
+                        out_buf,
+                        500,
+                        "Internal Server Error",
+                        "Failed to persist camera settings to flash\n",
+                        false,
+                    );
+                }
+            }
+        }
+        self.write_control_json_response(cors, out_buf)
     }
 
     /// Handles `GET /panel` on Port 80, serving the dark-mode Camera Control & Live
@@ -3317,6 +3446,110 @@ impl Default for KlipperCamServer<'static> {
     fn default() -> Self {
         Self::new_default()
     }
+}
+
+struct ControlQueryParams<'a> {
+    var: Option<&'a str>,
+    val: Option<isize>,
+    save: bool,
+}
+
+fn extract_control_params<'a>(
+    req: &HttpRequest<'a>,
+    is_post: bool,
+) -> Result<Option<&'a str>, &'static str> {
+    let body_params = if is_post && !req.body.is_empty() {
+        let body_utf8 = core::str::from_utf8(req.body);
+        ensure_ctrl(body_utf8.is_ok(), "Invalid UTF-8 in /control body\n")?;
+        match body_utf8 {
+            Ok(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            Err(_) => return Err("Invalid UTF-8 in /control body\n"),
+        }
+    } else {
+        None
+    };
+    let query_params = req.query.filter(|q| !q.is_empty());
+    ensure_ctrl(
+        !(query_params.is_some() && body_params.is_some()),
+        "Ambiguous /control parameters in both query and body\n",
+    )?;
+    Ok(query_params.or(body_params))
+}
+
+fn parse_save_flag(v: &str) -> Result<bool, &'static str> {
+    ensure_ctrl(v.len() == 1, "Invalid 'save' parameter; expected 0 or 1\n")?;
+    ensure_ctrl(
+        v == "0" || v == "1",
+        "Invalid 'save' parameter; expected 0 or 1\n",
+    )?;
+    Ok(v == "1")
+}
+
+fn parse_control_query_params(q: &str) -> Result<ControlQueryParams<'_>, &'static str> {
+    const MAX_CONTROL_QUERY_PAIRS: usize = 32;
+    ensure_ctrl(
+        q.len() <= MAX_URL_QUERY_LEN,
+        "Query string exceeds maximum length\n",
+    )?;
+    let mut amp_count: usize = 0;
+    for &byte in q.as_bytes() {
+        if byte == b'&' {
+            amp_count += 1;
+        }
+    }
+    ensure_ctrl(
+        amp_count < MAX_CONTROL_QUERY_PAIRS,
+        "Too many /control parameters\n",
+    )?;
+
+    let mut var_opt: Option<&str> = None;
+    let mut val_str_opt: Option<&str> = None;
+    let mut save_opt: Option<bool> = None;
+    for pair in q.split('&').take(MAX_CONTROL_QUERY_PAIRS) {
+        if let Some(eq_idx) = pair.find('=') {
+            let k = &pair[..eq_idx];
+            let v = &pair[eq_idx + 1..];
+            if k == "var" {
+                ensure_ctrl(var_opt.is_none(), "Duplicate 'var' parameter\n")?;
+                var_opt = Some(v);
+            } else if k == "val" {
+                ensure_ctrl(val_str_opt.is_none(), "Duplicate 'val' parameter\n")?;
+                val_str_opt = Some(v);
+            } else if k == "save" {
+                ensure_ctrl(save_opt.is_none(), "Duplicate 'save' parameter\n")?;
+                save_opt = Some(parse_save_flag(v)?);
+            }
+        }
+    }
+
+    if save_opt == Some(true) && var_opt.is_none() && val_str_opt.is_none() {
+        return Ok(ControlQueryParams {
+            var: None,
+            val: None,
+            save: true,
+        });
+    }
+    let var_name = match var_opt {
+        Some(v) if !v.is_empty() => v,
+        _ => return Err("Missing 'var' parameter\n"),
+    };
+    let val_opt = val_str_opt.and_then(parse_isize_ascii);
+    ensure_ctrl(
+        val_opt.is_some(),
+        "Missing or invalid integer 'val' parameter\n",
+    )?;
+    Ok(ControlQueryParams {
+        var: Some(var_name),
+        val: val_opt,
+        save: save_opt.unwrap_or(false),
+    })
 }
 
 /// Formats the plain-text status landing page for the minimal OTA recovery
@@ -4316,12 +4549,12 @@ mod tests {
         assert_eq!(view.access_control_allow_origin, Some("*"));
 
         let body_str = core::str::from_utf8(view.body).expect("valid UTF-8 JSON");
-        assert_eq!(
-            body_str,
-            "{\"uptime_ms\":42500,\"free_heap\":192000,\"free_psram\":4100000,\
+        let expected_cam = if CAMERA_ENABLED { "true" } else { "false" };
+        let expected_json = alloc::format!(
+            "{{\"uptime_ms\":42500,\"free_heap\":192000,\"free_psram\":4100000,\
             \"wifi_rssi\":-51,\"active_partition\":\"ota_0\",\
             \"framesize\":\"1280x720\",\"stream_active\":false,\
-            \"reset_reason\":\"unknown\",\
+            \"camera_enabled\":{expected_cam},\"reset_reason\":\"unknown\",\
             \"app_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\
             \"free_dram\":184320,\"core1_stack_hwm\":0,\
             \"sensor_frame_period_us\":0,\"frame_bytes\":0,\"c1_pushed\":0,\
@@ -4330,8 +4563,9 @@ mod tests {
             \"c0_p80_cycles\":0,\"c0_p81_cycles\":0,\"max_loop_latency_us\":0,\
             \"p81_frames_sent\":0,\"p81_frames_superseded\":0,\
             \"c0_validation_failures\":0,\"sccb_errors\":0,\"send_partial\":0,\
-            \"ring_build_failures\":0,\"i2s_stop_timeouts\":0}\n"
+            \"ring_build_failures\":0,\"i2s_stop_timeouts\":0}}\n"
         );
+        assert_eq!(body_str, expected_json);
 
         let mut stats = FwStatsSnapshot::new();
         stats.i2s_stop_timeouts = 7;
@@ -4512,28 +4746,29 @@ mod tests {
         assert_eq!(v1.access_control_allow_origin, Some("*"));
         assert_eq!(v1.body, KLIPPER_ROOT_STATUS_PAGE.as_bytes());
 
-        // 2. GET /?action=stream -> 400 Bad Request
+        // 2. GET /?action=stream -> 307 Temporary Redirect to Port 81
         let r2 = server
             .handle_raw_request(
                 ServerPort::Control,
                 b"GET /?action=stream HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
                 &mut resp_buf,
             )
-            .expect("GET /?action=stream should return 400 response");
-        let v2 = HttpResponseView::parse(r2).expect("parse 400");
-        assert_eq!(v2.status_code, 400);
-        assert_eq!(v2.body, b"Stream available only on port 81 (/stream)");
+            .expect("GET /?action=stream should return 307 response");
+        let v2 = HttpResponseView::parse(r2).expect("parse 307");
+        assert_eq!(v2.status_code, 307);
+        assert_eq!(v2.location, Some("http://172.22.1.52:81/stream"));
 
-        // 3. GET /stream on Port 80 -> 404 Not Found
+        // 3. GET /stream on Port 80 -> 307 Temporary Redirect to Port 81
         let r3 = server
             .handle_raw_request(
                 ServerPort::Control,
                 b"GET /stream HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
                 &mut resp_buf,
             )
-            .expect("GET /stream on port 80 should return 404 response");
-        let v3 = HttpResponseView::parse(r3).expect("parse 404");
-        assert_eq!(v3.status_code, 404);
+            .expect("GET /stream on port 80 should return 307 response");
+        let v3 = HttpResponseView::parse(r3).expect("parse 307");
+        assert_eq!(v3.status_code, 307);
+        assert_eq!(v3.location, Some("http://172.22.1.52:81/stream"));
     }
 
     /// Challenger Scenario 4: Port 81 `GET /stream` and `GET /` serve
@@ -5248,13 +5483,14 @@ Content-Length: 9223372036854775808\r\n\r\n";
         let v_unanchored = HttpResponseView::parse(r_unanchored).expect("parse 200");
         assert_eq!(v_unanchored.status_code, 200);
 
-        // Exact action=stream query -> 400 Bad Request
+        // Exact action=stream query -> 307 Temporary Redirect to Port 81
         let exact_stream = b"GET /?action=stream HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n";
         let r_stream = server
             .handle_raw_request(ServerPort::Control, exact_stream, &mut resp_buf)
             .expect("handled");
-        let v_stream = HttpResponseView::parse(r_stream).expect("parse 400");
-        assert_eq!(v_stream.status_code, 400);
+        let v_stream = HttpResponseView::parse(r_stream).expect("parse 307");
+        assert_eq!(v_stream.status_code, 307);
+        assert_eq!(v_stream.location, Some("http://172.22.1.52:81/stream"));
 
         // Exact action=snapshot in multi-param query -> delegates to snapshot
         let exact_snap = b"GET /?foo=1&action=snapshot&bar=2 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n";
@@ -7825,5 +8061,179 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         );
         assert!(!server.is_reboot_scheduled());
         assert_eq!(setup_flash.writes, 0);
+    }
+
+    #[test]
+    fn test_port80_stream_and_action_stream_return_307_to_port81() {
+        let mut server = test_server();
+        let mut resp_buf = [0u8; 1024];
+
+        for raw_req in [
+            b"GET /stream HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            b"GET /?action=stream HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            b"GET /stream HTTP/1.1\r\nHost: 172.22.1.52:80\r\n\r\n".as_slice(),
+            b"GET /?action=stream HTTP/1.1\r\nHost: 172.22.1.52:80\r\n\r\n".as_slice(),
+        ] {
+            let resp = server
+                .handle_raw_request(ServerPort::Control, raw_req, &mut resp_buf)
+                .expect("307 redirect");
+            let view = HttpResponseView::parse(resp).expect("parse 307");
+            assert_eq!(view.status_code, 307);
+            assert!(
+                view.status_line.contains("307 Temporary Redirect"),
+                "status_line={}",
+                view.status_line
+            );
+            assert_eq!(view.location, Some("http://172.22.1.52:81/stream"));
+        }
+
+        // Reject missing Host, CR/LF injection, and invalid host chars with 400 Bad Request.
+        for bad_host in [
+            None,
+            Some(""),
+            Some("172.22.1.52\r\nX-Inject: 1"),
+            Some("172.22.1.52\nX-Inject: 1"),
+            Some("user@172.22.1.52"),
+            Some("172.22.1.52/evil"),
+            Some("172.22.1.52?q=1"),
+            Some("172.22.1.52#frag"),
+            Some("bad host"),
+        ] {
+            let crafted = HttpRequest {
+                method: HttpMethod::Get,
+                path: "/stream",
+                query: None,
+                version: "HTTP/1.1",
+                ota_token: None,
+                content_length: None,
+                content_type: None,
+                host: bad_host,
+                origin: None,
+                x_requested_with: false,
+                body: &[],
+            };
+            let resp = server
+                .handle_request(ServerPort::Control, &crafted, &mut resp_buf)
+                .expect("400 response");
+            let view = HttpResponseView::parse(resp).expect("parse 400");
+            assert_eq!(view.status_code, 400, "bad_host={bad_host:?}");
+        }
+    }
+
+    #[test]
+    fn test_post_control_save_persists_to_flash_store() {
+        let mut server = test_server();
+        let mut resp_buf = [0u8; 1024];
+        let mut flash = MockSetupFlash::new();
+
+        let prov =
+            ProvisionedConfig::new_dhcp("Workshop-2.4G", "SuperSecretPass42!", TEST_OTA_TOKEN)
+                .expect("valid prov config");
+        assert_eq!(ProvStore::save(&mut flash, &prov), Ok(1));
+
+        // Update quality + persist to KCFG flash with save=1.
+        let save_req = b"POST /control?var=quality&val=10&save=1 HTTP/1.1\r\n\
+            Host: 172.22.1.52\r\n\r\n";
+        let resp = server
+            .handle_raw_request_with_flash(ServerPort::Control, save_req, &mut resp_buf, &mut flash)
+            .expect("POST /control?...&save=1");
+        let view = HttpResponseView::parse(resp).expect("parse 200");
+        assert_eq!(view.status_code, 200);
+        assert_eq!(server.control_state.quality, 10);
+
+        let loaded = ProvStore::load(&mut flash)
+            .expect("load KCFG")
+            .expect("record present");
+        assert_eq!(loaded.ssid_str(), "Workshop-2.4G");
+        assert_eq!(loaded.pass_str(), "SuperSecretPass42!");
+        let saved_cam = loaded
+            .camera_settings()
+            .expect("camera settings persisted in KCFG");
+        assert_eq!(saved_cam.status.quality, 10);
+        assert_eq!(saved_cam.status.framesize, FrameSize::Hd);
+
+        // POST /control/reset restores defaults and clears FLAG_CAMERA_SETTINGS_VALID.
+        let reset_req = b"POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n";
+        let reset_resp = server
+            .handle_raw_request_with_flash(
+                ServerPort::Control,
+                reset_req,
+                &mut resp_buf,
+                &mut flash,
+            )
+            .expect("POST /control/reset");
+        let reset_view = HttpResponseView::parse(reset_resp).expect("parse reset 200");
+        assert_eq!(reset_view.status_code, 200);
+        assert_eq!(
+            server.control_state.quality,
+            CameraControlState::new_default().quality
+        );
+        assert!(server.has_pending_control_update());
+
+        let reloaded = ProvStore::load(&mut flash)
+            .expect("reload KCFG")
+            .expect("wifi record preserved");
+        assert_eq!(reloaded.ssid_str(), "Workshop-2.4G");
+        assert_eq!(reloaded.camera_settings(), None);
+    }
+
+    #[test]
+    fn test_request_needs_core1_flash_pause_covers_all_flash_writing_routes() {
+        let server = test_server();
+
+        // Authorized POST /setup requires outer Core 1 pause.
+        let setup_raw = build_setup_post_req(
+            "172.22.1.52",
+            Some("http://172.22.1.52"),
+            Some(TEST_OTA_TOKEN),
+            "application/x-www-form-urlencoded",
+            "ssid=LabNet&pass=StrongPass2026!&token=rotated-ota-token-2026-ok&ip_mode=dhcp",
+        );
+        let setup_ok = parse_http_request(&setup_raw).expect("parse /setup");
+        assert!(server.request_needs_core1_flash_pause(&setup_ok));
+
+        // Unauthorized POST /setup does not touch flash.
+        let setup_bad = parse_http_request(
+            b"POST /setup HTTP/1.1\r\nHost: 172.22.1.52\r\nX-OTA-Token: wrong\r\n\r\n",
+        )
+        .expect("parse bad /setup");
+        assert!(!server.request_needs_core1_flash_pause(&setup_bad));
+
+        // POST /control/reset writes KCFG flash and requires pause.
+        let reset_req =
+            parse_http_request(b"POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n")
+                .expect("parse /control/reset");
+        assert!(server.request_needs_core1_flash_pause(&reset_req));
+
+        // POST /control?...&save=1 and form body save=1 require pause.
+        let save_query = parse_http_request(
+            b"POST /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+        )
+        .expect("parse /control save query");
+        assert!(server.request_needs_core1_flash_pause(&save_query));
+
+        let save_body = parse_http_request(
+            b"POST /control HTTP/1.1\r\nHost: 172.22.1.52\r\nContent-Length: 25\r\n\r\nvar=quality&val=10&save=1",
+        )
+        .expect("parse /control save body");
+        assert!(server.request_needs_core1_flash_pause(&save_body));
+
+        let get_save = parse_http_request(
+            b"GET /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\nX-Requested-With: fetch\r\n\r\n",
+        )
+        .expect("parse GET /control save");
+        assert!(server.request_needs_core1_flash_pause(&get_save));
+
+        // Non-saving /control mutation and disallowed Host do not acquire flash pause.
+        let no_save = parse_http_request(
+            b"POST /control?var=quality&val=10 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+        )
+        .expect("parse /control no save");
+        assert!(!server.request_needs_core1_flash_pause(&no_save));
+
+        let evil_host =
+            parse_http_request(b"POST /control/reset HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+                .expect("parse evil host");
+        assert!(!server.request_needs_core1_flash_pause(&evil_host));
     }
 }

@@ -825,11 +825,7 @@ impl KlipperCamConfig {
                 return false;
             }
         }
-        if self.control_port == 0 || self.stream_port == 0 || self.control_port == self.stream_port
-        {
-            return false;
-        }
-        true
+        self.control_port != 0 && self.stream_port != 0 && self.control_port != self.stream_port
     }
 
     /// Boot-time configuration gate (`FW-NET-03`): runs [`Self::is_valid`]

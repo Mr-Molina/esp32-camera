@@ -1640,6 +1640,17 @@ impl Esp32I2sCamera {
         Ok(())
     }
 
+    /// Returns the active [`SampleModeConfig`] last configured on `I2S0`.
+    #[inline]
+    pub const fn sample_mode(&self) -> SampleModeConfig {
+        SampleModeConfig {
+            sampling_mode: self.sampling_mode,
+            filter: self.filter,
+            in_bytes_per_pixel: self.in_bytes_per_pixel,
+            fb_bytes_per_pixel: self.fb_bytes_per_pixel,
+        }
+    }
+
     /// Configures sampling mode and FIFO mode for the requested pixel format, XCLK
     /// frequency, and sensor PID
     /// (`ll_cam_set_sample_mode` in `target/esp32/ll_cam.c:571-619`).

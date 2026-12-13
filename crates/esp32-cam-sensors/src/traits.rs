@@ -554,6 +554,44 @@ pub trait CameraSensor<B: SccbBus> {
     fn set_xclk(&mut self, _bus: &mut B, _timer: i32, _xclk: i32) -> Result<(), CameraError> {
         Err(CameraError::NotSupported)
     }
+
+    /// Reports whether this sensor supports autofocus (`sensor_t::af_is_supported`).
+    fn af_is_supported(&self) -> bool {
+        false
+    }
+
+    /// Initializes the sensor autofocus engine (`sensor_t::af_init`).
+    fn af_init(
+        &mut self,
+        _bus: &mut B,
+        _config: &esp32_cam_types::AfConfig,
+    ) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets autofocus mode (`sensor_t::af_set_mode`).
+    fn af_set_mode(
+        &mut self,
+        _bus: &mut B,
+        _mode: esp32_cam_types::AfMode,
+    ) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Triggers single-shot autofocus (`sensor_t::af_trigger`).
+    fn af_trigger(&mut self, _bus: &mut B) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Reads current autofocus status (`sensor_t::af_get_status`).
+    fn af_get_status(&mut self, _bus: &mut B) -> Result<esp32_cam_types::AfStatus, CameraError> {
+        Err(CameraError::NotSupported)
+    }
+
+    /// Sets manual lens focus position (`sensor_t::af_set_manual_position`).
+    fn af_set_manual_position(&mut self, _bus: &mut B, _position: u16) -> Result<(), CameraError> {
+        Err(CameraError::NotSupported)
+    }
 }
 
 #[cfg(test)]

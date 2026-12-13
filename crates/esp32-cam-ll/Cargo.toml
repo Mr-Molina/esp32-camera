@@ -3,10 +3,22 @@ name = "esp32-cam-ll"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["esp32", "camera", "dma", "lcd-cam", "no-std"]
+categories = ["embedded", "hardware-support", "no-std"]
 description = "Low-level DMA descriptor ring, I2S0/LCD_CAM peripheral interface, and XCLK LEDC generator"
 
 [dependencies]
 esp32-cam-types.workspace = true
+
+# DEVIATION R8-9: Chip features select target-specific live MMIO paths. Approved by user on 2026-12-13.
+[features]
+default = []
+esp32 = []
+esp32s2 = []
+esp32s3 = []
+esp32s31 = []
 
 [dev-dependencies]
 trybuild = "1.0.122"

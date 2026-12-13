@@ -338,3 +338,61 @@ fn provisioning_ap_disabled_retains_strict_rejections() {
     );
     assert!(check_release_secrets_with_mode("xtensa", "release", true, false, &none).is_err());
 }
+
+#[test]
+fn ota_only_status_reports_camera_state_and_accepts_ota_update() {
+    use klipper_cam_fw::{
+        CameraDriver, EspImageHeader, HttpResponseView, KlipperCamConfig, KlipperCamServer,
+        ServerPort, SliceWriter,
+    };
+
+    const POLICY_OTA_TOKEN: &str = "ota-only-policy-token-2026";
+    let mut cfg = KlipperCamConfig::WROVER_KIT_HD;
+    cfg.ota_token = POLICY_OTA_TOKEN;
+    let mut server = KlipperCamServer::new(cfg, CameraDriver::new_hd_default());
+    let mut resp_buf = [0u8; 2048];
+
+    let status_resp = server
+        .handle_raw_request(
+            ServerPort::Control,
+            b"GET /status HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+            &mut resp_buf,
+        )
+        .expect("GET /status must succeed");
+    let status_view = HttpResponseView::parse(status_resp).expect("parse /status");
+    assert_eq!(status_view.status_code, 200);
+    let status_json = core::str::from_utf8(status_view.body).expect("utf-8 status JSON");
+    assert!(
+        status_json.contains("\"stream_active\":false"),
+        "expected stream_active=false in {status_json}"
+    );
+    #[cfg(feature = "ota-only")]
+    assert!(
+        status_json.contains("\"camera_enabled\":false"),
+        "ota-only must report camera_enabled=false in {status_json}"
+    );
+    #[cfg(not(feature = "ota-only"))]
+    assert!(
+        status_json.contains("\"camera_enabled\":true"),
+        "default mode must report camera_enabled=true in {status_json}"
+    );
+
+    let ota_payload = EspImageHeader::minimal_valid_image_64();
+    let mut req_buf = [0u8; 256];
+    let req_len = {
+        let mut w = SliceWriter::new(&mut req_buf);
+        w.write_str_checked("POST /update HTTP/1.1\r\nHost: 172.22.1.52\r\nX-OTA-Token: ")
+            .expect("hdr");
+        w.write_str_checked(POLICY_OTA_TOKEN).expect("tok");
+        w.write_str_checked("\r\nContent-Length: 96\r\n\r\n")
+            .expect("cl");
+        w.write_bytes(&ota_payload).expect("payload");
+        w.written_len()
+    };
+    let ota_resp = server
+        .handle_raw_request(ServerPort::Control, &req_buf[..req_len], &mut resp_buf)
+        .expect("POST /update must succeed");
+    let ota_view = HttpResponseView::parse(ota_resp).expect("parse /update");
+    assert_eq!(ota_view.status_code, 200);
+    assert!(server.is_reboot_scheduled());
+}
