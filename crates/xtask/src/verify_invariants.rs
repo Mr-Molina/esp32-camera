@@ -52,6 +52,10 @@ const GPIO_ENABLE_RAW_ADDRS: [u32; 3] = [0x3FF4_4020, 0x3FF4_4024, 0x3FF4_4028];
 ///
 /// Enforces Invariant 72 / `INFRA-001`.
 pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
+    ("DPORT_PERI_CLK_EN_REG", 0x3FF0_001C),
+    ("DPORT_PERI_RST_EN_REG", 0x3FF0_0020),
+    ("DPORT_APPCPU_CTRL_A_REG", 0x3FF0_002C),
+    ("DPORT_APPCPU_CTRL_B_REG", 0x3FF0_0030),
     ("DPORT_CPU_PER_CONF_REG", 0x3FF0_003C),
     ("DPORT_PRO_CACHE_CTRL_REG", 0x3FF0_0040),
     ("DPORT_PRO_CACHE_CTRL1_REG", 0x3FF0_0044),
@@ -60,6 +64,12 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("DPORT_HOST_INF_SEL_REG", 0x3FF0_00BC),
     ("DPORT_WIFI_CLK_EN_REG", 0x3FF0_00CC),
     ("DPORT_CORE_RST_EN_REG", 0x3FF0_00D0),
+    ("DPORT_RSA_PD_CTRL_REG", 0x3FF0_0490),
+    ("RSA_M_DASH_REG", 0x3FF0_2800),
+    ("RSA_MODEXP_MODE_REG", 0x3FF0_2804),
+    ("RSA_MODEXP_START_REG", 0x3FF0_2808),
+    ("RSA_INTERRUPT_REG", 0x3FF0_2814),
+    ("RSA_CLEAN_REG", 0x3FF0_2818),
     ("DPORT_PRO_FLASH_MMU_TABLE", 0x3FF1_0000),
     ("DPORT_APP_FLASH_MMU_TABLE", 0x3FF1_2000),
     ("UART0_CLKDIV_REG", 0x3FF4_0014),
@@ -87,13 +97,21 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("GPIO_OUT_W1TS_REG", 0x3FF4_4008),
     ("GPIO_OUT_W1TC_REG", 0x3FF4_400C),
     ("GPIO_ENABLE_W1TS_REG", 0x3FF4_4024),
+    ("GPIO_ENABLE_W1TC_REG", 0x3FF4_4028),
+    ("GPIO_ENABLE1_W1TC_REG", 0x3FF4_4034),
     ("GPIO_IN_REG", 0x3FF4_403C),
+    ("GPIO_IN1_REG", 0x3FF4_4040),
     ("GPIO_FUNC16_OUT_SEL_CFG_REG", 0x3FF4_4570),
     ("GPIO_FUNC17_OUT_SEL_CFG_REG", 0x3FF4_4574),
     ("RTC_CNTL_OPTIONS0_REG", 0x3FF4_8000),
     ("RTC_CNTL_RESET_STATE_REG", 0x3FF4_8034),
     ("RTC_CNTL_INT_ENA_REG", 0x3FF4_8040),
     ("RTC_CNTL_INT_CLR_REG", 0x3FF4_8048),
+    ("BOOT_BREADCRUMB_REG", 0x3FF4_804C),
+    ("RTC_CNTL_STORE0_REG", 0x3FF4_804C),
+    ("RTC_CNTL_STORE1_REG", 0x3FF4_8050),
+    ("RTC_CNTL_STORE2_REG", 0x3FF4_8054),
+    ("RTC_CNTL_STORE3_REG", 0x3FF4_8058),
     ("RTC_CNTL_CLK_CONF_REG", 0x3FF4_8070),
     ("RTC_CNTL_SDIO_CONF_REG", 0x3FF4_8074),
     ("RTC_CNTL_REG", 0x3FF4_807C),
@@ -103,8 +121,13 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("RTC_CNTL_WDTCONFIG1_REG", 0x3FF4_8090),
     ("RTC_CNTL_WDTFEED_REG", 0x3FF4_80A0),
     ("RTC_CNTL_WDTWPROTECT_REG", 0x3FF4_80A4),
+    ("RTC_CNTL_SW_CPU_STALL_REG", 0x3FF4_80AC),
+    ("RTC_CNTL_STORE4_REG", 0x3FF4_80B0),
+    ("RTC_CNTL_STORE5_REG", 0x3FF4_80B4),
     ("RTC_CNTL_STORE6_REG", 0x3FF4_80B8),
+    ("RTC_ENTRY_ADDR_REG", 0x3FF4_80B8),
     ("RTC_CNTL_STORE7_REG", 0x3FF4_80BC),
+    ("RTC_MEMORY_CRC_REG", 0x3FF4_80BC),
     ("RTC_CNTL_HOLD_FORCE_REG", 0x3FF4_80C8),
     ("RTC_CNTL_BROWN_OUT_REG", 0x3FF4_80D4),
     ("RTC_IO_DIG_PAD_HOLD_REG", 0x3FF4_8474),
@@ -124,10 +147,20 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("EFUSE_BLK0_RDATA1_REG", 0x3FF5_A004),
     ("EFUSE_BLK0_RDATA2_REG", 0x3FF5_A008),
     ("EFUSE_BLK0_RDATA3_REG", 0x3FF5_A00C),
+    ("EFUSE_BLK0_RDATA5_REG", 0x3FF5_A014),
+    ("EFUSE_BLK0_RDATA6_REG", 0x3FF5_A018),
+    ("EFUSE_BLK0_WDATA0_REG", 0x3FF5_A01C),
+    ("EFUSE_BLK0_WDATA5_REG", 0x3FF5_A030),
+    ("EFUSE_BLK2_RDATA0_REG", 0x3FF5_A058),
+    ("EFUSE_BLK3_RDATA4_REG", 0x3FF5_A088),
+    ("EFUSE_BLK3_WDATA0_REG", 0x3FF5_A0D8),
+    ("EFUSE_CONF_REG", 0x3FF5_A0FC),
+    ("EFUSE_CMD_REG", 0x3FF5_A104),
     ("TIMG0_WDTCONFIG0_REG", 0x3FF5_F048),
     ("TIMG0_WDTWPROTECT_REG", 0x3FF5_F064),
     ("SYSCON_XTAL_TICK_CONF_REG", 0x3FF6_6004),
     ("SYSCON_PLL_TICK_CONF_REG", 0x3FF6_6008),
+    ("APB_CTRL_DATE_REG", 0x3FF6_607C),
     ("RNG_DATA_REG", 0x3FF7_5144),
     // ESP32-S3 LCD_CAM Registers (soc/esp32s3/register/soc/lcd_cam_reg.h)
     ("LCD_CAM_LCD_CLOCK_REG", 0x6004_1000),
@@ -2047,7 +2080,12 @@ pub fn verify_bootloader_sources(repo_root: &Path) -> Vec<String> {
                     "{file_label}: missing IO_MUX_GPIO16_REG (0x3FF4_904C) declaration"
                 ));
             }
-            let writes = extract_write_second_args(&src, "write_u32", "IO_MUX_GPIO16_REG");
+            let mut writes = extract_write_second_args(&src, "write_u32", "IO_MUX_GPIO16_REG");
+            writes.extend(extract_write_second_args(
+                &src,
+                "write_u32",
+                "Gpio16WriteReg::IoMuxGpio16",
+            ));
             let writes_2b00 = writes
                 .iter()
                 .any(|arg| eval_const_u32_expr(arg, &consts) == Some(0x2B00));
@@ -2065,7 +2103,13 @@ pub fn verify_bootloader_sources(repo_root: &Path) -> Vec<String> {
                     "{file_label}: missing RTC_CNTL_WDTCONFIG0_REG (0x3FF4_808C) declaration"
                 ));
             }
-            let writes = extract_write_second_args(&src, "write_u32", "RTC_CNTL_WDTCONFIG0_REG");
+            let mut writes =
+                extract_write_second_args(&src, "write_u32", "RTC_CNTL_WDTCONFIG0_REG");
+            writes.extend(extract_write_second_args(
+                &src,
+                "write_u32",
+                "WdtReg::RtcCntlWdtConfig0",
+            ));
             let arms_nonzero = writes
                 .iter()
                 .any(|arg| eval_const_u32_expr(arg, &consts).is_some_and(|val| val != 0));
@@ -2364,7 +2408,6 @@ pub fn verify_bootloader_bin(
     }
 
     let reg_literals: &[(&str, &[u8])] = &[
-        ("RTC_CNTL_HOLD_FORCE_REG 0x3FF480C8", b"\xc8\x80\xf4\x3f"),
         ("RTC_IO_DIG_PAD_HOLD_REG 0x3FF48474", b"\x74\x84\xf4\x3f"),
         ("GPIO_OUT_W1TS_REG 0x3FF44008", b"\x08\x40\xf4\x3f"),
         (
@@ -2678,8 +2721,8 @@ mod tests {
     fn test_authoritative_register_count() {
         assert_eq!(
             AUTHORITATIVE_MMIO_REGISTERS.len(),
-            95,
-            "expected 95 authoritative MMIO registers"
+            128,
+            "expected 128 authoritative MMIO registers"
         );
     }
 

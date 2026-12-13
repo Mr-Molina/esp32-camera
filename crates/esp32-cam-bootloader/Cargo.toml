@@ -5,5 +5,17 @@ edition.workspace = true
 license.workspace = true
 description = "Pure-Rust 2nd-stage bootloader for ESP32-WROVER"
 
+[features]
+default = ["log-none"]
+log-none = []
+log-error = []
+log-info = ["log-error"]
+secboot-v1 = []
+esp32 = []
+esp32s2 = []
+esp32s3 = []
+esp32c3 = []
+esp32c6 = []
+
 [lints]
 workspace = true

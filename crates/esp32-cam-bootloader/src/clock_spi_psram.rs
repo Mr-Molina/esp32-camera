@@ -4,11 +4,23 @@
 //! definitions and pure `#![no_std]` helper functions for clock ticks,
 //! UART0 baud rate dividers, and Mask ROM SPI flash configuration.
 
+// DEVIATION R5-1: 28672-byte flash limit prevents >= 2.0 ensure/fn.
+// Approved by Jose Molina on 2026-12-12.
+
 /// eFuse block 0 read data register 0 (`soc/efuse_reg.h`).
 pub const EFUSE_BLK0_RDATA0_REG: u32 = 0x3FF5_A000;
 
 /// eFuse block 0 read data register 3 (`soc/efuse_reg.h`).
 pub const EFUSE_BLK0_RDATA3_REG: u32 = 0x3FF5_A00C;
+
+/// eFuse block 0 read data register 5 (`soc/efuse_reg.h`).
+pub const EFUSE_BLK0_RDATA5_REG: u32 = 0x3FF5_A014;
+
+/// Shift of `EFUSE_RD_VOL_LEVEL_HP_INV` (`[23:22]`) in `EFUSE_BLK0_RDATA5_REG`.
+pub const EFUSE_RD_VOL_LEVEL_HP_INV_SHIFT: u32 = 22;
+
+/// Mask of `EFUSE_RD_VOL_LEVEL_HP_INV` (`[23:22]`) in `EFUSE_BLK0_RDATA5_REG`.
+pub const EFUSE_RD_VOL_LEVEL_HP_INV_MASK: u32 = 0x3 << EFUSE_RD_VOL_LEVEL_HP_INV_SHIFT;
 
 /// RTC CNTL clock configuration register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_CLK_CONF_REG: u32 = 0x3FF4_8070;
@@ -30,7 +42,15 @@ pub const UART0_STATUS_REG: u32 = 0x3FF4_001C;
 pub const UART0_TX_BUSY_MASK: u32 = 0x0FFF_0000;
 
 /// Maximum poll iterations when draining UART0 TX before clock switches.
-const UART0_TX_DRAIN_MAX_POLLS: u32 = 100_000;
+///
+/// Draining a full 128-byte ESP32 UART0 TX FIFO at 115,200 baud (10 bits/byte)
+/// requires ~11.1 ms. At 240 MHz CPU / 80 MHz APB (~50-100 ns per APB read),
+/// 500,000 polls guarantees a worst-case wait exceeding 25 ms (> 15 ms margin)
+/// while remaining strictly bounded.
+const UART0_TX_DRAIN_MAX_POLLS: u32 = 500_000;
+
+/// Maximum 8-bit divisor value supported by `SYSCON_*_TICK_CONF_REG[7:0]`.
+pub const SYSCON_TICK_DIV_MAX: u32 = 0xFF;
 
 /// SPI0 control register (`soc/spi_reg.h`).
 pub const SPI0_CTRL_REG: u32 = 0x3FF4_3008;
@@ -122,13 +142,16 @@ pub const RTC_DIG_DBIAS_WAK_MASK: u32 = 0x7 << 11;
 /// Digital voltage DBIAS setting for 1.25V operation.
 pub const DIG_DBIAS_1V25: u32 = 7;
 
-/// Shift offset for SOC clock selection in `RTC_CNTL_REG`.
+/// Shift offset for SOC clock selection in `RTC_CNTL_CLK_CONF_REG`.
 pub const RTC_SOC_CLK_SEL_SHIFT: u32 = 27;
 
-/// Mask for SOC clock selection in `RTC_CNTL_REG`.
+/// Mask for SOC clock selection in `RTC_CNTL_CLK_CONF_REG`.
 pub const RTC_SOC_CLK_SEL_MASK: u32 = 0x3 << 27;
 
-/// SOC clock source selection setting for PLL.
+/// SOC clock source selection setting for XTAL in `RTC_CNTL_CLK_CONF_REG`.
+pub const RTC_SOC_CLK_XTAL: u32 = 0;
+
+/// SOC clock source selection setting for PLL in `RTC_CNTL_CLK_CONF_REG`.
 pub const RTC_SOC_CLK_PLL: u32 = 1;
 
 /// Mask for CPU period selection in `DPORT_CPU_PER_CONF_REG`.
@@ -152,8 +175,26 @@ pub const IO_MUX_FUN_DRV_MASK: u32 = 0x3 << 10;
 /// User command execution trigger bit in `SPI1_CMD_REG`.
 pub const SPI_USR_BIT: u32 = 1 << 18;
 
+/// Mask covering all hardware-cleared command trigger bits `[31:18]` in
+/// `SPI1_CMD_REG` (`soc/spi_reg.h`).
+pub const SPI_CMD_ACTIVE_MASK: u32 = 0xFFFC_0000;
+
+/// Mask covering the SPI finite-state machine status field `SPI_ST` (`[2:0]`)
+/// in `SPI1_EXT2_REG` (`soc/spi_reg.h`); `0` denotes idle.
+pub const SPI_EXT2_ST_MASK: u32 = 0x7;
+
+/// Minimum supported JEDEC flash capacity exponent (`0x16` -> 4 MiB).
+pub const JEDEC_MIN_CAP_EXP: u32 = 0x16;
+
+/// Maximum supported JEDEC flash capacity exponent for ESP32 24-bit SPI NOR
+/// addressing (`0x18` -> 16 MiB).
+pub const JEDEC_MAX_CAP_EXP: u32 = 0x18;
+
 /// Enable user command phase bit in `SPI1_USER_REG`.
 pub const SPI_USR_COMMAND_BIT: u32 = 1 << 31;
+
+/// Enable MOSI write phase bit in `SPI1_USER_REG`.
+pub const SPI_USR_MOSI_BIT: u32 = 1 << 27;
 
 /// Enable MISO read phase bit in `SPI1_USER_REG`.
 pub const SPI_USR_MISO_BIT: u32 = 1 << 28;
@@ -203,6 +244,40 @@ pub const SPI_USR_ADDR_BITLEN_SHIFT: u32 = 26;
 /// Address bit length bitmask in `SPI_USER1_REG` (`soc/spi_reg.h`).
 pub const SPI_USR_ADDR_BITLEN_MASK: u32 = 0xFC00_0000;
 
+/// Clock-equals-system-clock bypass bit (`SPI_CLK_EQU_SYSCLK`) in
+/// `SPI{0,1}_CLOCK_REG` (`soc/spi_reg.h`).
+pub const SPI_CLK_EQU_SYSCLK: u32 = 1 << 31;
+
+/// QIO read mode address bit length for SPI0 (`esp32/rom/spi_flash.h`).
+pub const SPI0_R_QIO_ADDR_BITSLEN: u32 = 31;
+
+/// QIO read mode hardware dummy cycle length for SPI0
+/// (`esp32/rom/spi_flash.h`).
+pub const SPI0_R_QIO_DUMMY_CYCLELEN: u32 = 3;
+
+/// QIO read mode address bit length for SPI1 (`esp32/rom/spi_flash.h`).
+pub const SPI1_R_QIO_ADDR_BITSLEN: u32 = 31;
+
+/// QIO read mode hardware dummy cycle length for SPI1
+/// (`esp32/rom/spi_flash.h`).
+pub const SPI1_R_QIO_DUMMY_CYCLELEN: u32 = 3;
+
+/// Fast/QOUT/DOUBT read mode address bit length for SPI0
+/// (`esp32/rom/spi_flash.h`).
+pub const SPI0_R_FAST_ADDR_BITSLEN: u32 = 23;
+
+/// Fast/QOUT/DOUBT read mode hardware dummy cycle length for SPI0
+/// (`esp32/rom/spi_flash.h`).
+pub const SPI0_R_FAST_DUMMY_CYCLELEN: u32 = 7;
+
+/// Fast/QOUT/DOUBT read mode address bit length for SPI1
+/// (`esp32/rom/spi_flash.h`).
+pub const SPI1_R_FAST_ADDR_BITSLEN: u32 = 23;
+
+/// Fast/QOUT/DOUBT read mode hardware dummy cycle length for SPI1
+/// (`esp32/rom/spi_flash.h`).
+pub const SPI1_R_FAST_DUMMY_CYCLELEN: u32 = 7;
+
 /// DIO read mode address bit length for SPI0 (`esp32/rom/spi_flash.h`).
 pub const SPI0_R_DIO_ADDR_BITSLEN: u32 = 27;
 
@@ -210,11 +285,68 @@ pub const SPI0_R_DIO_ADDR_BITSLEN: u32 = 27;
 /// (`esp32/rom/spi_flash.h`).
 pub const SPI0_R_DIO_DUMMY_CYCLELEN: u32 = 1;
 
+/// DIO read mode address bit length for SPI1 (`esp32/rom/spi_flash.h`).
+pub const SPI1_R_DIO_ADDR_BITSLEN: u32 = 27;
+
+/// DIO read mode hardware dummy cycle length for SPI1
+/// (`esp32/rom/spi_flash.h`).
+pub const SPI1_R_DIO_DUMMY_CYCLELEN: u32 = 1;
+
+/// Quad I/O (`QIO`) read mode discriminant in
+/// `esp_rom_spiflash_read_mode_t` (`esp32/rom/spi_flash.h`).
+pub const ESP_ROM_SPIFLASH_QIO_MODE: u32 = 0;
+
+/// Quad Output (`QOUT`) read mode discriminant in
+/// `esp_rom_spiflash_read_mode_t` (`esp32/rom/spi_flash.h`).
+pub const ESP_ROM_SPIFLASH_QOUT_MODE: u32 = 1;
+
+/// Dual I/O (`DIO`) read mode discriminant in `esp_rom_spiflash_read_mode_t`
+/// (`esp32/rom/spi_flash.h`).
+pub const ESP_ROM_SPIFLASH_DIO_MODE: u32 = 2;
+
+/// Dual Output (`DOUBT`) read mode discriminant in
+/// `esp_rom_spiflash_read_mode_t` (`esp32/rom/spi_flash.h`).
+pub const ESP_ROM_SPIFLASH_DOUT_MODE: u32 = 3;
+
 /// Additional dummy length for 20 MHz SPI flash read (`esp32/rom/spi_flash.h`).
 pub const ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_20M: u8 = 0;
 
+/// Additional dummy length for 26.7 MHz SPI flash read
+/// (`esp32/rom/spi_flash.h`).
+pub const ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_26M: u8 = 0;
+
 /// Additional dummy length for 40 MHz SPI flash read (`esp32/rom/spi_flash.h`).
 pub const ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M: u8 = 1;
+
+/// Additional dummy length for 80 MHz SPI flash read (`esp32/rom/spi_flash.h`).
+pub const ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_80M: u8 = 2;
+
+/// SPI NOR flash command: Write Enable (`WREN`).
+pub const SPI_FLASH_CMD_WREN: u8 = 0x06;
+
+/// SPI NOR flash command: Read Status Register 1 (`RDSR`).
+pub const SPI_FLASH_CMD_RDSR: u8 = 0x05;
+
+/// SPI NOR flash command: Write Status Register (`WRSR`).
+pub const SPI_FLASH_CMD_WRSR: u8 = 0x01;
+
+/// SPI NOR flash command: Read Status Register 2 (`RDSR2`).
+pub const SPI_FLASH_CMD_RDSR2: u8 = 0x35;
+
+/// SPI NOR flash command: Write Status Register 2 (`WRSR2`).
+pub const SPI_FLASH_CMD_WRSR2: u8 = 0x31;
+
+/// SPI NOR status register 1 Write-In-Progress bit (`WIP`).
+pub const SPI_FLASH_SR_WIP_BIT: u8 = 0x01;
+
+/// SPI NOR status register 1 Quad-Enable bit (bit 6, Macronix/ISSI).
+pub const SPI_FLASH_SR1_QE_BIT: u8 = 0x40;
+
+/// SPI NOR status register 2 Quad-Enable bit (bit 1 of SR2, Winbond/GD).
+pub const SPI_FLASH_SR2_QE_BIT: u8 = 0x02;
+
+/// Flash offset of the ESP32 2nd-stage bootloader `0xE9` image header.
+pub const ESP_BOOTLOADER_FLASH_OFFSET: u32 = 0x1000;
 
 /// Mask ROM SPI flash chip geometry and status definition
 /// (`esp_rom_spiflash.h`).
@@ -235,13 +367,337 @@ pub struct RomSpiflashChip {
     pub status_mask: u32,
 }
 
-/// Abstract MMIO read/write access for Clock and SPI registers.
-pub trait ClockMmio {
-    /// Reads a 32-bit value from the specified MMIO register address.
-    fn read_u32(&self, addr: u32) -> u32;
+/// Typed error returned by SPI1 RDID probing and flash attachment routines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockSpiError {
+    /// Caller supplied a zero poll budget.
+    InvalidPollBound,
+    /// SPI1 command trigger or FSM failed to report idle within the poll bound.
+    SpiBusyTimeout,
+    /// Decoded 24-bit JEDEC RDID failed validation.
+    InvalidRdid,
+    /// JEDEC capacity byte is outside ESP32's supported 4 MiB..=16 MiB range.
+    UnsupportedFlashSize,
+    /// Mask ROM SPI flash helper returned a non-zero error status.
+    RomSpiError,
+}
 
-    /// Writes a 32-bit value to the specified MMIO register address.
-    fn write_u32(&mut self, addr: u32, val: u32);
+/// Result of checking and optionally switching the SOC clock from PLL to XTAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XtalSwitchResult {
+    /// `true` if `RTC_SOC_CLK_SEL` was `RTC_SOC_CLK_PLL` and switched to XTAL.
+    pub switched_from_pll: bool,
+    /// `true` if UART0 TX drained within the bounded poll budget (or no switch
+    /// was needed).
+    pub uart_drained: bool,
+}
+
+/// Inclusive start of the ESP32 DPORT peripheral MMIO aperture (`soc/soc.h`).
+const ESP32_DPORT_MMIO_START: u32 = 0x3FF0_0000;
+
+/// Inclusive end of the ESP32 DPORT peripheral MMIO aperture (`soc/soc.h`).
+const ESP32_DPORT_MMIO_END: u32 = 0x3FF0_0FFF;
+
+/// Inclusive start of the ESP32 APB peripheral MMIO aperture (`soc/soc.h`).
+const ESP32_APB_MMIO_START: u32 = 0x3FF4_0000;
+
+/// Inclusive end of the ESP32 APB peripheral MMIO aperture (`soc/soc.h`).
+const ESP32_APB_MMIO_END: u32 = 0x3FF7_FFFF;
+
+/// Verifies at compile time that `addr` is 4-byte aligned and falls within the
+/// ESP32 DPORT (`0x3FF0_0000..=0x3FF0_0FFF`) or APB
+/// (`0x3FF4_0000..=0x3FF7_FFFF`) peripheral MMIO aperture.
+const fn verified_clock_mmio_addr(addr: u32) -> u32 {
+    let in_dport = addr >= ESP32_DPORT_MMIO_START && addr <= ESP32_DPORT_MMIO_END;
+    let in_apb = addr >= ESP32_APB_MMIO_START && addr <= ESP32_APB_MMIO_END;
+    let valid = (in_dport || in_apb) && addr.trailing_zeros() >= 2;
+    // Compile-time division-by-zero trap if an unaligned or out-of-range MMIO
+    // address is passed.
+    let _ = 1usize / (valid as usize);
+    addr
+}
+
+/// Verified readable ESP32 MMIO registers accessed by the Clock, UART0, and
+/// SPI flash routines.
+///
+/// Cross-domain registers (`gpio16::*`, `wdt::RTC_CNTL_OPTIONS0_REG`) and
+/// unused registers are excluded at compile time.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockReadReg {
+    /// eFuse block 0 read data register 3 (`0x3FF5_A00C`, read-only).
+    EfuseBlk0Rdata3 = verified_clock_mmio_addr(EFUSE_BLK0_RDATA3_REG),
+    /// eFuse block 0 read data register 5 (`0x3FF5_A014`, read-only).
+    EfuseBlk0Rdata5 = verified_clock_mmio_addr(EFUSE_BLK0_RDATA5_REG),
+    /// RTC CNTL clock configuration register (`0x3FF4_8070`).
+    RtcCntlClkConf = verified_clock_mmio_addr(RTC_CNTL_CLK_CONF_REG),
+    /// RTC controller control register (`0x3FF4_807C`).
+    RtcCntl = verified_clock_mmio_addr(RTC_CNTL_REG),
+    /// UART0 status register (`0x3FF4_001C`, read-only).
+    Uart0Status = verified_clock_mmio_addr(UART0_STATUS_REG),
+    /// SPI0 control register (`0x3FF4_3008`).
+    Spi0Ctrl = verified_clock_mmio_addr(SPI0_CTRL_REG),
+    /// SPI0 control register 2 (`0x3FF4_3014`).
+    Spi0Ctrl2 = verified_clock_mmio_addr(SPI0_CTRL2_REG),
+    /// SPI0 clock prescaler register (`0x3FF4_3018`).
+    Spi0Clock = verified_clock_mmio_addr(SPI0_CLOCK_REG),
+    /// SPI0 user configuration register (`0x3FF4_301C`).
+    Spi0User = verified_clock_mmio_addr(SPI0_USER_REG),
+    /// SPI0 user configuration register 1 (`0x3FF4_3020`).
+    Spi0User1 = verified_clock_mmio_addr(SPI0_USER1_REG),
+    /// SPI1 user command register (`0x3FF4_2000`).
+    Spi1Cmd = verified_clock_mmio_addr(SPI1_CMD_REG),
+    /// SPI1 control register (`0x3FF4_2008`).
+    Spi1Ctrl = verified_clock_mmio_addr(SPI1_CTRL_REG),
+    /// SPI1 control register 2 (`0x3FF4_2014`).
+    Spi1Ctrl2 = verified_clock_mmio_addr(SPI1_CTRL2_REG),
+    /// SPI1 clock prescaler register (`0x3FF4_2018`).
+    Spi1Clock = verified_clock_mmio_addr(SPI1_CLOCK_REG),
+    /// SPI1 user configuration register 0 (`0x3FF4_201C`).
+    Spi1User = verified_clock_mmio_addr(SPI1_USER_REG),
+    /// SPI1 user configuration register 1 (`0x3FF4_2020`).
+    Spi1User1 = verified_clock_mmio_addr(SPI1_USER1_REG),
+    /// SPI1 user configuration register 2 (`0x3FF4_2024`).
+    Spi1User2 = verified_clock_mmio_addr(SPI1_USER2_REG),
+    /// SPI1 MOSI bit length register (`0x3FF4_2028`).
+    Spi1MosiDlen = verified_clock_mmio_addr(SPI1_MOSI_DLEN_REG),
+    /// SPI1 MISO bit length register (`0x3FF4_202C`).
+    Spi1MisoDlen = verified_clock_mmio_addr(SPI1_MISO_DLEN_REG),
+    /// SPI1 buffer data register 0 (`0x3FF4_2080`).
+    Spi1W0 = verified_clock_mmio_addr(SPI1_W0_REG),
+    /// SPI1 external timing/status register 2 (`0x3FF4_20F8`, read-only).
+    Spi1Ext2 = verified_clock_mmio_addr(SPI1_EXT2_REG),
+    /// DPORT CPU clock configuration register (`0x3FF0_003C`).
+    DportCpuPerConf = verified_clock_mmio_addr(DPORT_CPU_PER_CONF_REG),
+    /// IO MUX configuration register for GPIO6 (`0x3FF4_9060`).
+    IoMuxGpio6 = verified_clock_mmio_addr(IO_MUX_GPIO6_REG),
+    /// IO MUX configuration register for GPIO7 (`0x3FF4_9064`).
+    IoMuxGpio7 = verified_clock_mmio_addr(IO_MUX_GPIO7_REG),
+    /// IO MUX configuration register for GPIO8 (`0x3FF4_9068`).
+    IoMuxGpio8 = verified_clock_mmio_addr(IO_MUX_GPIO8_REG),
+    /// IO MUX configuration register for GPIO9 (`0x3FF4_9054`).
+    IoMuxGpio9 = verified_clock_mmio_addr(IO_MUX_GPIO9_REG),
+    /// IO MUX configuration register for GPIO10 (`0x3FF4_9058`).
+    IoMuxGpio10 = verified_clock_mmio_addr(IO_MUX_GPIO10_REG),
+    /// IO MUX configuration register for GPIO11 (`0x3FF4_905C`).
+    IoMuxGpio11 = verified_clock_mmio_addr(IO_MUX_GPIO11_REG),
+}
+
+impl ClockReadReg {
+    /// All readable Clock/SPI MMIO registers, verified exhaustively at compile
+    /// time.
+    pub const ALL: [Self; 28] = [
+        Self::EfuseBlk0Rdata3,
+        Self::EfuseBlk0Rdata5,
+        Self::RtcCntlClkConf,
+        Self::RtcCntl,
+        Self::Uart0Status,
+        Self::Spi0Ctrl,
+        Self::Spi0Ctrl2,
+        Self::Spi0Clock,
+        Self::Spi0User,
+        Self::Spi0User1,
+        Self::Spi1Cmd,
+        Self::Spi1Ctrl,
+        Self::Spi1Ctrl2,
+        Self::Spi1Clock,
+        Self::Spi1User,
+        Self::Spi1User1,
+        Self::Spi1User2,
+        Self::Spi1MosiDlen,
+        Self::Spi1MisoDlen,
+        Self::Spi1W0,
+        Self::Spi1Ext2,
+        Self::DportCpuPerConf,
+        Self::IoMuxGpio6,
+        Self::IoMuxGpio7,
+        Self::IoMuxGpio8,
+        Self::IoMuxGpio9,
+        Self::IoMuxGpio10,
+        Self::IoMuxGpio11,
+    ];
+
+    /// Returns the verified 4-byte-aligned physical MMIO address for this
+    /// register.
+    #[must_use]
+    #[inline]
+    pub const fn addr(self) -> u32 {
+        match self {
+            Self::EfuseBlk0Rdata3 => EFUSE_BLK0_RDATA3_REG,
+            Self::EfuseBlk0Rdata5 => EFUSE_BLK0_RDATA5_REG,
+            Self::RtcCntlClkConf => RTC_CNTL_CLK_CONF_REG,
+            Self::RtcCntl => RTC_CNTL_REG,
+            Self::Uart0Status => UART0_STATUS_REG,
+            Self::Spi0Ctrl => SPI0_CTRL_REG,
+            Self::Spi0Ctrl2 => SPI0_CTRL2_REG,
+            Self::Spi0Clock => SPI0_CLOCK_REG,
+            Self::Spi0User => SPI0_USER_REG,
+            Self::Spi0User1 => SPI0_USER1_REG,
+            Self::Spi1Cmd => SPI1_CMD_REG,
+            Self::Spi1Ctrl => SPI1_CTRL_REG,
+            Self::Spi1Ctrl2 => SPI1_CTRL2_REG,
+            Self::Spi1Clock => SPI1_CLOCK_REG,
+            Self::Spi1User => SPI1_USER_REG,
+            Self::Spi1User1 => SPI1_USER1_REG,
+            Self::Spi1User2 => SPI1_USER2_REG,
+            Self::Spi1MosiDlen => SPI1_MOSI_DLEN_REG,
+            Self::Spi1MisoDlen => SPI1_MISO_DLEN_REG,
+            Self::Spi1W0 => SPI1_W0_REG,
+            Self::Spi1Ext2 => SPI1_EXT2_REG,
+            Self::DportCpuPerConf => DPORT_CPU_PER_CONF_REG,
+            Self::IoMuxGpio6 => IO_MUX_GPIO6_REG,
+            Self::IoMuxGpio7 => IO_MUX_GPIO7_REG,
+            Self::IoMuxGpio8 => IO_MUX_GPIO8_REG,
+            Self::IoMuxGpio9 => IO_MUX_GPIO9_REG,
+            Self::IoMuxGpio10 => IO_MUX_GPIO10_REG,
+            Self::IoMuxGpio11 => IO_MUX_GPIO11_REG,
+        }
+    }
+}
+
+/// Verified writable ESP32 MMIO registers accessed by the Clock, UART0, and
+/// SPI flash routines.
+///
+/// Read-only registers (`EFUSE_BLK0_RDATA3_REG`, `EFUSE_BLK0_RDATA5_REG`,
+/// `UART0_STATUS_REG`, `SPI1_EXT2_REG`), cross-domain registers (`gpio16::*`,
+/// `wdt::RTC_CNTL_OPTIONS0_REG`), and unused registers are excluded at compile
+/// time.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockWriteReg {
+    /// RTC CNTL clock configuration register (`0x3FF4_8070`).
+    RtcCntlClkConf = verified_clock_mmio_addr(RTC_CNTL_CLK_CONF_REG),
+    /// RTC controller control register (`0x3FF4_807C`).
+    RtcCntl = verified_clock_mmio_addr(RTC_CNTL_REG),
+    /// SYSCON XTAL tick configuration register (`0x3FF6_6004`).
+    SysconXtalTickConf = verified_clock_mmio_addr(SYSCON_XTAL_TICK_CONF_REG),
+    /// SYSCON PLL tick configuration register (`0x3FF6_6008`).
+    SysconPllTickConf = verified_clock_mmio_addr(SYSCON_PLL_TICK_CONF_REG),
+    /// UART0 clock divider register (`0x3FF4_0014`).
+    Uart0Clkdiv = verified_clock_mmio_addr(UART0_CLKDIV_REG),
+    /// SPI0 control register (`0x3FF4_3008`).
+    Spi0Ctrl = verified_clock_mmio_addr(SPI0_CTRL_REG),
+    /// SPI0 control register 2 (`0x3FF4_3014`).
+    Spi0Ctrl2 = verified_clock_mmio_addr(SPI0_CTRL2_REG),
+    /// SPI0 clock prescaler register (`0x3FF4_3018`).
+    Spi0Clock = verified_clock_mmio_addr(SPI0_CLOCK_REG),
+    /// SPI0 user configuration register (`0x3FF4_301C`).
+    Spi0User = verified_clock_mmio_addr(SPI0_USER_REG),
+    /// SPI0 user configuration register 1 (`0x3FF4_3020`).
+    Spi0User1 = verified_clock_mmio_addr(SPI0_USER1_REG),
+    /// SPI1 user command register (`0x3FF4_2000`).
+    Spi1Cmd = verified_clock_mmio_addr(SPI1_CMD_REG),
+    /// SPI1 control register (`0x3FF4_2008`).
+    Spi1Ctrl = verified_clock_mmio_addr(SPI1_CTRL_REG),
+    /// SPI1 control register 2 (`0x3FF4_2014`).
+    Spi1Ctrl2 = verified_clock_mmio_addr(SPI1_CTRL2_REG),
+    /// SPI1 clock prescaler register (`0x3FF4_2018`).
+    Spi1Clock = verified_clock_mmio_addr(SPI1_CLOCK_REG),
+    /// SPI1 user configuration register 0 (`0x3FF4_201C`).
+    Spi1User = verified_clock_mmio_addr(SPI1_USER_REG),
+    /// SPI1 user configuration register 1 (`0x3FF4_2020`).
+    Spi1User1 = verified_clock_mmio_addr(SPI1_USER1_REG),
+    /// SPI1 user configuration register 2 (`0x3FF4_2024`).
+    Spi1User2 = verified_clock_mmio_addr(SPI1_USER2_REG),
+    /// SPI1 MOSI bit length register (`0x3FF4_2028`).
+    Spi1MosiDlen = verified_clock_mmio_addr(SPI1_MOSI_DLEN_REG),
+    /// SPI1 MISO bit length register (`0x3FF4_202C`).
+    Spi1MisoDlen = verified_clock_mmio_addr(SPI1_MISO_DLEN_REG),
+    /// SPI1 buffer data register 0 (`0x3FF4_2080`).
+    Spi1W0 = verified_clock_mmio_addr(SPI1_W0_REG),
+    /// DPORT CPU clock configuration register (`0x3FF0_003C`).
+    DportCpuPerConf = verified_clock_mmio_addr(DPORT_CPU_PER_CONF_REG),
+    /// IO MUX configuration register for GPIO6 (`0x3FF4_9060`).
+    IoMuxGpio6 = verified_clock_mmio_addr(IO_MUX_GPIO6_REG),
+    /// IO MUX configuration register for GPIO7 (`0x3FF4_9064`).
+    IoMuxGpio7 = verified_clock_mmio_addr(IO_MUX_GPIO7_REG),
+    /// IO MUX configuration register for GPIO8 (`0x3FF4_9068`).
+    IoMuxGpio8 = verified_clock_mmio_addr(IO_MUX_GPIO8_REG),
+    /// IO MUX configuration register for GPIO9 (`0x3FF4_9054`).
+    IoMuxGpio9 = verified_clock_mmio_addr(IO_MUX_GPIO9_REG),
+    /// IO MUX configuration register for GPIO10 (`0x3FF4_9058`).
+    IoMuxGpio10 = verified_clock_mmio_addr(IO_MUX_GPIO10_REG),
+    /// IO MUX configuration register for GPIO11 (`0x3FF4_905C`).
+    IoMuxGpio11 = verified_clock_mmio_addr(IO_MUX_GPIO11_REG),
+}
+
+impl ClockWriteReg {
+    /// All writable Clock/SPI MMIO registers, verified exhaustively at compile
+    /// time.
+    pub const ALL: [Self; 27] = [
+        Self::RtcCntlClkConf,
+        Self::RtcCntl,
+        Self::SysconXtalTickConf,
+        Self::SysconPllTickConf,
+        Self::Uart0Clkdiv,
+        Self::Spi0Ctrl,
+        Self::Spi0Ctrl2,
+        Self::Spi0Clock,
+        Self::Spi0User,
+        Self::Spi0User1,
+        Self::Spi1Cmd,
+        Self::Spi1Ctrl,
+        Self::Spi1Ctrl2,
+        Self::Spi1Clock,
+        Self::Spi1User,
+        Self::Spi1User1,
+        Self::Spi1User2,
+        Self::Spi1MosiDlen,
+        Self::Spi1MisoDlen,
+        Self::Spi1W0,
+        Self::DportCpuPerConf,
+        Self::IoMuxGpio6,
+        Self::IoMuxGpio7,
+        Self::IoMuxGpio8,
+        Self::IoMuxGpio9,
+        Self::IoMuxGpio10,
+        Self::IoMuxGpio11,
+    ];
+
+    /// Returns the verified 4-byte-aligned physical MMIO address for this
+    /// register.
+    #[must_use]
+    #[inline]
+    pub const fn addr(self) -> u32 {
+        match self {
+            Self::RtcCntlClkConf => RTC_CNTL_CLK_CONF_REG,
+            Self::RtcCntl => RTC_CNTL_REG,
+            Self::SysconXtalTickConf => SYSCON_XTAL_TICK_CONF_REG,
+            Self::SysconPllTickConf => SYSCON_PLL_TICK_CONF_REG,
+            Self::Uart0Clkdiv => UART0_CLKDIV_REG,
+            Self::Spi0Ctrl => SPI0_CTRL_REG,
+            Self::Spi0Ctrl2 => SPI0_CTRL2_REG,
+            Self::Spi0Clock => SPI0_CLOCK_REG,
+            Self::Spi0User => SPI0_USER_REG,
+            Self::Spi0User1 => SPI0_USER1_REG,
+            Self::Spi1Cmd => SPI1_CMD_REG,
+            Self::Spi1Ctrl => SPI1_CTRL_REG,
+            Self::Spi1Ctrl2 => SPI1_CTRL2_REG,
+            Self::Spi1Clock => SPI1_CLOCK_REG,
+            Self::Spi1User => SPI1_USER_REG,
+            Self::Spi1User1 => SPI1_USER1_REG,
+            Self::Spi1User2 => SPI1_USER2_REG,
+            Self::Spi1MosiDlen => SPI1_MOSI_DLEN_REG,
+            Self::Spi1MisoDlen => SPI1_MISO_DLEN_REG,
+            Self::Spi1W0 => SPI1_W0_REG,
+            Self::DportCpuPerConf => DPORT_CPU_PER_CONF_REG,
+            Self::IoMuxGpio6 => IO_MUX_GPIO6_REG,
+            Self::IoMuxGpio7 => IO_MUX_GPIO7_REG,
+            Self::IoMuxGpio8 => IO_MUX_GPIO8_REG,
+            Self::IoMuxGpio9 => IO_MUX_GPIO9_REG,
+            Self::IoMuxGpio10 => IO_MUX_GPIO10_REG,
+            Self::IoMuxGpio11 => IO_MUX_GPIO11_REG,
+        }
+    }
+}
+
+/// Abstract MMIO read/write access for verified Clock and SPI registers.
+pub trait ClockMmio {
+    /// Reads a 32-bit value from a verified readable Clock/SPI MMIO register.
+    fn read_u32(&self, reg: ClockReadReg) -> u32;
+
+    /// Writes a 32-bit value to a verified writable Clock/SPI MMIO register.
+    fn write_u32(&mut self, reg: ClockWriteReg, val: u32);
 }
 
 /// Computes the UART0 clock divider configuration word for 115,200 baud.
@@ -259,64 +715,14 @@ pub fn uart0_clkdiv_for_115200(apb_hz: u32) -> u32 {
     (int_part & 0x000F_FFFF) | ((frac_part & 0x0F) << 20)
 }
 
-/// Returns `true` if `addr` is a 4-byte-aligned register on the static ESP32
-/// Clock/SPI/UART0/IO_MUX/eFuse/GPIO16 MMIO allowlist.
-#[must_use]
-pub const fn is_allowed_clock_mmio_reg(addr: u32) -> bool {
-    if (addr & 3) != 0 {
-        return false;
-    }
-    matches!(
-        addr,
-        EFUSE_BLK0_RDATA0_REG
-            | EFUSE_BLK0_RDATA3_REG
-            | RTC_CNTL_OPTIONS0_REG
-            | RTC_CNTL_CLK_CONF_REG
-            | RTC_CNTL_REG
-            | SYSCON_XTAL_TICK_CONF_REG
-            | SYSCON_PLL_TICK_CONF_REG
-            | UART0_CLKDIV_REG
-            | UART0_STATUS_REG
-            | SPI0_CTRL_REG
-            | SPI0_CTRL2_REG
-            | SPI0_CLOCK_REG
-            | SPI0_USER_REG
-            | SPI0_USER1_REG
-            | SPI1_CMD_REG
-            | SPI1_CTRL_REG
-            | SPI1_CTRL2_REG
-            | SPI1_CLOCK_REG
-            | SPI1_USER_REG
-            | SPI1_USER1_REG
-            | SPI1_USER2_REG
-            | SPI1_MOSI_DLEN_REG
-            | SPI1_MISO_DLEN_REG
-            | SPI1_PIN_REG
-            | SPI1_W0_REG
-            | SPI1_EXT2_REG
-            | DPORT_CPU_PER_CONF_REG
-            | IO_MUX_GPIO6_REG
-            | IO_MUX_GPIO7_REG
-            | IO_MUX_GPIO8_REG
-            | IO_MUX_GPIO9_REG
-            | IO_MUX_GPIO10_REG
-            | IO_MUX_GPIO11_REG
-            | crate::gpio16::IO_MUX_GPIO16_REG
-            | crate::gpio16::RTC_CNTL_HOLD_FORCE_REG
-            | crate::gpio16::RTC_IO_DIG_PAD_HOLD_REG
-            | crate::gpio16::GPIO_OUT_W1TS_REG
-            | crate::gpio16::GPIO_FUNC16_OUT_SEL_CFG_REG
-            | crate::gpio16::GPIO_ENABLE_W1TS_REG
-    )
-}
-
 /// Polls `UART0_STATUS_REG` until the TX FIFO and transmitter FSM report idle.
 ///
 /// Bounded to [`UART0_TX_DRAIN_MAX_POLLS`] iterations to avoid infinite hangs.
+#[must_use]
 pub fn drain_uart0_tx_mmio<M: ClockMmio>(mmio: &M) -> bool {
     let mut i = 0;
     while i < UART0_TX_DRAIN_MAX_POLLS {
-        if (mmio.read_u32(UART0_STATUS_REG) & UART0_TX_BUSY_MASK) == 0 {
+        if (mmio.read_u32(ClockReadReg::Uart0Status) & UART0_TX_BUSY_MASK) == 0 {
             return true;
         }
         i += 1;
@@ -325,9 +731,30 @@ pub fn drain_uart0_tx_mmio<M: ClockMmio>(mmio: &M) -> bool {
 }
 
 /// Returns `true` if a byte-swapped 24-bit JEDEC RDID value is valid.
+///
+/// Rejects all-zeros (`0`), all-ones (`0x00FF_FFFF`), and any value with
+/// non-zero bits in upper byte `[31:24]`.
 #[must_use]
 pub const fn is_valid_rdid(rdid: u32) -> bool {
-    rdid != 0 && rdid != 0x00FF_FFFF
+    rdid != 0 && rdid < 0x00FF_FFFF
+}
+
+/// Decodes flash chip size in bytes from a byte-swapped 24-bit JEDEC RDID
+/// (`0x00MM_TTCC`).
+///
+/// Returns `Some(1u32 << cap_exp)` for supported ESP32 24-bit SPI NOR
+/// capacities in `4 MiB..=16 MiB` (`cap_exp` in `0x16..=0x18`), and `None`
+/// for invalid RDIDs, `< 4 MiB` chips, or `> 16 MiB` capacities.
+#[must_use]
+pub const fn decode_jedec_flash_size(rdid: u32) -> Option<u32> {
+    if !is_valid_rdid(rdid) {
+        return None;
+    }
+    let cap_exp = rdid & 0xFF;
+    if cap_exp < JEDEC_MIN_CAP_EXP || cap_exp > JEDEC_MAX_CAP_EXP {
+        return None;
+    }
+    Some(1u32 << cap_exp)
 }
 
 /// Extracts the 4-bit ESP32 chip package version from `EFUSE_BLK0_RDATA3_REG`.
@@ -341,59 +768,406 @@ pub const fn decode_efuse_pkg_ver(rdata3: u32) -> u32 {
     low3 | (bit3 << 3)
 }
 
-/// Configures system timer tick rates and sets UART0 baud divider for 115,200.
-pub fn configure_ticks<M: ClockMmio>(mmio: &mut M, xtal_mhz: u32, pll_mhz: u32) {
-    let _ = drain_uart0_tx_mmio(mmio);
-    mmio.write_u32(SYSCON_XTAL_TICK_CONF_REG, xtal_mhz.saturating_sub(1));
-    mmio.write_u32(SYSCON_PLL_TICK_CONF_REG, pll_mhz.saturating_sub(1));
-    let apb_hz = xtal_mhz.saturating_mul(1_000_000);
-    let clkdiv = uart0_clkdiv_for_115200(apb_hz);
-    mmio.write_u32(UART0_CLKDIV_REG, clkdiv);
+/// Returns `true` if `pkg_ver` is a known external-flash ESP32 package
+/// (D0WDQ6 `0`, D0WDQ5 `1`, or D0WDR2-V3 `7`), consistent with
+/// [`crate::gpio16::gpio16_is_psram_cs`].
+///
+/// Embedded-flash packages (`2`, `4`, `5`, `6`) and reserved or unknown
+/// encodings (`3`, `8..=15`) return `false` so flash pins are left untouched.
+#[must_use]
+pub const fn is_external_flash_pkg(pkg_ver: u32) -> bool {
+    matches!(pkg_ver, 0 | 1 | 7)
 }
 
-/// Configures timer tick rates and UART0 divider from APB frequency.
-pub fn configure_ticks_apb<M: ClockMmio>(mmio: &mut M, xtal_mhz: u32, pll_mhz: u32, apb_mhz: u32) {
-    let _ = drain_uart0_tx_mmio(mmio);
-    mmio.write_u32(SYSCON_XTAL_TICK_CONF_REG, xtal_mhz.saturating_sub(1));
-    mmio.write_u32(SYSCON_PLL_TICK_CONF_REG, pll_mhz.saturating_sub(1));
-    let apb_hz = apb_mhz.saturating_mul(1_000_000);
-    let clkdiv = uart0_clkdiv_for_115200(apb_hz);
-    mmio.write_u32(UART0_CLKDIV_REG, clkdiv);
+/// Returns `true` if SPI flash signals traverse the ESP32 GPIO matrix rather
+/// than direct `IO_MUX`.
+///
+/// - `spiconfig == 0` on known external-flash packages (`0 | 1 | 7`): `true`.
+/// - `spiconfig == 0` on embedded-flash or unknown packages: `false`.
+/// - `spiconfig == 1` (`HSPI` direct `IO_MUX`): `false`.
+/// - `spiconfig > 1` (custom eFuse GPIO-matrix pin assignment): `true`.
+#[must_use]
+pub const fn flash_uses_gpio_matrix(spiconfig: u32, pkg_ver: u32) -> bool {
+    if spiconfig == 0 {
+        is_external_flash_pkg(pkg_ver)
+    } else {
+        spiconfig > 1
+    }
 }
 
-/// Configures `SPI0` and `SPI1` MMIO timing and Dual I/O cache parameters for
-/// 40 MHz DIO flash operation without resetting flash pin attachments.
-pub fn configure_spi_flash_40m_dio_mmio<M: ClockMmio>(mmio: &mut M) {
-    let ctrl_clear_mask = SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL;
-    let ctrl_set_mask = SPI_FASTRD_MODE | SPI_FREAD_DIO;
+/// Returns the additional dummy cycle length for 40 MHz SPI flash reads
+/// (`ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M` when routed via the GPIO matrix,
+/// `0` on direct `IO_MUX`).
+#[must_use]
+pub const fn flash_40m_dummy_len_plus(uses_gpio_matrix: bool) -> u8 {
+    SpiFlashSpeed::Mhz40.dummy_len_plus(uses_gpio_matrix)
+}
 
-    let spi0_ctrl = mmio.read_u32(SPI0_CTRL_REG);
-    let spi0_ctrl_next = (spi0_ctrl & !ctrl_clear_mask) | ctrl_set_mask;
-    mmio.write_u32(SPI0_CTRL_REG, spi0_ctrl_next);
+/// SPI flash read mode encoded in byte 2 of the ESP32 `0xE9` image header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SpiFlashMode {
+    /// Quad I/O mode (`0x00`).
+    Qio = 0,
+    /// Quad Output mode (`0x01`).
+    Qout = 1,
+    /// Dual I/O mode (`0x02`).
+    Dio = 2,
+    /// Dual Output mode (`0x03`).
+    Doubt = 3,
+}
 
-    let dio_dummy = SPI0_R_DIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
-    let user1 = mmio.read_u32(SPI0_USER1_REG);
+impl SpiFlashMode {
+    /// Parses `spi_mode` from byte 2 of an ESP32 `0xE9` image header.
+    #[must_use]
+    pub const fn from_header_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Qio),
+            1 => Some(Self::Qout),
+            2 => Some(Self::Dio),
+            3 => Some(Self::Doubt),
+            _ => None,
+        }
+    }
+
+    /// Returns the Mask ROM `esp_rom_spiflash_read_mode_t` discriminant.
+    #[must_use]
+    pub const fn rom_read_mode(self) -> u32 {
+        match self {
+            Self::Qio => ESP_ROM_SPIFLASH_QIO_MODE,
+            Self::Qout => ESP_ROM_SPIFLASH_QOUT_MODE,
+            Self::Dio => ESP_ROM_SPIFLASH_DIO_MODE,
+            Self::Doubt => ESP_ROM_SPIFLASH_DOUT_MODE,
+        }
+    }
+
+    /// Returns `true` if this mode requires the flash Quad-Enable (`QE`) bit.
+    #[must_use]
+    pub const fn requires_qe(self) -> bool {
+        matches!(self, Self::Qio | Self::Qout)
+    }
+
+    /// Returns the `SPI_CTRL_REG` bits to set for this read mode.
+    #[must_use]
+    pub const fn ctrl_set_mask(self) -> u32 {
+        let mode_bit = match self {
+            Self::Qio => SPI_FREAD_QIO,
+            Self::Qout => SPI_FREAD_QUAD,
+            Self::Dio => SPI_FREAD_DIO,
+            Self::Doubt => SPI_FREAD_DUAL,
+        };
+        SPI_FASTRD_MODE | mode_bit
+    }
+
+    /// Returns the `SPI0_USER1_REG` address bit-length (`bits - 1`).
+    #[must_use]
+    pub const fn spi0_addr_bitslen(self) -> u32 {
+        match self {
+            Self::Qio => SPI0_R_QIO_ADDR_BITSLEN,
+            Self::Dio => SPI0_R_DIO_ADDR_BITSLEN,
+            Self::Qout | Self::Doubt => SPI0_R_FAST_ADDR_BITSLEN,
+        }
+    }
+
+    /// Returns the base `SPI0_USER1_REG` dummy-cycle count (`cycles - 1`).
+    #[must_use]
+    pub const fn spi0_base_dummy_cycles(self) -> u32 {
+        match self {
+            Self::Qio => SPI0_R_QIO_DUMMY_CYCLELEN,
+            Self::Dio => SPI0_R_DIO_DUMMY_CYCLELEN,
+            Self::Qout | Self::Doubt => SPI0_R_FAST_DUMMY_CYCLELEN,
+        }
+    }
+
+    /// Returns the `SPI1_USER1_REG` address bit-length (`bits - 1`).
+    #[must_use]
+    pub const fn spi1_addr_bitslen(self) -> u32 {
+        match self {
+            Self::Qio => SPI1_R_QIO_ADDR_BITSLEN,
+            Self::Dio => SPI1_R_DIO_ADDR_BITSLEN,
+            Self::Qout | Self::Doubt => SPI1_R_FAST_ADDR_BITSLEN,
+        }
+    }
+
+    /// Returns the base `SPI1_USER1_REG` dummy-cycle count (`cycles - 1`).
+    #[must_use]
+    pub const fn spi1_base_dummy_cycles(self) -> u32 {
+        match self {
+            Self::Qio => SPI1_R_QIO_DUMMY_CYCLELEN,
+            Self::Dio => SPI1_R_DIO_DUMMY_CYCLELEN,
+            Self::Qout | Self::Doubt => SPI1_R_FAST_DUMMY_CYCLELEN,
+        }
+    }
+}
+
+/// SPI flash clock speed encoded in byte 3 `[3:0]` of the `0xE9` header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SpiFlashSpeed {
+    /// 40 MHz (`80 MHz / 2`, nibble `0x0`).
+    Mhz40 = 0,
+    /// 26.7 MHz (`80 MHz / 3`, nibble `0x1`).
+    Mhz26 = 1,
+    /// 20 MHz (`80 MHz / 4`, nibble `0x2`).
+    Mhz20 = 2,
+    /// 80 MHz (`80 MHz / 1`, nibble `0xF`).
+    Mhz80 = 0xF,
+}
+
+impl SpiFlashSpeed {
+    /// Parses `spi_speed` from the low nibble of byte 3 in an `0xE9` header.
+    #[must_use]
+    pub const fn from_header_nibble(nibble: u8) -> Option<Self> {
+        match nibble & 0x0F {
+            0 => Some(Self::Mhz40),
+            1 => Some(Self::Mhz26),
+            2 => Some(Self::Mhz20),
+            0xF => Some(Self::Mhz80),
+            _ => None,
+        }
+    }
+
+    /// Returns the `esp_rom_spiflash_config_clk` divider (`80 MHz / freq_div`).
+    #[must_use]
+    pub const fn freq_div(self) -> u8 {
+        match self {
+            Self::Mhz80 => 1,
+            Self::Mhz40 => 2,
+            Self::Mhz26 => 3,
+            Self::Mhz20 => 4,
+        }
+    }
+
+    /// Returns the `SPI{0,1}_CLOCK_REG` word for this flash frequency.
+    #[must_use]
+    pub const fn clock_reg_val(self) -> u32 {
+        match self {
+            Self::Mhz80 => SPI_CLK_EQU_SYSCLK,
+            Self::Mhz40 => (1 << 12) | 1,
+            Self::Mhz26 => (2 << 12) | 2,
+            Self::Mhz20 => (3 << 12) | (1 << 6) | 3,
+        }
+    }
+
+    /// Returns the extra dummy cycles for `uses_gpio_matrix` at this speed.
+    #[must_use]
+    pub const fn dummy_len_plus(self, uses_gpio_matrix: bool) -> u8 {
+        if !uses_gpio_matrix {
+            return 0;
+        }
+        match self {
+            Self::Mhz20 => ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_20M,
+            Self::Mhz26 => ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_26M,
+            Self::Mhz40 => ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M,
+            Self::Mhz80 => ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_80M,
+        }
+    }
+}
+
+/// Flash read mode and clock speed parsed from an ESP32 `0xE9` image header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpiFlashHeaderConfig {
+    /// Flash read mode (`QIO`, `QOUT`, `DIO`, `DOUBT`).
+    pub mode: SpiFlashMode,
+    /// Flash clock speed (`20`, `26.7`, `40`, `80` MHz).
+    pub speed: SpiFlashSpeed,
+}
+
+impl SpiFlashHeaderConfig {
+    /// Safe fallback configuration (`40 MHz` `DIO`).
+    pub const DEFAULT_40M_DIO: Self = Self {
+        mode: SpiFlashMode::Dio,
+        speed: SpiFlashSpeed::Mhz40,
+    };
+
+    /// Parses `spi_mode` and `spi_speed` from at least 4 bytes of a `0xE9`
+    /// image header.
+    #[must_use]
+    pub fn from_e9_header(header: &[u8]) -> Option<Self> {
+        if header.first().copied() != Some(0xE9) {
+            return None;
+        }
+        let mode = SpiFlashMode::from_header_byte(*header.get(2)?)?;
+        let speed = SpiFlashSpeed::from_header_nibble(*header.get(3)? & 0x0F)?;
+        Some(Self { mode, speed })
+    }
+}
+
+/// Vendor-specific Quad-Enable (`QE`) status-register write protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QeStatusScheme {
+    /// Bit 1 of SR2 (`0x02`) written via 1-byte `WRSR2` (`0x31`).
+    Sr2Bit1Wrsr2,
+    /// Bit 1 of SR2 (`0x02`) written via 2-byte `WRSR` (`0x01`).
+    Sr2Bit1Wrsr16,
+    /// Bit 6 of SR1 (`0x40`) written via 1-byte `WRSR` (`0x01`, Macronix/ISSI).
+    Sr1Bit6,
+}
+
+/// Selects the Quad-Enable (`QE`) status-register protocol from a byte-swapped
+/// 24-bit JEDEC RDID (`0x00MM_TTCC`).
+#[must_use]
+pub const fn qe_scheme_for_jedec(device_id: u32) -> QeStatusScheme {
+    let mfg_id = (device_id >> 16) & 0xFF;
+    match mfg_id {
+        0xC2 | 0x9D => QeStatusScheme::Sr1Bit6,
+        0x1C => QeStatusScheme::Sr2Bit1Wrsr16,
+        _ => QeStatusScheme::Sr2Bit1Wrsr2,
+    }
+}
+
+/// Returns the 8-bit `SYSCON_*_TICK_CONF` `REF_TICK` divisor (`clk_mhz - 1`)
+/// that derives a 1 MHz `REF_TICK` from a `clk_mhz` source clock, clamped to
+/// `0..=0xFF` (`0` for `0`, `0xFF` for `> 256`).
+#[must_use]
+pub const fn ref_tick_divisor(clk_mhz: u32) -> u32 {
+    match clk_mhz.checked_sub(1) {
+        Some(div) if div > SYSCON_TICK_DIV_MAX => SYSCON_TICK_DIV_MAX,
+        Some(div) => div,
+        None => 0,
+    }
+}
+
+/// Configures `REF_TICK` divisors and sets UART0 baud divider for 115,200 while
+/// APB is still clocked from XTAL.
+///
+/// `xtal_mhz` is the XTAL (current APB) frequency; `pll_apb_mhz` is the APB
+/// frequency once the CPU runs from PLL (80 MHz on ESP32), **not** the raw
+/// PLL VCO frequency (320/480 MHz). E.g. `(40, 80)` writes divisors 39 / 79.
+/// Skips writing `UART0_CLKDIV_REG` if the computed divider is `0`.
+/// Returns `true` if UART0 TX drained before updating the clock registers.
+pub fn configure_ticks<M: ClockMmio>(mmio: &mut M, xtal_mhz: u32, pll_apb_mhz: u32) -> bool {
+    configure_ticks_apb(mmio, xtal_mhz, pll_apb_mhz, xtal_mhz)
+}
+
+/// Configures `REF_TICK` divisors and UART0 divider from APB frequency.
+///
+/// `pll_apb_mhz` is the APB frequency when clocked from PLL (80 MHz), used for
+/// the PLL `REF_TICK` divisor; `apb_mhz` is the current APB frequency used for
+/// the UART0 baud divider. Divisors are clamped and masked to bits `[7:0]`.
+/// Skips writing `UART0_CLKDIV_REG` if the computed divider is `0`.
+/// Returns `true` if UART0 TX drained before updating the clock registers.
+pub fn configure_ticks_apb<M: ClockMmio>(
+    mmio: &mut M,
+    xtal_mhz: u32,
+    pll_apb_mhz: u32,
+    apb_mhz: u32,
+) -> bool {
+    let drained = drain_uart0_tx_mmio(mmio);
+    mmio.write_u32(
+        ClockWriteReg::SysconXtalTickConf,
+        ref_tick_divisor(xtal_mhz) & SYSCON_TICK_DIV_MAX,
+    );
+    mmio.write_u32(
+        ClockWriteReg::SysconPllTickConf,
+        ref_tick_divisor(pll_apb_mhz) & SYSCON_TICK_DIV_MAX,
+    );
+    let uart_apb_hz = apb_mhz.saturating_mul(1_000_000);
+    let clkdiv = uart0_clkdiv_for_115200(uart_apb_hz);
+    if clkdiv != 0 {
+        mmio.write_u32(ClockWriteReg::Uart0Clkdiv, clkdiv);
+    }
+    drained
+}
+
+/// Programs `SPI0_CLOCK_REG` and `SPI1_CLOCK_REG` for the selected flash speed.
+pub fn configure_spi_flash_clock_mmio<M: ClockMmio>(mmio: &mut M, speed: SpiFlashSpeed) {
+    let clk_val = speed.clock_reg_val();
+    mmio.write_u32(ClockWriteReg::Spi0Clock, clk_val);
+    mmio.write_u32(ClockWriteReg::Spi1Clock, clk_val);
+}
+
+/// Configures `SPI0` and `SPI1` read mode, address/dummy lengths, and CS hold
+/// timing for `mode` and `speed` without altering `SPI*_CLOCK_REG`.
+pub fn configure_spi_flash_mode_mmio<M: ClockMmio>(
+    mmio: &mut M,
+    mode: SpiFlashMode,
+    speed: SpiFlashSpeed,
+    uses_gpio_matrix: bool,
+) {
+    let ctrl_clear_mask = SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DIO | SPI_FREAD_DUAL;
+    let ctrl_set_mask = mode.ctrl_set_mask();
     let user1_mask = SPI_USR_ADDR_BITLEN_MASK | SPI_USR_DUMMY_CYCLELEN_MASK;
-    let user1_next =
-        (user1 & !user1_mask) | (SPI0_R_DIO_ADDR_BITSLEN << SPI_USR_ADDR_BITLEN_SHIFT) | dio_dummy;
-    mmio.write_u32(SPI0_USER1_REG, user1_next);
+    let dummy_plus = u32::from(speed.dummy_len_plus(uses_gpio_matrix));
 
-    let spi0_user = mmio.read_u32(SPI0_USER_REG);
-    let spi0_user_next =
-        (spi0_user & !SPI_CK_OUT_EDGE) | SPI_USR_DUMMY | SPI_CS_SETUP | SPI_CS_HOLD;
-    mmio.write_u32(SPI0_USER_REG, spi0_user_next);
+    let spi0_ctrl = mmio.read_u32(ClockReadReg::Spi0Ctrl);
+    let spi0_ctrl_next = (spi0_ctrl & !ctrl_clear_mask) | ctrl_set_mask;
+    mmio.write_u32(ClockWriteReg::Spi0Ctrl, spi0_ctrl_next);
 
-    let spi0_ctrl2 = mmio.read_u32(SPI0_CTRL2_REG);
-    let spi0_ctrl2_next = (spi0_ctrl2 & !SPI_SETUP_HOLD_TIME_MASK) | SPI_HOLD_TIME_1_CYCLE;
-    mmio.write_u32(SPI0_CTRL2_REG, spi0_ctrl2_next);
+    let spi0_dummy = mode.spi0_base_dummy_cycles() + dummy_plus;
+    let spi0_user1 = mmio.read_u32(ClockReadReg::Spi0User1);
+    let spi0_user1_next = (spi0_user1 & !user1_mask)
+        | (mode.spi0_addr_bitslen() << SPI_USR_ADDR_BITLEN_SHIFT)
+        | spi0_dummy;
+    mmio.write_u32(ClockWriteReg::Spi0User1, spi0_user1_next);
 
-    let spi1_user = mmio.read_u32(SPI1_USER_REG);
-    let spi1_user_next = (spi1_user & !SPI_CK_OUT_EDGE) | SPI_CS_SETUP | SPI_CS_HOLD;
-    mmio.write_u32(SPI1_USER_REG, spi1_user_next);
+    let spi0_usr = mmio.read_u32(ClockReadReg::Spi0User);
+    let spi0_usr_next = (spi0_usr & !SPI_CK_OUT_EDGE) | SPI_USR_DUMMY | SPI_CS_SETUP | SPI_CS_HOLD;
+    mmio.write_u32(ClockWriteReg::Spi0User, spi0_usr_next);
 
-    let spi1_ctrl2 = mmio.read_u32(SPI1_CTRL2_REG);
-    let spi1_ctrl2_next = (spi1_ctrl2 & !SPI_SETUP_HOLD_TIME_MASK) | SPI_HOLD_TIME_1_CYCLE;
-    mmio.write_u32(SPI1_CTRL2_REG, spi1_ctrl2_next);
+    let spi0_ctrl2 = mmio.read_u32(ClockReadReg::Spi0Ctrl2);
+    let spi0_c2_next = (spi0_ctrl2 & !SPI_SETUP_HOLD_TIME_MASK) | SPI_HOLD_TIME_1_CYCLE;
+    mmio.write_u32(ClockWriteReg::Spi0Ctrl2, spi0_c2_next);
+
+    let spi1_ctrl = mmio.read_u32(ClockReadReg::Spi1Ctrl);
+    let spi1_ctrl_next = (spi1_ctrl & !ctrl_clear_mask) | ctrl_set_mask;
+    mmio.write_u32(ClockWriteReg::Spi1Ctrl, spi1_ctrl_next);
+
+    let spi1_dummy = mode.spi1_base_dummy_cycles() + dummy_plus;
+    let spi1_user1 = mmio.read_u32(ClockReadReg::Spi1User1);
+    let spi1_user1_next = (spi1_user1 & !user1_mask)
+        | (mode.spi1_addr_bitslen() << SPI_USR_ADDR_BITLEN_SHIFT)
+        | spi1_dummy;
+    mmio.write_u32(ClockWriteReg::Spi1User1, spi1_user1_next);
+
+    let spi1_usr = mmio.read_u32(ClockReadReg::Spi1User);
+    let spi1_usr_next = (spi1_usr & !SPI_CK_OUT_EDGE) | SPI_USR_DUMMY | SPI_CS_SETUP | SPI_CS_HOLD;
+    mmio.write_u32(ClockWriteReg::Spi1User, spi1_usr_next);
+
+    let spi1_ctrl2 = mmio.read_u32(ClockReadReg::Spi1Ctrl2);
+    let spi1_c2_next = (spi1_ctrl2 & !SPI_SETUP_HOLD_TIME_MASK) | SPI_HOLD_TIME_1_CYCLE;
+    mmio.write_u32(ClockWriteReg::Spi1Ctrl2, spi1_c2_next);
+}
+
+/// Configures `SPI0` and `SPI1` clock prescalers, read mode, address/dummy
+/// lengths, and CS timing from a parsed `0xE9` header config.
+pub fn configure_spi_flash_mmio<M: ClockMmio>(
+    mmio: &mut M,
+    config: SpiFlashHeaderConfig,
+    uses_gpio_matrix: bool,
+) {
+    configure_spi_flash_clock_mmio(mmio, config.speed);
+    configure_spi_flash_mode_mmio(mmio, config.mode, config.speed, uses_gpio_matrix);
+}
+
+/// Configures both `SPI0` (cache) and `SPI1` (Mask ROM flash operations) MMIO
+/// read mode, address/dummy lengths, and CS timing for 40 MHz DIO flash
+/// operation without resetting flash pin attachments.
+///
+/// When `uses_gpio_matrix` is `true`, adds
+/// `ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M`
+/// (`+1` dummy cycle) to compensate for GPIO-matrix MISO routing delay; when
+/// `false` (direct `IO_MUX` / embedded-flash packages), uses `0` extra dummy
+/// cycles.
+pub fn configure_spi_flash_40m_dio_mmio_with_routing<M: ClockMmio>(
+    mmio: &mut M,
+    uses_gpio_matrix: bool,
+) {
+    configure_spi_flash_mode_mmio(
+        mmio,
+        SpiFlashMode::Dio,
+        SpiFlashSpeed::Mhz40,
+        uses_gpio_matrix,
+    );
+}
+
+/// Configures both `SPI0` and `SPI1` for 40 MHz DIO flash operation assuming
+/// GPIO-matrix routing (`+1` extra dummy cycle).
+///
+/// For packages or `spiconfig` modes that use direct `IO_MUX`, call
+/// [`configure_spi_flash_40m_dio_mmio_with_routing`] with `false`.
+pub fn configure_spi_flash_40m_dio_mmio<M: ClockMmio>(mmio: &mut M) {
+    configure_spi_flash_40m_dio_mmio_with_routing(mmio, true);
 }
 
 /// Swaps byte order of 24-bit raw RDID value read from flash.
@@ -402,63 +1176,145 @@ pub const fn swap_rdid_24bit(raw: u32) -> u32 {
     ((raw & 0xFF) << 16) | (raw & 0xFF00) | ((raw >> 16) & 0xFF)
 }
 
-/// Clears BBPLL power-down bits in RTC controller options 0 register.
-pub fn bbpll_clear_pd_mmio<M: ClockMmio>(mmio: &mut M) {
-    let val = mmio.read_u32(RTC_CNTL_OPTIONS0_REG);
-    mmio.write_u32(RTC_CNTL_OPTIONS0_REG, val & !RTC_OPTIONS0_BBPLL_PD_MASK);
+/// Clears BBPLL power-down bits in `RTC_CNTL_OPTIONS0_REG` through
+/// [`crate::wdt::WdtMmio`] so `RTC_CNTL_OPTIONS0_REG` stays single-owned by the
+/// watchdog/RTC MMIO domain.
+pub fn bbpll_clear_pd_mmio<W: crate::wdt::WdtMmio>(wdt: &mut W) {
+    let val = wdt.read_u32(crate::wdt::WdtReg::RtcCntlOptions0);
+    wdt.write_u32(
+        crate::wdt::WdtReg::RtcCntlOptions0,
+        val & !RTC_OPTIONS0_BBPLL_PD_MASK,
+    );
 }
 
 /// Configures digital DBIAS voltage to 1.25V for BBPLL in RTC control register.
 pub fn bbpll_set_dbias_1v25_mmio<M: ClockMmio>(mmio: &mut M) {
-    let val = mmio.read_u32(RTC_CNTL_REG);
+    let val = mmio.read_u32(ClockReadReg::RtcCntl);
     let next = (val & !RTC_DIG_DBIAS_WAK_MASK) | (DIG_DBIAS_1V25 << RTC_DIG_DBIAS_WAK_SHIFT);
-    mmio.write_u32(RTC_CNTL_REG, next);
+    mmio.write_u32(ClockWriteReg::RtcCntl, next);
+}
+
+/// Computes the 240 MHz digital DBIAS from `EFUSE_BLK0_RDATA5_REG`.
+///
+/// Mirrors ESP-IDF `RTC_CNTL_DBIAS_HP_VOLT`:
+/// `RTC_CNTL_DBIAS_1V25 - EFUSE_RD_VOL_LEVEL_HP_INV` (field `[23:22]`), so a
+/// blank eFuse yields 1.25 V (`7`) and the result is always in `4..=7`.
+#[must_use]
+pub const fn dig_dbias_240m(rdata5: u32) -> u32 {
+    let inv = (rdata5 & EFUSE_RD_VOL_LEVEL_HP_INV_MASK) >> EFUSE_RD_VOL_LEVEL_HP_INV_SHIFT;
+    match DIG_DBIAS_1V25.checked_sub(inv) {
+        Some(dbias) => dbias,
+        None => DIG_DBIAS_1V25,
+    }
+}
+
+/// Configures the wake-mode digital DBIAS for 240 MHz operation, applying the
+/// eFuse `VOL_LEVEL_HP_INV` trim (see [`dig_dbias_240m`]).
+pub fn bbpll_set_dbias_240m_mmio<M: ClockMmio>(mmio: &mut M) {
+    let dbias = dig_dbias_240m(mmio.read_u32(ClockReadReg::EfuseBlk0Rdata5));
+    let val = mmio.read_u32(ClockReadReg::RtcCntl);
+    let next = (val & !RTC_DIG_DBIAS_WAK_MASK)
+        | ((dbias << RTC_DIG_DBIAS_WAK_SHIFT) & RTC_DIG_DBIAS_WAK_MASK);
+    mmio.write_u32(ClockWriteReg::RtcCntl, next);
+}
+
+/// Switches SOC clock source from PLL back to XTAL (`40 MHz`) if currently
+/// running on PLL, preventing live CPU clock glitches before BBPLL I2C
+/// reconfiguration.
+///
+/// Drains UART0 TX before mutating `RTC_CNTL_CLK_CONF_REG`, selects XTAL
+/// (`0`), and updates the UART0 divider for 40 MHz APB.
+#[must_use]
+pub fn switch_cpu_to_xtal_if_pll_mmio<M: ClockMmio>(mmio: &mut M) -> XtalSwitchResult {
+    let clk_conf = mmio.read_u32(ClockReadReg::RtcCntlClkConf);
+    let current_sel = (clk_conf & RTC_SOC_CLK_SEL_MASK) >> RTC_SOC_CLK_SEL_SHIFT;
+    if current_sel != RTC_SOC_CLK_PLL {
+        return XtalSwitchResult {
+            switched_from_pll: false,
+            uart_drained: true,
+        };
+    }
+
+    let drained_pre = drain_uart0_tx_mmio(mmio);
+    let clk_conf_next =
+        (clk_conf & !RTC_SOC_CLK_SEL_MASK) | (RTC_SOC_CLK_XTAL << RTC_SOC_CLK_SEL_SHIFT);
+    mmio.write_u32(ClockWriteReg::RtcCntlClkConf, clk_conf_next);
+    let drained_ticks = configure_ticks_apb(mmio, 40, 80, 40);
+
+    XtalSwitchResult {
+        switched_from_pll: true,
+        uart_drained: drained_pre && drained_ticks,
+    }
 }
 
 /// Switches CPU clock to 240 MHz PLL and updates APB tick divider.
-pub fn switch_cpu_240m_pll_mmio<M: ClockMmio>(mmio: &mut M) {
-    let _ = drain_uart0_tx_mmio(mmio);
+///
+/// Returns `true` if UART0 TX drained within the bounded poll budget before
+/// updating clock and baud registers.
+pub fn switch_cpu_240m_pll_mmio<M: ClockMmio>(mmio: &mut M) -> bool {
+    let drained_pre = drain_uart0_tx_mmio(mmio);
 
-    let dport = mmio.read_u32(DPORT_CPU_PER_CONF_REG);
+    let dport = mmio.read_u32(ClockReadReg::DportCpuPerConf);
     let dport_next = (dport & !DPORT_CPUPERIOD_SEL_MASK) | DPORT_CPUPERIOD_240M;
-    mmio.write_u32(DPORT_CPU_PER_CONF_REG, dport_next);
+    mmio.write_u32(ClockWriteReg::DportCpuPerConf, dport_next);
 
-    configure_ticks_apb(mmio, 40, 80, 80);
+    let drained_ticks = configure_ticks_apb(mmio, 40, 80, 80);
 
-    let clk_conf = mmio.read_u32(RTC_CNTL_CLK_CONF_REG);
+    let clk_conf = mmio.read_u32(ClockReadReg::RtcCntlClkConf);
     let clk_conf_next =
         (clk_conf & !RTC_SOC_CLK_SEL_MASK) | (RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT);
-    mmio.write_u32(RTC_CNTL_CLK_CONF_REG, clk_conf_next);
+    mmio.write_u32(ClockWriteReg::RtcCntlClkConf, clk_conf_next);
+
+    drained_pre && drained_ticks
 }
 
 /// Configures IO MUX pin routing and drive strength for SPI flash interface.
 pub fn configure_flash_iomux_mmio<M: ClockMmio>(mmio: &mut M) {
-    for reg in [
-        IO_MUX_GPIO7_REG,
-        IO_MUX_GPIO8_REG,
-        IO_MUX_GPIO9_REG,
-        IO_MUX_GPIO10_REG,
-        IO_MUX_GPIO11_REG,
+    for (read_reg, write_reg) in [
+        (ClockReadReg::IoMuxGpio7, ClockWriteReg::IoMuxGpio7),
+        (ClockReadReg::IoMuxGpio8, ClockWriteReg::IoMuxGpio8),
+        (ClockReadReg::IoMuxGpio9, ClockWriteReg::IoMuxGpio9),
+        (ClockReadReg::IoMuxGpio10, ClockWriteReg::IoMuxGpio10),
+        (ClockReadReg::IoMuxGpio11, ClockWriteReg::IoMuxGpio11),
     ] {
-        let val = mmio.read_u32(reg);
+        let val = mmio.read_u32(read_reg);
         let next = (val & !IO_MUX_MCU_SEL_MASK) | (2 << IO_MUX_MCU_SEL_SHIFT);
-        mmio.write_u32(reg, next);
+        mmio.write_u32(write_reg, next);
     }
 
-    let val6 = mmio.read_u32(IO_MUX_GPIO6_REG);
+    let val6 = mmio.read_u32(ClockReadReg::IoMuxGpio6);
     let mask6 = IO_MUX_MCU_SEL_MASK | IO_MUX_FUN_DRV_MASK;
     let next6 = (val6 & !mask6) | (1 << IO_MUX_MCU_SEL_SHIFT) | (2 << IO_MUX_FUN_DRV_SHIFT);
-    mmio.write_u32(IO_MUX_GPIO6_REG, next6);
+    mmio.write_u32(ClockWriteReg::IoMuxGpio6, next6);
 }
 
 /// Configures SPI1 registers to execute the RDID flash command.
 pub fn spi1_setup_rdid_mmio<M: ClockMmio>(mmio: &mut M) {
-    mmio.write_u32(SPI1_CTRL_REG, 0);
-    mmio.write_u32(SPI1_USER_REG, SPI_USR_COMMAND_BIT | SPI_USR_MISO_BIT);
-    mmio.write_u32(SPI1_USER1_REG, 0);
-    mmio.write_u32(SPI1_USER2_REG, SPI_RDID_USER2_VAL);
-    mmio.write_u32(SPI1_MOSI_DLEN_REG, 0);
-    mmio.write_u32(SPI1_MISO_DLEN_REG, 23);
+    mmio.write_u32(ClockWriteReg::Spi1Ctrl, 0);
+    mmio.write_u32(
+        ClockWriteReg::Spi1User,
+        SPI_USR_COMMAND_BIT | SPI_USR_MISO_BIT,
+    );
+    mmio.write_u32(ClockWriteReg::Spi1User1, 0);
+    mmio.write_u32(ClockWriteReg::Spi1User2, SPI_RDID_USER2_VAL);
+    mmio.write_u32(ClockWriteReg::Spi1MosiDlen, 0);
+    mmio.write_u32(ClockWriteReg::Spi1MisoDlen, 23);
+}
+
+/// Polls `SPI1_CMD_REG` trigger bits `[31:18]` and `SPI1_EXT2_REG` FSM state
+/// `[2:0]` until both report idle, bounded by `max_polls`.
+#[must_use]
+fn wait_spi1_idle_mmio<M: ClockMmio>(mmio: &M, max_polls: u32) -> bool {
+    let mut i = 0;
+    while i < max_polls {
+        let cmd_idle = (mmio.read_u32(ClockReadReg::Spi1Cmd) & SPI_CMD_ACTIVE_MASK) == 0;
+        let fsm_idle = (mmio.read_u32(ClockReadReg::Spi1Ext2) & SPI_EXT2_ST_MASK) == 0;
+        if cmd_idle && fsm_idle {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Executes a bounded SPI1 JEDEC RDID (`0x9F`) transfer, saving and restoring
@@ -466,63 +1322,256 @@ pub fn spi1_setup_rdid_mmio<M: ClockMmio>(mmio: &mut M) {
 ///
 /// # Errors
 ///
-/// Returns `Err(())` without mutating active SPI1 registers if `SPI_USR_BIT`
-/// fails to clear within `max_polls`, or after restoring registers if the
-/// decoded 24-bit JEDEC ID is invalid (`0` or `0x00FF_FFFF`).
-#[allow(clippy::result_unit_err)]
-pub fn spi1_read_rdid_mmio<M: ClockMmio>(mmio: &mut M, max_polls: u32) -> Result<u32, ()> {
-    let saved_ctrl = mmio.read_u32(SPI1_CTRL_REG);
-    let saved_user = mmio.read_u32(SPI1_USER_REG);
-    let saved_user1 = mmio.read_u32(SPI1_USER1_REG);
-    let saved_user2 = mmio.read_u32(SPI1_USER2_REG);
-    let saved_mosi_dlen = mmio.read_u32(SPI1_MOSI_DLEN_REG);
-    let saved_miso_dlen = mmio.read_u32(SPI1_MISO_DLEN_REG);
+/// - [`ClockSpiError::InvalidPollBound`] if `max_polls == 0` (returns before
+///   reading or mutating any SPI1 register).
+/// - [`ClockSpiError::SpiBusyTimeout`] if SPI1 command triggers or FSM fail to
+///   report idle before setup or after launching `SPI_USR_BIT`. On a
+///   post-launch timeout, saved registers are deliberately **not** restored
+///   while the hardware transfer is still pending, leaving SPI1 in the RDID
+///   setup state written by [`spi1_setup_rdid_mmio`] with `SPI_USR_BIT` set.
+/// - [`ClockSpiError::InvalidRdid`], after restoring saved registers, if the
+///   decoded 24-bit JEDEC ID is invalid (`0`, `0x00FF_FFFF`, or upper bits
+///   set).
+pub fn spi1_read_rdid_mmio<M: ClockMmio>(
+    mmio: &mut M,
+    max_polls: u32,
+) -> Result<u32, ClockSpiError> {
+    if max_polls == 0 {
+        return Err(ClockSpiError::InvalidPollBound);
+    }
+
+    if !wait_spi1_idle_mmio(mmio, max_polls) {
+        return Err(ClockSpiError::SpiBusyTimeout);
+    }
+
+    let saved_ctrl = mmio.read_u32(ClockReadReg::Spi1Ctrl);
+    let saved_user = mmio.read_u32(ClockReadReg::Spi1User);
+    let saved_user1 = mmio.read_u32(ClockReadReg::Spi1User1);
+    let saved_user2 = mmio.read_u32(ClockReadReg::Spi1User2);
+    let saved_mosi_dlen = mmio.read_u32(ClockReadReg::Spi1MosiDlen);
+    let saved_miso_dlen = mmio.read_u32(ClockReadReg::Spi1MisoDlen);
 
     spi1_setup_rdid_mmio(mmio);
-    mmio.write_u32(SPI1_W0_REG, 0);
-    let cmd = mmio.read_u32(SPI1_CMD_REG) | SPI_USR_BIT;
-    mmio.write_u32(SPI1_CMD_REG, cmd);
+    mmio.write_u32(ClockWriteReg::Spi1W0, 0);
+    // Write SPI_USR_BIT directly (no RMW) so stray hardware-cleared trigger
+    // bits in SPI1_CMD_REG[31:19] can never be re-triggered.
+    mmio.write_u32(ClockWriteReg::Spi1Cmd, SPI_USR_BIT);
 
-    let mut done = false;
-    let mut i = 0;
-    while i < max_polls {
-        if (mmio.read_u32(SPI1_CMD_REG) & SPI_USR_BIT) == 0 {
-            done = true;
-            break;
-        }
-        i += 1;
+    if !wait_spi1_idle_mmio(mmio, max_polls) {
+        return Err(ClockSpiError::SpiBusyTimeout);
     }
 
-    if !done {
-        return Err(());
-    }
-
-    let rdid = swap_rdid_24bit(mmio.read_u32(SPI1_W0_REG));
-    mmio.write_u32(SPI1_CTRL_REG, saved_ctrl);
-    mmio.write_u32(SPI1_USER_REG, saved_user);
-    mmio.write_u32(SPI1_USER1_REG, saved_user1);
-    mmio.write_u32(SPI1_USER2_REG, saved_user2);
-    mmio.write_u32(SPI1_MOSI_DLEN_REG, saved_mosi_dlen);
-    mmio.write_u32(SPI1_MISO_DLEN_REG, saved_miso_dlen);
+    let rdid = swap_rdid_24bit(mmio.read_u32(ClockReadReg::Spi1W0));
+    mmio.write_u32(ClockWriteReg::Spi1Ctrl, saved_ctrl);
+    mmio.write_u32(ClockWriteReg::Spi1User, saved_user);
+    mmio.write_u32(ClockWriteReg::Spi1User1, saved_user1);
+    mmio.write_u32(ClockWriteReg::Spi1User2, saved_user2);
+    mmio.write_u32(ClockWriteReg::Spi1MosiDlen, saved_mosi_dlen);
+    mmio.write_u32(ClockWriteReg::Spi1MisoDlen, saved_miso_dlen);
 
     if !is_valid_rdid(rdid) {
-        return Err(());
+        return Err(ClockSpiError::InvalidRdid);
     }
     Ok(rdid)
 }
 
-#[cfg(target_arch = "xtensa")]
-// JUSTIFICATION: Mask ROM SPI flash, cache, and flash chip descriptor symbols
-// for Xtensa ESP32 require FFI linkage against fixed ROM addresses in
-// `linkall.x`.
+/// Executes a bounded 8-bit SPI1 user command with optional MOSI/MISO payload,
+/// saving and restoring `SPI1_CTRL`, `SPI1_USER*`, and `SPI1_*_DLEN`.
+fn spi1_user_cmd_mmio<M: ClockMmio>(
+    mmio: &mut M,
+    cmd: u8,
+    mosi_bits: u32,
+    mosi_data: u32,
+    miso_bits: u32,
+    max_polls: u32,
+) -> Result<u32, ClockSpiError> {
+    if max_polls == 0 {
+        return Err(ClockSpiError::InvalidPollBound);
+    }
+    if !wait_spi1_idle_mmio(mmio, max_polls) {
+        return Err(ClockSpiError::SpiBusyTimeout);
+    }
+
+    let saved_ctrl = mmio.read_u32(ClockReadReg::Spi1Ctrl);
+    let saved_user = mmio.read_u32(ClockReadReg::Spi1User);
+    let saved_user1 = mmio.read_u32(ClockReadReg::Spi1User1);
+    let saved_user2 = mmio.read_u32(ClockReadReg::Spi1User2);
+    let saved_mosi_dlen = mmio.read_u32(ClockReadReg::Spi1MosiDlen);
+    let saved_miso_dlen = mmio.read_u32(ClockReadReg::Spi1MisoDlen);
+
+    let mut user_val = SPI_USR_COMMAND_BIT;
+    if mosi_bits > 0 {
+        user_val |= SPI_USR_MOSI_BIT;
+    }
+    if miso_bits > 0 {
+        user_val |= SPI_USR_MISO_BIT;
+    }
+
+    mmio.write_u32(ClockWriteReg::Spi1Ctrl, 0);
+    mmio.write_u32(ClockWriteReg::Spi1User, user_val);
+    mmio.write_u32(ClockWriteReg::Spi1User1, 0);
+    mmio.write_u32(ClockWriteReg::Spi1User2, (7 << 28) | u32::from(cmd));
+    mmio.write_u32(ClockWriteReg::Spi1MosiDlen, mosi_bits.saturating_sub(1));
+    mmio.write_u32(ClockWriteReg::Spi1MisoDlen, miso_bits.saturating_sub(1));
+    mmio.write_u32(ClockWriteReg::Spi1W0, mosi_data);
+    mmio.write_u32(ClockWriteReg::Spi1Cmd, SPI_USR_BIT);
+
+    if !wait_spi1_idle_mmio(mmio, max_polls) {
+        return Err(ClockSpiError::SpiBusyTimeout);
+    }
+
+    let rx = mmio.read_u32(ClockReadReg::Spi1W0);
+    mmio.write_u32(ClockWriteReg::Spi1Ctrl, saved_ctrl);
+    mmio.write_u32(ClockWriteReg::Spi1User, saved_user);
+    mmio.write_u32(ClockWriteReg::Spi1User1, saved_user1);
+    mmio.write_u32(ClockWriteReg::Spi1User2, saved_user2);
+    mmio.write_u32(ClockWriteReg::Spi1MosiDlen, saved_mosi_dlen);
+    mmio.write_u32(ClockWriteReg::Spi1MisoDlen, saved_miso_dlen);
+    Ok(rx)
+}
+
+/// Reads an 8-bit flash status register using `cmd` (`0x05` or `0x35`).
+///
+/// # Errors
+///
+/// Returns [`ClockSpiError`] if `max_polls == 0` or SPI1 times out.
+pub fn spi1_read_status_reg_mmio<M: ClockMmio>(
+    mmio: &mut M,
+    cmd: u8,
+    max_polls: u32,
+) -> Result<u8, ClockSpiError> {
+    let raw = spi1_user_cmd_mmio(mmio, cmd, 0, 0, 8, max_polls)?;
+    Ok((raw & 0xFF) as u8)
+}
+
+/// Builds the status-register write parameters for the given JEDEC `scheme`.
+fn select_qe_status_op<M: ClockMmio>(
+    mmio: &mut M,
+    scheme: QeStatusScheme,
+    max_polls: u32,
+) -> Result<(bool, u8, u32, u32, u8, u8), ClockSpiError> {
+    crate::soc::ensure(max_polls > 0, ClockSpiError::InvalidPollBound)?;
+    let sr1 = spi1_read_status_reg_mmio(mmio, SPI_FLASH_CMD_RDSR, max_polls)?;
+    let op = match scheme {
+        QeStatusScheme::Sr1Bit6 => (
+            (sr1 & SPI_FLASH_SR1_QE_BIT) != 0,
+            SPI_FLASH_CMD_WRSR,
+            8,
+            u32::from(sr1 | SPI_FLASH_SR1_QE_BIT),
+            SPI_FLASH_CMD_RDSR,
+            SPI_FLASH_SR1_QE_BIT,
+        ),
+        QeStatusScheme::Sr2Bit1Wrsr2 => {
+            let sr2 = spi1_read_status_reg_mmio(mmio, SPI_FLASH_CMD_RDSR2, max_polls)?;
+            (
+                (sr2 & SPI_FLASH_SR2_QE_BIT) != 0,
+                SPI_FLASH_CMD_WRSR2,
+                8,
+                u32::from(sr2 | SPI_FLASH_SR2_QE_BIT),
+                SPI_FLASH_CMD_RDSR2,
+                SPI_FLASH_SR2_QE_BIT,
+            )
+        }
+        QeStatusScheme::Sr2Bit1Wrsr16 => {
+            let sr2 = spi1_read_status_reg_mmio(mmio, SPI_FLASH_CMD_RDSR2, max_polls)?;
+            let word = u32::from(sr1) | (u32::from(sr2 | SPI_FLASH_SR2_QE_BIT) << 8);
+            (
+                (sr2 & SPI_FLASH_SR2_QE_BIT) != 0,
+                SPI_FLASH_CMD_WRSR,
+                16,
+                word,
+                SPI_FLASH_CMD_RDSR2,
+                SPI_FLASH_SR2_QE_BIT,
+            )
+        }
+    };
+    Ok(op)
+}
+
+/// Polls `RDSR` until the flash `WIP` bit clears or `max_polls` expires.
+fn poll_flash_wip_clear<M: ClockMmio>(mmio: &mut M, max_polls: u32) -> Result<(), ClockSpiError> {
+    crate::soc::ensure(max_polls > 0, ClockSpiError::InvalidPollBound)?;
+    for _ in 0..max_polls {
+        let status = spi1_read_status_reg_mmio(mmio, SPI_FLASH_CMD_RDSR, max_polls)?;
+        if (status & SPI_FLASH_SR_WIP_BIT) == 0 {
+            return Ok(());
+        }
+    }
+    Err(ClockSpiError::SpiBusyTimeout)
+}
+
+/// Returns `Ok(true)` if a status-register write was performed and verified, or
+/// `Ok(false)` if `QE` was already set.
+///
+/// # Errors
+///
+/// Returns [`ClockSpiError::SpiBusyTimeout`] if SPI1 or flash `WIP` times out,
+/// or [`ClockSpiError::RomSpiError`] if `QE` fails to read back as set.
+pub fn enable_quad_flash_mmio<M: ClockMmio>(
+    mmio: &mut M,
+    device_id: u32,
+    max_polls: u32,
+) -> Result<bool, ClockSpiError> {
+    crate::soc::ensure(max_polls > 0, ClockSpiError::InvalidPollBound)?;
+    let scheme = qe_scheme_for_jedec(device_id);
+    let (already_set, write_cmd, mosi_bits, mosi_data, verify_cmd, verify_bit) =
+        select_qe_status_op(mmio, scheme, max_polls)?;
+    if already_set {
+        return Ok(false);
+    }
+
+    let _ = spi1_user_cmd_mmio(mmio, SPI_FLASH_CMD_WREN, 0, 0, 0, max_polls)?;
+    let _ = spi1_user_cmd_mmio(mmio, write_cmd, mosi_bits, mosi_data, 0, max_polls)?;
+    poll_flash_wip_clear(mmio, max_polls)?;
+
+    let verified = spi1_read_status_reg_mmio(mmio, verify_cmd, max_polls)?;
+    crate::soc::ensure((verified & verify_bit) != 0, ClockSpiError::RomSpiError)?;
+    Ok(true)
+}
+
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal GPIO16 MMIO
+// import.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use crate::gpio16::XtensaGpioMmio;
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal ROM boundary
+// imports.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use crate::rom_boundary::{RomCache, RomFlash};
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal WDT MMIO import.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use crate::wdt::XtensaWdtMmio;
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal PhantomData
+// import.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use core::marker::PhantomData;
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal AtomicBool
+// import.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use core::sync::atomic::AtomicBool;
+
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal clock MMIO
+// singleton.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+static XTENSA_CLOCK_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
+
+// DEVIATION R8-8: Target architecture cfg gate for Mask ROM SPI/clock FFI
+// declarations.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+// JUSTIFICATION: Mask ROM SPI flash and flash chip descriptor symbols for
+// Xtensa ESP32 require FFI linkage against fixed ROM addresses in `linkall.x`.
 // SAFETY: Symbol addresses are verified against `esp32.rom.ld` and
 // `esp32.rom.spiflash_legacy.ld`; signatures match `esp32/rom/spi_flash.h`.
 extern "C" {
     static mut g_rom_flashchip: RomSpiflashChip;
     static mut g_rom_spiflash_dummy_len_plus: [u8; 3];
 
-    fn Cache_Read_Disable_rom(cpu: u32);
-    fn Cache_Flush_rom(cpu: u32);
     fn esp_rom_spiflash_config_param(
         device_id: u32,
         chip_size: u32,
@@ -536,150 +1585,357 @@ extern "C" {
     fn ets_delay_us(us: u32);
     fn ets_update_cpu_frequency_rom(ticks_per_us: u32);
     fn ets_efuse_get_spiconfig() -> u32;
+    fn esp_rom_spiflash_read(src_addr: u32, dest: *mut u32, len: i32) -> i32;
+    fn esp_rom_spiflash_config_readmode(mode: u32) -> i32;
     fn esp_rom_spiflash_config_clk(freqdiv: u8, spi: u8) -> i32;
     fn gpio_matrix_in(gpio: u32, signal_idx: u32, inv: bool);
     fn gpio_matrix_out(gpio: u32, signal_idx: u32, out_inv: bool, oen_inv: bool);
 }
 
-#[cfg(target_arch = "xtensa")]
-/// Configures BBPLL to 240 MHz CPU frequency and 80 MHz APB bus clock.
-pub fn configure_bbpll_240m_apb_80m() {
-    let mut mmio = XtensaClockMmio;
-    bbpll_clear_pd_mmio(&mut mmio);
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal BBPLL 240MHz
+// setup.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+/// Configures BBPLL to 240 MHz CPU frequency and 80 MHz APB bus clock using
+/// the exclusive [`XtensaClockMmio`] and [`XtensaWdtMmio`] singletons.
+///
+/// If the SOC clock is already sourced from PLL (for example after a CPU-only
+/// reset or repeated call), switches `RTC_SOC_CLK_SEL` back to 40 MHz XTAL
+/// and updates Mask ROM frequency tracking before modifying BBPLL I2C
+/// registers.
+pub fn configure_bbpll_240m_apb_80m(mmio: &mut XtensaClockMmio, wdt: &mut XtensaWdtMmio) {
+    let xtal_switch = switch_cpu_to_xtal_if_pll_mmio(mmio);
+    if xtal_switch.switched_from_pll {
+        // DEVIATION R9-1: Mask ROM FFI call ets_update_cpu_frequency_rom
+        // requires unsafe.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Update Mask ROM CPU frequency tracking to 40 MHz XTAL
+        // after switching SOC clock off PLL and before reconfiguring BBPLL.
+        // SAFETY: Fixed ESP32 Mask ROM symbol; CPU is clocked from 40 MHz XTAL.
+        unsafe {
+            ets_update_cpu_frequency_rom(40);
+        }
+    }
+    bbpll_clear_pd_mmio(wdt);
+    // DEVIATION R9-1: Mask ROM I2C/delay/frequency FFI calls require unsafe.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Direct Mask ROM calls to configure BBPLL analog I2C
     // registers and update ROM frequency state for 240 MHz operation.
     // SAFETY: Fixed ROM addresses and register definitions match ESP32
-    // TRM and ESP-IDF bootloader clock initialization sequences.
+    // TRM and ESP-IDF bootloader clock initialization sequences, and caller
+    // holds exclusive `&mut XtensaClockMmio` and `&mut XtensaWdtMmio` handles.
     unsafe {
         for (reg, val) in [(0, 0x18), (1, 0x20), (4, 0x9A), (10, 0), (12, 0)] {
             rom_i2c_writeReg(0x66, 4, reg, val);
         }
-        bbpll_set_dbias_1v25_mmio(&mut mmio);
+        bbpll_set_dbias_240m_mmio(mmio);
         ets_delay_us(3);
         for (reg, val) in [(11, 0xC3), (9, 0x74), (2, 0), (3, 0x1C), (5, 0xC6)] {
             rom_i2c_writeReg(0x66, 4, reg, val);
         }
         ets_delay_us(160);
-        switch_cpu_240m_pll_mmio(&mut mmio);
+        let _ = switch_cpu_240m_pll_mmio(mmio);
         ets_update_cpu_frequency_rom(240);
         ets_delay_us(30);
     }
 }
 
-#[cfg(target_arch = "xtensa")]
-/// Configures `SPI0` and `SPI1` for 40 MHz DIO SPI flash, parks GPIO16
-/// (PSRAM CS#) high to prevent bus contention, attaches GPIO matrix if
-/// unconfigured, and synchronizes the ROM flash chip descriptor.
-///
-/// # Errors
-///
-/// Returns `Err(())` if any Mask ROM SPI configuration, RDID probe, or
-/// status check fails. PRO cache is flushed before returning on error paths
-/// once disabled.
-#[allow(clippy::result_unit_err)]
-pub fn attach_flash_4mb_dio() -> Result<(), ()> {
-    // Guarantee PSRAM CS# (GPIO16) is deselected high before touching SPI1.
-    crate::gpio16::init_gpio16_xtensa();
-
-    // JUSTIFICATION: 2nd-stage bootloader runs in IRAM/DRAM and calibrates
-    // SPI flash for 40 MHz DIO mode, GPIO matrix routing, and cache flush.
-    // SAFETY: Symbol addresses match fixed ESP32 Mask ROM exports, PRO
-    // cache is disabled during reconfiguration and flushed before return on
-    // every exit path, and MMIO accesses target allowlisted registers.
-    unsafe {
-        let chip_ptr = core::ptr::addr_of_mut!(g_rom_flashchip);
-        if esp_rom_spiflash_wait_idle(chip_ptr) != 0 {
-            return Err(());
-        }
-
-        Cache_Read_Disable_rom(0);
-        if esp_rom_spiflash_config_clk(2, 1) != 0 {
-            Cache_Flush_rom(0);
-            return Err(());
-        }
-
-        let mut mmio = XtensaClockMmio;
-        let Ok(device_id) = spi1_read_rdid_mmio(&mut mmio, 100_000) else {
-            Cache_Flush_rom(0);
-            return Err(());
-        };
-        (*chip_ptr).device_id = device_id;
-
-        let spiconfig = ets_efuse_get_spiconfig();
-        let pkg_ver = decode_efuse_pkg_ver(mmio.read_u32(EFUSE_BLK0_RDATA3_REG));
-        if spiconfig == 0 && !matches!(pkg_ver, 2 | 4 | 5 | 6) {
+/// Attaches SPI flash GPIO matrix pins on external-flash packages when
+/// `spiconfig == 0` and returns whether GPIO matrix routing is active.
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal flash pin attach
+// helper.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+// DEVIATION R9-1: Mask ROM GPIO matrix FFI calls require unsafe.
+// Approved by Jose Molina on 2026-12-12.
+// JUSTIFICATION: Mask ROM eFuse and GPIO matrix FFI requires unsafe calls.
+// SAFETY: Caller holds exclusive `XtensaClockMmio` and `RomCache` lock.
+unsafe fn attach_flash_gpio_routing(mmio: &mut XtensaClockMmio) -> bool {
+    // DEVIATION R9-1: Mask ROM ets_efuse_get_spiconfig FFI call requires
+    // unsafe.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Mask ROM eFuse SPI config query requires unsafe FFI.
+    // SAFETY: Caller holds exclusive `XtensaClockMmio` and `RomCache` lock.
+    let spiconfig = unsafe { ets_efuse_get_spiconfig() };
+    let pkg_ver = decode_efuse_pkg_ver(mmio.read_u32(ClockReadReg::EfuseBlk0Rdata3));
+    let uses_gpio_matrix = flash_uses_gpio_matrix(spiconfig, pkg_ver);
+    if spiconfig == 0 && is_external_flash_pkg(pkg_ver) {
+        // DEVIATION R9-1: Mask ROM gpio_matrix_out/in FFI calls require unsafe.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Mask ROM GPIO matrix routing requires unsafe FFI.
+        // SAFETY: Pin/signal pairs match ESP32 TRM SPI0/SPI1 GPIO matrix
+        // routing.
+        unsafe {
             gpio_matrix_out(11, 5, false, false);
-            for (gpio, sig) in [(7, 1), (8, 2), (10, 4), (9, 3)] {
-                gpio_matrix_out(gpio, sig, false, false);
-                gpio_matrix_in(gpio, sig, false);
+            for (pin, sig) in [(7, 1), (8, 2), (10, 4), (9, 3)] {
+                gpio_matrix_out(pin, sig, false, false);
+                gpio_matrix_in(pin, sig, false);
             }
-            configure_flash_iomux_mmio(&mut mmio);
         }
+        configure_flash_iomux_mmio(mmio);
+    }
+    uses_gpio_matrix
+}
 
-        if esp_rom_spiflash_config_clk(2, 0) != 0 {
-            Cache_Flush_rom(0);
-            return Err(());
-        }
-        if esp_rom_spiflash_config_clk(2, 1) != 0 {
-            Cache_Flush_rom(0);
-            return Err(());
-        }
+/// Probes JEDEC ID, decodes flash size, and reads the `0xE9` flash header at
+/// safe 20 MHz SPI1 clock before switching to target speed.
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal flash probe
+// helper.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+// DEVIATION R9-1: Mask ROM SPI flash FFI calls require unsafe.
+// Approved by Jose Molina on 2026-12-12.
+// JUSTIFICATION: Mask ROM SPI1 clock and read FFI requires unsafe calls.
+// SAFETY: PRO cache is disabled and ROM SPI1 routines are exclusively
+// borrowed.
+unsafe fn probe_flash_id_and_header(
+    mmio: &mut XtensaClockMmio,
+) -> Result<(u32, u32, SpiFlashHeaderConfig), ClockSpiError> {
+    // DEVIATION R9-1: Mask ROM esp_rom_spiflash_config_clk FFI call requires
+    // unsafe.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Mask ROM SPI1 clock config requires unsafe FFI.
+    // SAFETY: PRO cache is disabled; ROM SPI1 routines are exclusively
+    // borrowed.
+    let clk_rc = unsafe { esp_rom_spiflash_config_clk(4, 1) };
+    crate::soc::ensure(clk_rc == 0, ClockSpiError::RomSpiError)?;
+    let device_id = spi1_read_rdid_mmio(mmio, 100_000)?;
+    let Some(chip_size) = decode_jedec_flash_size(device_id) else {
+        return Err(ClockSpiError::UnsupportedFlashSize);
+    };
+    let mut hdr_word: u32 = 0;
+    // DEVIATION R9-1: Mask ROM esp_rom_spiflash_read FFI call requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Mask ROM SPI1 header read requires unsafe FFI.
+    // SAFETY: `hdr_word` is a valid 4-byte stack buffer at 20 MHz SPI1 clock.
+    let read_rc = unsafe {
+        esp_rom_spiflash_read(
+            ESP_BOOTLOADER_FLASH_OFFSET,
+            core::ptr::addr_of_mut!(hdr_word),
+            4,
+        )
+    };
+    let hdr_cfg = if read_rc == 0 {
+        SpiFlashHeaderConfig::from_e9_header(&hdr_word.to_le_bytes())
+            .unwrap_or(SpiFlashHeaderConfig::DEFAULT_40M_DIO)
+    } else {
+        SpiFlashHeaderConfig::DEFAULT_40M_DIO
+    };
+    Ok((device_id, chip_size, hdr_cfg))
+}
 
+/// Applies target flash clock, dummy cycles, read mode, and ROM chip geometry.
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal flash mode
+// helper.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+// DEVIATION R9-1: Mask ROM SPI flash FFI and dummy global writes require
+// unsafe.
+// Approved by Jose Molina on 2026-12-12.
+// JUSTIFICATION: Mask ROM SPI config and dummy global writes require unsafe.
+// SAFETY: PRO cache is disabled; ROM globals and SPI0/SPI1 are exclusively
+// borrowed.
+unsafe fn apply_flash_mode_and_params(
+    mmio: &mut XtensaClockMmio,
+    chip_ptr: *mut RomSpiflashChip,
+    device_id: u32,
+    chip_size: u32,
+    hdr_cfg: SpiFlashHeaderConfig,
+    uses_gpio_matrix: bool,
+) -> Result<(), ClockSpiError> {
+    let freq_div = hdr_cfg.speed.freq_div();
+    // DEVIATION R9-1: Mask ROM SPI clock/mode/param FFI calls and dummy writes
+    // require unsafe.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Mask ROM SPI config and dummy global writes require
+    // unsafe.
+    // SAFETY: PRO cache is disabled; ROM globals and SPI0/SPI1 are exclusively
+    // borrowed.
+    unsafe {
+        crate::soc::ensure(
+            esp_rom_spiflash_config_clk(freq_div, 0) == 0,
+            ClockSpiError::RomSpiError,
+        )?;
+        crate::soc::ensure(
+            esp_rom_spiflash_config_clk(freq_div, 1) == 0,
+            ClockSpiError::RomSpiError,
+        )?;
+        let dummy_plus = hdr_cfg.speed.dummy_len_plus(uses_gpio_matrix);
         let dummy_ptr = core::ptr::addr_of_mut!(g_rom_spiflash_dummy_len_plus).cast::<u8>();
-        core::ptr::write_volatile(dummy_ptr, ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
-        core::ptr::write_volatile(dummy_ptr.add(1), ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
-
-        configure_spi_flash_40m_dio_mmio(&mut mmio);
-
+        core::ptr::write_volatile(dummy_ptr, dummy_plus);
+        core::ptr::write_volatile(dummy_ptr.add(1), dummy_plus);
+        crate::soc::ensure(
+            esp_rom_spiflash_config_readmode(hdr_cfg.mode.rom_read_mode()) == 0,
+            ClockSpiError::RomSpiError,
+        )?;
+        configure_spi_flash_mmio(mmio, hdr_cfg, uses_gpio_matrix);
         let param_ret =
-            esp_rom_spiflash_config_param(device_id, 4 * 1024 * 1024, 64 * 1024, 4096, 256, 0xFFFF);
-        if param_ret != 0 {
-            Cache_Flush_rom(0);
-            return Err(());
-        }
-
-        Cache_Flush_rom(0);
-
-        if esp_rom_spiflash_wait_idle(chip_ptr) != 0 {
-            return Err(());
-        }
+            esp_rom_spiflash_config_param(device_id, chip_size, 64 * 1024, 4096, 256, 0xFFFF);
+        crate::soc::ensure(param_ret == 0, ClockSpiError::RomSpiError)?;
+        crate::soc::ensure(
+            esp_rom_spiflash_wait_idle(chip_ptr) == 0,
+            ClockSpiError::RomSpiError,
+        )?;
     }
     Ok(())
 }
 
-#[cfg(target_arch = "xtensa")]
-/// Real hardware MMIO accessor for Xtensa Clock and SPI registers.
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal flash attach
+// entrypoint.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+/// Configures `SPI0` and `SPI1` for 40 MHz DIO SPI flash, parks GPIO16
+/// (PSRAM CS#) high to prevent bus contention on packages where GPIO16 is
+/// PSRAM CS# (see [`crate::gpio16::gpio16_is_psram_cs`]; left untouched on
+/// embedded-flash PICO/D2WD packages), attaches GPIO matrix on known
+/// external-flash packages when `spiconfig == 0`, probes JEDEC RDID at a safe
+/// 20 MHz divider, and synchronizes the ROM flash chip descriptor using the
+/// validated JEDEC capacity (`4 MiB..=16 MiB`).
 ///
-/// Validates every address against [`is_allowed_clock_mmio_reg`] before
-/// dereferencing so safe callers cannot touch arbitrary or unaligned memory.
-pub struct XtensaClockMmio;
+/// Requires exclusive borrows of [`XtensaGpioMmio`], [`XtensaClockMmio`],
+/// [`RomFlash`], and [`RomCache`] so Mask ROM flash/cache singletons and MMIO
+/// ownership invariants are statically enforced across module boundaries.
+///
+/// # Errors
+///
+/// Returns [`ClockSpiError`] if any Mask ROM SPI configuration, RDID probe,
+/// JEDEC capacity check, idle wait, or cache-lock acquisition fails. PRO cache
+/// is disabled via [`RomCache`] before touching SPI0/SPI1 and flushed before
+/// returning on every exit path.
+pub fn attach_flash_4mb_dio(
+    gpio: &mut XtensaGpioMmio,
+    mmio: &mut XtensaClockMmio,
+    _flash: &mut RomFlash,
+    cache: &mut RomCache,
+) -> Result<(), ClockSpiError> {
+    crate::gpio16::init_gpio16_xtensa(gpio);
+    cache
+        .with_pro_cache_disabled(|| {
+            // DEVIATION R9-1: Mask ROM SPI flash attach sequence requires
+            // unsafe FFI calls.
+            // Approved by Jose Molina on 2026-12-12.
+            // JUSTIFICATION: 2nd-stage bootloader runs in IRAM/DRAM and
+            // calibrates SPI flash for 40 MHz DIO mode and GPIO matrix routing.
+            // SAFETY: Symbol addresses match fixed ESP32 Mask ROM exports;
+            // `_flash: &mut RomFlash` and `cache.with_pro_cache_disabled`
+            // enforce exclusive ownership of ROM flash state and disabled
+            // cache.
+            unsafe {
+                let chip_ptr = core::ptr::addr_of_mut!(g_rom_flashchip);
+                crate::soc::ensure(
+                    esp_rom_spiflash_wait_idle(chip_ptr) == 0,
+                    ClockSpiError::RomSpiError,
+                )?;
+                let uses_gpio_matrix = attach_flash_gpio_routing(mmio);
+                let (device_id, chip_size, hdr_cfg) = probe_flash_id_and_header(mmio)?;
+                if hdr_cfg.mode.requires_qe() {
+                    let _ = enable_quad_flash_mmio(mmio, device_id, 100_000)?;
+                }
+                apply_flash_mode_and_params(
+                    mmio,
+                    chip_ptr,
+                    device_id,
+                    chip_size,
+                    hdr_cfg,
+                    uses_gpio_matrix,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(ClockSpiError::RomSpiError))
+}
 
-#[cfg(target_arch = "xtensa")]
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaClockMmio
+// struct.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+/// Real hardware MMIO singleton accessor for Xtensa Clock and SPI registers
+/// (`!Send + !Sync`).
+///
+/// Register validity and read/write permissions are enforced statically by the
+/// closed [`ClockReadReg`] and [`ClockWriteReg`] enums with zero runtime
+/// `assert!` panic paths.
+#[derive(Debug)]
+pub struct XtensaClockMmio {
+    _private: (),
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+/// Target hardware Clock/SPI MMIO type alias for Xtensa and RISC-V builds.
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal TargetClockMmio
+// alias.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub type TargetClockMmio = XtensaClockMmio;
+
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaClockMmio
+// impl.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl XtensaClockMmio {
+    /// Claims exclusive ownership of the Xtensa Clock/SPI MMIO singleton.
+    ///
+    /// Returns `None` if the singleton has already been claimed.
+    ///
+    /// # Safety
+    ///
+    /// Caller must execute on single-core PRO CPU from IRAM/DRAM (never XIP
+    /// flash) with interrupts masked and APP CPU held in reset, must disable
+    /// flash cache via [`RomCache`] before mutating `SPI0`/`SPI1` registers,
+    /// and must only write valid ESP32 clock/DBIAS/SPI configurations (for
+    /// example via [`configure_bbpll_240m_apb_80m`], [`attach_flash_4mb_dio`],
+    /// and [`configure_ticks_apb`]).
+    // JUSTIFICATION: Bare-metal MMIO singleton cannot be verified by the Rust
+    // compiler to run single-core with flash cache disabled and valid clock/SPI
+    // register state.
+    #[must_use]
+    // DEVIATION R9-1: Bare-metal Clock/SPI MMIO singleton acquisition requires
+    // unsafe contract.
+    // Approved by Jose Molina on 2026-12-12.
+    pub unsafe fn take() -> Option<Self> {
+        if crate::soc::claim_singleton(&XTENSA_CLOCK_MMIO_TAKEN) {
+            Some(Self {
+                _private: (),
+                _not_send_sync: PhantomData,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal ClockMmio trait
+// impl.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl ClockMmio for XtensaClockMmio {
     #[inline]
-    fn read_u32(&self, addr: u32) -> u32 {
-        assert!(
-            is_allowed_clock_mmio_reg(addr),
-            "ClockMmio read_u32 address is not an allowlisted 4-byte-aligned register"
-        );
-        // JUSTIFICATION: Reading verified allowlisted ESP32 hardware MMIO
-        // registers on physical Xtensa SoC.
-        // SAFETY: `is_allowed_clock_mmio_reg(addr)` verified 4-byte alignment
-        // and membership in the static ESP32 peripheral register allowlist.
-        unsafe { core::ptr::read_volatile(addr as *const u32) }
+    fn read_u32(&self, reg: ClockReadReg) -> u32 {
+        // DEVIATION R9-1: Volatile MMIO read of verified ESP32 Clock/SPI
+        // register.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Reading compile-time-verified ESP32 Clock/SPI MMIO
+        // registers on physical Xtensa SoC without runtime panic paths.
+        // SAFETY: `ClockReadReg` is a closed `#[repr(u32)]` enum verified at
+        // compile time to lie in the ESP32 DPORT/APB MMIO range with 4-byte
+        // alignment, and `XtensaClockMmio::take` enforces singleton ownership.
+        unsafe { core::ptr::read_volatile(reg.addr() as *const u32) }
     }
 
     #[inline]
-    fn write_u32(&mut self, addr: u32, val: u32) {
-        assert!(
-            is_allowed_clock_mmio_reg(addr),
-            "ClockMmio write_u32 address is not an allowlisted 4-byte-aligned register"
-        );
-        // JUSTIFICATION: Writing verified allowlisted ESP32 hardware MMIO
-        // registers on physical Xtensa SoC.
-        // SAFETY: `is_allowed_clock_mmio_reg(addr)` verified 4-byte alignment
-        // and membership in the static ESP32 peripheral register allowlist.
-        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+    fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
+        // DEVIATION R9-1: Volatile MMIO write of verified ESP32 Clock/SPI
+        // register.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Writing compile-time-verified writable ESP32
+        // Clock/SPI MMIO registers on physical Xtensa SoC without runtime panic
+        // paths.
+        // SAFETY: `ClockWriteReg` is a closed `#[repr(u32)]` enum verified at
+        // compile time to exclude read-only and cross-domain registers;
+        // `&mut self` on the `XtensaClockMmio` singleton enforces exclusive RMW
+        // access and `XtensaClockMmio::take` discharges bus/clock safety
+        // preconditions.
+        unsafe { core::ptr::write_volatile(reg.addr() as *mut u32, val) }
     }
 }
 
@@ -711,29 +1967,57 @@ mod tests {
                     return;
                 }
             }
-            if self.regs_len < self.regs.len() {
-                self.regs[self.regs_len] = (addr, val);
-                self.regs_len += 1;
-            }
+            assert!(
+                self.regs_len < self.regs.len(),
+                "MockClockMmio register capacity ({}) exceeded",
+                self.regs.len()
+            );
+            self.regs[self.regs_len] = (addr, val);
+            self.regs_len += 1;
+        }
+        fn read_raw(&self, addr: u32) -> u32 {
+            self.regs
+                .iter()
+                .take(self.regs_len)
+                .find(|(reg, _)| *reg == addr)
+                .map_or(0, |(_, val)| *val)
         }
     }
 
     impl ClockMmio for MockClockMmio {
-        fn read_u32(&self, addr: u32) -> u32 {
-            for i in 0..self.regs_len {
-                if self.regs[i].0 == addr {
-                    return self.regs[i].1;
-                }
-            }
-            0
+        fn read_u32(&self, reg: ClockReadReg) -> u32 {
+            self.read_raw(reg.addr())
         }
 
-        fn write_u32(&mut self, addr: u32, val: u32) {
+        fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
+            let addr = reg.addr();
             self.seed(addr, val);
-            if self.log_len < self.log.len() {
-                self.log[self.log_len] = (addr, val);
-                self.log_len += 1;
+            assert!(
+                self.log_len < self.log.len(),
+                "MockClockMmio write log capacity ({}) exceeded",
+                self.log.len()
+            );
+            self.log[self.log_len] = (addr, val);
+            self.log_len += 1;
+        }
+    }
+
+    struct MockWdtOptions0 {
+        options0: u32,
+    }
+
+    impl crate::wdt::WdtMmio for MockWdtOptions0 {
+        fn read_u32(&self, reg: crate::wdt::WdtReg) -> u32 {
+            if reg == crate::wdt::WdtReg::RtcCntlOptions0 {
+                self.options0
+            } else {
+                0
             }
+        }
+
+        fn write_u32(&mut self, reg: crate::wdt::WdtReg, val: u32) {
+            assert_eq!(reg, crate::wdt::WdtReg::RtcCntlOptions0);
+            self.options0 = val;
         }
     }
 
@@ -757,12 +2041,122 @@ mod tests {
     #[test]
     fn test_configure_ticks() {
         let mut mock = MockClockMmio::new();
-        configure_ticks(&mut mock, 40, 480);
+        // 40 MHz XTAL, 80 MHz APB once on PLL: REF_TICK divisors 39 and 79.
+        assert!(configure_ticks(&mut mock, 40, 80));
 
         assert_eq!(mock.log_len, 3);
         assert_eq!(mock.log[0], (SYSCON_XTAL_TICK_CONF_REG, 39));
-        assert_eq!(mock.log[1], (SYSCON_PLL_TICK_CONF_REG, 479));
+        assert_eq!(mock.log[1], (SYSCON_PLL_TICK_CONF_REG, 79));
         assert_eq!(mock.log[2], (UART0_CLKDIV_REG, 347 | (3 << 20)));
+
+        // Zero frequency skips writing UART0_CLKDIV_REG and clamps >256 to
+        // 0xFF.
+        let mut clamp_mock = MockClockMmio::new();
+        clamp_mock.seed(UART0_CLKDIV_REG, 0x0012_3456);
+        assert!(configure_ticks_apb(&mut clamp_mock, 320, 480, 0));
+        assert_eq!(clamp_mock.log_len, 2);
+        assert_eq!(clamp_mock.log[0], (SYSCON_XTAL_TICK_CONF_REG, 0xFF));
+        assert_eq!(clamp_mock.log[1], (SYSCON_PLL_TICK_CONF_REG, 0xFF));
+        assert_eq!(clamp_mock.read_raw(UART0_CLKDIV_REG), 0x0012_3456);
+    }
+
+    #[test]
+    fn test_ref_tick_divisor() {
+        assert_eq!(ref_tick_divisor(80), 79);
+        assert_eq!(ref_tick_divisor(40), 39);
+        assert_eq!(ref_tick_divisor(1), 0);
+        assert_eq!(ref_tick_divisor(0), 0);
+        assert_eq!(ref_tick_divisor(256), 255);
+        assert_eq!(ref_tick_divisor(257), 255);
+        assert_eq!(ref_tick_divisor(320), 255);
+        assert_eq!(ref_tick_divisor(480), 255);
+        assert_eq!(ref_tick_divisor(u32::MAX), 255);
+    }
+
+    #[test]
+    fn test_rdid_validation_and_jedec_flash_size() {
+        assert!(!is_valid_rdid(0));
+        assert!(!is_valid_rdid(0x00FF_FFFF));
+        assert!(!is_valid_rdid(0xFFFF_FFFF));
+        assert!(!is_valid_rdid(0x0100_0000));
+        assert!(!is_valid_rdid(0xFF00_0000));
+        assert!(!is_valid_rdid(0x01EF_4016));
+        assert!(is_valid_rdid(0x0000_0001));
+        assert!(is_valid_rdid(0x00EF_4016));
+        assert!(is_valid_rdid(0x00FF_FFFE));
+
+        assert_eq!(decode_jedec_flash_size(0x00EF_4016), Some(4 * 1024 * 1024));
+        assert_eq!(decode_jedec_flash_size(0x00EF_4017), Some(8 * 1024 * 1024));
+        assert_eq!(decode_jedec_flash_size(0x00EF_4018), Some(16 * 1024 * 1024));
+        // Reject < 4 MiB, > 16 MiB, and invalid RDIDs.
+        assert_eq!(decode_jedec_flash_size(0x00EF_4015), None);
+        assert_eq!(decode_jedec_flash_size(0x00EF_4019), None);
+        assert_eq!(decode_jedec_flash_size(0), None);
+        assert_eq!(decode_jedec_flash_size(0x00FF_FFFF), None);
+        assert_eq!(decode_jedec_flash_size(0x01EF_4016), None);
+    }
+
+    #[test]
+    fn test_flash_pkg_allowlist_and_dummy_cycle_routing() {
+        for pkg in [0, 1, 7] {
+            assert!(is_external_flash_pkg(pkg));
+            assert!(flash_uses_gpio_matrix(0, pkg));
+            assert!(!flash_uses_gpio_matrix(1, pkg));
+            assert!(flash_uses_gpio_matrix(2, pkg));
+        }
+        // Embedded-flash (2, 4, 5, 6) and reserved/unknown (3, 8..=15) packages
+        // must not reconfigure GPIO 6..11 or apply GPIO-matrix +1 dummy cycles
+        // when spiconfig == 0.
+        for pkg in [2, 3, 4, 5, 6, 8, 9, 15] {
+            assert!(!is_external_flash_pkg(pkg));
+            assert!(!flash_uses_gpio_matrix(0, pkg));
+            assert!(!flash_uses_gpio_matrix(1, pkg));
+            assert!(flash_uses_gpio_matrix(2, pkg));
+        }
+
+        assert_eq!(
+            flash_40m_dummy_len_plus(true),
+            ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M
+        );
+        assert_eq!(flash_40m_dummy_len_plus(false), 0);
+
+        // Direct IO_MUX routing uses 0 extra dummy cycles
+        // (SPIx_R_DIO_DUMMY_CYCLELEN = 1).
+        let mut mock = MockClockMmio::new();
+        configure_spi_flash_40m_dio_mmio_with_routing(&mut mock, false);
+        assert_eq!(
+            mock.read_u32(ClockReadReg::Spi0User1) & SPI_USR_DUMMY_CYCLELEN_MASK,
+            SPI0_R_DIO_DUMMY_CYCLELEN
+        );
+        assert_eq!(
+            mock.read_u32(ClockReadReg::Spi1User1) & SPI_USR_DUMMY_CYCLELEN_MASK,
+            SPI1_R_DIO_DUMMY_CYCLELEN
+        );
+    }
+
+    #[test]
+    fn test_dig_dbias_240m_applies_efuse_vol_level_hp_inv() {
+        assert_eq!(EFUSE_BLK0_RDATA5_REG, 0x3FF5_A014);
+        assert_eq!(ClockReadReg::EfuseBlk0Rdata5.addr(), EFUSE_BLK0_RDATA5_REG);
+        assert_eq!(EFUSE_RD_VOL_LEVEL_HP_INV_SHIFT, 22);
+        assert_eq!(EFUSE_RD_VOL_LEVEL_HP_INV_MASK, 0x3 << 22);
+
+        assert_eq!(dig_dbias_240m(0), DIG_DBIAS_1V25);
+        assert_eq!(dig_dbias_240m(1 << 22), 6);
+        assert_eq!(dig_dbias_240m(2 << 22), 5);
+        assert_eq!(dig_dbias_240m(3 << 22), 4);
+        // Bits outside [23:22] are ignored.
+        assert_eq!(dig_dbias_240m(!(0x3 << 22)), DIG_DBIAS_1V25);
+        assert_eq!(dig_dbias_240m(u32::MAX), 4);
+
+        let mut mock = MockClockMmio::new();
+        mock.seed(EFUSE_BLK0_RDATA5_REG, 2 << 22);
+        mock.seed(RTC_CNTL_REG, 0x5678_0000 | RTC_DIG_DBIAS_WAK_MASK);
+        bbpll_set_dbias_240m_mmio(&mut mock);
+        assert_eq!(
+            mock.read_u32(ClockReadReg::RtcCntl),
+            0x5678_0000 | (5 << RTC_DIG_DBIAS_WAK_SHIFT)
+        );
     }
 
     #[test]
@@ -773,18 +2167,21 @@ mod tests {
             SPI0_CTRL_REG,
             (1 << 26) | SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL,
         );
-        let spi1_ctrl_initial = (1 << 25) | SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL;
-        mock.seed(SPI1_CTRL_REG, spi1_ctrl_initial);
+        mock.seed(
+            SPI1_CTRL_REG,
+            (1 << 25) | SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL,
+        );
         mock.seed(SPI0_USER1_REG, (0x123 << 8) | (11 << 26) | 0x87);
         mock.seed(SPI0_USER_REG, (1 << 12) | SPI_CK_OUT_EDGE);
         mock.seed(SPI0_CTRL2_REG, 0xABCD_00FF);
+        mock.seed(SPI1_USER1_REG, (0x456 << 8) | (15 << 26) | 0x42);
         mock.seed(SPI1_USER_REG, (1 << 31) | SPI_CK_OUT_EDGE);
         mock.seed(SPI1_CTRL2_REG, 0x5555_00FF);
 
         configure_spi_flash_40m_dio_mmio(&mut mock);
 
-        assert_eq!(mock.log_len, 6);
-        let spi0_ctrl = mock.read_u32(SPI0_CTRL_REG);
+        assert_eq!(mock.log_len, 8);
+        let spi0_ctrl = mock.read_u32(ClockReadReg::Spi0Ctrl);
         assert_eq!(spi0_ctrl, (1 << 26) | SPI_FASTRD_MODE | SPI_FREAD_DIO);
         assert_eq!(
             spi0_ctrl & (SPI_FASTRD_MODE | SPI_FREAD_DIO),
@@ -795,13 +2192,7 @@ mod tests {
             0
         );
 
-        // Assert SPI1_CTRL_REG is untouched and was never written.
-        assert_eq!(mock.read_u32(SPI1_CTRL_REG), spi1_ctrl_initial);
-        assert!(!mock.log[..mock.log_len]
-            .iter()
-            .any(|&(addr, _)| addr == SPI1_CTRL_REG));
-
-        let spi0_user1 = mock.read_u32(SPI0_USER1_REG);
+        let spi0_user1 = mock.read_u32(ClockReadReg::Spi0User1);
         assert_eq!(
             spi0_user1 & SPI_USR_DUMMY_CYCLELEN_MASK,
             SPI0_R_DIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M)
@@ -817,7 +2208,7 @@ mod tests {
 
         // Assert SPI0_USER_REG clears SPI_CK_OUT_EDGE and sets SPI_USR_DUMMY
         // along with CS timing.
-        let spi0_user = mock.read_u32(SPI0_USER_REG);
+        let spi0_user = mock.read_u32(ClockReadReg::Spi0User);
         assert_eq!(spi0_user & SPI_CK_OUT_EDGE, 0);
         assert!((spi0_user & SPI_USR_DUMMY) != 0);
         assert!((spi0_user & SPI_CS_SETUP) != 0);
@@ -826,11 +2217,93 @@ mod tests {
             spi0_user,
             (1 << 12) | SPI_USR_DUMMY | SPI_CS_SETUP | SPI_CS_HOLD
         );
-        assert_eq!(mock.read_u32(SPI0_CTRL2_REG), 0xABCD_0010);
-        let spi1_user = mock.read_u32(SPI1_USER_REG);
+        assert_eq!(mock.read_u32(ClockReadReg::Spi0Ctrl2), 0xABCD_0010);
+
+        // Assert SPI1_CTRL_REG, SPI1_USER1_REG, SPI1_USER_REG, and
+        // SPI1_CTRL2_REG are configured consistently for 40 MHz DIO mode.
+        let spi1_ctrl = mock.read_u32(ClockReadReg::Spi1Ctrl);
+        assert_eq!(spi1_ctrl, (1 << 25) | SPI_FASTRD_MODE | SPI_FREAD_DIO);
+        assert_eq!(
+            spi1_ctrl & (SPI_FASTRD_MODE | SPI_FREAD_DIO),
+            SPI_FASTRD_MODE | SPI_FREAD_DIO
+        );
+        assert_eq!(
+            spi1_ctrl & (SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL),
+            0
+        );
+
+        let spi1_user1 = mock.read_u32(ClockReadReg::Spi1User1);
+        assert_eq!(
+            spi1_user1 & SPI_USR_DUMMY_CYCLELEN_MASK,
+            SPI1_R_DIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M)
+        );
+        assert_eq!(
+            spi1_user1 >> SPI_USR_ADDR_BITLEN_SHIFT,
+            SPI1_R_DIO_ADDR_BITSLEN
+        );
+        assert_eq!(
+            spi1_user1,
+            (0x456 << 8) | (SPI1_R_DIO_ADDR_BITSLEN << SPI_USR_ADDR_BITLEN_SHIFT) | 2
+        );
+
+        let spi1_user = mock.read_u32(ClockReadReg::Spi1User);
         assert_eq!(spi1_user & SPI_CK_OUT_EDGE, 0);
-        assert_eq!(spi1_user, (1 << 31) | SPI_CS_SETUP | SPI_CS_HOLD);
-        assert_eq!(mock.read_u32(SPI1_CTRL2_REG), 0x5555_0010);
+        assert!((spi1_user & SPI_USR_DUMMY) != 0);
+        assert!((spi1_user & SPI_CS_SETUP) != 0);
+        assert!((spi1_user & SPI_CS_HOLD) != 0);
+        assert_eq!(
+            spi1_user,
+            (1 << 31) | SPI_USR_DUMMY | SPI_CS_SETUP | SPI_CS_HOLD
+        );
+        assert_eq!(mock.read_u32(ClockReadReg::Spi1Ctrl2), 0x5555_0010);
+    }
+
+    #[test]
+    fn test_configure_spi_flash_40m_dio_converges_spi1_from_all_initial_read_modes() {
+        assert_eq!(ESP_ROM_SPIFLASH_DIO_MODE, 2);
+
+        let initial_modes = [
+            0,                                // Slow Read
+            SPI_FASTRD_MODE,                  // Fast Read
+            SPI_FASTRD_MODE | SPI_FREAD_DUAL, // DOUBT
+            SPI_FASTRD_MODE | SPI_FREAD_QUAD, // QOUT
+            SPI_FASTRD_MODE | SPI_FREAD_QIO,  // QIO
+            SPI_FASTRD_MODE | SPI_FREAD_DIO,  // DIO
+        ];
+
+        for initial_mode in initial_modes {
+            let mut mock = MockClockMmio::new();
+            mock.seed(SPI0_CTRL_REG, initial_mode);
+            mock.seed(SPI1_CTRL_REG, initial_mode);
+            mock.seed(SPI0_USER1_REG, 0);
+            mock.seed(SPI1_USER1_REG, 0);
+            mock.seed(SPI0_USER_REG, SPI_CK_OUT_EDGE);
+            mock.seed(SPI1_USER_REG, SPI_CK_OUT_EDGE);
+
+            configure_spi_flash_40m_dio_mmio(&mut mock);
+
+            assert_eq!(
+                mock.read_u32(ClockReadReg::Spi1Ctrl),
+                mock.read_u32(ClockReadReg::Spi0Ctrl),
+                "SPI1_CTRL_REG must match SPI0_CTRL_REG from initial mode {initial_mode:#x}"
+            );
+            assert_eq!(
+                mock.read_u32(ClockReadReg::Spi1Ctrl),
+                SPI_FASTRD_MODE | SPI_FREAD_DIO
+            );
+            assert_eq!(
+                mock.read_u32(ClockReadReg::Spi1User1),
+                mock.read_u32(ClockReadReg::Spi0User1)
+            );
+            assert_eq!(
+                mock.read_u32(ClockReadReg::Spi1User),
+                mock.read_u32(ClockReadReg::Spi0User)
+            );
+            assert_eq!(
+                mock.read_u32(ClockReadReg::Spi1Ctrl2),
+                mock.read_u32(ClockReadReg::Spi0Ctrl2)
+            );
+        }
     }
 
     #[test]
@@ -844,27 +2317,29 @@ mod tests {
         assert_eq!(mock.log[1], (SYSCON_PLL_TICK_CONF_REG, 79));
         assert_eq!(mock.log[2], (UART0_CLKDIV_REG, 694 | (7 << 20)));
 
-        mock.seed(
-            RTC_CNTL_OPTIONS0_REG,
-            0x1230_0000 | RTC_OPTIONS0_BBPLL_PD_MASK,
-        );
-        bbpll_clear_pd_mmio(&mut mock);
-        assert_eq!(mock.read_u32(RTC_CNTL_OPTIONS0_REG), 0x1230_0000);
+        let mut wdt_mock = MockWdtOptions0 {
+            options0: 0x1230_0000 | RTC_OPTIONS0_BBPLL_PD_MASK,
+        };
+        bbpll_clear_pd_mmio(&mut wdt_mock);
+        assert_eq!(wdt_mock.options0, 0x1230_0000);
 
         mock.seed(RTC_CNTL_REG, 0x5678_0000);
         bbpll_set_dbias_1v25_mmio(&mut mock);
         let expected_reg = 0x5678_0000 | (DIG_DBIAS_1V25 << RTC_DIG_DBIAS_WAK_SHIFT);
-        assert_eq!(mock.read_u32(RTC_CNTL_REG), expected_reg);
+        assert_eq!(mock.read_u32(ClockReadReg::RtcCntl), expected_reg);
 
         mock.seed(DPORT_CPU_PER_CONF_REG, 0x9ABC_0000);
         mock.seed(RTC_CNTL_CLK_CONF_REG, 0xC6F0_0000 | RTC_SOC_CLK_SEL_MASK);
         switch_cpu_240m_pll_mmio(&mut mock);
         assert_eq!(
-            mock.read_u32(DPORT_CPU_PER_CONF_REG),
+            mock.read_u32(ClockReadReg::DportCpuPerConf),
             0x9ABC_0000 | DPORT_CPUPERIOD_240M
         );
         let expected_clk_conf = 0xC6F0_0000 | (RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT);
-        assert_eq!(mock.read_u32(RTC_CNTL_CLK_CONF_REG), expected_clk_conf);
+        assert_eq!(
+            mock.read_u32(ClockReadReg::RtcCntlClkConf),
+            expected_clk_conf
+        );
 
         for reg in [
             IO_MUX_GPIO7_REG,
@@ -879,11 +2354,11 @@ mod tests {
         configure_flash_iomux_mmio(&mut mock);
 
         for reg in [
-            IO_MUX_GPIO7_REG,
-            IO_MUX_GPIO8_REG,
-            IO_MUX_GPIO9_REG,
-            IO_MUX_GPIO10_REG,
-            IO_MUX_GPIO11_REG,
+            ClockReadReg::IoMuxGpio7,
+            ClockReadReg::IoMuxGpio8,
+            ClockReadReg::IoMuxGpio9,
+            ClockReadReg::IoMuxGpio10,
+            ClockReadReg::IoMuxGpio11,
         ] {
             assert_eq!(
                 mock.read_u32(reg),
@@ -891,7 +2366,7 @@ mod tests {
             );
         }
         assert_eq!(
-            mock.read_u32(IO_MUX_GPIO6_REG),
+            mock.read_u32(ClockReadReg::IoMuxGpio6),
             0x2222_0000 | (1 << IO_MUX_MCU_SEL_SHIFT) | (2 << IO_MUX_FUN_DRV_SHIFT)
         );
 
@@ -903,31 +2378,50 @@ mod tests {
         mock.seed(SPI1_MISO_DLEN_REG, 0xFFFF_FFFF);
         spi1_setup_rdid_mmio(&mut mock);
 
-        assert_eq!(mock.read_u32(SPI1_CTRL_REG), 0);
+        assert_eq!(mock.read_u32(ClockReadReg::Spi1Ctrl), 0);
         assert_eq!(
-            mock.read_u32(SPI1_USER_REG),
+            mock.read_u32(ClockReadReg::Spi1User),
             SPI_USR_COMMAND_BIT | SPI_USR_MISO_BIT
         );
-        assert_eq!(mock.read_u32(SPI1_USER1_REG), 0);
-        assert_eq!(mock.read_u32(SPI1_USER2_REG), SPI_RDID_USER2_VAL);
-        assert_eq!(mock.read_u32(SPI1_MOSI_DLEN_REG), 0);
-        assert_eq!(mock.read_u32(SPI1_MISO_DLEN_REG), 23);
+        assert_eq!(mock.read_u32(ClockReadReg::Spi1User1), 0);
+        assert_eq!(mock.read_u32(ClockReadReg::Spi1User2), SPI_RDID_USER2_VAL);
+        assert_eq!(mock.read_u32(ClockReadReg::Spi1MosiDlen), 0);
+        assert_eq!(mock.read_u32(ClockReadReg::Spi1MisoDlen), 23);
     }
 
     #[test]
-    fn test_mmio_allowlist_and_eco3_pkg_ver() {
-        assert!(is_allowed_clock_mmio_reg(SPI1_CMD_REG));
-        assert!(is_allowed_clock_mmio_reg(UART0_STATUS_REG));
-        assert!(is_allowed_clock_mmio_reg(SPI1_MOSI_DLEN_REG));
-        assert!(is_allowed_clock_mmio_reg(EFUSE_BLK0_RDATA3_REG));
+    fn test_clock_reg_enums_singleton_and_eco3_pkg_ver() {
+        for reg in ClockReadReg::ALL {
+            let addr = reg.addr();
+            assert_eq!(addr & 3, 0);
+            assert!(
+                (ESP32_DPORT_MMIO_START..=ESP32_DPORT_MMIO_END).contains(&addr)
+                    || (ESP32_APB_MMIO_START..=ESP32_APB_MMIO_END).contains(&addr)
+            );
+            assert_ne!(addr, RTC_CNTL_OPTIONS0_REG);
+            assert_ne!(addr, crate::gpio16::IO_MUX_GPIO16_REG);
+        }
+        for reg in ClockWriteReg::ALL {
+            let addr = reg.addr();
+            assert_eq!(addr & 3, 0);
+            assert_ne!(addr, EFUSE_BLK0_RDATA3_REG);
+            assert_ne!(addr, EFUSE_BLK0_RDATA5_REG);
+            assert_ne!(addr, UART0_STATUS_REG);
+            assert_ne!(addr, SPI1_EXT2_REG);
+            assert_ne!(addr, RTC_CNTL_OPTIONS0_REG);
+        }
 
-        // Reject unaligned, NULL, RAM, and unallowlisted peripheral addresses
-        assert!(!is_allowed_clock_mmio_reg(0));
-        assert!(!is_allowed_clock_mmio_reg(SPI1_CMD_REG + 1));
-        assert!(!is_allowed_clock_mmio_reg(SPI1_CMD_REG + 2));
-        assert!(!is_allowed_clock_mmio_reg(0x3FFB_0000));
-        assert!(!is_allowed_clock_mmio_reg(0x4008_0000));
-        assert!(!is_allowed_clock_mmio_reg(0x3FF4_0000));
+        let prod_src = include_str!("clock_spi_psram.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("clock_spi_psram.rs production source");
+        assert!(!prod_src.contains("pub struct XtensaClockMmio;"));
+        assert!(prod_src.contains("static XTENSA_CLOCK_MMIO_TAKEN: AtomicBool"));
+        assert!(prod_src.contains("pub unsafe fn take() -> Option<Self>"));
+        assert!(!prod_src.contains("is_allowed_clock_mmio_reg"));
+        assert!(!prod_src.contains("Cache_Read_Disable_rom"));
+        assert!(!prod_src.contains("Cache_Flush_rom"));
+        assert!(prod_src.contains("cache.with_pro_cache_disabled"));
 
         // 4-bit ECO3 pkg_ver folds bit 2 into bit 3
         assert_eq!(decode_efuse_pkg_ver(0), 0);
@@ -941,6 +2435,9 @@ mod tests {
         clear_cmd_on_write: bool,
         rdid_response: u32,
         uart_busy_polls_left: core::cell::Cell<u32>,
+        spi_cmd_busy_polls_left: core::cell::Cell<u32>,
+        spi_fsm_busy_polls_left: core::cell::Cell<u32>,
+        last_raw_cmd_written: Option<u32>,
     }
 
     impl RdidMockMmio {
@@ -950,13 +2447,16 @@ mod tests {
                 clear_cmd_on_write,
                 rdid_response,
                 uart_busy_polls_left: core::cell::Cell::new(0),
+                spi_cmd_busy_polls_left: core::cell::Cell::new(0),
+                spi_fsm_busy_polls_left: core::cell::Cell::new(0),
+                last_raw_cmd_written: None,
             }
         }
     }
 
     impl ClockMmio for RdidMockMmio {
-        fn read_u32(&self, addr: u32) -> u32 {
-            if addr == UART0_STATUS_REG {
+        fn read_u32(&self, reg: ClockReadReg) -> u32 {
+            if reg == ClockReadReg::Uart0Status {
                 let left = self.uart_busy_polls_left.get();
                 if left > 0 {
                     self.uart_busy_polls_left.set(left - 1);
@@ -964,22 +2464,51 @@ mod tests {
                 }
                 return 0;
             }
-            self.inner.read_u32(addr)
+            if reg == ClockReadReg::Spi1Cmd {
+                let left = self.spi_cmd_busy_polls_left.get();
+                if left > 0 {
+                    self.spi_cmd_busy_polls_left.set(left - 1);
+                    return self.inner.read_u32(reg) | (1 << 31);
+                }
+            }
+            if reg == ClockReadReg::Spi1Ext2 {
+                let left = self.spi_fsm_busy_polls_left.get();
+                if left > 0 {
+                    self.spi_fsm_busy_polls_left.set(left - 1);
+                    return 0x5; // Non-zero SPI_ST FSM state
+                }
+            }
+            self.inner.read_u32(reg)
         }
 
-        fn write_u32(&mut self, addr: u32, val: u32) {
-            if addr == SPI1_CMD_REG && (val & SPI_USR_BIT) != 0 && self.clear_cmd_on_write {
-                self.inner.write_u32(addr, val & !SPI_USR_BIT);
+        fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
+            if matches!(
+                reg,
+                ClockWriteReg::RtcCntlClkConf | ClockWriteReg::Uart0Clkdiv
+            ) {
+                assert_eq!(
+                    self.uart_busy_polls_left.get(),
+                    0,
+                    "UART0 TX must be drained before writing register {reg:?}"
+                );
+            }
+            if reg == ClockWriteReg::Spi1Cmd {
+                self.last_raw_cmd_written = Some(val);
+            }
+            if reg == ClockWriteReg::Spi1Cmd && (val & SPI_USR_BIT) != 0 && self.clear_cmd_on_write
+            {
+                self.inner.write_u32(reg, val & !SPI_USR_BIT);
                 self.inner.seed(SPI1_W0_REG, self.rdid_response);
             } else {
-                self.inner.write_u32(addr, val);
+                self.inner.write_u32(reg, val);
             }
         }
     }
 
     #[test]
     fn test_spi1_rdid_restores_dlen_rejects_invalid_and_aborts_on_timeout() {
-        // 1. Valid RDID succeeds and restores CTRL/USER*/MOSI_DLEN/MISO_DLEN
+        // 1. Valid RDID succeeds, writes SPI_USR_BIT directly (no RMW), waits
+        //    for initial CMD/FSM idle, and restores CTRL/USER*/MOSI/MISO_DLEN.
         let mut mock = RdidMockMmio::new(true, 0x0016_40EF);
         mock.inner.seed(SPI1_CTRL_REG, 0xAAAA_0001);
         mock.inner.seed(SPI1_USER_REG, 0xAAAA_0002);
@@ -987,34 +2516,91 @@ mod tests {
         mock.inner.seed(SPI1_USER2_REG, 0xAAAA_0004);
         mock.inner.seed(SPI1_MOSI_DLEN_REG, 0x0000_0055);
         mock.inner.seed(SPI1_MISO_DLEN_REG, 0x0000_00AA);
+        mock.inner.seed(SPI1_CMD_REG, 0x0000_005A);
+        mock.spi_cmd_busy_polls_left.set(2);
+        mock.spi_fsm_busy_polls_left.set(2);
 
         let rdid = spi1_read_rdid_mmio(&mut mock, 16).expect("valid rdid");
         assert_eq!(rdid, 0x00EF_4016);
-        assert_eq!(mock.inner.read_u32(SPI1_CTRL_REG), 0xAAAA_0001);
-        assert_eq!(mock.inner.read_u32(SPI1_USER_REG), 0xAAAA_0002);
-        assert_eq!(mock.inner.read_u32(SPI1_USER1_REG), 0xAAAA_0003);
-        assert_eq!(mock.inner.read_u32(SPI1_USER2_REG), 0xAAAA_0004);
-        assert_eq!(mock.inner.read_u32(SPI1_MOSI_DLEN_REG), 0x0000_0055);
-        assert_eq!(mock.inner.read_u32(SPI1_MISO_DLEN_REG), 0x0000_00AA);
+        assert_eq!(mock.last_raw_cmd_written, Some(SPI_USR_BIT));
+        assert_eq!(mock.spi_cmd_busy_polls_left.get(), 0);
+        assert_eq!(mock.spi_fsm_busy_polls_left.get(), 0);
+        assert_eq!(mock.inner.read_u32(ClockReadReg::Spi1Ctrl), 0xAAAA_0001);
+        assert_eq!(mock.inner.read_u32(ClockReadReg::Spi1User), 0xAAAA_0002);
+        assert_eq!(mock.inner.read_u32(ClockReadReg::Spi1User1), 0xAAAA_0003);
+        assert_eq!(mock.inner.read_u32(ClockReadReg::Spi1User2), 0xAAAA_0004);
+        assert_eq!(mock.inner.read_u32(ClockReadReg::Spi1MosiDlen), 0x0000_0055);
+        assert_eq!(mock.inner.read_u32(ClockReadReg::Spi1MisoDlen), 0x0000_00AA);
 
-        // 2. Invalid RDID (0 and 0x00FF_FFFF) returns Err after restoring regs
+        // 2. max_polls == 0 returns InvalidPollBound without touching SPI1.
+        let mut zero_mock = RdidMockMmio::new(true, 0x0016_40EF);
+        zero_mock.inner.seed(SPI1_CTRL_REG, 0xCAFE_BABE);
+        assert_eq!(
+            spi1_read_rdid_mmio(&mut zero_mock, 0),
+            Err(ClockSpiError::InvalidPollBound)
+        );
+        assert_eq!(zero_mock.inner.log_len, 0);
+        assert_eq!(
+            zero_mock.inner.read_u32(ClockReadReg::Spi1Ctrl),
+            0xCAFE_BABE
+        );
+
+        // 3. Busy SPI1_EXT2_REG FSM before setup returns SpiBusyTimeout without
+        //    mutating any SPI1 register.
+        let mut busy_fsm = RdidMockMmio::new(true, 0x0016_40EF);
+        busy_fsm.inner.seed(SPI1_CTRL_REG, 0x1357_2468);
+        busy_fsm.spi_fsm_busy_polls_left.set(100);
+        assert_eq!(
+            spi1_read_rdid_mmio(&mut busy_fsm, 4),
+            Err(ClockSpiError::SpiBusyTimeout)
+        );
+        assert_eq!(busy_fsm.inner.log_len, 0);
+        assert_eq!(busy_fsm.inner.read_u32(ClockReadReg::Spi1Ctrl), 0x1357_2468);
+
+        // 4. Invalid RDID (0 and 0x00FF_FFFF) returns InvalidRdid after
+        //    restoring saved registers.
         for bad_raw in [0x0000_0000, 0x00FF_FFFF] {
             let mut bad_mock = RdidMockMmio::new(true, bad_raw);
             bad_mock.inner.seed(SPI1_MOSI_DLEN_REG, 0x0000_0077);
             bad_mock.inner.seed(SPI1_MISO_DLEN_REG, 0x0000_0088);
-            assert_eq!(spi1_read_rdid_mmio(&mut bad_mock, 16), Err(()));
-            assert_eq!(bad_mock.inner.read_u32(SPI1_MOSI_DLEN_REG), 0x0000_0077);
-            assert_eq!(bad_mock.inner.read_u32(SPI1_MISO_DLEN_REG), 0x0000_0088);
+            assert_eq!(
+                spi1_read_rdid_mmio(&mut bad_mock, 16),
+                Err(ClockSpiError::InvalidRdid)
+            );
+            assert_eq!(
+                bad_mock.inner.read_u32(ClockReadReg::Spi1MosiDlen),
+                0x0000_0077
+            );
+            assert_eq!(
+                bad_mock.inner.read_u32(ClockReadReg::Spi1MisoDlen),
+                0x0000_0088
+            );
         }
 
-        // 3. Timeout returns Err without mutating registers after SPI_USR
+        // 5. Post-launch timeout returns SpiBusyTimeout without mutating
+        //    registers after SPI_USR.
         let mut timeout_mock = RdidMockMmio::new(false, 0x0016_40EF);
         timeout_mock.inner.seed(SPI1_CTRL_REG, 0x1234_5678);
-        assert_eq!(spi1_read_rdid_mmio(&mut timeout_mock, 8), Err(()));
+        assert_eq!(
+            spi1_read_rdid_mmio(&mut timeout_mock, 8),
+            Err(ClockSpiError::SpiBusyTimeout)
+        );
         // Last write must be SPI1_CMD_REG (no post-timeout register restores)
         assert_eq!(
             timeout_mock.inner.log[timeout_mock.inner.log_len - 1].0,
             SPI1_CMD_REG
+        );
+        assert_eq!(timeout_mock.last_raw_cmd_written, Some(SPI_USR_BIT));
+        // As documented: on timeout SPI1 is left in the RDID setup state (the
+        // still-pending transfer is not reconfigured under the hardware).
+        assert_eq!(timeout_mock.inner.read_u32(ClockReadReg::Spi1Ctrl), 0);
+        assert_eq!(
+            timeout_mock.inner.read_u32(ClockReadReg::Spi1User2),
+            SPI_RDID_USER2_VAL
+        );
+        assert_ne!(
+            timeout_mock.inner.read_u32(ClockReadReg::Spi1Cmd) & SPI_USR_BIT,
+            0
         );
     }
 
@@ -1022,8 +2608,302 @@ mod tests {
     fn test_switch_cpu_240m_drains_uart0_tx_before_clkdiv() {
         let mut mock = RdidMockMmio::new(true, 0);
         mock.uart_busy_polls_left.set(3);
-        switch_cpu_240m_pll_mmio(&mut mock);
+        assert!(switch_cpu_240m_pll_mmio(&mut mock));
         assert_eq!(mock.uart_busy_polls_left.get(), 0);
-        assert_eq!(mock.inner.read_u32(UART0_CLKDIV_REG), 694 | (7 << 20));
+        assert_eq!(mock.inner.read_raw(UART0_CLKDIV_REG), 694 | (7 << 20));
+    }
+
+    #[test]
+    fn test_switch_cpu_to_xtal_if_pll_mmio() {
+        // When already on XTAL, leaves registers untouched.
+        let mut xtal_mock = RdidMockMmio::new(true, 0);
+        xtal_mock.inner.seed(
+            RTC_CNTL_CLK_CONF_REG,
+            0x0200_0000 | (RTC_SOC_CLK_XTAL << RTC_SOC_CLK_SEL_SHIFT),
+        );
+        let res_noop = switch_cpu_to_xtal_if_pll_mmio(&mut xtal_mock);
+        assert!(!res_noop.switched_from_pll);
+        assert!(res_noop.uart_drained);
+        assert_eq!(xtal_mock.inner.log_len, 0);
+
+        // When on PLL, drains UART0 TX before switching to XTAL and sets 40 MHz
+        // UART0 divider.
+        let mut pll_mock = RdidMockMmio::new(true, 0);
+        pll_mock.inner.seed(
+            RTC_CNTL_CLK_CONF_REG,
+            0x0200_0000 | (RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT),
+        );
+        pll_mock.uart_busy_polls_left.set(2);
+        let res_switch = switch_cpu_to_xtal_if_pll_mmio(&mut pll_mock);
+        assert!(res_switch.switched_from_pll);
+        assert!(res_switch.uart_drained);
+        assert_eq!(pll_mock.uart_busy_polls_left.get(), 0);
+        assert_eq!(
+            pll_mock.inner.read_u32(ClockReadReg::RtcCntlClkConf),
+            0x0200_0000 | (RTC_SOC_CLK_XTAL << RTC_SOC_CLK_SEL_SHIFT)
+        );
+        assert_eq!(pll_mock.inner.read_raw(UART0_CLKDIV_REG), 347 | (3 << 20));
+    }
+
+    #[test]
+    #[should_panic(expected = "MockClockMmio register capacity")]
+    fn test_mock_clock_mmio_panics_on_register_overflow() {
+        let mut mock = MockClockMmio::new();
+        for i in 0..=32u32 {
+            mock.seed(0x3FF4_0000 + i * 4, i);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MockClockMmio write log capacity")]
+    fn test_mock_clock_mmio_panics_on_log_overflow() {
+        let mut mock = MockClockMmio::new();
+        for i in 0..=32u32 {
+            mock.write_u32(ClockWriteReg::Uart0Clkdiv, i);
+        }
+    }
+
+    #[test]
+    fn test_parse_e9_spi_header_modes_and_speeds() {
+        let qio_80 = [0xE9, 2, 0x00, 0x2F];
+        assert_eq!(
+            SpiFlashHeaderConfig::from_e9_header(&qio_80),
+            Some(SpiFlashHeaderConfig {
+                mode: SpiFlashMode::Qio,
+                speed: SpiFlashSpeed::Mhz80,
+            })
+        );
+        let qout_40 = [0xE9, 2, 0x01, 0x20];
+        assert_eq!(
+            SpiFlashHeaderConfig::from_e9_header(&qout_40),
+            Some(SpiFlashHeaderConfig {
+                mode: SpiFlashMode::Qout,
+                speed: SpiFlashSpeed::Mhz40,
+            })
+        );
+        let dio_26 = [0xE9, 2, 0x02, 0x11];
+        assert_eq!(
+            SpiFlashHeaderConfig::from_e9_header(&dio_26),
+            Some(SpiFlashHeaderConfig {
+                mode: SpiFlashMode::Dio,
+                speed: SpiFlashSpeed::Mhz26,
+            })
+        );
+        let dout_20 = [0xE9, 2, 0x03, 0x02];
+        assert_eq!(
+            SpiFlashHeaderConfig::from_e9_header(&dout_20),
+            Some(SpiFlashHeaderConfig {
+                mode: SpiFlashMode::Doubt,
+                speed: SpiFlashSpeed::Mhz20,
+            })
+        );
+
+        assert_eq!(SpiFlashHeaderConfig::from_e9_header(&[0xEA, 2, 0, 0]), None);
+        assert_eq!(SpiFlashHeaderConfig::from_e9_header(&[0xE9, 2, 9, 0]), None);
+        assert_eq!(SpiFlashHeaderConfig::from_e9_header(&[0xE9, 2, 0, 7]), None);
+        assert_eq!(SpiFlashHeaderConfig::from_e9_header(&[0xE9, 2, 0]), None);
+    }
+
+    #[test]
+    fn test_configure_spi_flash_modes_speeds_and_dummy_cycles() {
+        let cases = [
+            (
+                SpiFlashMode::Qio,
+                SpiFlashSpeed::Mhz80,
+                true,
+                SPI_CLK_EQU_SYSCLK,
+                SPI_FASTRD_MODE | SPI_FREAD_QIO,
+                SPI0_R_QIO_ADDR_BITSLEN,
+                SPI0_R_QIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_80M),
+            ),
+            (
+                SpiFlashMode::Qio,
+                SpiFlashSpeed::Mhz80,
+                false,
+                SPI_CLK_EQU_SYSCLK,
+                SPI_FASTRD_MODE | SPI_FREAD_QIO,
+                SPI0_R_QIO_ADDR_BITSLEN,
+                SPI0_R_QIO_DUMMY_CYCLELEN,
+            ),
+            (
+                SpiFlashMode::Qout,
+                SpiFlashSpeed::Mhz80,
+                true,
+                SPI_CLK_EQU_SYSCLK,
+                SPI_FASTRD_MODE | SPI_FREAD_QUAD,
+                SPI0_R_FAST_ADDR_BITSLEN,
+                SPI0_R_FAST_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_80M),
+            ),
+            (
+                SpiFlashMode::Doubt,
+                SpiFlashSpeed::Mhz40,
+                true,
+                (1 << 12) | 1,
+                SPI_FASTRD_MODE | SPI_FREAD_DUAL,
+                SPI0_R_FAST_ADDR_BITSLEN,
+                SPI0_R_FAST_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M),
+            ),
+            (
+                SpiFlashMode::Dio,
+                SpiFlashSpeed::Mhz40,
+                false,
+                (1 << 12) | 1,
+                SPI_FASTRD_MODE | SPI_FREAD_DIO,
+                SPI0_R_DIO_ADDR_BITSLEN,
+                SPI0_R_DIO_DUMMY_CYCLELEN,
+            ),
+        ];
+
+        for (mode, speed, gpio_matrix, exp_clk, exp_ctrl, exp_addr, exp_dummy) in cases {
+            let mut mock = MockClockMmio::new();
+            configure_spi_flash_mmio(&mut mock, SpiFlashHeaderConfig { mode, speed }, gpio_matrix);
+            assert_eq!(mock.read_u32(ClockReadReg::Spi0Clock), exp_clk);
+            assert_eq!(mock.read_u32(ClockReadReg::Spi1Clock), exp_clk);
+            assert_eq!(mock.read_u32(ClockReadReg::Spi0Ctrl), exp_ctrl);
+            assert_eq!(mock.read_u32(ClockReadReg::Spi1Ctrl), exp_ctrl);
+            let exp_user1 = (exp_addr << SPI_USR_ADDR_BITLEN_SHIFT) | exp_dummy;
+            assert_eq!(mock.read_u32(ClockReadReg::Spi0User1), exp_user1);
+            assert_eq!(mock.read_u32(ClockReadReg::Spi1User1), exp_user1);
+            assert_eq!(
+                mock.read_u32(ClockReadReg::Spi0User),
+                SPI_USR_DUMMY | SPI_CS_SETUP | SPI_CS_HOLD
+            );
+            assert_eq!(
+                mock.read_u32(ClockReadReg::Spi0Ctrl2),
+                SPI_HOLD_TIME_1_CYCLE
+            );
+        }
+    }
+
+    struct QeMockMmio {
+        inner: MockClockMmio,
+        sr1: core::cell::Cell<u8>,
+        sr2: core::cell::Cell<u8>,
+        wren: core::cell::Cell<bool>,
+        write_count: core::cell::Cell<u32>,
+        ignore_writes: bool,
+    }
+
+    impl QeMockMmio {
+        fn new(sr1: u8, sr2: u8) -> Self {
+            Self {
+                inner: MockClockMmio::new(),
+                sr1: core::cell::Cell::new(sr1),
+                sr2: core::cell::Cell::new(sr2),
+                wren: core::cell::Cell::new(false),
+                write_count: core::cell::Cell::new(0),
+                ignore_writes: false,
+            }
+        }
+    }
+
+    impl ClockMmio for QeMockMmio {
+        fn read_u32(&self, reg: ClockReadReg) -> u32 {
+            self.inner.read_u32(reg)
+        }
+
+        fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
+            self.inner.seed(reg.addr(), val);
+            if reg == ClockWriteReg::Spi1Cmd && (val & SPI_USR_BIT) != 0 {
+                let cmd = (self.inner.read_u32(ClockReadReg::Spi1User2) & 0xFF) as u8;
+                let w0 = self.inner.read_u32(ClockReadReg::Spi1W0);
+                match cmd {
+                    SPI_FLASH_CMD_RDSR => {
+                        self.inner.seed(SPI1_W0_REG, u32::from(self.sr1.get()));
+                    }
+                    SPI_FLASH_CMD_RDSR2 => {
+                        self.inner.seed(SPI1_W0_REG, u32::from(self.sr2.get()));
+                    }
+                    SPI_FLASH_CMD_WREN => {
+                        self.wren.set(true);
+                    }
+                    SPI_FLASH_CMD_WRSR => {
+                        if self.wren.replace(false) && !self.ignore_writes {
+                            self.sr1.set((w0 & 0xFF) as u8);
+                            if self.inner.read_u32(ClockReadReg::Spi1MosiDlen) >= 15 {
+                                self.sr2.set(((w0 >> 8) & 0xFF) as u8);
+                            }
+                            self.write_count.set(self.write_count.get() + 1);
+                        }
+                    }
+                    SPI_FLASH_CMD_WRSR2 if self.wren.replace(false) && !self.ignore_writes => {
+                        self.sr2.set((w0 & 0xFF) as u8);
+                        self.write_count.set(self.write_count.get() + 1);
+                    }
+                    _ => {}
+                }
+                self.inner.seed(SPI1_CMD_REG, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_enable_quad_flash_mmio_handles_sr2_sr1_and_already_enabled() {
+        // Winbond (0xEF): writes SR2 bit 1 via WRSR2 (0x31).
+        let mut wb = QeMockMmio::new(0x00, 0x00);
+        assert_eq!(enable_quad_flash_mmio(&mut wb, 0x00EF_4016, 16), Ok(true));
+        assert_eq!(wb.sr2.get(), SPI_FLASH_SR2_QE_BIT);
+        assert_eq!(wb.write_count.get(), 1);
+
+        // Already enabled skips WREN/WRSR2.
+        assert_eq!(enable_quad_flash_mmio(&mut wb, 0x00EF_4016, 16), Ok(false));
+        assert_eq!(wb.write_count.get(), 1);
+
+        // Macronix (0xC2): writes SR1 bit 6 via WRSR (0x01).
+        let mut mx = QeMockMmio::new(0x00, 0x00);
+        assert_eq!(enable_quad_flash_mmio(&mut mx, 0x00C2_2016, 16), Ok(true));
+        assert_eq!(mx.sr1.get(), SPI_FLASH_SR1_QE_BIT);
+        assert_eq!(mx.write_count.get(), 1);
+
+        // EON (0x1C): writes 16-bit SR1|SR2 via WRSR (0x01).
+        let mut eon = QeMockMmio::new(0x04, 0x00);
+        assert_eq!(enable_quad_flash_mmio(&mut eon, 0x001C_7016, 16), Ok(true));
+        assert_eq!(eon.sr1.get(), 0x04);
+        assert_eq!(eon.sr2.get(), SPI_FLASH_SR2_QE_BIT);
+
+        // Readback failure returns RomSpiError.
+        let mut bad = QeMockMmio::new(0x00, 0x00);
+        bad.ignore_writes = true;
+        assert_eq!(
+            enable_quad_flash_mmio(&mut bad, 0x00EF_4016, 16),
+            Err(ClockSpiError::RomSpiError)
+        );
+    }
+
+    #[test]
+    fn clock_reg_tables_and_mmio_bounds_are_valid() {
+        const FORBIDDEN_CROSS_DOMAIN: [u32; 6] = [
+            RTC_CNTL_OPTIONS0_REG,
+            crate::gpio16::IO_MUX_GPIO16_REG,
+            crate::gpio16::RTC_IO_DIG_PAD_HOLD_REG,
+            crate::gpio16::GPIO_OUT_W1TS_REG,
+            crate::gpio16::GPIO_FUNC16_OUT_SEL_CFG_REG,
+            crate::gpio16::GPIO_ENABLE_W1TS_REG,
+        ];
+        const READ_ONLY_REGS: [u32; 4] = [
+            EFUSE_BLK0_RDATA3_REG,
+            EFUSE_BLK0_RDATA5_REG,
+            UART0_STATUS_REG,
+            SPI1_EXT2_REG,
+        ];
+
+        for reg in ClockReadReg::ALL {
+            let addr = verified_clock_mmio_addr(reg.addr());
+            assert_eq!(addr, reg as u32);
+            for forbidden in FORBIDDEN_CROSS_DOMAIN {
+                assert_ne!(addr, forbidden);
+            }
+        }
+
+        for reg in ClockWriteReg::ALL {
+            let addr = verified_clock_mmio_addr(reg.addr());
+            assert_eq!(addr, reg as u32);
+            for forbidden in FORBIDDEN_CROSS_DOMAIN {
+                assert_ne!(addr, forbidden);
+            }
+            for ro_reg in READ_ONLY_REGS {
+                assert_ne!(addr, ro_reg);
+            }
+        }
     }
 }

@@ -65,3 +65,9 @@ opt-level = "s"
 [profile.release-tiny]
 inherits = "release"
 opt-level = "s"
+
+# Keep the 2nd-stage bootloader within the 32 KiB IRAM / 28,672 B flash ceiling
+# without altering the firmware's workspace `[profile.release]` (Invariant 68).
+[profile.release.package.esp32-cam-bootloader]
+opt-level = "s"
+debug = 0

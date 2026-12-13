@@ -751,16 +751,14 @@ impl ApMacCore {
             return;
         }
 
-        for idx in 0..MAX_AP_CLIENTS {
-            if self.clients[idx].is_none() {
-                self.clients[idx] = Some(ApClient {
-                    mac,
-                    state: ApClientState::Authenticated,
-                    aid: 0,
-                    last_seen_ms: now_ms,
-                });
-                return;
-            }
+        if let Some(slot) = self.clients.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(ApClient {
+                mac,
+                state: ApClientState::Authenticated,
+                aid: 0,
+                last_seen_ms: now_ms,
+            });
+            return;
         }
 
         // Table full: evict the least-recently-active slot.
