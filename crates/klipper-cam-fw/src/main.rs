@@ -30,7 +30,58 @@ extern crate alloc;
 use esp_backtrace as _;
 
 #[cfg(target_arch = "xtensa")]
-esp_bootloader_esp_idf::esp_app_desc!();
+#[repr(C)]
+pub struct EspAppDesc {
+    magic_word: u32,
+    secure_version: u32,
+    reserv1: [u32; 2],
+    version: [u8; 32],
+    project_name: [u8; 32],
+    time: [u8; 16],
+    date: [u8; 16],
+    idf_ver: [u8; 32],
+    app_elf_sha256: [u8; 32],
+    min_efuse_blk_rev_full: u16,
+    max_efuse_blk_rev_full: u16,
+    mmu_page_size: u8,
+    reserv3: [u8; 3],
+    reserv2: [u32; 18],
+}
+
+#[cfg(target_arch = "xtensa")]
+const fn copy_cstr_bytes<const N: usize>(s: &str) -> [u8; N] {
+    let src = s.as_bytes();
+    let mut dst = [0u8; N];
+    let limit = if src.len() < N { src.len() } else { N };
+    let mut idx = 0;
+    while idx < limit {
+        dst[idx] = src[idx];
+        idx += 1;
+    }
+    dst
+}
+
+#[cfg(target_arch = "xtensa")]
+#[export_name = "esp_app_desc"]
+#[link_section = ".flash.appdesc"]
+#[used]
+/// Pure-Rust ESP-IDF application metadata descriptor (`0xABCD5432`).
+pub static ESP_APP_DESC: EspAppDesc = EspAppDesc {
+    magic_word: 0xABCD_5432,
+    secure_version: 0,
+    reserv1: [0; 2],
+    version: copy_cstr_bytes(env!("CARGO_PKG_VERSION")),
+    project_name: copy_cstr_bytes(env!("CARGO_PKG_NAME")),
+    time: copy_cstr_bytes("00:00:00"),
+    date: copy_cstr_bytes("2026-01-01"),
+    idf_ver: copy_cstr_bytes("pure-rust"),
+    app_elf_sha256: [0; 32],
+    min_efuse_blk_rev_full: 0,
+    max_efuse_blk_rev_full: u16::MAX,
+    mmu_page_size: (64 * 1024u32).ilog2() as u8,
+    reserv3: [0; 3],
+    reserv2: [0; 18],
+};
 
 #[cfg(target_arch = "xtensa")]
 use esp32_cam_ll::{build_circular_ring, Lldesc};
@@ -7274,7 +7325,7 @@ fn main() -> ! {
 
     // Initialize internal DRAM heap (~80 KB strictly internal alongside static
     // WIFI_DRIVER_SLOT)
-    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
+    esp_alloc::heap_allocator!(#[link_section = ".dram2_uninit"] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 16 * 1024);
 
     // Initialize 4 MB external PSRAM at 40 MHz Flash / 40 MHz PSRAM
