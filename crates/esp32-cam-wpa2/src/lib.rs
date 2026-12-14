@@ -10,14 +10,35 @@
     feature(asm_experimental_arch)
 )]
 
+pub mod authenticator;
 #[deny(unsafe_code)]
 pub mod crypto;
 #[deny(unsafe_code)]
+pub mod ft;
+#[deny(unsafe_code)]
+pub mod gcmp;
+#[deny(unsafe_code)]
 pub mod handshake;
+pub mod hw_accel;
 #[deny(unsafe_code)]
 pub mod ie;
 #[deny(unsafe_code)]
 pub mod kdf;
+#[cfg(feature = "legacy-crypto")]
+#[deny(unsafe_code)]
+pub mod legacy_cipher;
+#[deny(unsafe_code)]
+pub mod owe;
+#[deny(unsafe_code)]
+pub mod pmf;
+#[deny(unsafe_code)]
+pub mod sae;
+#[cfg(feature = "wapi")]
+#[deny(unsafe_code)]
+pub mod wapi;
+#[cfg(feature = "wps-dpp")]
+#[deny(unsafe_code)]
+pub mod wps_dpp;
 
 #[cfg(feature = "c-supplicant-ffi")]
 pub mod crypto_ffi;

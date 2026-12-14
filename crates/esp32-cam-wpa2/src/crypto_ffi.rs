@@ -7,6 +7,12 @@ use crate::crypto::hash::zeroize_bytes;
 /// Maximum IEEE 802.11 MPDU length accepted by CCMP C-FFI shims.
 const MAX_CCMP_MPDU_LEN: usize = 4096;
 
+/// Maximum IEEE 802.11 SSID length in bytes.
+const MAX_SSID_LEN: usize = 32;
+
+/// Maximum valid slice length permitted by `core::slice::from_raw_parts`.
+const MAX_SLICE_LEN: usize = isize::MAX as usize;
+
 type U8Ptr = *const u8;
 type U8Mut = *mut u8;
 
@@ -15,7 +21,7 @@ type U8Mut = *mut u8;
 type HmacVecFn = unsafe extern "C" fn(U8Ptr, i32, i32, *mut U8Ptr, *const i32, U8Mut) -> i32;
 // JUSTIFICATION: C-ABI function pointer matching ESP-IDF wpa_crypto_funcs_t.
 // SAFETY: Callers must pass NUL-terminated passphrase and valid buffers.
-type Pbkdf2Fn = unsafe extern "C" fn(*const c_char, *const c_char, u32, i32, U8Mut, u32) -> i32;
+type Pbkdf2Fn = unsafe extern "C" fn(*const c_char, *const c_char, usize, i32, U8Mut, usize) -> i32;
 // JUSTIFICATION: C-ABI function pointer matching ESP-IDF wpa_crypto_funcs_t.
 // SAFETY: Callers must pass 16-byte key/iv and valid data buffer.
 type Aes128Fn = unsafe extern "C" fn(U8Ptr, U8Ptr, U8Mut, i32) -> i32;
@@ -110,14 +116,20 @@ unsafe fn ccmp_alloc(size: usize) -> *mut u8 {
         return core::ptr::null_mut();
     }
     #[cfg(target_arch = "xtensa")]
-    // JUSTIFICATION: Allocate buffer via ESP-IDF malloc.
-    // SAFETY: size is guaranteed non-zero; calls C runtime malloc.
+    // JUSTIFICATION: Allocate and zero-initialize buffer via ESP-IDF malloc.
+    // SAFETY: size is guaranteed non-zero; zero-initialization satisfies Rust
+    // slice validity invariants before constructing `&mut [u8]`.
     unsafe {
-        malloc(size)
+        let ptr = malloc(size);
+        if !ptr.is_null() {
+            core::ptr::write_bytes(ptr, 0, size);
+        }
+        ptr
     }
     #[cfg(all(not(target_arch = "xtensa"), test))]
-    // JUSTIFICATION: Allocate host memory with size prefix.
-    // SAFETY: Checked arithmetic prevents overflow; 16-byte aligned allocation.
+    // JUSTIFICATION: Allocate zero-initialized host memory with size prefix.
+    // SAFETY: Checked arithmetic prevents overflow; 16-byte aligned zeroed
+    // allocation satisfies Rust slice validity invariants.
     unsafe {
         let Some(total) = size.checked_add(16) else {
             return core::ptr::null_mut();
@@ -126,7 +138,7 @@ unsafe fn ccmp_alloc(size: usize) -> *mut u8 {
             Ok(layout) => layout,
             Err(_) => return core::ptr::null_mut(),
         };
-        let raw = std::alloc::alloc(l);
+        let raw = std::alloc::alloc_zeroed(l);
         if raw.is_null() {
             return core::ptr::null_mut();
         }
@@ -378,13 +390,14 @@ pub unsafe extern "C" fn wpa_crypto_sha256_vector(
         for (i, slice_slot) in slices.iter_mut().enumerate().take(num_elem) {
             let p = core::ptr::read_unaligned(addr.add(i));
             let l = core::ptr::read_unaligned(len.add(i));
-            if p.is_null() {
+            if p.is_null() || l > MAX_SLICE_LEN {
                 return -1;
             }
             *slice_slot = core::slice::from_raw_parts(p, l);
         }
-        let res = crate::crypto::hash::sha256_vector(&slices[..num_elem]);
+        let mut res = crate::crypto::hash::sha256_vector(&slices[..num_elem]);
         core::ptr::copy_nonoverlapping(res.as_ptr(), mac, 32);
+        zeroize_bytes(&mut res);
         0
     }
 }
@@ -401,10 +414,10 @@ pub unsafe extern "C" fn wpa_crypto_sha256_vector(
 pub unsafe extern "C" fn wpa_crypto_pbkdf2_sha1(
     passphrase: *const c_char,
     ssid: *const c_char,
-    ssid_len: u32,
+    ssid_len: usize,
     iterations: i32,
     buf: *mut u8,
-    buflen: u32,
+    buflen: usize,
 ) -> i32 {
     // JUSTIFICATION: String scanning and buffer mutation for PBKDF2.
     // SAFETY: Bounded pointer scans, validates non-null and valid range.
@@ -412,6 +425,7 @@ pub unsafe extern "C" fn wpa_crypto_pbkdf2_sha1(
         if passphrase.is_null()
             || ssid.is_null()
             || buf.is_null()
+            || ssid_len > MAX_SSID_LEN
             || iterations <= 0
             || buflen == 0
             || buflen > 64
@@ -426,8 +440,8 @@ pub unsafe extern "C" fn wpa_crypto_pbkdf2_sha1(
             return -1;
         }
         let pass = core::slice::from_raw_parts(passphrase.cast::<u8>(), pass_len);
-        let ssid_s = core::slice::from_raw_parts(ssid.cast::<u8>(), ssid_len as usize);
-        let out = core::slice::from_raw_parts_mut(buf, buflen as usize);
+        let ssid_s = core::slice::from_raw_parts(ssid.cast::<u8>(), ssid_len);
+        let out = core::slice::from_raw_parts_mut(buf, buflen);
         if crate::kdf::pbkdf2_hmac_sha1(pass, ssid_s, iterations as u32, out).is_err() {
             return -1;
         }
@@ -515,7 +529,7 @@ pub unsafe extern "C" fn wpa_crypto_omac1_aes_128(
     // JUSTIFICATION: Copies calculated 16-byte OMAC1 tag into destination.
     // SAFETY: Validates non-null pointers.
     unsafe {
-        if key.is_null() || data.is_null() || mac.is_null() {
+        if key.is_null() || data.is_null() || mac.is_null() || data_len > MAX_SLICE_LEN {
             return -1;
         }
         let k = &*(key as *const [u8; 16]);
@@ -549,7 +563,14 @@ pub unsafe extern "C" fn wpa_crypto_aes_gmac(
     // JUSTIFICATION: Computes GMAC tag and stores into 16-byte tag buffer.
     // SAFETY: Validates non-null pointers and key_len == 16.
     unsafe {
-        if key.is_null() || iv.is_null() || aad.is_null() || tag.is_null() || key_len != 16 {
+        if key.is_null()
+            || iv.is_null()
+            || aad.is_null()
+            || tag.is_null()
+            || key_len != 16
+            || iv_len > MAX_SLICE_LEN
+            || aad_len > MAX_SLICE_LEN
+        {
             return -1;
         }
         let k = &*(key as *const [u8; 16]);
@@ -812,6 +833,99 @@ mod tests {
                 2,
             )
             .is_null());
+        }
+    }
+
+    #[test]
+    fn test_ccmp_alloc_zero_initialized_and_ffi_length_guards() {
+        // Verify ccmp_alloc returns zero-initialized memory (including slack bytes).
+        // JUSTIFICATION: Verifying zero-initialization invariant of ccmp_alloc.
+        // SAFETY: Allocates 64 bytes via ccmp_alloc, reads them, and frees via ccmp_test_free.
+        unsafe {
+            let ptr = ccmp_alloc(64);
+            assert!(!ptr.is_null());
+            let bytes = core::slice::from_raw_parts(ptr, 64);
+            assert_eq!(bytes, &[0u8; 64]);
+            ccmp_test_free(ptr);
+        }
+
+        // Verify PBKDF2 rejects ssid_len > 32 and usize::MAX.
+        let pass = b"password\0";
+        let ssid = [b'A'; 40];
+        let mut out = [0u8; 32];
+        // JUSTIFICATION: Verifying PBKDF2 ssid_len upper-bound guard across C FFI.
+        // SAFETY: All pointers are valid; oversized ssid_len must fail before slicing.
+        unsafe {
+            assert_eq!(
+                wpa_crypto_pbkdf2_sha1(
+                    pass.as_ptr().cast::<c_char>(),
+                    ssid.as_ptr().cast::<c_char>(),
+                    33,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                ),
+                -1
+            );
+            assert_eq!(
+                wpa_crypto_pbkdf2_sha1(
+                    pass.as_ptr().cast::<c_char>(),
+                    ssid.as_ptr().cast::<c_char>(),
+                    usize::MAX,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                ),
+                -1
+            );
+        }
+
+        // Verify SHA256, OMAC1, and AES-GMAC reject lengths exceeding isize::MAX.
+        let key = [0x11u8; 16];
+        let buf = [0x22u8; 16];
+        let mut mac = [0u8; 32];
+        let mut addrs = [buf.as_ptr()];
+        let bad_lens = [usize::MAX];
+        // JUSTIFICATION: Verifying isize::MAX slice-length guards in crypto FFI shims.
+        // SAFETY: Pointers are valid; guards must return -1 before calling from_raw_parts.
+        unsafe {
+            assert_eq!(
+                wpa_crypto_sha256_vector(
+                    1,
+                    addrs.as_mut_ptr(),
+                    bad_lens.as_ptr(),
+                    mac.as_mut_ptr()
+                ),
+                -1
+            );
+            assert_eq!(
+                wpa_crypto_omac1_aes_128(key.as_ptr(), buf.as_ptr(), usize::MAX, mac.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(
+                wpa_crypto_aes_gmac(
+                    key.as_ptr(),
+                    16,
+                    buf.as_ptr(),
+                    usize::MAX,
+                    buf.as_ptr(),
+                    16,
+                    mac.as_mut_ptr(),
+                ),
+                -1
+            );
+            assert_eq!(
+                wpa_crypto_aes_gmac(
+                    key.as_ptr(),
+                    16,
+                    buf.as_ptr(),
+                    12,
+                    buf.as_ptr(),
+                    usize::MAX,
+                    mac.as_mut_ptr(),
+                ),
+                -1
+            );
         }
     }
 }

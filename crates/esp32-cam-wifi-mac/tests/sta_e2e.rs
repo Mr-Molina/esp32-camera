@@ -6,6 +6,7 @@ use esp32_cam_wifi_mac::frames_80211::FrameType;
 use esp32_cam_wifi_mac::phy_bridge::host_mock_reset;
 use esp32_cam_wifi_mac::phy_bridge::host_mock_set_phy_enabled;
 use esp32_cam_wifi_mac::phy_bridge::host_mock_snapshot;
+use esp32_cam_wifi_mac::Esp32Chip;
 use esp32_cam_wifi_mac::Esp32StaWifiDriver;
 use esp32_cam_wifi_mac::MockWifiMmioBus;
 use esp32_cam_wifi_mac::StaConnectConfig;
@@ -232,7 +233,7 @@ fn wrap_fromds_ccmp(
     (out, len)
 }
 
-fn read_tx_mpdu(driver: &Esp32StaWifiDriver<MockWifiMmioBus>) -> &[u8] {
+fn read_tx_mpdu(driver: &Esp32StaWifiDriver<Esp32Chip, MockWifiMmioBus>) -> &[u8] {
     let frame_len = driver.tx_slot().desc().payload_len() as usize;
     assert!(frame_len >= 4, "TX DMA frame must include 4-byte FCS");
     let mpdu_len = frame_len - 4;
@@ -295,7 +296,7 @@ fn e2e_ap_sta_wpa2_ccmp_and_smoltcp_lifecycle() {
 
     let (best_bcn, best_len) = build_beacon_vec(AP_BEST_BSSID, SSID, 6, ap_rsn);
     for _step in 0..14 {
-        now += 95;
+        now += 115;
         if host_mock_snapshot().channel == 6 {
             driver
                 .push_mock_rx_mpdu(&best_bcn[..best_len], -55)
@@ -391,6 +392,7 @@ fn e2e_ap_sta_wpa2_ccmp_and_smoltcp_lifecycle() {
     assert_eq!(addba_resp[25], 0x01);
     assert_eq!(u16::from_le_bytes([addba_resp[27], addba_resp[28]]), 37);
 
+    driver.set_hw_ccmp_tx(false);
     let tx_token = driver
         .transmit(Instant::from_millis(now as i64))
         .expect("TxToken available while connected");
@@ -519,7 +521,7 @@ fn e2e_rejects_pre_key_plaintext_data_and_post_key_plaintext_eapol() {
         .push_mock_rx_mpdu(&best_bcn[..best_len], -55)
         .expect("beacon");
     for _ in 0..14 {
-        now += 95;
+        now += 115;
         driver.poll(now).expect("scan poll");
         if driver.state() == StaState::AuthWait {
             break;

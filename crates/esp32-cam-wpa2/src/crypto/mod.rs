@@ -5,8 +5,8 @@ pub mod ccm;
 pub mod hash;
 
 pub use aes::{
-    aes_128_cbc_decrypt, aes_128_cbc_encrypt, aes_gmac, aes_unwrap, aes_wrap, omac1_aes_128,
-    omac1_aes_128_vector, Aes128Key,
+    aes_128_cbc_decrypt, aes_128_cbc_encrypt, aes_gmac, aes_gmac_256, aes_unwrap, aes_wrap,
+    gf128_mul, omac1_aes_128, omac1_aes_128_vector, Aes128Key, Aes256Key,
 };
 pub use ccm::{
     aes_ccm_ad, aes_ccm_ae, ccmp_aad_nonce, ccmp_decrypt, ccmp_decrypt_frame, ccmp_encrypt,

@@ -1,0 +1,21 @@
+[package]
+name = "esp32-cam-eap"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Pure-Rust no_std 802.1X EAPOL and EAP-TLS/PEAPv0/EAP-TTLS/MSCHAPv2 supplicant"
+
+[dependencies]
+esp32-cam-wpa2 = { path = "../esp32-cam-wpa2" }
+
+[features]
+default = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+static_mut_refs = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+undocumented_unsafe_blocks = "deny"

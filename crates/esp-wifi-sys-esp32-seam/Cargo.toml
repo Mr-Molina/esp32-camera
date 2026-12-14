@@ -1,11 +1,11 @@
 [package]
 name = "esp-wifi-sys-esp32"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 links = "esp_wifi_sys_esp32"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "Seam crate patching esp-wifi-sys-esp32 0.3.0 with pure-Rust RF/clock/NVS/printf replacements linking only libphy"
+description = "Seam crate patching esp-wifi-sys-esp32 0.4.0 with pure-Rust RF/clock/NVS/printf replacements linking only libphy"
 build = "build.rs"
 
 [lib]
@@ -15,7 +15,10 @@ doctest = false
 
 [features]
 default = []
-sys-logs = []
+bt = []
+wifi = []
+sys-logs = ["esp32-cam-rf-clock/sys-logs"]
+libcoexist = []
 defmt = ["dep:defmt"]
 log = ["dep:log"]
 

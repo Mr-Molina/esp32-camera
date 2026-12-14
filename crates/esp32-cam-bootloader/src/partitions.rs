@@ -31,11 +31,12 @@
 //!   for its image fails only that candidate, not the whole table.
 
 use crate::rom_boundary::{
-    AlignedBounce64, EfuseControl, FlashError, FlashIo, SecureBootMode, MAX_ROM_FLASH_SIZE,
+    AlignedBounce64, EfuseControl, FlashError, FlashIo, RevokePolicy, SecureBootMode,
+    MAX_ROM_FLASH_SIZE,
 };
 use crate::secure_boot::{
-    hash_flash_span, verify_v2_signature_sector, RsaModExp, SecureBootError,
-    SECURE_BOOT_SIG_SECTOR_BYTES,
+    verify_v2_signature_sector_for_span, verify_v2_signature_sector_slots_for_span, RsaModExp,
+    SecureBootError, SECURE_BOOT_SIG_SECTOR_BYTES,
 };
 
 /// Flash offset of the primary partition table (`0x8000`).
@@ -76,7 +77,7 @@ pub const PART_SUBTYPE_DATA_OTA: u8 = 0x00;
 pub const PART_FLAG_ENCRYPTED: u32 = 1 << 0;
 
 /// Maximum number of encrypted non-OTA data partitions tracked in layout.
-pub const MAX_ENCRYPTED_DATA_PARTITIONS: usize = 8;
+pub const MAX_ENCRYPTED_DATA_PARTITIONS: usize = 32;
 
 /// Total SPI flash capacity for ESP32-WROVER 4 MiB modules (`0x0040_0000`).
 pub const FLASH_SIZE_BYTES: u32 = 4 * 1024 * 1024;
@@ -117,6 +118,8 @@ pub enum PartitionError {
     Md5Mismatch,
     /// Requested partition was not found.
     NotFound,
+    /// More than [`MAX_ENCRYPTED_DATA_PARTITIONS`] encrypted data partitions.
+    TooManyEncryptedPartitions,
 }
 
 impl core::fmt::Display for PartitionError {
@@ -126,6 +129,9 @@ impl core::fmt::Display for PartitionError {
             Self::InvalidTable => write!(f, "Invalid partition table structure"),
             Self::Md5Mismatch => write!(f, "Partition table MD5 checksum mismatch"),
             Self::NotFound => write!(f, "Partition not found"),
+            Self::TooManyEncryptedPartitions => {
+                write!(f, "Too many encrypted data partitions (max 32)")
+            }
         }
     }
 }
@@ -146,6 +152,52 @@ pub struct PartitionSpan {
     pub size: u32,
 }
 
+/// Maximum number of data partitions tracked in [`PartitionLayout`].
+pub const MAX_DATA_PARTITIONS: usize = 32;
+
+/// Metadata for a `PART_TYPE_DATA` partition entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataPartitionEntry {
+    /// Partition label bytes (NUL-padded ASCII, up to 16 bytes).
+    pub label: [u8; 16],
+    /// Partition subtype (`0x02` = NVS, `0x01` = PHY, etc.).
+    pub subtype: u8,
+    /// Flash span of the data partition.
+    pub span: PartitionSpan,
+    /// Whether `PART_FLAG_ENCRYPTED` is set.
+    pub encrypted: bool,
+}
+
+impl DataPartitionEntry {
+    const EMPTY: Self = Self {
+        label: [0u8; 16],
+        subtype: 0,
+        span: PartitionSpan { offset: 0, size: 0 },
+        encrypted: false,
+    };
+}
+
+/// Options controlling partition table offset and MD5 validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionParseOpts {
+    /// Flash byte offset of the partition table (`0x8000..=0x20000`).
+    pub table_offset: u32,
+    /// MD5 trailer policy (`Mandatory` or `Optional`).
+    pub md5_policy: crate::config::Md5Policy,
+    /// Reserved flash-encryption journal sectors below `table_offset`.
+    pub journal_sectors: u8,
+}
+
+impl Default for PartitionParseOpts {
+    fn default() -> Self {
+        Self {
+            table_offset: PARTITION_TABLE_OFFSET,
+            md5_policy: crate::config::Md5Policy::Mandatory,
+            journal_sectors: 0,
+        }
+    }
+}
+
 /// Parsed partition layout discovered in flash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionLayout {
@@ -163,11 +215,16 @@ pub struct PartitionLayout {
     pub encrypted_data: [Option<PartitionSpan>; MAX_ENCRYPTED_DATA_PARTITIONS],
     /// Count of encrypted non-OTA data partitions (`0..=8`).
     pub encrypted_data_count: u8,
+    /// All non-OTA data partitions discovered in the table.
+    pub(crate) data_entries: [DataPartitionEntry; MAX_DATA_PARTITIONS],
+    /// Count of valid entries in `data_entries`.
+    pub(crate) data_count: u8,
 }
 
 impl PartitionLayout {
     /// Creates an empty [`PartitionLayout`] with no partitions registered.
     #[must_use]
+    #[inline(never)]
     pub const fn empty() -> Self {
         Self {
             otadata: None,
@@ -177,7 +234,16 @@ impl PartitionLayout {
             ota_count: 0,
             encrypted_data: [None; MAX_ENCRYPTED_DATA_PARTITIONS],
             encrypted_data_count: 0,
+            data_entries: [DataPartitionEntry::EMPTY; MAX_DATA_PARTITIONS],
+            data_count: 0,
         }
+    }
+
+    /// Returns the discovered `PART_TYPE_DATA` entries.
+    #[must_use]
+    pub fn data_partitions(&self) -> &[DataPartitionEntry] {
+        let len = usize::from(self.data_count).min(MAX_DATA_PARTITIONS);
+        self.data_entries.get(..len).unwrap_or(&[])
     }
 }
 
@@ -418,6 +484,7 @@ pub fn encode_md5_entry(entries_bytes: &[u8]) -> [u8; 32] {
 fn process_partition_entries<F: FlashIo>(
     flash: &mut F,
     flash_capacity: u32,
+    table_offset: u32,
     layout: &mut PartitionLayout,
 ) -> Result<(bool, bool, usize), PartitionError> {
     let mut bounce = AlignedBounce64::new();
@@ -427,8 +494,9 @@ fn process_partition_entries<F: FlashIo>(
     let mut spans = [(0u32, 0u32); MAX_PARTITION_ENTRIES];
     let mut seen_types = [(0u8, 0u8); MAX_PARTITION_ENTRIES];
     let mut span_count = 0usize;
+    let min_part_offset = table_offset.saturating_add(0x1000);
     for idx in 0..MAX_PARTITION_ENTRIES {
-        let entry_buf = read_partition_entry(flash, &mut bounce, idx)?;
+        let entry_buf = read_partition_entry_at(flash, &mut bounce, table_offset, idx)?;
         if is_md5_trailer(entry_buf) {
             verify_md5_trailer(entry_buf, md5)?;
             md5_verified = true;
@@ -437,7 +505,8 @@ fn process_partition_entries<F: FlashIo>(
         if is_end_of_table(entry_buf) {
             break;
         }
-        let parsed = parse_partition_entry(entry_buf, flash_capacity)?;
+        let parsed = parse_partition_entry_with_floor(entry_buf, flash_capacity, min_part_offset)?;
+        let label = extract_entry_label(entry_buf);
         md5.update(entry_buf);
         record_partition_span(
             &mut spans,
@@ -453,6 +522,7 @@ fn process_partition_entries<F: FlashIo>(
             parsed.1,
             parsed.3,
             parsed.2,
+            label,
             &mut app_found,
         )?;
     }
@@ -466,27 +536,48 @@ fn process_partition_entries<F: FlashIo>(
 /// [`PartitionError::Md5Mismatch`] if the MD5 trailer is invalid, or
 /// [`PartitionError::InvalidTable`] if any entry or layout invariant fails.
 pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayout, PartitionError> {
-    let flash_capacity = flash.capacity_bytes();
-    crate::soc::ensure(flash_capacity > 0, PartitionError::InvalidTable)?;
+    parse_partition_table_with_opts(flash, PartitionParseOpts::default())
+}
+
+/// Reads and parses the flash partition table using custom [`PartitionParseOpts`].
+///
+/// # Errors
+/// Returns [`PartitionError`] on invalid options, flash read failure, MD5
+/// mismatch, or invalid entry/layout invariants.
+pub fn parse_partition_table_with_opts<F: FlashIo>(
+    flash: &mut F,
+    opts: PartitionParseOpts,
+) -> Result<PartitionLayout, PartitionError> {
     crate::soc::ensure(
-        flash_capacity <= MAX_ROM_FLASH_SIZE,
+        opts.table_offset.is_multiple_of(0x1000)
+            && opts.table_offset >= 0x2000
+            && opts.table_offset <= 0x2_0000,
         PartitionError::InvalidTable,
     )?;
+    let flash_capacity = flash.capacity_bytes();
+    crate::soc::ensure(
+        flash_capacity > 0 && flash_capacity <= MAX_ROM_FLASH_SIZE,
+        PartitionError::InvalidTable,
+    )?;
+    flash.set_write_floor(crate::rom_boundary::min_writable_flash_offset(
+        opts.table_offset,
+    ));
     let mut layout = PartitionLayout::empty();
     let (app_found, md5_verified, _span_count) =
-        process_partition_entries(flash, flash_capacity, &mut layout)?;
-    verify_partition_layout(&layout, app_found, md5_verified)?;
+        process_partition_entries(flash, flash_capacity, opts.table_offset, &mut layout)?;
+    verify_partition_layout(&layout, app_found, md5_verified, opts.md5_policy)?;
     Ok(layout)
 }
 
-fn read_partition_entry<'a, F: FlashIo>(
+fn read_partition_entry_at<'a, F: FlashIo>(
     flash: &mut F,
     bounce: &'a mut AlignedBounce64,
+    table_offset: u32,
     idx: usize,
 ) -> Result<&'a [u8], PartitionError> {
     let byte_offset = idx.checked_mul(32).ok_or(PartitionError::InvalidTable)?;
     let chunk_offset = u32::try_from(byte_offset).map_err(|_| PartitionError::InvalidTable)?;
-    let read_addr = PARTITION_TABLE_OFFSET
+    let read_addr = table_offset
         .checked_add(chunk_offset)
         .ok_or(PartitionError::InvalidTable)?;
     let entry_buf = bounce
@@ -518,9 +609,18 @@ fn verify_md5_trailer(entry: &[u8], md5: Md5Hasher) -> Result<(), PartitionError
     Ok(())
 }
 
-fn parse_partition_entry(
+fn extract_entry_label(entry: &[u8]) -> [u8; 16] {
+    let mut label = [0u8; 16];
+    if let Some(src) = entry.get(12..28) {
+        label.copy_from_slice(src);
+    }
+    label
+}
+
+fn parse_partition_entry_with_floor(
     entry: &[u8],
     flash_capacity: u32,
+    min_offset: u32,
 ) -> Result<(u8, u8, PartitionSpan, u32), PartitionError> {
     let magic = read_le_u16(entry, 0..2)?;
     crate::soc::ensure(magic == PARTITION_MAGIC, PartitionError::InvalidTable)?;
@@ -532,7 +632,7 @@ fn parse_partition_entry(
     let flags = read_le_u32(entry, 28..32)?;
 
     crate::soc::ensure(size > 0, PartitionError::InvalidTable)?;
-    crate::soc::ensure(offset >= MIN_PARTITION_OFFSET, PartitionError::InvalidTable)?;
+    crate::soc::ensure(offset >= min_offset, PartitionError::InvalidTable)?;
     let end = offset
         .checked_add(size)
         .ok_or(PartitionError::InvalidTable)?;
@@ -617,16 +717,30 @@ fn assign_partition_slot(
     subtype: u8,
     flags: u32,
     span: PartitionSpan,
+    label: [u8; 16],
     app_found: &mut bool,
 ) -> Result<(), PartitionError> {
+    if ptype == PART_TYPE_DATA {
+        let data_idx = usize::from(layout.data_count);
+        if let Some(slot) = layout.data_entries.get_mut(data_idx) {
+            *slot = DataPartitionEntry {
+                label,
+                subtype,
+                span,
+                encrypted: (flags & PART_FLAG_ENCRYPTED) != 0,
+            };
+            layout.data_count += 1;
+        }
+    }
     if ptype == PART_TYPE_DATA && subtype == PART_SUBTYPE_DATA_OTA {
         layout.otadata = Some(span);
     } else if ptype == PART_TYPE_DATA && (flags & PART_FLAG_ENCRYPTED) != 0 {
         let idx = layout.encrypted_data_count as usize;
-        if let Some(enc_slot) = layout.encrypted_data.get_mut(idx) {
-            *enc_slot = Some(span);
-            layout.encrypted_data_count += 1;
-        }
+        let Some(enc_slot) = layout.encrypted_data.get_mut(idx) else {
+            return Err(PartitionError::TooManyEncryptedPartitions);
+        };
+        *enc_slot = Some(span);
+        layout.encrypted_data_count += 1;
     } else if ptype == PART_TYPE_APP && subtype == PART_SUBTYPE_FACTORY {
         layout.factory = Some(span);
         *app_found = true;
@@ -653,9 +767,11 @@ fn verify_partition_layout(
     layout: &PartitionLayout,
     app_found: bool,
     md5_verified: bool,
+    md5_policy: crate::config::Md5Policy,
 ) -> Result<(), PartitionError> {
     crate::soc::ensure(app_found, PartitionError::InvalidTable)?;
-    crate::soc::ensure(md5_verified, PartitionError::Md5Mismatch)?;
+    let md5_ok = md5_verified || matches!(md5_policy, crate::config::Md5Policy::Optional);
+    crate::soc::ensure(md5_ok, PartitionError::Md5Mismatch)?;
     crate::soc::ensure(
         usize::from(layout.ota_count) <= layout.ota_slots.len(),
         PartitionError::InvalidTable,
@@ -666,11 +782,64 @@ fn verify_partition_layout(
     Ok(())
 }
 
-/// Verifies a Secure Boot v2 signature sector for the 4 KiB partition table.
+/// Verifies a Secure Boot v2 signature sector for the 4 KiB partition table
+/// stored at `part_offset`.
 ///
-/// Hashes `4096` bytes starting at [`PARTITION_TABLE_OFFSET`] (`0x8000`) and
-/// checks the signature block at `sig_offset` against eFuse BLK2 when
-/// [`SecureBootMode::V2`] is active.
+/// Hashes `4096` bytes starting at `part_offset` (SHA-256 or SHA-384 as
+/// required by the signature block) and checks the signature block at
+/// `sig_offset` against eFuse key digest slots when [`SecureBootMode::V2`] is
+/// active.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError`] if `part_offset` or `sig_offset` is not 4 KiB
+/// aligned, reading flash fails, or signature verification fails.
+pub fn verify_partition_table_v2_signature_at<F, E, R>(
+    flash: &mut F,
+    efuse: &mut E,
+    rsa: &mut R,
+    part_offset: u32,
+    sig_offset: u32,
+) -> Result<(), SecureBootError>
+where
+    F: FlashIo,
+    E: EfuseControl,
+    R: RsaModExp,
+{
+    crate::soc::ensure(
+        part_offset.is_multiple_of(0x1000),
+        SecureBootError::OutOfBounds,
+    )?;
+    crate::soc::ensure(
+        sig_offset.is_multiple_of(0x1000),
+        SecureBootError::OutOfBounds,
+    )?;
+    if efuse.read_secure_boot_mode() != SecureBootMode::V2 {
+        return Ok(());
+    }
+    let span = (part_offset, SECURE_BOOT_SIG_SECTOR_BYTES);
+    let slots = efuse.read_secure_boot_v2_slots();
+    if slots.iter().any(|s| s.active) {
+        verify_v2_signature_sector_slots_for_span(
+            flash,
+            efuse,
+            rsa,
+            span,
+            sig_offset,
+            RevokePolicy::Conservative,
+        )
+    } else {
+        let mut key_digest = [0u8; 32];
+        efuse.read_secure_boot_key_digest(&mut key_digest);
+        verify_v2_signature_sector_for_span(flash, rsa, span, sig_offset, &key_digest)
+    }
+}
+
+/// Verifies a Secure Boot v2 signature sector for the 4 KiB partition table at
+/// [`PARTITION_TABLE_OFFSET`] (`0x8000`).
+///
+/// Delegates to [`verify_partition_table_v2_signature_at`] with
+/// [`PARTITION_TABLE_OFFSET`].
 ///
 /// # Errors
 ///
@@ -687,14 +856,7 @@ where
     E: EfuseControl,
     R: RsaModExp,
 {
-    if efuse.read_secure_boot_mode() != SecureBootMode::V2 {
-        return Ok(());
-    }
-    let mut key_digest = [0u8; 32];
-    efuse.read_secure_boot_key_digest(&mut key_digest);
-    let table_digest =
-        hash_flash_span(flash, PARTITION_TABLE_OFFSET, SECURE_BOOT_SIG_SECTOR_BYTES)?;
-    verify_v2_signature_sector(flash, rsa, sig_offset, &key_digest, &table_digest)
+    verify_partition_table_v2_signature_at(flash, efuse, rsa, PARTITION_TABLE_OFFSET, sig_offset)
 }
 
 #[cfg(test)]
@@ -1148,7 +1310,8 @@ mod tests {
         let mut idx = 1;
         while idx < entries {
             let offset = 0x100000 + (idx as u32) * 0x1000;
-            let e = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_SPIFFS, offset, 0x1000);
+            let mut e = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_SPIFFS, offset, 0x1000);
+            e[28..32].copy_from_slice(&0u32.to_le_bytes());
             raw[idx * 32..(idx + 1) * 32].copy_from_slice(&e);
             idx += 1;
         }
@@ -1321,6 +1484,122 @@ mod tests {
         assert_eq!(
             parse_partition_table(&mut flash),
             Err(PartitionError::InvalidTable)
+        );
+    }
+
+    #[test]
+    fn parse_partition_table_with_opts_supports_raised_offsets_and_optional_md5() {
+        let mut raw = [0xFFu8; 96];
+        let mut nvs = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_NVS, 0x1_1000, 0x4000);
+        nvs[12..15].copy_from_slice(b"nvs");
+        let app = make_entry(PART_TYPE_APP, PART_SUBTYPE_FACTORY, 0x2_0000, 0x10_0000);
+        raw[0..32].copy_from_slice(&nvs);
+        raw[32..64].copy_from_slice(&app);
+
+        let mut flash = MockFlash::<32>::with_capacity_bytes(FLASH_SIZE_BYTES);
+        flash.write_raw(0xD000, &raw).expect("write at 0xD000");
+
+        let mandatory_opts = PartitionParseOpts {
+            table_offset: 0xD000,
+            md5_policy: crate::config::Md5Policy::Mandatory,
+            journal_sectors: 0,
+        };
+        assert_eq!(
+            parse_partition_table_with_opts(&mut flash, mandatory_opts),
+            Err(PartitionError::Md5Mismatch)
+        );
+
+        let optional_opts = PartitionParseOpts {
+            table_offset: 0xD000,
+            md5_policy: crate::config::Md5Policy::Optional,
+            journal_sectors: 0,
+        };
+        let layout = parse_partition_table_with_opts(&mut flash, optional_opts)
+            .expect("optional MD5 at 0xD000 succeeds");
+        assert_eq!(layout.data_partitions().len(), 1);
+        assert_eq!(&layout.data_partitions()[0].label[..3], b"nvs");
+        assert_eq!(layout.factory.map(|s| s.offset), Some(0x2_0000));
+    }
+
+    #[test]
+    fn verify_partition_table_v2_signature_at_custom_offset_hashes_part_offset() {
+        let mut flash = MockFlash::<16>::new();
+        let mut table = [0xFFu8; 64];
+        let factory = make_entry(PART_TYPE_APP, PART_SUBTYPE_FACTORY, 0x2_0000, 0x10_0000);
+        let md5 = encode_md5_entry(&factory);
+        table[0..32].copy_from_slice(&factory);
+        table[32..64].copy_from_slice(&md5);
+        flash.write_raw(0xD000, &table).expect("write table 0xD000");
+
+        // Build ESP-IDF v5.5 version 0x03 P-256 signature block over [0xD000..0xE000).
+        let digest: [u8; 32] = [
+            0xe3, 0x58, 0x31, 0xe3, 0xff, 0x3e, 0x27, 0x36, 0x86, 0xd0, 0x2c, 0x85, 0xa9, 0x99,
+            0x3d, 0x1a, 0x40, 0x12, 0xd2, 0xd3, 0xd4, 0x86, 0xbe, 0xdc, 0x8a, 0x66, 0x9f, 0x08,
+            0x9e, 0xcd, 0xe6, 0xba,
+        ];
+        let qx_be: [u8; 32] = [
+            0x60, 0xfe, 0xd4, 0xba, 0x25, 0x5a, 0x9d, 0x31, 0xc9, 0x61, 0xeb, 0x74, 0xc6, 0x35,
+            0x6d, 0x68, 0xc0, 0x49, 0xb8, 0x92, 0x3b, 0x61, 0xfa, 0x6c, 0xe6, 0x69, 0x62, 0x2e,
+            0x60, 0xf2, 0x9f, 0xb6,
+        ];
+        let qy_be: [u8; 32] = [
+            0x79, 0x03, 0xfe, 0x10, 0x08, 0xb8, 0xbc, 0x99, 0xa4, 0x1a, 0xe9, 0xe9, 0x56, 0x28,
+            0xbc, 0x64, 0xf2, 0xf1, 0xb2, 0x0c, 0x2d, 0x7e, 0x9f, 0x51, 0x77, 0xa3, 0xc2, 0x94,
+            0xd4, 0x46, 0x22, 0x99,
+        ];
+        let r_be: [u8; 32] = [
+            0x55, 0x16, 0x60, 0x97, 0x0e, 0xa2, 0xe8, 0x53, 0x7f, 0x7d, 0x8a, 0xac, 0xb0, 0x79,
+            0xcf, 0x0f, 0xad, 0x90, 0xb2, 0x57, 0x7d, 0x1d, 0xf4, 0xef, 0x74, 0xbd, 0x82, 0x19,
+            0x22, 0x70, 0x85, 0x89,
+        ];
+        let s_be: [u8; 32] = [
+            0x93, 0x4a, 0xb3, 0x6c, 0x25, 0xce, 0xde, 0xfc, 0x95, 0x51, 0xd2, 0x3b, 0xb0, 0xeb,
+            0x04, 0xcf, 0x97, 0xd6, 0x9e, 0xfc, 0x0e, 0x07, 0xbd, 0xcf, 0x28, 0xe9, 0x77, 0xa7,
+            0x69, 0x15, 0x70, 0x1c,
+        ];
+        let mut sig_blk = [0u8; crate::secure_boot::SECURE_BOOT_V2_SIG_BLOCK_BYTES];
+        sig_blk[0] = crate::secure_boot::SECURE_BOOT_V2_MAGIC;
+        sig_blk[1] = crate::secure_boot::SECURE_BOOT_V2_ECDSA_VERSION;
+        sig_blk[2] = crate::secure_boot::SECURE_BOOT_V2_SHA256;
+        sig_blk[4..36].copy_from_slice(&digest);
+        sig_blk[36] = 2;
+        sig_blk[37..69].copy_from_slice(&qx_be);
+        sig_blk[37..69].reverse();
+        sig_blk[69..101].copy_from_slice(&qy_be);
+        sig_blk[69..101].reverse();
+        sig_blk[101..133].copy_from_slice(&r_be);
+        sig_blk[101..133].reverse();
+        sig_blk[133..165].copy_from_slice(&s_be);
+        sig_blk[133..165].reverse();
+        let crc = crate::secure_boot::crc32_ieee(&sig_blk[..1196]).to_le_bytes();
+        sig_blk[1196..1200].copy_from_slice(&crc);
+        flash.write_raw(0xE000, &sig_blk).expect("write sig 0xE000");
+
+        let mut sha = crate::image_verify::Sha256::new();
+        sha.update(&sig_blk[36..101]);
+        let mut efuse = crate::rom_boundary::MockEfuse::new();
+        efuse.secure_boot_mode = SecureBootMode::V2;
+        efuse.secure_boot_key_digest = sha.finalize();
+        let mut rsa = crate::secure_boot::SoftwareRsa;
+
+        assert_eq!(
+            verify_partition_table_v2_signature_at(
+                &mut flash, &mut efuse, &mut rsa, 0xD000, 0xE000
+            ),
+            Ok(())
+        );
+        // Legacy default 0x8000 offset must fail with DigestMismatch.
+        assert_eq!(
+            verify_partition_table_v2_signature(&mut flash, &mut efuse, &mut rsa, 0xE000),
+            Err(SecureBootError::DigestMismatch)
+        );
+        // Flipping a byte inside [0xD000..0xE000) must fail with DigestMismatch.
+        flash.write_raw(0xD010, &[0x00]).expect("tamper table");
+        assert_eq!(
+            verify_partition_table_v2_signature_at(
+                &mut flash, &mut efuse, &mut rsa, 0xD000, 0xE000
+            ),
+            Err(SecureBootError::DigestMismatch)
         );
     }
 }

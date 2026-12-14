@@ -9,13 +9,29 @@ description = "Pure-Rust 2nd-stage bootloader for ESP32-WROVER"
 default = ["log-none"]
 log-none = []
 log-error = []
-log-info = ["log-error"]
-secboot-v1 = []
+# DEVIATION R8-9: Compile-time log-level features for IRAM budgeting. Approved by Jose Molina on 2026-12-13.
+log-warn = ["log-error"]
+log-info = ["log-warn"]
+log-debug = ["log-info"]
+log-verbose = ["log-debug"]
+# DEVIATION R8-9: Compile-time profile features for IRAM budgeting. Approved by Jose Molina on 2026-12-13.
+profile-flash-enc = []
+profile-secboot-v1 = []
+profile-secboot-v2 = []
+profile-factory-reset = []
+profile-fast-deepsleep = []
+profile-console-usb-jtag = []
+secboot-v1 = ["profile-secboot-v1"]
 esp32 = []
 esp32s2 = []
 esp32s3 = []
+# DEVIATION R8-9: Four new SoC Cargo features for compile-time target selection. Approved by Jose Molina on 2026-12-13.
+esp32c2 = []
 esp32c3 = []
+esp32c5 = []
 esp32c6 = []
+esp32h2 = []
+esp32p4 = []
 
 [lints]
 workspace = true

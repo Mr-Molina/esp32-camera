@@ -13,7 +13,9 @@ members = [
     "crates/esp32-cam-rf-clock",
     "crates/esp-wifi-sys-esp32-seam",
     "crates/esp32-cam-wpa2",
+    "crates/esp32-cam-eap",
     "crates/esp32-cam-wifi-mac",
+    "crates/esp32-cam-wifi-mesh",
 ]
 
 [workspace.package]

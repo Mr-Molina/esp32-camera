@@ -8,6 +8,9 @@ description = "Pure-Rust RF/clock, regulatory, NVS, and printf compatibility lay
 
 [dependencies]
 
+[features]
+sys-logs = []
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 static_mut_refs = "deny"

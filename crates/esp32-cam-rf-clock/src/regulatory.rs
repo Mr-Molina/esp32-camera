@@ -3,6 +3,8 @@
 //! Extracted verbatim from ESP-IDF v5.5.4 (`esp-wifi-sys-esp32-0.3.0`)
 //! `libregulatory.a:esp_wifi_regulatory.c.obj` and `libespnow.a:manatick.o`.
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
 /// Exact 552-byte Wi-Fi regulatory domain lookup table bytes.
 pub const REGDOMAIN_TABLE_BYTES: [u8; 552] = [
     0x30, 0x31, 0x00, 0x45, 0x55, 0x0a, 0x41, 0x44, 0x0a, 0x41, 0x45, 0x0a, 0x41, 0x46, 0x0a, 0x41,
@@ -83,14 +85,40 @@ pub static REGULATORY_DATA: RegulatoryDataBlock = RegulatoryDataBlock(REGULATORY
 /// Default Espressif vendor OUI (`18:FE:34`) used by ESP-NOW vendor frames.
 pub const ESPNOW_USER_OUI_BYTES: [u8; 3] = [0x18, 0xfe, 0x34];
 
-/// Linker-visible `.data` vendor OUI referenced by `libnet80211.a`.
-#[allow(non_upper_case_globals)]
+/// 3-byte atomic wrapper preserving the exact `.data.g_espnow_user_oui` ABI
+/// layout without exposing an unsynchronized `static mut`.
+#[repr(transparent)]
+pub struct AtomicOui([AtomicU8; 3]);
+
+impl AtomicOui {
+    /// Creates an [`AtomicOui`] initialized with `bytes`.
+    #[must_use]
+    pub const fn new(bytes: [u8; 3]) -> Self {
+        Self([
+            AtomicU8::new(bytes[0]),
+            AtomicU8::new(bytes[1]),
+            AtomicU8::new(bytes[2]),
+        ])
+    }
+
+    /// Loads the 3-byte vendor OUI atomically.
+    #[must_use]
+    pub fn load(&self) -> [u8; 3] {
+        [
+            self.0[0].load(Ordering::Relaxed),
+            self.0[1].load(Ordering::Relaxed),
+            self.0[2].load(Ordering::Relaxed),
+        ]
+    }
+}
+
+/// Linker-visible `.data` vendor OUI (`g_espnow_user_oui`) referenced by `libnet80211.a`.
 #[cfg_attr(
     target_arch = "xtensa",
-    no_mangle,
+    export_name = "g_espnow_user_oui",
     link_section = ".data.g_espnow_user_oui"
 )]
-pub static mut g_espnow_user_oui: [u8; 3] = ESPNOW_USER_OUI_BYTES;
+pub static ESPNOW_USER_OUI: AtomicOui = AtomicOui::new(ESPNOW_USER_OUI_BYTES);
 
 #[cfg(test)]
 mod tests {
@@ -167,12 +195,22 @@ mod tests {
     #[test]
     fn espnow_user_oui_matches_espressif_bytes() {
         assert_eq!(
+            mem::size_of::<AtomicOui>(),
+            3,
+            "AtomicOui size must be 3 bytes"
+        );
+        assert_eq!(
+            mem::align_of::<AtomicOui>(),
+            1,
+            "AtomicOui align must be 1 byte"
+        );
+        assert_eq!(
             ESPNOW_USER_OUI_BYTES.len(),
             3,
             "g_espnow_user_oui must be 3 bytes"
         );
         assert_eq!(
-            ESPNOW_USER_OUI_BYTES,
+            ESPNOW_USER_OUI.load(),
             [0x18, 0xfe, 0x34],
             "OUI bytes must match 18:FE:34"
         );

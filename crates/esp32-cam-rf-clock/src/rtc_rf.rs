@@ -76,7 +76,8 @@ struct RmwStep {
     or_mask: u32,
 }
 
-const COEX_BT_HIGH_PRIO_STEPS: [RmwStep; 13] = [
+#[cfg_attr(target_arch = "xtensa", link_section = ".dram1.rodata")]
+static COEX_BT_HIGH_PRIO_STEPS: [RmwStep; 13] = [
     RmwStep {
         addr: COEX_SLC_0x3FF5C080_REG,
         and_mask: 0xFFFF_FF3F,
@@ -144,6 +145,7 @@ const COEX_BT_HIGH_PRIO_STEPS: [RmwStep; 13] = [
     },
 ];
 
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[inline]
 fn rmw_u32<R: RegOps>(regs: &mut R, addr: u32, and_mask: u32, or_mask: u32) {
     let next = (regs.read_u32(addr) & and_mask) | or_mask;
@@ -151,8 +153,9 @@ fn rmw_u32<R: RegOps>(regs: &mut R, addr: u32, and_mask: u32, or_mask: u32) {
 }
 
 /// Executes the 13 ordered coexistence high-priority RMW steps via `regs`.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 pub fn coex_bt_high_prio_ops<R: RegOps>(regs: &mut R) {
-    for step in COEX_BT_HIGH_PRIO_STEPS {
+    for &step in &COEX_BT_HIGH_PRIO_STEPS {
         rmw_u32(regs, step.addr, step.and_mask, step.or_mask);
     }
 }
@@ -162,6 +165,7 @@ pub fn coex_bt_high_prio_ops<R: RegOps>(regs: &mut R) {
 /// Mirrors `librtc.a:rtc_analog.o:temprature_sens_read` with the exact 11
 /// ordered register accesses and microsecond delays (`100` us, `2` us),
 /// returning `SENS_TSENS_OUT` (`bits [29:22]`).
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[must_use]
 pub fn temprature_sens_read_ops<R: RegOps>(regs: &mut R) -> u8 {
     rmw_u32(regs, SENS_SAR_TSENS_CTRL_REG, 0xFF00_FFFF, 0x0002_0000);
@@ -180,6 +184,8 @@ pub fn temprature_sens_read_ops<R: RegOps>(regs: &mut R) -> u8 {
 
 /// Returns `true` iff `addr` is 4-byte aligned and belongs to the verified
 /// ESP32 COEX/TSENS MMIO register allowlist for reads.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+#[inline(always)]
 #[must_use]
 #[allow(non_upper_case_globals)]
 pub const fn is_valid_mmio_read_addr(addr: u32) -> bool {
@@ -203,6 +209,8 @@ pub const fn is_valid_mmio_read_addr(addr: u32) -> bool {
 
 /// Returns `true` iff `addr` is 4-byte aligned and belongs to the verified
 /// writable ESP32 COEX/TSENS MMIO register allowlist.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+#[inline(always)]
 #[must_use]
 #[allow(non_upper_case_globals)]
 pub const fn is_valid_mmio_write_addr(addr: u32) -> bool {
@@ -224,12 +232,14 @@ pub const fn is_valid_mmio_write_addr(addr: u32) -> bool {
 }
 
 /// Lightweight `#![no_std]` atomic spinlock serializing dual-core and same-core
-/// ISR access to COEX MMIO RMW sequences and the TSENS FSM.
+/// access to COEX MMIO RMW sequences and the TSENS FSM.
 ///
-/// On Xtensa, acquiring the lock masks local interrupts (`rsil 15`) before
-/// spinning so a same-core ISR or higher-priority task cannot preempt the lock
-/// holder and deadlock on re-entry; dropping [`SpinLockGuard`] releases the
-/// lock and restores the saved `PS` interrupt level (`wsr.ps` + `rsync`).
+/// On Xtensa, [`AtomicSpinLock::lock`] masks local interrupts to
+/// `XCHAL_EXCM_LEVEL` (`rsil 3`, matching ESP-IDF `portENTER_CRITICAL`) so
+/// level-4/5 cross-core stall interrupts remain serviceable, and restores `PS`
+/// during contention backoff rather than spinning with interrupts masked.
+/// [`AtomicSpinLock::lock_unmasked`] serializes task-context callers without
+/// masking local interrupts across long settling delays.
 #[cfg(any(target_arch = "xtensa", test))]
 struct AtomicSpinLock {
     locked: AtomicBool,
@@ -239,7 +249,7 @@ struct AtomicSpinLock {
 struct SpinLockGuard<'a> {
     lock: &'a AtomicSpinLock,
     #[cfg(target_arch = "xtensa")]
-    saved_ps: u32,
+    saved_ps: Option<u32>,
 }
 
 #[cfg(any(target_arch = "xtensa", test))]
@@ -250,26 +260,80 @@ impl AtomicSpinLock {
         }
     }
 
+    #[cfg(target_arch = "xtensa")]
+    #[link_section = ".iram1.text"]
+    #[inline(always)]
+    fn mask_excm_level() -> u32 {
+        let ps: u32;
+        // JUSTIFICATION: Masks local Xtensa interrupts to `XCHAL_EXCM_LEVEL`
+        // (level 3) before acquiring `COEX_LOCK` so same-core ISRs at levels
+        // 1..=3 cannot re-enter while level 4/5 cross-core stall interrupts
+        // remain serviceable.
+        // SAFETY:
+        // 1. Alignment & Non-null: Register-only `rsil` instruction.
+        // 2. Memory layout: Architectural Xtensa LX6 status register op.
+        // 3. Provenance: Valid privileged instruction on bare-metal ESP32.
+        // 4. Aliasing: Touches no Rust memory.
+        // 5. Volatile semantics: `asm!` without `nomem` prevents reordering
+        //    critical-section accesses before interrupt masking.
+        // 6. Panic safety: Cannot unwind; `restore_ps` restores `PS`.
+        unsafe {
+            core::arch::asm!("rsil {0}, 3", out(reg) ps, options(nostack));
+        }
+        ps
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    #[link_section = ".iram1.text"]
+    #[inline(always)]
+    fn restore_ps(ps: u32) {
+        // JUSTIFICATION: Restores the saved Xtensa `PS` interrupt level after
+        // leaving a masked critical section or during contention backoff.
+        // SAFETY:
+        // 1. Alignment & Non-null: Register-only instruction; no memory
+        //    operand.
+        // 2. Memory layout: Architectural Xtensa `wsr.ps` + `rsync`.
+        // 3. Provenance: `ps` was captured by `rsil 3` in `mask_excm_level`.
+        // 4. Aliasing: Touches no Rust memory; restores local core `PS`.
+        // 5. Volatile semantics: `asm!` without `nomem` orders prior stores
+        //    before re-enabling interrupts.
+        // 6. Panic safety: Cannot unwind.
+        unsafe {
+            core::arch::asm!(
+                "wsr.ps {0}",
+                "rsync",
+                in(reg) ps,
+                options(nostack),
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn lock(&self) -> SpinLockGuard<'_> {
-        #[cfg(target_arch = "xtensa")]
-        let saved_ps: u32 = {
-            let ps: u32;
-            // JUSTIFICATION: Masks local Xtensa interrupts to level 15 before
-            // acquiring the spinlock to prevent single-core ISR/preemption
-            // deadlock on `COEX_LOCK` or `TSENS_LOCK` (`M-103`).
-            // SAFETY:
-            // 1. Alignment & Non-null: Register-only `rsil` instruction.
-            // 2. Memory layout: Architectural Xtensa LX6 status register op.
-            // 3. Provenance: Valid privileged instruction on bare-metal ESP32.
-            // 4. Aliasing: Touches no Rust memory.
-            // 5. Volatile semantics: `asm!` without `nomem` prevents reordering
-            //    critical-section accesses before interrupt masking.
-            // 6. Panic safety: Cannot unwind; `SpinLockGuard::drop` restores PS.
-            unsafe {
-                core::arch::asm!("rsil {0}, 15", out(reg) ps, options(nostack));
+        loop {
+            #[cfg(target_arch = "xtensa")]
+            let saved_ps = Self::mask_excm_level();
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return SpinLockGuard {
+                    lock: self,
+                    #[cfg(target_arch = "xtensa")]
+                    saved_ps: Some(saved_ps),
+                };
             }
-            ps
-        };
+            #[cfg(target_arch = "xtensa")]
+            Self::restore_ps(saved_ps);
+            while self.locked.load(Ordering::Relaxed) {
+                hint::spin_loop();
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn lock_unmasked(&self) -> SpinLockGuard<'_> {
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -282,7 +346,7 @@ impl AtomicSpinLock {
         SpinLockGuard {
             lock: self,
             #[cfg(target_arch = "xtensa")]
-            saved_ps,
+            saved_ps: None,
         }
     }
 
@@ -297,30 +361,12 @@ impl AtomicSpinLock {
 
 #[cfg(any(target_arch = "xtensa", test))]
 impl Drop for SpinLockGuard<'_> {
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
         #[cfg(target_arch = "xtensa")]
-        {
-            let ps = self.saved_ps;
-            // JUSTIFICATION: Restores the saved Xtensa `PS` interrupt level
-            // after leaving the spinlock critical section (`M-103`).
-            // SAFETY:
-            // 1. Alignment & Non-null: Register-only instruction; no memory
-            //    operand.
-            // 2. Memory layout: Architectural Xtensa `wsr.ps` + `rsync`.
-            // 3. Provenance: `ps` was captured by `rsil 15` in `lock()`.
-            // 4. Aliasing: Touches no Rust memory; restores local core `PS`.
-            // 5. Volatile semantics: `asm!` without `nomem` orders the
-            //    `Release` store before re-enabling interrupts.
-            // 6. Panic safety: Cannot unwind.
-            unsafe {
-                core::arch::asm!(
-                    "wsr.ps {0}",
-                    "rsync",
-                    in(reg) ps,
-                    options(nostack),
-                );
-            }
+        if let Some(ps) = self.saved_ps {
+            AtomicSpinLock::restore_ps(ps);
         }
     }
 }
@@ -331,14 +377,13 @@ static COEX_LOCK: AtomicSpinLock = AtomicSpinLock::new();
 #[cfg(target_arch = "xtensa")]
 static TSENS_LOCK: AtomicSpinLock = AtomicSpinLock::new();
 
-// JUSTIFICATION: Declares ESP32 ROM `ets_delay_us` and ESP-IDF DPORT register
-// read helper linked on Xtensa targets for TSENS timing and safe DPORT reads.
-// SAFETY: Both symbols use the standard C ABI, take plain `u32` value
-// arguments, and never unwind across FFI.
+// JUSTIFICATION: Declares ESP32 ROM `ets_delay_us` linked on Xtensa targets
+// for TSENS FSM settling delays.
+// SAFETY: Uses the standard C ABI, takes a plain `u32` value argument, and
+// never unwinds across FFI.
 #[cfg(target_arch = "xtensa")]
 extern "C" {
     fn ets_delay_us(us: u32);
-    fn esp_dport_access_reg_read(reg: u32) -> u32;
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -346,20 +391,30 @@ struct HwRegOps;
 
 #[cfg(target_arch = "xtensa")]
 impl RegOps for HwRegOps {
+    #[link_section = ".iram1.text"]
     #[inline]
     fn read_u32(&self, addr: u32) -> u32 {
         if !is_valid_mmio_read_addr(addr) {
             return 0;
         }
-        // JUSTIFICATION: `esp_dport_access_reg_read` is the ESP-IDF DPORT/RTC
-        // FFI read primitive required on ESP32 Xtensa silicon.
+        // JUSTIFICATION: All allowlisted COEX/TSENS addresses lie in non-DPORT
+        // APB/RTC/MAC/BB/FE space (`0x3FF4_8844..=0x6003_3D40`), so direct
+        // volatile MMIO reads bracketed by `memw` avoid cross-core DPORT stall
+        // deadlocks while preserving strict peripheral ordering.
         // SAFETY:
         // 1. Address validity: `is_valid_mmio_read_addr` verified 4-byte
-        //    alignment and membership in the COEX/TSENS MMIO allowlist.
-        // 2. ABI & unwind: `extern "C"` helper is leaf-like and never unwinds.
-        unsafe { esp_dport_access_reg_read(addr) }
+        //    alignment and membership in the non-DPORT COEX/TSENS allowlist.
+        // 2. Volatile & barriers: leading and trailing `memw` + `read_volatile`
+        //    prevent compiler reordering and posted-write skew.
+        unsafe {
+            core::arch::asm!("memw", options(nostack, preserves_flags));
+            let val = ptr::read_volatile(addr as *const u32);
+            core::arch::asm!("memw", options(nostack, preserves_flags));
+            val
+        }
     }
 
+    #[link_section = ".iram1.text"]
     #[inline]
     fn write_u32(&mut self, addr: u32, val: u32) {
         if !is_valid_mmio_write_addr(addr) {
@@ -381,19 +436,22 @@ impl RegOps for HwRegOps {
         }
     }
 
+    #[link_section = ".iram1.text"]
     #[inline]
     fn delay_us(&mut self, us: u32) {
         // JUSTIFICATION: Flushes posted RTC/APB register writes via `memw` and
-        // a DPORT read-back barrier before ROM `ets_delay_us` busy-waits for
-        // the temperature sensor FSM settling interval.
+        // a direct volatile read-back barrier of `SENS_SAR_TSENS_CTRL_REG`
+        // (non-DPORT RTC space) before ROM `ets_delay_us` busy-waits for the
+        // temperature sensor FSM settling interval.
         // SAFETY:
         // 1. Read-back target: `SENS_SAR_TSENS_CTRL_REG` is a verified 4-byte
-        //    aligned side-effect-free control register.
+        //    aligned side-effect-free control register outside DPORT range.
         // 2. Value argument: `us` is a plain `u32` with no pointer aliasing.
         // 3. ABI & unwind: ROM busy-wait helper never panics or unwinds.
         unsafe {
             core::arch::asm!("memw", options(nostack, preserves_flags));
-            let _ = esp_dport_access_reg_read(SENS_SAR_TSENS_CTRL_REG);
+            let _ = ptr::read_volatile(SENS_SAR_TSENS_CTRL_REG as *const u32);
+            core::arch::asm!("memw", options(nostack, preserves_flags));
             ets_delay_us(us);
         }
     }
@@ -403,14 +461,15 @@ impl RegOps for HwRegOps {
 ///
 /// # Safety
 /// Caller must ensure ESP32 DPORT/MAC/BB clocks are enabled. Dual-core RMW
-/// serialization is enforced internally by `COEX_LOCK`.
+/// serialization is enforced internally by `COEX_LOCK` (masking local
+/// interrupts to `XCHAL_EXCM_LEVEL` / level 3).
 // JUSTIFICATION: C radio blobs (`libnet80211.a:ieee80211_ioctl.o`) resolve
 // the unmangled `coex_bt_high_prio` symbol across the C ABI boundary.
 // SAFETY: Acquires `COEX_LOCK` and delegates to `coex_bt_high_prio_ops` using
 // `HwRegOps` under the caller's `# Safety` hardware-clock precondition.
 #[cfg(target_arch = "xtensa")]
 #[no_mangle]
-#[link_section = ".text.coex_bt_high_prio"]
+#[link_section = ".iram1.text"]
 pub unsafe extern "C" fn coex_bt_high_prio() {
     let _guard = COEX_LOCK.lock();
     let mut hw = HwRegOps;
@@ -420,18 +479,20 @@ pub unsafe extern "C" fn coex_bt_high_prio() {
 /// C ABI compatibility shim for `librtc.a:rtc_analog.o:temprature_sens_read`.
 ///
 /// # Safety
-/// Caller must ensure ESP32 RTC/SAR/DPORT clocks are active. Dual-core and
-/// same-core ISR TSENS FSM serialization is enforced internally by `TSENS_LOCK`
-/// (masking local interrupts via `rsil 15` and restoring `PS` on drop).
+/// Caller must ensure ESP32 RTC/SAR clocks are active and must invoke this
+/// function only from task context (never from an ISR), because it busy-waits
+/// for `102` us without masking local interrupts so Wi-Fi/BT/timer ISRs are
+/// not starved. Dual-core task serialization is enforced by `TSENS_LOCK`.
 // JUSTIFICATION: C PHY calibration blobs (`libphy.a:phy_chip_v7_cal.o`)
 // resolve the unmangled `temprature_sens_read` symbol across the C ABI.
-// SAFETY: Acquires `TSENS_LOCK` and delegates to `temprature_sens_read_ops`
-// using `HwRegOps` under the caller's `# Safety` hardware-clock precondition.
+// SAFETY: Acquires `TSENS_LOCK` without masking interrupts and delegates to
+// `temprature_sens_read_ops` using `HwRegOps` under the caller's `# Safety`
+// task-context and hardware-clock preconditions.
 #[cfg(target_arch = "xtensa")]
 #[no_mangle]
-#[link_section = ".text.temprature_sens_read"]
+#[link_section = ".iram1.text"]
 pub unsafe extern "C" fn temprature_sens_read() -> u8 {
-    let _guard = TSENS_LOCK.lock();
+    let _guard = TSENS_LOCK.lock_unmasked();
     let mut hw = HwRegOps;
     temprature_sens_read_ops(&mut hw)
 }
@@ -696,8 +757,14 @@ mod tests {
 
     #[test]
     fn hw_reg_ops_address_validation_allows_only_aligned_coex_tsens_regs() {
-        // Every RMW step in `COEX_BT_HIGH_PRIO_STEPS` must be read+write valid.
-        for step in COEX_BT_HIGH_PRIO_STEPS {
+        // Every RMW step in `COEX_BT_HIGH_PRIO_STEPS` must be read+write valid
+        // and outside the ESP32 DPORT range (`0x3FF0_0000..=0x3FF3_FFFF`).
+        for &step in &COEX_BT_HIGH_PRIO_STEPS {
+            assert!(
+                !(0x3FF0_0000..=0x3FF3_FFFF).contains(&step.addr),
+                "COEX step 0x{:08X} must not reside in DPORT range",
+                step.addr
+            );
             assert!(
                 is_valid_mmio_read_addr(step.addr),
                 "COEX step 0x{:08X} must be valid for read",
@@ -711,6 +778,8 @@ mod tests {
         }
 
         // TSENS control register is read+write; output register is read-only.
+        assert!(!(0x3FF0_0000..=0x3FF3_FFFF).contains(&SENS_SAR_TSENS_CTRL_REG));
+        assert!(!(0x3FF0_0000..=0x3FF3_FFFF).contains(&SENS_SAR_SLAVE_ADDR3_REG));
         assert!(is_valid_mmio_read_addr(SENS_SAR_TSENS_CTRL_REG));
         assert!(is_valid_mmio_write_addr(SENS_SAR_TSENS_CTRL_REG));
         assert!(is_valid_mmio_read_addr(SENS_SAR_SLAVE_ADDR3_REG));
@@ -749,6 +818,13 @@ mod tests {
             assert!(
                 lock.try_lock().is_none(),
                 "second acquisition must fail while lock is held"
+            );
+        }
+        {
+            let _guard = lock.lock_unmasked();
+            assert!(
+                lock.try_lock().is_none(),
+                "second acquisition must fail while unmasked lock is held"
             );
         }
         assert!(

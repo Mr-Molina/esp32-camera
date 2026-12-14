@@ -15,15 +15,11 @@
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::sync::atomic::AtomicBool;
 
-use crate::image_verify::is_valid_app_ram_span;
-use crate::image_verify::is_valid_executable_addr;
-use crate::image_verify::is_valid_rtc_span;
 use crate::image_verify::is_valid_rtc_wake_stub_addr;
 use crate::image_verify::LoadableDigest;
 use crate::image_verify::SegmentKind;
 use crate::image_verify::VerifiedImage;
 use crate::image_verify::MAX_SEGMENTS;
-use crate::image_verify::SOC_APP_IRAM_LOW;
 use crate::image_verify::SOC_DROM_HIGH;
 use crate::image_verify::SOC_DROM_LOW;
 use crate::image_verify::SOC_IROM_HIGH;
@@ -33,6 +29,10 @@ use crate::rom_boundary::CacheControl;
 use crate::rom_boundary::CpuId;
 use crate::rom_boundary::FlashError;
 use crate::rom_boundary::FlashIo;
+use crate::soc::ArchKind;
+use crate::soc::SocFamily;
+use crate::soc::SocProfile;
+use crate::soc::ACTIVE_SOC;
 
 /// PRO CPU cache control register.
 pub const DPORT_PRO_CACHE_CTRL_REG: u32 = 0x3FF0_0040;
@@ -128,19 +128,37 @@ pub enum WakeStubDecision {
 
 /// Hardware/mock source for deep-sleep reset cause, wake stub entry, and CRC.
 pub trait WakeStubSource {
-    /// Reads `RTC_CNTL_RESET_STATE_REG` (`0x3FF4_8034`).
+    /// Reads the PRO CPU reset reason / state for deep-sleep wake detection.
     fn read_reset_state(&self) -> u32;
-    /// Reads `RTC_ENTRY_ADDR_REG` (`RTC_CNTL_STORE6_REG`, `0x3FF4_80B8`).
+    /// Reads `RTC_ENTRY_ADDR_REG` (`STORE6`) for the active `SoC`.
     fn read_entry_addr(&self) -> u32;
-    /// Reads `RTC_MEMORY_CRC_REG` (`RTC_CNTL_STORE7_REG`, `0x3FF4_80BC`).
+    /// Reads `RTC_MEMORY_CRC_REG` (`STORE7`) for the active `SoC`.
     fn read_memory_crc(&self) -> u32;
-    /// Computes the CRC32 of RTC fast memory (`0x3FF8_0000..0x3FF8_2000`).
+    /// Computes the CRC32 of RTC fast memory.
     fn calc_rtc_fast_crc(&self) -> u32;
+}
+
+/// Returns the verified ESP-IDF v5.5 `(STORE6, STORE7)` wake-stub retention
+/// MMIO register addresses `(RTC_ENTRY_ADDR_REG, RTC_MEMORY_CRC_REG)` for
+/// `soc`, or `None` on `SoCs` without retained RTC RAM (`ESP32-C2`).
+#[must_use]
+pub const fn wake_stub_store_regs_for_soc(soc: &SocProfile) -> Option<(u32, u32)> {
+    match soc.family {
+        SocFamily::Esp32 => Some((0x3FF4_80B8, 0x3FF4_80BC)),
+        SocFamily::Esp32S2 => Some((0x3F40_80C4, 0x3F40_80C8)),
+        SocFamily::Esp32S3 => Some((0x6000_80C8, 0x6000_80CC)),
+        SocFamily::Esp32C3 => Some((0x6000_80C0, 0x6000_80C4)),
+        SocFamily::Esp32C5 | SocFamily::Esp32C6 | SocFamily::Esp32H2 => {
+            Some((0x600B_1018, 0x600B_101C))
+        }
+        SocFamily::Esp32P4 => Some((0x5011_0044, 0x5011_0048)),
+        SocFamily::Esp32C2 => None,
+    }
 }
 
 /// Evaluates whether the bootloader should jump to an RTC deep-sleep wake stub.
 ///
-/// Checks `RTC_CNTL_RESET_STATE_REG` for `DEEPSLEEP_RESET`, verifies the entry
+/// Checks the PRO CPU reset reason for `DEEPSLEEP_RESET`, verifies the entry
 /// address lies in executable RTC FAST IRAM or RTC SLOW memory, and compares
 /// `RTC_MEMORY_CRC_REG` against the computed RTC fast memory CRC.
 #[must_use]
@@ -163,64 +181,61 @@ pub fn evaluate_wake_stub<S: WakeStubSource>(src: &S) -> WakeStubDecision {
     WakeStubDecision::ValidStub { entry_addr }
 }
 
-/// Real ESP32 hardware wake-stub reader backed by RTC CNTL registers and ROM.
+/// Hardware wake-stub reader backed by Mask ROM reset reason and active `SoC`
+/// RTC/LP `STORE6`/`STORE7` retention registers.
 // DEVIATION R8-8: Target architecture cfg gate for hardware wake-stub reader.
-// Approved by Jose Molina on 2026-12-12.
+// Approved by Jose Molina on 2026-12-13.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct XtensaWakeStubSource;
 
 // DEVIATION R8-8: Target architecture cfg gate for hardware WakeStubSource
 // impl.
-// Approved by Jose Molina on 2026-12-12.
+// Approved by Jose Molina on 2026-12-13.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl WakeStubSource for XtensaWakeStubSource {
     fn read_reset_state(&self) -> u32 {
-        // DEVIATION R9-1: Volatile MMIO read of RTC_CNTL_RESET_STATE_REG.
-        // Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Read-only RTC CNTL reset state MMIO register.
-        // SAFETY: `RTC_CNTL_RESET_STATE_REG` (`0x3FF4_8034`) is a valid,
-        // 4-byte-aligned ESP32 MMIO register.
-        unsafe { (crate::wdt::RTC_CNTL_RESET_STATE_REG as *const u32).read_volatile() }
+        crate::rom_boundary::rom_rtc_get_reset_reason(CpuId::Pro)
     }
 
     fn read_entry_addr(&self) -> u32 {
-        // DEVIATION R9-1: Volatile MMIO read of RTC_ENTRY_ADDR_REG.
-        // Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Read-only RTC retention register for wake stub entry.
-        // SAFETY: `RTC_ENTRY_ADDR_REG` (`0x3FF4_80B8`) is a valid,
-        // 4-byte-aligned ESP32 MMIO register.
-        unsafe { (crate::wdt::RTC_ENTRY_ADDR_REG as *const u32).read_volatile() }
+        let Some((store6_addr, _)) = wake_stub_store_regs_for_soc(&ACTIVE_SOC) else {
+            return 0;
+        };
+        // DEVIATION R9-1: Volatile MMIO read of active SoC STORE6 register.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Raw pointer cast to verified active SoC STORE6 MMIO
+        // address. Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Read-only RTC/LP retention register for wake stub entry.
+        // SAFETY: `store6_addr` comes from `wake_stub_store_regs_for_soc(&ACTIVE_SOC)`
+        // and is a valid, 4-byte-aligned retention MMIO register on `ACTIVE_SOC`.
+        unsafe { (store6_addr as *const u32).read_volatile() }
     }
 
     fn read_memory_crc(&self) -> u32 {
-        // DEVIATION R9-1: Volatile MMIO read of RTC_MEMORY_CRC_REG.
-        // Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Read-only RTC retention register for fast memory CRC.
-        // SAFETY: `RTC_MEMORY_CRC_REG` (`0x3FF4_80BC`) is a valid,
-        // 4-byte-aligned ESP32 MMIO register.
-        unsafe { (crate::wdt::RTC_MEMORY_CRC_REG as *const u32).read_volatile() }
+        let Some((_, store7_addr)) = wake_stub_store_regs_for_soc(&ACTIVE_SOC) else {
+            return 0;
+        };
+        // DEVIATION R9-1: Volatile MMIO read of active SoC STORE7 register.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Raw pointer cast to verified active SoC STORE7 MMIO
+        // address. Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Read-only RTC/LP retention register for fast memory CRC.
+        // SAFETY: `store7_addr` comes from `wake_stub_store_regs_for_soc(&ACTIVE_SOC)`
+        // and is a valid, 4-byte-aligned retention MMIO register on `ACTIVE_SOC`.
+        unsafe { (store7_addr as *const u32).read_volatile() }
     }
 
     fn calc_rtc_fast_crc(&self) -> u32 {
-        // JUSTIFICATION: Mask ROM CRC calculation (`esp32.rom.ld`).
-        extern "C" {
-            fn calc_rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32;
-        }
-        // DEVIATION R9-1: Mask ROM FFI call calc_rtc_memory_crc requires
-        // unsafe.
-        // Approved by Jose Molina on 2026-12-12.
-        // SAFETY: `calc_rtc_memory_crc` (ROM `0x40008170`, provided by
-        // `build.rs`) hashes `0x2000` bytes of RTC fast memory with no writes.
-        unsafe { calc_rtc_memory_crc(0, RTC_FAST_MEM_CRC_LEN) }
+        crate::rom_boundary::rom_calc_rtc_memory_crc(0, RTC_FAST_MEM_CRC_LEN)
     }
 }
 
-/// MMU page granularity in bytes (64 KiB).
-pub const MMU_PAGE_SIZE: u32 = 0x1_0000;
+/// Flash MMU page granularity in bytes for the active `SoC`.
+pub const MMU_PAGE_SIZE: u32 = crate::soc::ACTIVE_SOC.mmu_page_size;
 
-/// Maximum ESP32-WROVER SPI flash size in bytes (4 MiB).
-pub const MAX_MMU_FLASH_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum physical SPI flash span mapped via MMU for the active `SoC`.
+pub const MAX_MMU_FLASH_BYTES: u64 = crate::soc::ACTIVE_SOC.max_xip_flash_bytes as u64;
 
 /// MMU mapping plan calculated for a virtual memory segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,96 +292,244 @@ pub const fn spans_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: 
     };
     a_start < b_end && b_start < a_end
 }
+const fn span_in_range(addr: u32, len: u32, range: (u32, u32)) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    addr >= range.0 && end <= range.1 && (len > 0 || addr < range.1)
+}
+
+const fn opt_span_in_range(addr: u32, len: u32, range: Option<(u32, u32)>) -> bool {
+    match range {
+        Some(bounds) => span_in_range(addr, len, bounds),
+        None => false,
+    }
+}
+
+const fn is_soc_ram_or_rtc_span(soc: &SocProfile, addr: u32, len: u32) -> bool {
+    let in_rtc_dram = match soc.family {
+        SocFamily::Esp32 => span_in_range(addr, len, (0x3FF8_0000, 0x3FF8_2000)),
+        SocFamily::Esp32S2 => span_in_range(addr, len, (0x3FF9_E000, 0x3FFA_0000)),
+        _ => false,
+    };
+    span_in_range(addr, len, soc.app_dram)
+        || span_in_range(addr, len, soc.app_iram)
+        || opt_span_in_range(addr, len, soc.rtc_fast_iram)
+        || opt_span_in_range(addr, len, soc.rtc_slow_ram)
+        || in_rtc_dram
+}
+
+/// Validates that the 4-byte-rounded word span covering `[addr, addr + len)`
+/// lies strictly within `soc` allowlisted application SRAM or RTC memory.
+#[inline]
+#[must_use]
+pub(crate) const fn is_valid_soc_ram_unaligned_span(soc: &SocProfile, addr: u32, len: u32) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let word_start = addr & !3;
+    let Some(word_end) = end.checked_add(3) else {
+        return false;
+    };
+    let aligned_end = word_end & !3;
+    let aligned_len = aligned_end.saturating_sub(word_start);
+    is_soc_ram_or_rtc_span(soc, word_start, aligned_len)
+}
+
 /// Validates a destination RAM write span against 4-byte alignment,
-/// non-null/non-wrap arithmetic, and the ESP32 application SRAM allowlist
-/// (application DRAM0/IRAM0, or one RTC fast/slow memory window).
+/// non-null/non-wrap arithmetic, and `soc`'s application SRAM/RTC allowlist.
 ///
 /// # Errors
-///
 /// Returns [`BootJumpError::InvalidRamWrite`] if `addr` or `len` is unaligned,
-/// `addr` is zero, `len` exceeds `u32::MAX`, or the span falls outside
-/// allowlisted application RAM or RTC memory.
+/// zero, wraps, or falls outside `soc` allowlisted RAM/RTC ranges.
 #[inline]
-pub const fn validate_ram_write_span(addr: u32, len: usize) -> Result<(), BootJumpError> {
+pub const fn validate_ram_write_span_for_soc(
+    soc: &SocProfile,
+    addr: u32,
+    len: usize,
+) -> Result<(), BootJumpError> {
     if addr == 0 || (addr & 3) != 0 || (len & 3) != 0 || len > u32::MAX as usize {
         return Err(BootJumpError::InvalidRamWrite);
     }
     let [b0, b1, b2, b3, ..] = len.to_le_bytes();
     let len_u32 = u32::from_le_bytes([b0, b1, b2, b3]);
-    if !is_valid_app_ram_span(addr, len_u32) && !is_valid_rtc_span(addr, len_u32) {
+    if !is_soc_ram_or_rtc_span(soc, addr, len_u32) {
         return Err(BootJumpError::InvalidRamWrite);
     }
     Ok(())
 }
 
-/// Computes the 64 KiB page-aligned MMU mapping parameters for a segment.
-///
-/// Enforces `u64` overflow-free arithmetic, 64 KiB intra-page offset parity
-/// between `flash_offset` and `vaddr`, DROM/IROM virtual bounds, and the 4 MiB
-/// physical flash ceiling.
+/// Validates a destination RAM write span against 4-byte alignment,
+/// non-null/non-wrap arithmetic, and the active `SoC` application SRAM/RTC
+/// allowlist.
 ///
 /// # Errors
+/// Returns [`BootJumpError::InvalidRamWrite`] if `addr` or `len` is unaligned,
+/// `addr` is zero, `len` exceeds `u32::MAX`, or the span falls outside
+/// allowlisted application RAM or RTC memory.
+#[inline]
+pub const fn validate_ram_write_span(addr: u32, len: usize) -> Result<(), BootJumpError> {
+    validate_ram_write_span_for_soc(&ACTIVE_SOC, addr, len)
+}
+
+const fn select_xip_window_hi(
+    v_u64: u64,
+    l_u64: u64,
+    drom: (u32, u32),
+    irom: (u32, u32),
+) -> Option<u64> {
+    if v_u64 >= drom.0 as u64
+        && (v_u64 + l_u64) <= drom.1 as u64
+        && (l_u64 > 0 || v_u64 < drom.1 as u64)
+    {
+        Some(drom.1 as u64)
+    } else if v_u64 >= irom.0 as u64
+        && (v_u64 + l_u64) <= irom.1 as u64
+        && (l_u64 > 0 || v_u64 < irom.1 as u64)
+    {
+        Some(irom.1 as u64)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MmuGeometry {
+    page_size: u32,
+    flash_cap: u32,
+    max_xip_bytes: u32,
+    drom_window: (u32, u32),
+    irom_window: (u32, u32),
+}
+
+const fn compute_mmu_mapping_with_windows(
+    vaddr: u32,
+    paddr: u32,
+    len: u32,
+    geom: MmuGeometry,
+) -> Result<MmuMappingPlan, BootJumpError> {
+    if !matches!(geom.page_size, 16_384 | 32_768 | 65_536) {
+        return Err(BootJumpError::MmuMappingInvalid);
+    }
+    let page_mask = geom.page_size - 1;
+    let offset_in_page = vaddr & page_mask;
+    if offset_in_page != (paddr & page_mask) {
+        return Err(BootJumpError::MmuMappingInvalid);
+    }
+    let (v_u64, p_u64, l_u64) = (vaddr as u64, paddr as u64, len as u64);
+    let Some(region_hi) = select_xip_window_hi(v_u64, l_u64, geom.drom_window, geom.irom_window)
+    else {
+        return Err(BootJumpError::MmuMappingInvalid);
+    };
+    let limit = if geom.flash_cap < geom.max_xip_bytes {
+        geom.flash_cap
+    } else {
+        geom.max_xip_bytes
+    } as u64;
+    if (p_u64 + l_u64) > limit || (len == 0 && p_u64 >= limit) {
+        return Err(BootJumpError::MmuMappingInvalid);
+    }
+    let page_shift = geom.page_size.trailing_zeros();
+    let pages = if len == 0 {
+        0
+    } else {
+        (offset_in_page as u64 + l_u64 + page_mask as u64) >> page_shift
+    };
+    let (v_al, p_al, mapped) = (vaddr & !page_mask, paddr & !page_mask, pages << page_shift);
+    if (v_al as u64) + mapped > region_hi
+        || (p_al as u64) + mapped > limit
+        || pages > u32::MAX as u64
+    {
+        return Err(BootJumpError::MmuMappingInvalid);
+    }
+    let [b0, b1, b2, b3, ..] = pages.to_le_bytes();
+    Ok(MmuMappingPlan {
+        vaddr_aligned: v_al,
+        paddr_aligned: p_al,
+        page_count: u32::from_le_bytes([b0, b1, b2, b3]),
+    })
+}
+
+/// Computes aligned MMU mapping parameters using an explicit [`SocProfile`]'s
+/// `drom0`/`irom0` virtual windows, `mmu_page_size` (`16`/`32`/`64 KiB`), and
+/// `max_xip_flash_bytes`.
 ///
+/// # Errors
+/// Returns [`BootJumpError::MmuMappingInvalid`] if page size is unsupported,
+/// intra-page offsets differ, virtual bounds fall outside `soc` DROM/IROM, or
+/// physical bounds exceed `min(flash_cap, soc.max_xip_flash_bytes)`.
+pub const fn compute_mmu_mapping_for_profile(
+    soc: &SocProfile,
+    flash_offset: u32,
+    vaddr: u32,
+    len: u32,
+    flash_cap: u32,
+) -> Result<MmuMappingPlan, BootJumpError> {
+    compute_mmu_mapping_with_windows(
+        vaddr,
+        flash_offset,
+        len,
+        MmuGeometry {
+            page_size: soc.mmu_page_size,
+            flash_cap,
+            max_xip_bytes: soc.max_xip_flash_bytes,
+            drom_window: (soc.drom0_start, soc.drom0_end),
+            irom_window: (soc.irom0_start, soc.irom0_end),
+        },
+    )
+}
+
+/// Computes aligned MMU mapping parameters for an explicit page size,
+/// detected flash capacity, and XIP window limit using `ACTIVE_SOC` virtual
+/// windows.
+///
+/// # Errors
+/// Returns [`BootJumpError::MmuMappingInvalid`] if page size is unsupported,
+/// intra-page offsets differ, virtual bounds fall outside DROM/IROM, or
+/// physical bounds exceed `min(flash_cap, max_xip_bytes)`.
+pub const fn compute_mmu_mapping_for_soc(
+    vaddr: u32,
+    paddr: u32,
+    len: u32,
+    page_size: u32,
+    flash_cap: u32,
+    max_xip_bytes: u32,
+) -> Result<MmuMappingPlan, BootJumpError> {
+    compute_mmu_mapping_with_windows(
+        vaddr,
+        paddr,
+        len,
+        MmuGeometry {
+            page_size,
+            flash_cap,
+            max_xip_bytes,
+            drom_window: (SOC_DROM_LOW, SOC_DROM_HIGH),
+            irom_window: (SOC_IROM_LOW, SOC_IROM_HIGH),
+        },
+    )
+}
+
+/// Computes aligned MMU mapping parameters for a flash-mapped DROM or IROM
+/// segment using `ACTIVE_SOC`.
+///
+/// # Errors
 /// Returns [`BootJumpError::MmuMappingInvalid`] if intra-page offsets differ,
-/// virtual bounds fall outside DROM/IROM, or flash bounds exceed 4 MiB.
+/// virtual bounds fall outside DROM/IROM, or flash bounds exceed `ACTIVE_SOC`.
 pub const fn compute_mmu_mapping(
     flash_offset: u32,
     vaddr: u32,
     len: u32,
 ) -> Result<MmuMappingPlan, BootJumpError> {
-    let page_mask = MMU_PAGE_SIZE - 1;
-    let offset_in_page = vaddr & page_mask;
-    if offset_in_page != (flash_offset & page_mask) {
-        return Err(BootJumpError::MmuMappingInvalid);
-    }
-
-    let vaddr_u64 = vaddr as u64;
-    let flash_u64 = flash_offset as u64;
-    let len_u64 = len as u64;
-    let v_end = vaddr_u64 + len_u64;
-    let p_end = flash_u64 + len_u64;
-
-    let drom_lo = SOC_DROM_LOW as u64;
-    let drom_hi = SOC_DROM_HIGH as u64;
-    let irom_lo = SOC_IROM_LOW as u64;
-    let irom_hi = SOC_IROM_HIGH as u64;
-
-    let region_hi = if vaddr_u64 >= drom_lo && v_end <= drom_hi && (len > 0 || vaddr_u64 < drom_hi)
-    {
-        drom_hi
-    } else if vaddr_u64 >= irom_lo && v_end <= irom_hi && (len > 0 || vaddr_u64 < irom_hi) {
-        irom_hi
-    } else {
-        return Err(BootJumpError::MmuMappingInvalid);
-    };
-
-    if p_end > MAX_MMU_FLASH_BYTES || (len == 0 && flash_u64 >= MAX_MMU_FLASH_BYTES) {
-        return Err(BootJumpError::MmuMappingInvalid);
-    }
-
-    let vaddr_aligned = vaddr & !page_mask;
-    let paddr_aligned = flash_offset & !page_mask;
-    let page_count_u64 = if len == 0 {
-        0
-    } else {
-        let page_size_u64 = MMU_PAGE_SIZE as u64;
-        ((offset_in_page as u64) + len_u64 + page_size_u64 - 1) >> 16
-    };
-
-    let mapped_bytes = page_count_u64 * (MMU_PAGE_SIZE as u64);
-    if (vaddr_aligned as u64) + mapped_bytes > region_hi
-        || (paddr_aligned as u64) + mapped_bytes > MAX_MMU_FLASH_BYTES
-        || page_count_u64 > u32::MAX as u64
-    {
-        return Err(BootJumpError::MmuMappingInvalid);
-    }
-
-    let [b0, b1, b2, b3, ..] = page_count_u64.to_le_bytes();
-    Ok(MmuMappingPlan {
-        vaddr_aligned,
-        paddr_aligned,
-        page_count: u32::from_le_bytes([b0, b1, b2, b3]),
-    })
+    compute_mmu_mapping_for_profile(
+        &ACTIVE_SOC,
+        flash_offset,
+        vaddr,
+        len,
+        ACTIVE_SOC.max_xip_flash_bytes,
+    )
 }
 
 /// Abstraction for writing loaded segment bytes to destination RAM.
@@ -410,24 +573,48 @@ pub trait CacheMaskControl {
 /// instruction (24-bit instruction).
 const XTENSA_ENTRY_PROLOGUE_BYTES: u32 = 3;
 
-fn verify_image_entry_for_load(image: &VerifiedImage) -> Result<(), BootJumpError> {
+/// Returns `true` if `entry` lies inside an executable IRAM or IROM window of
+/// `soc` with architecture-appropriate alignment.
+#[must_use]
+pub const fn is_valid_executable_addr_for_soc(soc: &SocProfile, entry: u32) -> bool {
+    if entry == 0 {
+        return false;
+    }
+    if matches!(soc.arch, ArchKind::RiscV) && (entry & 1) != 0 {
+        return false;
+    }
+    let in_ram_exec = entry >= soc.app_iram.0 && entry < soc.app_iram.1;
+    let in_flash_irom = entry >= soc.irom0_start && entry < soc.irom0_end;
+    in_ram_exec || in_flash_irom
+}
+
+fn verify_image_entry_for_load_for_soc(
+    soc: &SocProfile,
+    image: &VerifiedImage,
+) -> Result<(), BootJumpError> {
     let entry = image.entry_addr();
-    if !is_valid_executable_addr(entry) {
+    if !is_valid_executable_addr_for_soc(soc, entry) {
         return Err(BootJumpError::InvalidEntryAddress);
     }
+    let min_prologue = match soc.arch {
+        ArchKind::Xtensa => XTENSA_ENTRY_PROLOGUE_BYTES,
+        ArchKind::RiscV => 2,
+    };
     for seg in image.segments().iter().flatten() {
         let is_exec = match seg.kind() {
             SegmentKind::IromMap => true,
-            SegmentKind::RamLoad => seg.load_addr() >= SOC_APP_IRAM_LOW,
+            SegmentKind::RamLoad => {
+                seg.load_addr() >= soc.app_iram.0 && seg.load_addr() < soc.app_iram.1
+            }
             SegmentKind::DromMap | SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
         };
-        if !is_exec || seg.data_len() < XTENSA_ENTRY_PROLOGUE_BYTES {
+        if !is_exec || seg.data_len() < min_prologue {
             continue;
         }
         if let Some(seg_end) = seg.load_addr().checked_add(seg.data_len()) {
             if entry >= seg.load_addr()
                 && entry
-                    .checked_add(XTENSA_ENTRY_PROLOGUE_BYTES)
+                    .checked_add(min_prologue)
                     .is_some_and(|prologue_end| prologue_end <= seg_end)
             {
                 return Ok(());
@@ -437,22 +624,29 @@ fn verify_image_entry_for_load(image: &VerifiedImage) -> Result<(), BootJumpErro
     Err(BootJumpError::InvalidEntryAddress)
 }
 
-/// Resets both PRO and APP Flash MMU tables to invalid entries, bracketing
-/// the APP MMU reset with `DPORT_APP_CACHE_MMU_IA_CLR`.
-fn reset_mmu_tables<C: CacheControl, D: CacheMaskControl>(cache: &mut C, dport: &mut D) {
+/// Resets PRO (and, strictly on dual-core `SoCs`, APP) Flash MMU tables to
+/// invalid entries, bracketing APP MMU reset with `set_app_mmu_ia_clr`.
+fn reset_mmu_tables<C: CacheControl, D: CacheMaskControl>(
+    soc: &SocProfile,
+    cache: &mut C,
+    dport: &mut D,
+) {
     cache.mmu_init(CpuId::Pro);
-    dport.set_app_mmu_ia_clr(true);
-    cache.mmu_init(CpuId::App);
-    dport.set_app_mmu_ia_clr(false);
+    if soc.is_dual_core {
+        dport.set_app_mmu_ia_clr(true);
+        cache.mmu_init(CpuId::App);
+        dport.set_app_mmu_ia_clr(false);
+    }
 }
 
 /// Pre-validates entry bounds, chip revision, RAM/RTC write spans, and builds
-/// all DROM/IROM MMU mapping plans before mutating hardware state.
+/// all DROM/IROM MMU mapping plans for `soc` before mutating hardware state.
 fn prevalidate_and_plan_mmu<R: RamSink>(
+    soc: &SocProfile,
     ram: &R,
     image: &VerifiedImage,
 ) -> Result<([Option<MmuMappingPlan>; MAX_SEGMENTS], usize), BootJumpError> {
-    verify_image_entry_for_load(image)?;
+    verify_image_entry_for_load_for_soc(soc, image)?;
 
     if let Some(rev) = ram.chip_revision_full() {
         if !image.supports_chip_revision(rev) {
@@ -466,15 +660,20 @@ fn prevalidate_and_plan_mmu<R: RamSink>(
     for seg in image.segments().iter().flatten() {
         match seg.kind() {
             SegmentKind::RamLoad | SegmentKind::RtcLoad => {
-                validate_ram_write_span(seg.load_addr(), seg.data_len() as usize)?;
+                validate_ram_write_span_for_soc(soc, seg.load_addr(), seg.data_len() as usize)?;
                 let _flash_end = seg
                     .flash_offset()
                     .checked_add(seg.data_len())
                     .ok_or(BootJumpError::InvalidRamWrite)?;
             }
             SegmentKind::DromMap | SegmentKind::IromMap => {
-                let plan =
-                    compute_mmu_mapping(seg.flash_offset(), seg.load_addr(), seg.data_len())?;
+                let plan = compute_mmu_mapping_for_profile(
+                    soc,
+                    seg.flash_offset(),
+                    seg.load_addr(),
+                    seg.data_len(),
+                    soc.max_xip_flash_bytes,
+                )?;
                 if plan.page_count > 0 {
                     let Some(slot) = mmu_plans.get_mut(plan_count) else {
                         return Err(BootJumpError::MmuMappingInvalid);
@@ -579,6 +778,55 @@ fn load_segment_chunks<F: FlashIo, R: RamSink>(
     Ok(())
 }
 
+#[inline]
+fn stream_and_verify_ram_segments<F: FlashIo, R: RamSink>(
+    flash: &mut F,
+    ram: &mut R,
+    image: &VerifiedImage,
+    preserve_rtc: bool,
+    written_spans: &mut [(u32, u32); MAX_SEGMENTS],
+    written_count: &mut usize,
+) -> Result<(), BootJumpError> {
+    let mut bounce = AlignedBounce64::new();
+    let mut loaded_digest = LoadableDigest::new();
+    for seg in image.segments().iter().flatten() {
+        let write = match seg.kind() {
+            SegmentKind::RamLoad => true,
+            SegmentKind::RtcLoad => !preserve_rtc,
+            SegmentKind::DromMap | SegmentKind::IromMap | SegmentKind::RtcSkip => continue,
+        };
+        loaded_digest.begin_segment(seg.load_addr(), seg.data_len());
+        let span_slot = if write && seg.data_len() > 0 {
+            let slot = *written_count;
+            let Some(entry) = written_spans.get_mut(slot) else {
+                return Err(BootJumpError::InvalidRamWrite);
+            };
+            *entry = (seg.load_addr(), 0);
+            *written_count += 1;
+            Some(slot)
+        } else {
+            None
+        };
+        let mut tracker = SegmentWriteTracker {
+            written_spans,
+            span_slot,
+        };
+        load_segment_chunks(
+            flash,
+            ram,
+            &mut bounce,
+            &mut loaded_digest,
+            seg,
+            write,
+            &mut tracker,
+        )?;
+    }
+    crate::soc::ensure(
+        image.is_fast_wake_skip_digest() || loaded_digest.finalize() == *image.loadable_digest(),
+        BootJumpError::IntegrityMismatch,
+    )
+}
+
 /// Copies RAM and (on non-deep-sleep boots) RTC segments from flash into RAM,
 /// records every written span in `written_spans[..*written_count]`, and checks
 /// the streamed [`LoadableDigest`] against `image`.
@@ -598,48 +846,14 @@ fn load_ram_segments_and_verify<F: FlashIo, R: RamSink>(
         written_spans.len() == MAX_SEGMENTS,
         BootJumpError::InvalidRamWrite,
     )?;
-    let mut bounce = AlignedBounce64::new();
-    let mut loaded_digest = LoadableDigest::new();
-    let res: Result<(), BootJumpError> = (|| {
-        for seg in image.segments().iter().flatten() {
-            let write = match seg.kind() {
-                SegmentKind::RamLoad => true,
-                SegmentKind::RtcLoad => !preserve_rtc,
-                SegmentKind::DromMap | SegmentKind::IromMap | SegmentKind::RtcSkip => continue,
-            };
-            loaded_digest.begin_segment(seg.load_addr(), seg.data_len());
-            let span_slot = if write && seg.data_len() > 0 {
-                let slot = *written_count;
-                let Some(entry) = written_spans.get_mut(slot) else {
-                    return Err(BootJumpError::InvalidRamWrite);
-                };
-                *entry = (seg.load_addr(), 0);
-                *written_count += 1;
-                Some(slot)
-            } else {
-                None
-            };
-            let mut tracker = SegmentWriteTracker {
-                written_spans,
-                span_slot,
-            };
-            load_segment_chunks(
-                flash,
-                ram,
-                &mut bounce,
-                &mut loaded_digest,
-                seg,
-                write,
-                &mut tracker,
-            )?;
-        }
-        crate::soc::ensure(
-            loaded_digest.finalize() == *image.loadable_digest(),
-            BootJumpError::IntegrityMismatch,
-        )?;
-        Ok(())
-    })();
-
+    let res = stream_and_verify_ram_segments(
+        flash,
+        ram,
+        image,
+        preserve_rtc,
+        written_spans,
+        written_count,
+    );
     if let Err(err) = res {
         scrub_written_spans(ram, written_spans, *written_count);
         return Err(err);
@@ -647,13 +861,13 @@ fn load_ram_segments_and_verify<F: FlashIo, R: RamSink>(
     Ok(())
 }
 
-/// Resets PRO/APP MMU tables and programs all planned flash mappings
-/// symmetrically on both CPUs.
+/// Resets MMU tables and programs all planned flash mappings for `soc`.
 ///
-/// If any mapping call fails, resets both PRO and APP MMU tables back to
-/// invalid entries before returning [`BootJumpError::MmuMapFailed`] so no
-/// partial or asymmetric mappings remain programmed.
+/// Maps `CpuId::App` strictly when `soc.is_dual_core` is `true`; single-core
+/// `SoCs` never touch `CpuId::App`. On failure, resets MMU tables before
+/// returning [`BootJumpError::MmuMapFailed`].
 fn program_mmu_plans<C: CacheControl, D: CacheMaskControl>(
+    soc: &SocProfile,
     cache: &mut C,
     dport: &mut D,
     mmu_plans: &[Option<MmuMappingPlan>; MAX_SEGMENTS],
@@ -661,25 +875,31 @@ fn program_mmu_plans<C: CacheControl, D: CacheMaskControl>(
 ) -> Result<(), BootJumpError> {
     crate::soc::ensure(plan_count <= MAX_SEGMENTS, BootJumpError::MmuMappingInvalid)?;
 
-    reset_mmu_tables(cache, dport);
+    reset_mmu_tables(soc, cache, dport);
 
     for (idx, slot) in mmu_plans.iter().enumerate() {
         if idx >= plan_count {
             break;
         }
         if let Some(plan) = *slot {
-            if !cache.mmu_map_pages(
+            let pro_ok = cache.mmu_map_pages(
                 CpuId::Pro,
                 plan.vaddr_aligned,
                 plan.paddr_aligned,
                 plan.page_count,
-            ) || !cache.mmu_map_pages(
-                CpuId::App,
-                plan.vaddr_aligned,
-                plan.paddr_aligned,
-                plan.page_count,
-            ) {
-                reset_mmu_tables(cache, dport);
+            );
+            let app_ok = if pro_ok && soc.is_dual_core {
+                cache.mmu_map_pages(
+                    CpuId::App,
+                    plan.vaddr_aligned,
+                    plan.paddr_aligned,
+                    plan.page_count,
+                )
+            } else {
+                pro_ok
+            };
+            if !pro_ok || !app_ok {
+                reset_mmu_tables(soc, cache, dport);
                 return Err(BootJumpError::MmuMapFailed);
             }
         }
@@ -688,42 +908,29 @@ fn program_mmu_plans<C: CacheControl, D: CacheMaskControl>(
     Ok(())
 }
 
-/// Copies RAM segments to memory, configures MMU mappings for flash segments,
-/// and unmasks the flash cache controller.
+/// Copies RAM segments to memory, configures MMU mappings for `soc`, and
+/// unmasks the flash cache controller.
 ///
-/// Pre-validates entry bounds, chip revision, RAM write spans, and all MMU
-/// plans before mutating cache, RAM, or MMU state. Disables flash cache prior
-/// to SPI flash reads and flushes APP CPU cache after MMU programming.
-/// On any failure after the first RAM/RTC write (flash error, digest mismatch,
-/// or MMU mapping failure), all written RAM/RTC spans are zero-scrubbed before
-/// returning `Err`; if any MMU mapping fails, both PRO and APP MMU tables are
-/// also reset to invalid entries.
-///
-/// RTC segments ([`SegmentKind::RtcLoad`]) are written unless
-/// [`RamSink::preserve_rtc_memory`] reports a deep-sleep wake.
-///
-/// Every RAM/RTC payload chunk is fed into a [`LoadableDigest`] from the same
-/// buffer that is written to RAM; if the result differs from
-/// [`VerifiedImage::loadable_digest`] (computed during the full-image SHA-256
-/// pass) the load scrubs all written RAM/RTC bytes and fails with
-/// [`BootJumpError::IntegrityMismatch`] before any MMU programming, so the
-/// bytes left in RAM of a booted image are exactly bytes covered by the
-/// verified hash. Flash-mapped IROM/DROM pages are read live through the cache
-/// and remain inherently unprotected against later flash changes without flash
-/// encryption.
+/// Gates all `CpuId::App` MMU reset, mapping, and cache flush operations
+/// strictly on `soc.is_dual_core`.
 ///
 /// # Errors
-///
 /// Returns [`BootJumpError`] if pre-validation, flash reads, RAM writes,
 /// loadable digest verification, or MMU mapping fails.
-pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMaskControl>(
+pub fn load_ram_and_map_mmu_for_soc<
+    F: FlashIo,
+    C: CacheControl,
+    R: RamSink,
+    D: CacheMaskControl,
+>(
     flash: &mut F,
     cache: &mut C,
     ram: &mut R,
     dport: &mut D,
     image: &VerifiedImage,
+    soc: &SocProfile,
 ) -> Result<(), BootJumpError> {
-    let (mmu_plans, plan_count) = prevalidate_and_plan_mmu(ram, image)?;
+    let (mmu_plans, plan_count) = prevalidate_and_plan_mmu(soc, ram, image)?;
     let preserve_rtc = ram.preserve_rtc_memory();
 
     cache.disable_and_flush();
@@ -737,12 +944,17 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
         &mut written_spans,
         &mut written_count,
     )?;
-    if let Err(err) = program_mmu_plans(cache, dport, &mmu_plans, plan_count) {
+    let mut scratch = crate::flash_mmap::BootMmapScratch::new();
+    scratch.teardown(cache);
+
+    if let Err(err) = program_mmu_plans(soc, cache, dport, &mmu_plans, plan_count) {
         scrub_written_spans(ram, &written_spans, written_count);
         return Err(err);
     }
 
-    cache.flush_cache(CpuId::App);
+    if soc.is_dual_core {
+        cache.flush_cache(CpuId::App);
+    }
     dport.unmask_flash_cache();
     cache.enable_cache(CpuId::Pro);
     cache.flush_uart0();
@@ -761,13 +973,29 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
     Ok(())
 }
 
+/// Copies RAM segments to memory, configures MMU mappings for `ACTIVE_SOC`,
+/// and unmasks the flash cache controller.
+///
+/// # Errors
+/// Returns [`BootJumpError`] if pre-validation, flash reads, RAM writes,
+/// loadable digest verification, or MMU mapping fails.
+pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMaskControl>(
+    flash: &mut F,
+    cache: &mut C,
+    ram: &mut R,
+    dport: &mut D,
+    image: &VerifiedImage,
+) -> Result<(), BootJumpError> {
+    load_ram_and_map_mmu_for_soc(flash, cache, ram, dport, image, &ACTIVE_SOC)
+}
+
 /// Orders prior IRAM/MMU data stores ahead of subsequent instruction fetches
 /// on Xtensa LX6/LX7 (`memw` + `isync`).
 // DEVIATION R8-8: Target architecture cfg gate for Xtensa instruction sync
 // barrier.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(target_arch = "xtensa")]
-#[inline(always)]
+#[inline]
 fn xtensa_instruction_sync_barrier() {
     // DEVIATION R9-1: Inline assembly barrier required for Xtensa
     // instruction/data sync.
@@ -788,7 +1016,7 @@ fn xtensa_instruction_sync_barrier() {
 // barrier.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(target_arch = "riscv32")]
-#[inline(always)]
+#[inline]
 fn riscv32_instruction_sync_barrier() {
     // DEVIATION R9-1: Inline assembly barrier required for RISC-V
     // instruction/data sync.
@@ -947,6 +1175,81 @@ pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
+/// Writes `bytes` to `addr` using strictly 32-bit aligned volatile word stores
+/// and aligned read-modify-writes for any unaligned leading/trailing bytes so
+/// Xtensa S2/S3 IRAM never traps on subword stores.
+///
+/// # Errors
+/// Returns [`BootJumpError::InvalidRamWrite`] if `addr` is zero, overflows
+/// `u32`, or overlaps `bytes`.
+///
+/// # Safety
+/// Caller must guarantee that the rounded 4-byte-aligned word range covering
+/// `[addr, addr + bytes.len())` points to valid, writable memory (and is
+/// readable/initialized for any partial leading or trailing 32-bit word) and
+/// does not overlap `bytes`.
+// DEVIATION R9-1: Volatile aligned 32-bit RAM writer requires unsafe pointers.
+// Approved by Jose Molina on 2026-12-13.
+// DEVIATION R9-2: Raw pointer cast from verified SRAM address.
+// Approved by Jose Molina on 2026-12-13.
+// JUSTIFICATION: Xtensa S2/S3 IRAM traps on byte/halfword stores; all RAM
+// loading must issue 32-bit aligned volatile stores and RMWs.
+// SAFETY: Caller guarantees valid, writable, non-overlapping SRAM across the
+// rounded 4-byte-aligned destination range.
+pub(crate) unsafe fn write_ram_aligned_32(addr: u32, bytes: &[u8]) -> Result<(), BootJumpError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let len_u32 = u32::try_from(bytes.len()).map_err(|_| BootJumpError::InvalidRamWrite)?;
+    let end_addr = addr
+        .checked_add(len_u32)
+        .ok_or(BootJumpError::InvalidRamWrite)?;
+    let aligned_start = (addr & !3) as usize;
+    let aligned_end = ((end_addr as usize).div_ceil(4)).saturating_mul(4);
+    crate::soc::ensure(
+        addr != 0
+            && !spans_overlap(
+                aligned_start,
+                aligned_end.saturating_sub(aligned_start),
+                bytes.as_ptr() as usize,
+                bytes.len(),
+            ),
+        BootJumpError::InvalidRamWrite,
+    )?;
+    let lane = (addr & 3) as usize;
+    let (next_addr, rest) = if lane != 0 {
+        // DEVIATION R9-1: Volatile 32-bit RMW for unaligned leading bytes.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Aligned word pointer cast for partial prefix RMW.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Unaligned prefix bytes require 32-bit aligned RMW.
+        // SAFETY: Caller guarantees aligned word at `aligned_start` is
+        // readable, initialized, writable, and non-overlapping with `bytes`.
+        let wrote = unsafe { write_partial_word_le(aligned_start as *mut u32, lane, bytes)? };
+        let wrote_u32 = u32::try_from(wrote).map_err(|_| BootJumpError::InvalidRamWrite)?;
+        let rem = bytes.get(wrote..).ok_or(BootJumpError::InvalidRamWrite)?;
+        let adv = addr
+            .checked_add(wrote_u32)
+            .ok_or(BootJumpError::InvalidRamWrite)?;
+        (adv, rem)
+    } else {
+        (addr, bytes)
+    };
+    if !rest.is_empty() {
+        // DEVIATION R9-1: Volatile 32-bit word writes for aligned body/tail.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Aligned word pointer cast for 32-bit RAM writes.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: 32-bit volatile stores prevent Xtensa IRAM traps.
+        // SAFETY: `next_addr` is 4-byte aligned and caller guarantees valid,
+        // writable, non-overlapping SRAM across the aligned word range.
+        unsafe {
+            write_ram_words_32((next_addr as usize) as *mut u32, rest)?;
+        }
+    }
+    Ok(())
+}
+
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal RAM sink
 // singleton.
 // Approved by Jose Molina on 2026-12-12.
@@ -1039,14 +1342,7 @@ impl RamSink for XtensaRamSink {
     }
 
     fn preserve_rtc_memory(&self) -> bool {
-        // JUSTIFICATION: Mask ROM reset-reason query (`esp32.rom.ld`).
-        extern "C" {
-            fn rtc_get_reset_reason(cpu_no: i32) -> u32;
-        }
-        // SAFETY: `rtc_get_reset_reason` (ROM 0x400081d4, provided by
-        // `linkall.x`) only reads `RTC_CNTL_RESET_STATE_REG` for CPU 0 and has
-        // no side effects or pointer arguments.
-        let reason = unsafe { rtc_get_reset_reason(0) };
+        let reason = crate::rom_boundary::rom_rtc_get_reset_reason(CpuId::Pro);
         is_deep_sleep_wake_reset(reason)
     }
 
@@ -1164,14 +1460,14 @@ const XTENSA_HANDOFF_PS: u32 = (1 << 18) | (1 << 5) | 0x0F;
 // DEVIATION R9-1: Bare-metal entry handoff requires unsafe diverging jump.
 // Approved by Jose Molina on 2026-12-12.
 pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
-    if !is_valid_executable_addr(entry_addr) {
-        // DEVIATION R9-1: Fault reset steals XtensaWdtMmio to halt on invalid
+    if !is_valid_executable_addr_for_soc(&ACTIVE_SOC, entry_addr) {
+        // DEVIATION R9-1: Fault reset steals TargetWdtMmio to halt on invalid
         // entry.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Diverging fault reset on invalid entry address.
         // SAFETY: Single-core boot CPU with interrupts masked; execution
         // diverges immediately inside `sw_reset_and_halt`.
-        let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
+        let mut wdt = unsafe { crate::soc::TargetWdtMmio::steal() };
         crate::wdt::sw_reset_and_halt(&mut wdt);
     }
     // DEVIATION R9-1: Bare-metal inline assembly jump to verified entry
@@ -1199,13 +1495,13 @@ pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
 // Approved by Jose Molina on 2026-12-12.
 pub unsafe fn jump_to_wake_stub(entry_addr: u32) -> ! {
     if !is_valid_rtc_wake_stub_addr(entry_addr) {
-        // DEVIATION R9-1: Fault reset steals XtensaWdtMmio to halt on invalid
+        // DEVIATION R9-1: Fault reset steals TargetWdtMmio to halt on invalid
         // wake stub.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Diverging fault reset on invalid wake stub address.
         // SAFETY: Single-core boot CPU with interrupts masked; execution
         // diverges immediately inside `sw_reset_and_halt`.
-        let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
+        let mut wdt = unsafe { crate::soc::TargetWdtMmio::steal() };
         crate::wdt::sw_reset_and_halt(&mut wdt);
     }
     // DEVIATION R9-1: Bare-metal inline assembly jump to verified wake stub.
@@ -1306,6 +1602,84 @@ mod tests {
     use crate::rom_boundary::MockFlash;
 
     #[test]
+    fn test_mmu_profile_parameterization_s3_c6_p4() {
+        use crate::soc::ESP32C6_PROFILE;
+        use crate::soc::ESP32P4_PROFILE;
+        use crate::soc::ESP32S3_PROFILE;
+
+        // 1. ESP32-S3: 64 MiB XIP, 64 KiB pages, dual-core maps PRO + APP.
+        let s3_plan = compute_mmu_mapping_for_profile(
+            &ESP32S3_PROFILE,
+            0x0200_0000,
+            0x4200_0000,
+            0x0002_0000,
+            64 * 1024 * 1024,
+        )
+        .expect("s3 64MiB IROM mapping");
+        assert_eq!(s3_plan.vaddr_aligned, 0x4200_0000);
+        assert_eq!(s3_plan.paddr_aligned, 0x0200_0000);
+        assert_eq!(s3_plan.page_count, 2);
+        let mut s3_cache = RecordingCache::default();
+        let mut s3_mask = TestCacheMask::new();
+        let mut s3_plans = [None; MAX_SEGMENTS];
+        s3_plans[0] = Some(s3_plan);
+        program_mmu_plans(&ESP32S3_PROFILE, &mut s3_cache, &mut s3_mask, &s3_plans, 1)
+            .expect("s3 program");
+        assert_eq!(s3_cache.mmu_init_count, 2);
+        assert_eq!(s3_cache.map_calls, 2);
+        assert_eq!(s3_cache.mapped_cpus[0], CpuId::Pro.as_u32());
+        assert_eq!(s3_cache.mapped_cpus[1], CpuId::App.as_u32());
+        assert_eq!(s3_mask.ia_clr_count, 2);
+
+        // 2. ESP32-C6: 32 KiB pages, single-core -> ZERO CpuId::App calls!
+        let c6_plan = compute_mmu_mapping_for_profile(
+            &ESP32C6_PROFILE,
+            0x0001_0000,
+            0x4200_0000,
+            0x0001_0000,
+            16 * 1024 * 1024,
+        )
+        .expect("c6 32KiB mapping");
+        assert_eq!(c6_plan.vaddr_aligned, 0x4200_0000);
+        assert_eq!(c6_plan.paddr_aligned, 0x0001_0000);
+        assert_eq!(c6_plan.page_count, 2);
+        let mut c6_cache = RecordingCache::default();
+        let mut c6_mask = TestCacheMask::new();
+        let mut c6_plans = [None; MAX_SEGMENTS];
+        c6_plans[0] = Some(c6_plan);
+        program_mmu_plans(&ESP32C6_PROFILE, &mut c6_cache, &mut c6_mask, &c6_plans, 1)
+            .expect("c6 program");
+        assert_eq!(c6_cache.mmu_init_count, 1);
+        assert_eq!(c6_cache.mmu_inits[0], CpuId::Pro.as_u32());
+        assert_eq!(c6_cache.map_calls, 1);
+        assert_eq!(c6_cache.mapped_cpus[0], CpuId::Pro.as_u32());
+        assert_eq!(c6_mask.ia_clr_count, 0);
+
+        // 3. ESP32-P4: 0x4000_0000 unified XIP, 64 KiB pages, dual-core.
+        let p4_plan = compute_mmu_mapping_for_profile(
+            &ESP32P4_PROFILE,
+            0x0010_0000,
+            0x4000_0000,
+            0x0002_0000,
+            64 * 1024 * 1024,
+        )
+        .expect("p4 unified XIP mapping");
+        assert_eq!(p4_plan.vaddr_aligned, 0x4000_0000);
+        assert_eq!(p4_plan.paddr_aligned, 0x0010_0000);
+        assert_eq!(p4_plan.page_count, 2);
+        let mut p4_cache = RecordingCache::default();
+        let mut p4_mask = TestCacheMask::new();
+        let mut p4_plans = [None; MAX_SEGMENTS];
+        p4_plans[0] = Some(p4_plan);
+        program_mmu_plans(&ESP32P4_PROFILE, &mut p4_cache, &mut p4_mask, &p4_plans, 1)
+            .expect("p4 program");
+        assert_eq!(p4_cache.mmu_init_count, 2);
+        assert_eq!(p4_cache.map_calls, 2);
+        assert_eq!(p4_cache.mapped_cpus[0], CpuId::Pro.as_u32());
+        assert_eq!(p4_cache.mapped_cpus[1], CpuId::App.as_u32());
+    }
+
+    #[test]
     fn test_compute_mmu_mapping_aligned_and_unaligned() {
         // Aligned 64 KiB page
         let plan_aligned =
@@ -1343,9 +1717,9 @@ mod tests {
             Err(BootJumpError::MmuMappingInvalid)
         );
 
-        // Exceeds 4 MiB flash bound rejected
+        // Exceeds 16 MiB flash bound rejected
         assert_eq!(
-            compute_mmu_mapping(0x3F_0000, 0x3F40_0000, 0x2_0000),
+            compute_mmu_mapping(0xFF_0000, 0x3F40_0000, 0x2_0000),
             Err(BootJumpError::MmuMappingInvalid)
         );
 
@@ -1606,8 +1980,8 @@ mod tests {
 
         // Verify Cache flush, MMU init parity, APP IA clear, and MMU map
         assert!(cache.disabled_and_flushed);
-        assert_eq!(cache.mmu_init_count, 2);
-        assert_eq!(&cache.mmu_inits[..2], &[0, 1]);
+        assert_eq!(cache.mmu_init_count, 3);
+        assert_eq!(&cache.mmu_inits[..3], &[0, 0, 1]);
         assert_eq!(dport.ia_clr_count, 2);
         assert_eq!(&dport.ia_clr_events[..2], &[true, false]);
         assert_eq!(cache.map_calls, 2); // CPU 0 and CPU 1
@@ -1618,8 +1992,8 @@ mod tests {
         assert_eq!(cache.mapped_vaddr[1], 0x3F40_0000);
         assert_eq!(cache.mapped_paddr[1], 0x20000);
         assert_eq!(cache.mapped_pages[1], 1);
-        assert_eq!(cache.flush_count, 1);
-        assert_eq!(cache.flushed_cpus[0], 1);
+        assert_eq!(cache.flush_count, 2);
+        assert_eq!(cache.flushed_cpus[..2], [0, 1]);
 
         // Verify DPORT cache unmask and re-enable
         assert!(dport.unmasked);
@@ -2120,15 +2494,15 @@ mod tests {
             assert_eq!(cache.active_map_counts, [0, 0]);
             assert_eq!(cache.active_maps[0], [None; 8]);
             assert_eq!(cache.active_maps[1], [None; 8]);
-            // Initial reset (0, 1) plus rollback reset (0, 1).
-            assert_eq!(cache.mmu_init_count, 4);
-            assert_eq!(&cache.mmu_inits[..4], &[0, 1, 0, 1]);
+            // Scratch teardown (0) + initial reset (0, 1) plus rollback reset (0, 1).
+            assert_eq!(cache.mmu_init_count, 5);
+            assert_eq!(&cache.mmu_inits[..5], &[0, 0, 1, 0, 1]);
             // APP MMU IA clear bracketed on both initial and rollback resets.
             assert_eq!(dport.ia_clr_count, 4);
             assert_eq!(&dport.ia_clr_events[..4], &[true, false, true, false]);
-            // Cache remains masked and disabled; UART flush is skipped.
+            // Cache remains masked and disabled; only teardown flushed PRO cache.
             assert!(!dport.unmasked);
-            assert_eq!(cache.flush_count, 0);
+            assert_eq!(cache.flush_count, 1);
             assert_eq!(cache.enabled_cpu, None);
             assert!(!cache.uart_flushed);
         }
@@ -2149,7 +2523,7 @@ mod tests {
         for bad_entry in [0x4008_003E, 0x4008_003F, 0x4008_0040] {
             let image = VerifiedImage::new_for_test(bad_entry, 1, iram_segments, 0x200);
             assert_eq!(
-                verify_image_entry_for_load(&image),
+                verify_image_entry_for_load_for_soc(&ACTIVE_SOC, &image),
                 Err(BootJumpError::InvalidEntryAddress)
             );
         }
@@ -2157,7 +2531,10 @@ mod tests {
         // At least 3 bytes remaining in IRAM0 is accepted.
         for good_entry in [0x4008_0000, 0x4008_003C, 0x4008_003D] {
             let image = VerifiedImage::new_for_test(good_entry, 1, iram_segments, 0x200);
-            assert_eq!(verify_image_entry_for_load(&image), Ok(()));
+            assert_eq!(
+                verify_image_entry_for_load_for_soc(&ACTIVE_SOC, &image),
+                Ok(())
+            );
         }
 
         // Same boundary check for flash-mapped IROM segments.
@@ -2170,11 +2547,14 @@ mod tests {
         ));
         let bad_irom = VerifiedImage::new_for_test(0x400D_003E, 1, irom_segments, 0x30000);
         assert_eq!(
-            verify_image_entry_for_load(&bad_irom),
+            verify_image_entry_for_load_for_soc(&ACTIVE_SOC, &bad_irom),
             Err(BootJumpError::InvalidEntryAddress)
         );
         let good_irom = VerifiedImage::new_for_test(0x400D_003D, 1, irom_segments, 0x30000);
-        assert_eq!(verify_image_entry_for_load(&good_irom), Ok(()));
+        assert_eq!(
+            verify_image_entry_for_load_for_soc(&ACTIVE_SOC, &good_irom),
+            Ok(())
+        );
     }
 
     #[test]
@@ -2512,6 +2892,176 @@ mod tests {
                 stored_crc: 0x1111_2222,
                 computed_crc: 0x3333_4444
             }
+        );
+    }
+
+    #[test]
+    fn test_wake_stub_store_regs_for_all_nine_socs() {
+        let expected: [(SocFamily, Option<(u32, u32)>); 9] = [
+            (SocFamily::Esp32, Some((0x3FF4_80B8, 0x3FF4_80BC))),
+            (SocFamily::Esp32S2, Some((0x3F40_80C4, 0x3F40_80C8))),
+            (SocFamily::Esp32S3, Some((0x6000_80C8, 0x6000_80CC))),
+            (SocFamily::Esp32C2, None),
+            (SocFamily::Esp32C3, Some((0x6000_80C0, 0x6000_80C4))),
+            (SocFamily::Esp32C5, Some((0x600B_1018, 0x600B_101C))),
+            (SocFamily::Esp32C6, Some((0x600B_1018, 0x600B_101C))),
+            (SocFamily::Esp32H2, Some((0x600B_1018, 0x600B_101C))),
+            (SocFamily::Esp32P4, Some((0x5011_0044, 0x5011_0048))),
+        ];
+        for (family, want) in expected {
+            let prof = crate::soc::profile_for(family);
+            let got = wake_stub_store_regs_for_soc(prof);
+            assert_eq!(got, want, "STORE6/STORE7 mismatch for {}", prof.name);
+            if let Some((s6, s7)) = got {
+                assert_eq!(s6 & 3, 0, "unaligned STORE6 on {}", prof.name);
+                assert_eq!(s7, s6 + 4, "STORE7 must follow STORE6 on {}", prof.name);
+                if family != SocFamily::Esp32 {
+                    assert_ne!(s6, 0x3FF4_80B8, "ESP32 STORE6 leaked to {}", prof.name);
+                    assert_ne!(s7, 0x3FF4_80BC, "ESP32 STORE7 leaked to {}", prof.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_compute_mmu_mapping_for_soc_full_capacity_and_page_sizes() {
+        // ESP32 16 MiB flash: ota_1 at 0x0042_0000 (> 4 MiB) and 0x00F0_0000 succeed.
+        let p_ota1 = compute_mmu_mapping_for_soc(
+            0x3F40_0000,
+            0x0042_0000,
+            0x2_0000,
+            65_536,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .expect("ota_1 above 4 MiB must map on 16 MiB flash");
+        assert_eq!(p_ota1.paddr_aligned, 0x0042_0000);
+        assert_eq!(p_ota1.page_count, 2);
+
+        let p_high = compute_mmu_mapping_for_soc(
+            0x3F40_0000,
+            0x00F0_0000,
+            0x1_0000,
+            65_536,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .expect("15 MiB offset must map on 16 MiB flash");
+        assert_eq!(p_high.page_count, 1);
+
+        // S3/P4 64 MiB flash: 0x0200_0000 (32 MiB) succeeds.
+        let p_s3 = compute_mmu_mapping_for_soc(
+            0x3F40_0000,
+            0x0200_0000,
+            0x4_0000,
+            65_536,
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+        )
+        .expect("32 MiB offset must map on 64 MiB flash");
+        assert_eq!(p_s3.page_count, 4);
+
+        // Rejects offsets >= min(flash_cap, max_xip_bytes).
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                0x3F40_0000,
+                0x0080_0000,
+                0x1_0000,
+                65_536,
+                8 * 1024 * 1024,
+                16 * 1024 * 1024,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                0x3F40_0000,
+                0x0100_0000,
+                0x1_0000,
+                65_536,
+                32 * 1024 * 1024,
+                16 * 1024 * 1024,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
+
+        // 16 KiB (C2) and 32 KiB (C6) page sizes.
+        let p_16k = compute_mmu_mapping_for_soc(
+            0x3F40_4000,
+            0x0010_4000,
+            0x8000,
+            16_384,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+        )
+        .expect("16 KiB pages must map");
+        assert_eq!(p_16k.page_count, 2);
+
+        let p_32k = compute_mmu_mapping_for_soc(
+            0x3F40_8000,
+            0x0020_8000,
+            0x1_0000,
+            32_768,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .expect("32 KiB pages must map");
+        assert_eq!(p_32k.page_count, 2);
+    }
+
+    #[test]
+    fn test_fast_wake_parse_then_load_ram_and_map_mmu_e2e() {
+        let ram_payload = [0xA5u8; 64];
+        let (img_bytes, img_len) = crate::image_verify::test_support::build_test_image(
+            0x4008_0000,
+            true,
+            &[(0x4008_0000, &ram_payload)],
+        );
+        let mut flash = MockFlash::<4>::new();
+        flash
+            .write_raw(0, &img_bytes[..img_len])
+            .expect("write_raw app image");
+        let part = crate::partitions::PartitionSpan {
+            offset: 0,
+            size: 0x4000,
+        };
+        let fast_image = crate::image_verify::parse_app_image_for_fast_wake(&mut flash, part)
+            .expect("fast wake parse must succeed");
+        assert!(fast_image.is_fast_wake_skip_digest());
+        assert_eq!(fast_image.loadable_digest(), &[0u8; 32]);
+
+        let mut cache = RecordingCache::default();
+        let mut ram = TestRamSink::new();
+        let mut dport = TestCacheMask::new();
+        load_ram_and_map_mmu(&mut flash, &mut cache, &mut ram, &mut dport, &fast_image)
+            .expect("fast-wake image must load without IntegrityMismatch");
+        assert_eq!(ram.write_len, 64);
+        assert_eq!(&ram.written_bytes[..64], &ram_payload[..]);
+
+        // Non-fast-wake image with zeroed loadable_digest MUST still fail closed.
+        let mut normal_segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+        normal_segments[0] = fast_image.segments()[0];
+        let normal_zero_digest = VerifiedImage::new_for_test(
+            fast_image.entry_addr(),
+            1,
+            normal_segments,
+            fast_image.image_end_offset(),
+        );
+        assert!(!normal_zero_digest.is_fast_wake_skip_digest());
+        assert_eq!(normal_zero_digest.loadable_digest(), &[0u8; 32]);
+
+        let mut cache_bad = RecordingCache::default();
+        let mut ram_bad = TestRamSink::new();
+        let mut dport_bad = TestCacheMask::new();
+        assert_eq!(
+            load_ram_and_map_mmu(
+                &mut flash,
+                &mut cache_bad,
+                &mut ram_bad,
+                &mut dport_bad,
+                &normal_zero_digest,
+            ),
+            Err(BootJumpError::IntegrityMismatch)
         );
     }
 }

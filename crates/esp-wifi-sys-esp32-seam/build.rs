@@ -38,6 +38,12 @@ const RETAINED_XTENSA_ARCHIVES: [(&str, &str); 1] = [(
     "c2521071695734afa8f6f1ca3d3b604a1d08dd63fe52060449a11cfe8bac5740",
 )];
 
+/// Optional Xtensa coexistence archive (`libcoexist.a`) enabled by `CARGO_FEATURE_LIBCOEXIST`.
+const COEXIST_XTENSA_ARCHIVE: (&str, &str) = (
+    "coexist",
+    "ba2406f9e228b10b86a5c496dd5517a1d437b1677fd6b21e0f6588d3900b8a70",
+);
+
 const SHA256_H0: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -245,6 +251,21 @@ fn locate_upstream_dir() -> Result<PathBuf, Box<dyn Error>> {
         .into());
     }
 
+    // In this repository's own workspace, `scripts/fetch-upstream.sh`
+    // unpacks a checksum-verified copy into `<workspace>/.cache`, because
+    // `[patch.crates-io]` stops Cargo from ever downloading the upstream
+    // crate. Absent in consumer workspaces, which fall through below.
+    if let Some(manifest_dir) = non_empty_env_path("CARGO_MANIFEST_DIR") {
+        let workspace_cache = manifest_dir
+            .join("..")
+            .join("..")
+            .join(".cache")
+            .join(UPSTREAM_CRATE_DIR_NAME);
+        if is_valid_upstream_dir(&workspace_cache) {
+            return Ok(workspace_cache);
+        }
+    }
+
     if let Some(registry_src) = cargo_registry_src_dir() {
         if registry_src.is_dir() {
             let mut crates_io_candidates = Vec::new();
@@ -287,10 +308,46 @@ fn locate_upstream_dir() -> Result<PathBuf, Box<dyn Error>> {
         io::ErrorKind::NotFound,
         format!(
             "could not locate upstream {UPSTREAM_CRATE_DIR_NAME} (missing src/include.rs); \
-             run `cargo fetch` or set ESP_WIFI_SYS_ESP32_UPSTREAM_DIR"
+             run `scripts/fetch-upstream.sh` (in this repository) or set \
+             ESP_WIFI_SYS_ESP32_UPSTREAM_DIR"
         ),
     )
     .into())
+}
+
+/// Fixes bindgen's missing sign extension on signed 8-bit `rssi` and
+/// `noise_floor` bitfields in `wifi_pkt_rx_ctrl_t` and `esp_wifi_rxctrl_t`.
+fn patch_signed_rxctrl_bitfields(src: &str) -> Result<String, Box<dyn Error>> {
+    let replacements = [
+        (
+            "unsafe { ::core::mem::transmute(self._bitfield_1.get(0usize, 8u8) as u32) }",
+            "(self._bitfield_1.get(0usize, 8u8) as i8) as crate::c_types::c_int",
+            2_usize,
+        ),
+        (
+            "unsafe { ::core::mem::transmute(self._bitfield_1.get(64usize, 8u8) as u32) }",
+            "(self._bitfield_1.get(64usize, 8u8) as i8) as crate::c_types::c_int",
+            1_usize,
+        ),
+        (
+            "unsafe { ::core::mem::transmute(self._bitfield_3.get(72usize, 8u8) as u32) }",
+            "(self._bitfield_3.get(72usize, 8u8) as i8) as crate::c_types::c_int",
+            1_usize,
+        ),
+    ];
+
+    let mut patched = src.to_owned();
+    for (needle, replacement, expected_count) in replacements {
+        let count = patched.matches(needle).count();
+        if count != expected_count {
+            return Err(format!(
+                "expected {expected_count} occurrences of `{needle}` in include.rs, found {count}"
+            )
+            .into());
+        }
+        patched = patched.replace(needle, replacement);
+    }
+    Ok(patched)
 }
 
 fn copy_upstream_sources(upstream_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
@@ -299,6 +356,18 @@ fn copy_upstream_sources(upstream_dir: &Path, out_dir: &Path) -> Result<(), Box<
         let dst = out_dir.join(file_name);
         println!("cargo:rerun-if-changed={}", src.display());
         copy_verified_file(&src, &dst, expected_sha256)?;
+        if file_name == "include.rs" {
+            let text = fs::read_to_string(&dst).map_err(|err| {
+                format!("failed to read copied include.rs {}: {err}", dst.display())
+            })?;
+            let patched = patch_signed_rxctrl_bitfields(&text)?;
+            fs::write(&dst, patched).map_err(|err| {
+                format!(
+                    "failed to write patched include.rs {}: {err}",
+                    dst.display()
+                )
+            })?;
+        }
     }
     Ok(())
 }
@@ -311,6 +380,15 @@ fn link_retained_xtensa_archives(
     // upstream libs/ are never visible to the linker.
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     for (lib, expected_sha256) in RETAINED_XTENSA_ARCHIVES {
+        let archive_name = format!("lib{lib}.a");
+        let src = upstream_dir.join("libs").join(&archive_name);
+        let dst = out_dir.join(&archive_name);
+        println!("cargo:rerun-if-changed={}", src.display());
+        copy_verified_file(&src, &dst, expected_sha256)?;
+        println!("cargo:rustc-link-lib=static={lib}");
+    }
+    if env::var_os("CARGO_FEATURE_LIBCOEXIST").is_some() {
+        let (lib, expected_sha256) = COEXIST_XTENSA_ARCHIVE;
         let archive_name = format!("lib{lib}.a");
         let src = upstream_dir.join("libs").join(&archive_name);
         let dst = out_dir.join(&archive_name);
@@ -378,6 +456,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed=HOME");
     println!("cargo:rerun-if-env-changed=USERPROFILE");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_LIBCOEXIST");
 
     let out_dir =
         non_empty_env_path("OUT_DIR").ok_or("OUT_DIR environment variable must be set by Cargo")?;

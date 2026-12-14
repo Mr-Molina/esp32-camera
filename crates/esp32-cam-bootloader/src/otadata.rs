@@ -28,6 +28,10 @@ const CRC32_POLYNOMIAL_REFLECTED: u32 = 0xEDB8_8320;
 /// (16 OTA + 1 factory).
 pub const MAX_BOOT_CANDIDATES: usize = 17;
 
+/// Maximum input slice length processed by [`crc32_le`] under constant loop
+/// bounds (`R2`).
+const MAX_CRC_LEN: usize = 65_536;
+
 /// Computes reflected CRC-32 (`0xEDB8_8320`) over `data` starting from `init`
 /// and applying a final bitwise NOT (`!crc`).
 #[must_use]
@@ -35,15 +39,20 @@ pub const MAX_BOOT_CANDIDATES: usize = 17;
 pub const fn crc32_le(init: u32, data: &[u8]) -> u32 {
     let mut crc: u32 = init;
     let mut rest: &[u8] = data;
-    while let [b, tail @ ..] = rest {
-        crc ^= *b as u32;
-        let mut bit = 0;
+    let mut idx: usize = 0;
+    while idx < MAX_CRC_LEN {
+        let Some((&byte, tail)) = rest.split_first() else {
+            break;
+        };
+        crc ^= byte as u32;
+        let mut bit = 0u8;
         while bit < 8 {
             let mask = 0u32.wrapping_sub(crc & 1);
             crc = (crc >> 1) ^ (CRC32_POLYNOMIAL_REFLECTED & mask);
             bit += 1;
         }
         rest = tail;
+        idx += 1;
     }
     !crc
 }
@@ -514,18 +523,18 @@ fn validated_flash_capacity<F: FlashIo>(flash: &F) -> Result<u32, OtaSelectError
 /// Flash sector size in bytes as `u32` for bounds arithmetic.
 const FLASH_SECTOR_SIZE_U32: u32 = 4096;
 
-fn write_otadata_sector<F: FlashIo>(
+fn write_otadata_sector<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
     flash: &mut F,
     offset: u32,
     entry: &OtaSelectEntry,
-    encrypted: bool,
+    write_mode: OtaWriteMode,
 ) -> Result<(), OtaSelectError> {
     let sec_idx = offset / FLASH_SECTOR_SIZE_U32;
     flash
         .erase_sector(sec_idx)
         .map_err(OtaSelectError::WriteFailed)?;
     let bytes = entry.to_bytes();
-    let write_res = if encrypted {
+    let write_res = if ALLOW_ENCRYPTED && matches!(write_mode, OtaWriteMode::Encrypted) {
         flash.write_encrypted(offset, &bytes)
     } else {
         flash.write(offset, &bytes)
@@ -669,7 +678,7 @@ pub fn select_otadata<F: FlashIo>(
     flash: &mut F,
     layout: &PartitionLayout,
 ) -> Result<OtaSelection, OtaSelectError> {
-    select_otadata_with_encryption(flash, layout, false)
+    select_otadata_inner::<F, false>(flash, layout, OtaWriteMode::Plaintext)
 }
 
 fn evaluate_alt_candidate_state(
@@ -704,60 +713,85 @@ fn evaluate_alt_candidate_state(
     Ok(fallback_pv)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_pending_verify_active<F: FlashIo>(
-    flash: &mut F,
-    layout: &PartitionLayout,
+#[derive(Clone, Copy)]
+enum OtaWriteMode {
+    Plaintext,
+    Encrypted,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveOtaContext {
     active_entry: OtaSelectEntry,
     active_offset: u32,
     active_slot: usize,
     alt_entry: OtaSelectEntry,
     alt_offset: u32,
-    excluded_mask: &mut u16,
-    pending_verify: &mut Option<PendingVerifyCommit>,
-    write_error: &mut Option<OtaSelectError>,
-    encrypted: bool,
+    write_mode: OtaWriteMode,
+}
+
+struct OtaSelectScratch {
+    excluded_mask: u16,
+    pending_verify: Option<PendingVerifyCommit>,
+    write_error: Option<OtaSelectError>,
+}
+
+fn handle_pending_verify_active<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
+    flash: &mut F,
+    layout: &PartitionLayout,
+    ctx: &ActiveOtaContext,
+    state: &mut OtaSelectScratch,
 ) -> Result<[Option<BootCandidate>; MAX_BOOT_CANDIDATES], OtaSelectError> {
-    let mut aborted_entry = active_entry;
+    let mut aborted_entry = ctx.active_entry;
     aborted_entry.ota_state = OtaImgState::Aborted as u32;
     let abort_persisted = note_write(
-        write_otadata_sector(flash, active_offset, &aborted_entry, encrypted),
-        write_error,
+        write_otadata_sector::<F, ALLOW_ENCRYPTED>(
+            flash,
+            ctx.active_offset,
+            &aborted_entry,
+            ctx.write_mode,
+        ),
+        &mut state.write_error,
     );
-    *excluded_mask |= 1u16 << active_slot;
-    if !is_copy_selectable(&alt_entry, layout.ota_count, *excluded_mask) {
-        return build_fallback_candidates(layout, *excluded_mask)
-            .map_err(|err| write_error.unwrap_or(err));
+    state.excluded_mask |= 1u16 << ctx.active_slot;
+    if !is_copy_selectable(&ctx.alt_entry, layout.ota_count, state.excluded_mask) {
+        return build_fallback_candidates(layout, state.excluded_mask)
+            .map_err(|err| state.write_error.unwrap_or(err));
     }
-    match alt_entry.state() {
+    match ctx.alt_entry.state() {
         OtaImgState::New => {
             if abort_persisted {
-                *pending_verify = build_pending_verify_commit(layout, alt_entry, alt_offset)?;
+                state.pending_verify =
+                    build_pending_verify_commit(layout, ctx.alt_entry, ctx.alt_offset)?;
             }
-            build_ota_candidates(layout, alt_entry.ota_seq, *excluded_mask)
-                .map_err(|err| write_error.unwrap_or(err))
+            build_ota_candidates(layout, ctx.alt_entry.ota_seq, state.excluded_mask)
+                .map_err(|err| state.write_error.unwrap_or(err))
         }
         OtaImgState::PendingVerify => {
-            let mut alt_aborted = alt_entry;
+            let mut alt_aborted = ctx.alt_entry;
             alt_aborted.ota_state = OtaImgState::Aborted as u32;
             if abort_persisted {
                 let _ = note_write(
-                    write_otadata_sector(flash, alt_offset, &alt_aborted, encrypted),
-                    write_error,
+                    write_otadata_sector::<F, ALLOW_ENCRYPTED>(
+                        flash,
+                        ctx.alt_offset,
+                        &alt_aborted,
+                        ctx.write_mode,
+                    ),
+                    &mut state.write_error,
                 ); // Non-fatal write error already captured in write_error.
             }
-            let alt_slot = slot_for_seq(alt_entry.ota_seq, layout.ota_count)?;
-            *excluded_mask |= 1u16 << alt_slot;
-            build_fallback_candidates(layout, *excluded_mask)
-                .map_err(|err| write_error.unwrap_or(err))
+            let alt_slot = slot_for_seq(ctx.alt_entry.ota_seq, layout.ota_count)?;
+            state.excluded_mask |= 1u16 << alt_slot;
+            build_fallback_candidates(layout, state.excluded_mask)
+                .map_err(|err| state.write_error.unwrap_or(err))
         }
         OtaImgState::Valid | OtaImgState::Undefined => {
-            build_ota_candidates(layout, alt_entry.ota_seq, *excluded_mask)
-                .map_err(|err| write_error.unwrap_or(err))
+            build_ota_candidates(layout, ctx.alt_entry.ota_seq, state.excluded_mask)
+                .map_err(|err| state.write_error.unwrap_or(err))
         }
         OtaImgState::Invalid | OtaImgState::Aborted | OtaImgState::Unknown => {
-            build_fallback_candidates(layout, *excluded_mask)
-                .map_err(|err| write_error.unwrap_or(err))
+            build_fallback_candidates(layout, state.excluded_mask)
+                .map_err(|err| state.write_error.unwrap_or(err))
         }
     }
 }
@@ -784,61 +818,43 @@ fn build_pending_verify_commit(
         }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn select_candidates_for_active<F: FlashIo>(
+fn select_candidates_for_active<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
     flash: &mut F,
     layout: &PartitionLayout,
-    active_entry: OtaSelectEntry,
-    active_offset: u32,
-    active_slot: usize,
-    alt_entry: OtaSelectEntry,
-    alt_offset: u32,
-    excluded_mask: &mut u16,
-    pending_verify: &mut Option<PendingVerifyCommit>,
-    write_error: &mut Option<OtaSelectError>,
-    encrypted: bool,
+    ctx: &ActiveOtaContext,
+    state: &mut OtaSelectScratch,
 ) -> Result<[Option<BootCandidate>; MAX_BOOT_CANDIDATES], OtaSelectError> {
-    match active_entry.state() {
-        OtaImgState::PendingVerify => handle_pending_verify_active(
-            flash,
-            layout,
-            active_entry,
-            active_offset,
-            active_slot,
-            alt_entry,
-            alt_offset,
-            excluded_mask,
-            pending_verify,
-            write_error,
-            encrypted,
-        ),
+    match ctx.active_entry.state() {
+        OtaImgState::PendingVerify => {
+            handle_pending_verify_active::<F, ALLOW_ENCRYPTED>(flash, layout, ctx, state)
+        }
         OtaImgState::New => {
-            if (*excluded_mask & (1u16 << active_slot)) == 0
+            if (state.excluded_mask & (1u16 << ctx.active_slot)) == 0
                 && layout
                     .ota_slots
-                    .get(active_slot)
+                    .get(ctx.active_slot)
                     .copied()
                     .flatten()
                     .is_some()
             {
-                let mut new_pv = active_entry;
+                let mut new_pv = ctx.active_entry;
                 new_pv.ota_state = OtaImgState::PendingVerify as u32;
-                *pending_verify = Some(PendingVerifyCommit {
-                    slot_index: active_slot,
-                    sector_offset: active_offset,
+                state.pending_verify = Some(PendingVerifyCommit {
+                    slot_index: ctx.active_slot,
+                    sector_offset: ctx.active_offset,
                     entry: new_pv,
                 });
             }
-            build_ota_candidates(layout, active_entry.ota_seq, *excluded_mask)
-                .map_err(|err| write_error.unwrap_or(err))
+            build_ota_candidates(layout, ctx.active_entry.ota_seq, state.excluded_mask)
+                .map_err(|err| state.write_error.unwrap_or(err))
         }
         OtaImgState::Valid | OtaImgState::Undefined => {
-            build_ota_candidates(layout, active_entry.ota_seq, *excluded_mask)
-                .map_err(|err| write_error.unwrap_or(err))
+            build_ota_candidates(layout, ctx.active_entry.ota_seq, state.excluded_mask)
+                .map_err(|err| state.write_error.unwrap_or(err))
         }
         OtaImgState::Invalid | OtaImgState::Aborted | OtaImgState::Unknown => {
-            build_fallback_candidates(layout, *excluded_mask)
-                .map_err(|err| write_error.unwrap_or(err))
+            build_fallback_candidates(layout, state.excluded_mask)
+                .map_err(|err| state.write_error.unwrap_or(err))
         }
     }
 }
@@ -876,17 +892,11 @@ fn resolve_active_otadata_pair<F: FlashIo>(
     )
 }
 
-/// Evaluates OTADATA like [`select_otadata`], using encrypted sector writes
-/// when `encrypted` is `true`.
-///
-/// # Errors
-/// Returns the same errors as [`select_otadata`].
-pub fn select_otadata_with_encryption<F: FlashIo>(
+fn select_otadata_inner<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
     flash: &mut F,
     layout: &PartitionLayout,
-    encrypted: bool,
+    write_mode: OtaWriteMode,
 ) -> Result<OtaSelection, OtaSelectError> {
-    let (mut write_error, mut pending_verify) = (None, None);
     let flash_capacity = validated_flash_capacity(flash)?;
     let Some(otadata) = layout.otadata else {
         return fallback_selection(layout, 0);
@@ -910,25 +920,45 @@ pub fn select_otadata_with_encryption<F: FlashIo>(
         alt_offset,
         &mut excluded_mask,
     )?;
-    let candidates = select_candidates_for_active(
-        flash,
-        layout,
+    let ctx = ActiveOtaContext {
         active_entry,
         active_offset,
         active_slot,
         alt_entry,
         alt_offset,
-        &mut excluded_mask,
-        &mut pending_verify,
-        &mut write_error,
-        encrypted,
-    )?;
+        write_mode,
+    };
+    let mut state = OtaSelectScratch {
+        excluded_mask,
+        pending_verify: None,
+        write_error: None,
+    };
+    let candidates =
+        select_candidates_for_active::<F, ALLOW_ENCRYPTED>(flash, layout, &ctx, &mut state)?;
     Ok(OtaSelection {
         candidates,
-        pending_verify,
+        pending_verify: state.pending_verify,
         fallback_pending_verify,
-        write_error,
+        write_error: state.write_error,
     })
+}
+
+/// Evaluates OTADATA like [`select_otadata`], using encrypted sector writes
+/// when `encrypted` is `true`.
+///
+/// # Errors
+/// Returns the same errors as [`select_otadata`].
+pub fn select_otadata_with_encryption<F: FlashIo>(
+    flash: &mut F,
+    layout: &PartitionLayout,
+    encrypted: bool,
+) -> Result<OtaSelection, OtaSelectError> {
+    let write_mode = if encrypted {
+        OtaWriteMode::Encrypted
+    } else {
+        OtaWriteMode::Plaintext
+    };
+    select_otadata_inner::<F, true>(flash, layout, write_mode)
 }
 
 /// Persists a deferred `New -> PendingVerify` transition produced by
@@ -948,19 +978,13 @@ pub fn commit_pending_verify<F: FlashIo>(
     flash: &mut F,
     commit: &PendingVerifyCommit,
 ) -> Result<(), OtaSelectError> {
-    commit_pending_verify_with_encryption(flash, commit, false)
+    commit_pending_verify_inner::<F, false>(flash, commit, OtaWriteMode::Plaintext)
 }
 
-/// Commits a deferred `New -> PendingVerify` OTADATA transition, using
-/// encrypted sector writes when `encrypted` is `true`.
-///
-/// # Errors
-///
-/// Returns the same errors as [`commit_pending_verify`].
-pub fn commit_pending_verify_with_encryption<F: FlashIo>(
+fn commit_pending_verify_inner<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
     flash: &mut F,
     commit: &PendingVerifyCommit,
-    encrypted: bool,
+    write_mode: OtaWriteMode,
 ) -> Result<(), OtaSelectError> {
     let sector_size = FLASH_SECTOR_SIZE_U32;
     let flash_capacity = validated_flash_capacity(flash)?;
@@ -983,7 +1007,31 @@ pub fn commit_pending_verify_with_encryption<F: FlashIo>(
         .checked_add(sector_size)
         .ok_or(OtaSelectError::InvalidOtaData)?;
     crate::soc::ensure(end <= flash_capacity, OtaSelectError::InvalidOtaData)?;
-    write_otadata_sector(flash, commit.sector_offset, &commit.entry, encrypted)
+    write_otadata_sector::<F, ALLOW_ENCRYPTED>(
+        flash,
+        commit.sector_offset,
+        &commit.entry,
+        write_mode,
+    )
+}
+
+/// Commits a deferred `New -> PendingVerify` OTADATA transition, using
+/// encrypted sector writes when `encrypted` is `true`.
+///
+/// # Errors
+///
+/// Returns the same errors as [`commit_pending_verify`].
+pub fn commit_pending_verify_with_encryption<F: FlashIo>(
+    flash: &mut F,
+    commit: &PendingVerifyCommit,
+    encrypted: bool,
+) -> Result<(), OtaSelectError> {
+    let write_mode = if encrypted {
+        OtaWriteMode::Encrypted
+    } else {
+        OtaWriteMode::Plaintext
+    };
+    commit_pending_verify_inner::<F, true>(flash, commit, write_mode)
 }
 
 /// Evaluates OTADATA like [`select_otadata`], immediately commits any

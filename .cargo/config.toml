@@ -3,7 +3,7 @@
 # `espup`'s `export-esp.sh` provides. Do not set `[build] target` here; host
 # tests (`cargo test --workspace`) must keep building for the host.
 [target.xtensa-esp32-none-elf]
-runner = "espflash flash --monitor --chip esp32 --partition-table partitions_rust_ota.csv --target-app-partition ota_0"
+runner = "espflash flash --monitor --chip esp32 --partition-table partitions_rust_ota.csv --partition-table-offset 0x8000 --target-app-partition ota_0"
 rustflags = [
     "-C", "link-arg=-nostartfiles",
     "-C", "link-arg=-Tlinkall.x",

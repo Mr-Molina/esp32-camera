@@ -132,6 +132,8 @@ use esp32_cam_wifi_mac::StaError;
 #[cfg(target_arch = "xtensa")]
 use esp32_cam_wifi_mac::StaState;
 #[cfg(target_arch = "xtensa")]
+use esp32_cam_wifi_mac::WifiDmaBuffers;
+#[cfg(target_arch = "xtensa")]
 use esp_hal::system::{Cpu, CpuControl, Stack};
 #[cfg(target_arch = "xtensa")]
 use klipper_cam_fw::frame_buffer::PinnedFrameSlot;
@@ -1832,7 +1834,7 @@ fn smol_now() -> smoltcp::time::Instant {
 
 #[cfg(target_arch = "xtensa")]
 fn send_arp_announce(
-    net_device: &mut Esp32StaWifiDriver<HardwareWifiMmioBus>,
+    net_device: &mut Esp32StaWifiDriver,
     mac: [u8; 6],
     src_ip: [u8; 4],
     target_ip: [u8; 4],
@@ -1950,7 +1952,7 @@ fn enqueue_hdr_and_payload_zero_copy(
 #[cfg(target_arch = "xtensa")]
 fn poll_net_burst(
     iface: &mut smoltcp::iface::Interface,
-    net_device: &mut Esp32StaWifiDriver<HardwareWifiMmioBus>,
+    net_device: &mut Esp32StaWifiDriver,
     sockets: &mut smoltcp::iface::SocketSet<'_>,
 ) {
     let t0 = ccount();
@@ -2661,7 +2663,7 @@ fn log_ap_candidates(tracker: &klipper_cam_fw::ApTracker, passes: u8) {
 /// `current_rssi`.
 #[cfg(target_arch = "xtensa")]
 fn roam_scan_decision(
-    net_device: &Esp32StaWifiDriver<HardwareWifiMmioBus>,
+    net_device: &Esp32StaWifiDriver,
     current_bssid: [u8; 6],
     current_rssi: i8,
 ) -> klipper_cam_fw::RoamDecision {
@@ -2685,7 +2687,7 @@ fn roam_scan_decision(
 /// reconnect path in the server loop can recover the link.
 #[cfg(target_arch = "xtensa")]
 fn roam_to_candidate(
-    net_device: &mut Esp32StaWifiDriver<HardwareWifiMmioBus>,
+    net_device: &mut Esp32StaWifiDriver,
     ssid_str: &str,
     pass_str: &str,
     target: &klipper_cam_fw::ApCandidate,
@@ -2741,7 +2743,7 @@ fn roam_to_candidate(
 fn after_sta_associated(
     runtime: &mut FirmwareRuntime,
     static_ip_arp_pending: &mut bool,
-    net_device: &mut Esp32StaWifiDriver<HardwareWifiMmioBus>,
+    net_device: &mut Esp32StaWifiDriver,
     mac: [u8; 6],
     announce_ip: Option<([u8; 4], [u8; 4])>,
     is_static_mode: bool,
@@ -2763,7 +2765,7 @@ fn after_sta_associated(
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 fn connect_strongest_ap(
-    net_device: &mut Esp32StaWifiDriver<HardwareWifiMmioBus>,
+    net_device: &mut Esp32StaWifiDriver,
     ssid_str: &str,
     pass_str: &str,
     timeout_ms: u64,
@@ -3891,48 +3893,37 @@ struct PsramBuffers {
 }
 
 #[cfg(target_arch = "xtensa")]
-struct WifiDriverSlot {
+struct WifiDmaSlot {
     taken: AtomicBool,
-    driver: UnsafeCell<Esp32StaWifiDriver<HardwareWifiMmioBus>>,
+    dma: UnsafeCell<core::mem::MaybeUninit<WifiDmaBuffers>>,
 }
 
-// JUSTIFICATION: Share single static internal-DRAM Wi-Fi MAC driver across
-// `Sync` static storage in `#![no_std]` bare-metal firmware.
+// DEVIATION R9-1: Share single static internal-DRAM Wi-Fi LMAC DMA buffer slot across Sync static storage. Approved by user on 2026-12-13.
+// JUSTIFICATION: Hardware Wi-Fi LMAC DMA requires internal DRAM (`0x3FFA_E000..=0x3FFF_FFFF`)
+// while the ~214 KiB CPU-only FSM state of `Esp32StaWifiDriver` resides in external PSRAM.
 // SAFETY:
-// 1. Preconditions: `WifiDriverSlot::take()` enforces `Cpu::ProCpu` affinity
+// 1. Preconditions: `WifiDmaSlot::take_and_init()` enforces `Cpu::ProCpu` affinity
 //    and atomically grants at most one `&'static mut` via `compare_exchange`.
-// 2. Alignment & Layout: `Esp32StaWifiDriver` is 4-byte aligned in `.bss`.
+// 2. Alignment & Layout: `WifiDmaBuffers` is 4-byte aligned in static internal DRAM `.bss`.
 // 3. Provenance & Lifetime: Static storage lives for `'static`.
 // 4. Aliasing: Only Core 0 initialization takes and owns the `&'static mut`.
 // 5. Synchronization: `AtomicBool` `AcqRel` CAS + Core 0 affinity check.
 // 6. Panic Safety: Bare-metal firmware uses `panic = "abort"`.
 #[cfg(target_arch = "xtensa")]
-unsafe impl Sync for WifiDriverSlot {}
+unsafe impl Sync for WifiDmaSlot {}
 
 #[cfg(target_arch = "xtensa")]
-impl WifiDriverSlot {
+impl WifiDmaSlot {
     const fn new() -> Self {
-        // JUSTIFICATION: Construct the single static Wi-Fi MMIO bus inside
-        // `WIFI_DRIVER_SLOT` during `const fn` static initialization (`M-016`).
-        // SAFETY:
-        // 1. Preconditions: Only one `WifiDriverSlot` static exists and
-        //    `HardwareWifiMmioBus::take()` is never called in this binary.
-        // 2. Alignment & Layout: Zero-sized bus handle stored inline in `.bss`.
-        // 3. Provenance & Lifetime: Static storage lives for `'static`.
-        // 4. Aliasing: `WifiDriverSlot::take()` enforces single-shot Core 0
-        //    mutable ownership via atomic CAS.
-        // 5. Synchronization: Exclusive access granted before driver init.
-        // 6. Panic Safety: Pure `const fn` construction cannot panic.
-        let bus = unsafe { HardwareWifiMmioBus::new() };
         Self {
             taken: AtomicBool::new(false),
-            driver: UnsafeCell::new(Esp32StaWifiDriver::new(bus)),
+            dma: UnsafeCell::new(core::mem::MaybeUninit::uninit()),
         }
     }
 
-    // Single-shot CAS on `taken` + Core 0 check grants at most one `&mut`.
+    // Single-shot CAS on `taken` + Core 0 check grants at most one `&'static mut`.
     #[allow(clippy::mut_from_ref)]
-    fn take(&'static self) -> Option<&'static mut Esp32StaWifiDriver<HardwareWifiMmioBus>> {
+    fn take_and_init(&'static self) -> Option<&'static mut WifiDmaBuffers> {
         if Cpu::current() != Cpu::ProCpu {
             return None;
         }
@@ -3943,27 +3934,65 @@ impl WifiDriverSlot {
         {
             return None;
         }
-        // JUSTIFICATION: Claim sole mutable reference to static internal-DRAM
-        // `Esp32StaWifiDriver` after atomic `taken` CAS transition on Core 0.
+        // DEVIATION R9-1, R9-2: Claim sole static internal-DRAM DMA slot and initialize in place without stack temporary. Approved by user on 2026-12-13.
+        // JUSTIFICATION: Initializes `WifiDmaBuffers` (~14.6 KiB) directly inside static
+        // internal DRAM `.bss` after single-shot Core 0 atomic CAS.
         // SAFETY:
         // 1. Preconditions: `Cpu::ProCpu` verified and CAS succeeded once.
-        // 2. Alignment & Layout: `self.driver` is properly aligned and valid.
+        // 2. Alignment & Layout: `self.dma` is 4-byte aligned and sized for `WifiDmaBuffers`.
         // 3. Provenance & Lifetime: `&'static self` backs `'static` storage.
         // 4. Aliasing: No other reference can be formed after `taken == true`.
-        // 5. Synchronization: `AcqRel` CAS publishes initialization state.
+        // 5. Synchronization: `AcqRel` CAS publishes initialization ownership.
         // 6. Panic Safety: No panic occurs between CAS and return.
-        Some(unsafe { &mut *self.driver.get() })
+        let slot = unsafe { &mut *self.dma.get() };
+        Some(WifiDmaBuffers::init_in_place(slot))
     }
+}
+
+#[cfg(target_arch = "xtensa")]
+fn align_psram_wifi_driver_slot(
+    buf: &'static mut [u8],
+) -> Option<&'static mut core::mem::MaybeUninit<Esp32StaWifiDriver>> {
+    let align = core::mem::align_of::<Esp32StaWifiDriver>();
+    let size = core::mem::size_of::<Esp32StaWifiDriver>();
+    let base = buf.as_mut_ptr();
+    let offset = base.align_offset(align);
+    if offset == usize::MAX {
+        return None;
+    }
+    let end = offset.checked_add(size)?;
+    if end > buf.len() {
+        return None;
+    }
+    // DEVIATION R9-1, R9-2: Cast aligned verified PSRAM byte slice to `&'static mut MaybeUninit<Esp32StaWifiDriver>`. Approved by user on 2026-12-13.
+    // JUSTIFICATION: Places the ~214 KiB CPU-only `Esp32StaWifiDriver` FSM state in
+    // external PSRAM (`0x3F80_0000`) so static internal DRAM0 stays well below `0x3FFE_0000`.
+    // SAFETY:
+    // 1. Preconditions: `offset + size <= buf.len()` verified above with checked arithmetic.
+    // 2. Alignment & Layout: `base.add(offset)` is aligned to `align_of::<Esp32StaWifiDriver>()`.
+    // 3. Provenance & Lifetime: Derived from uniquely owned `&'static mut [u8]` carved from PSRAM.
+    // 4. Aliasing: `buf` is consumed and never aliased elsewhere.
+    // 5. Synchronization: Called once on Core 0 before Wi-Fi starts.
+    // 6. Panic Safety: Pure pointer alignment; `MaybeUninit` imposes no init precondition.
+    Some(unsafe {
+        &mut *base
+            .add(offset)
+            .cast::<core::mem::MaybeUninit<Esp32StaWifiDriver>>()
+    })
 }
 
 #[cfg(target_arch = "xtensa")]
 const _: fn() = || {
     fn assert_send<T: Send>() {}
-    assert_send::<Esp32StaWifiDriver<HardwareWifiMmioBus>>();
+    assert_send::<Esp32StaWifiDriver>();
+    assert_send::<WifiDmaBuffers>();
 };
 
 #[cfg(target_arch = "xtensa")]
-static WIFI_DRIVER_SLOT: WifiDriverSlot = WifiDriverSlot::new();
+static WIFI_DMA_SLOT: WifiDmaSlot = WifiDmaSlot::new();
+
+#[cfg(target_arch = "xtensa")]
+static WIFI_DRIVER_PSRAM_SLOT: OnceOptionSlot<&'static mut [u8]> = OnceOptionSlot::new();
 
 #[cfg(target_arch = "xtensa")]
 static PSRAM_BUFFERS: OnceOptionSlot<PsramBuffers> = OnceOptionSlot::new();
@@ -4121,6 +4150,15 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     let (tcp81_tx0, rem) = rem.split_at_mut(128 * 1024);
     let (tcp81_rx1, rem) = rem.split_at_mut(4 * 1024);
     let (tcp81_tx1, rem) = rem.split_at_mut(128 * 1024);
+    let wifi_driver_psram_bytes =
+        core::mem::size_of::<Esp32StaWifiDriver>() + core::mem::align_of::<Esp32StaWifiDriver>();
+    if rem.len() < wifi_driver_psram_bytes {
+        quiesce_psram_and_software_reset();
+    }
+    let (wifi_driver_mem, rem) = rem.split_at_mut(wifi_driver_psram_bytes);
+    if !WIFI_DRIVER_PSRAM_SLOT.put(wifi_driver_mem) {
+        quiesce_psram_and_software_reset();
+    }
 
     let free_psram_bytes = rem.len() as u32;
 
@@ -4387,7 +4425,7 @@ impl smoltcp::phy::RxToken for SetupRxToken<'_> {
 /// ARP and TCP Port 80 traffic to the local Setup Mode `smoltcp::Interface`.
 #[cfg(target_arch = "xtensa")]
 struct SetupApNetDevice<'a> {
-    driver: &'a mut Esp32StaWifiDriver<HardwareWifiMmioBus>,
+    driver: &'a mut Esp32StaWifiDriver,
     dhcp: DhcpServer,
     ap_mac: [u8; 6],
     ap_ip: [u8; 4],
@@ -4413,7 +4451,7 @@ impl smoltcp::phy::Device for SetupApNetDevice<'_> {
     where
         Self: 'b;
     type TxToken<'b>
-        = esp32_cam_wifi_mac::StaTxToken<'b, HardwareWifiMmioBus>
+        = esp32_cam_wifi_mac::StaTxToken<'b>
     where
         Self: 'b;
 
@@ -4491,7 +4529,7 @@ struct SetupTcpWorkerState {
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 fn run_provisioning_ap_loop(
-    net_device: &'static mut Esp32StaWifiDriver<HardwareWifiMmioBus>,
+    net_device: &'static mut Esp32StaWifiDriver,
     hw_mac: [u8; 6],
     current_ssid: &str,
     had_saved_creds: bool,
@@ -5077,7 +5115,7 @@ fn drain_core1_spsc_to_triple(
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
-    net_device: &'static mut Esp32StaWifiDriver<HardwareWifiMmioBus>,
+    net_device: &'static mut Esp32StaWifiDriver,
     mac: [u8; 6],
     ssid: &'static str,
     pass: &'static str,
@@ -7431,20 +7469,44 @@ fn main() -> ! {
     core::mem::forget(phy_session);
     feed_rtc_wdt();
 
-    let Some(wifi_driver) = WIFI_DRIVER_SLOT.take() else {
-        println!("[KLIPPER-CAM-RS] [WIFI-ERR] WIFI_DRIVER_SLOT already taken");
+    let Some(dma_bufs) = WIFI_DMA_SLOT.take_and_init() else {
+        println!("[KLIPPER-CAM-RS] [WIFI-ERR] WIFI_DMA_SLOT already taken");
         delay.delay_millis(20);
         quiesce_psram_and_software_reset();
     };
-    // JUSTIFICATION: Initialize the permanently pinned static `.bss` Wi-Fi STA
-    // driver (`M-014`, `M-072`) after calibrated PHY session bring-up.
+    let Some(wifi_driver_mem) = WIFI_DRIVER_PSRAM_SLOT.take() else {
+        println!("[KLIPPER-CAM-RS] [WIFI-ERR] WIFI_DRIVER_PSRAM_SLOT missing");
+        delay.delay_millis(20);
+        quiesce_psram_and_software_reset();
+    };
+    let Some(wifi_driver_slot) = align_psram_wifi_driver_slot(wifi_driver_mem) else {
+        println!("[KLIPPER-CAM-RS] [WIFI-ERR] PSRAM Wi-Fi driver alignment failed");
+        delay.delay_millis(20);
+        quiesce_psram_and_software_reset();
+    };
+    // DEVIATION R9-1: Construct singleton hardware Wi-Fi MMIO bus once during Core 0 startup. Approved by user on 2026-12-13.
+    // JUSTIFICATION: Single-shot construction of the zero-sized Wi-Fi MMIO bus
+    // handle for the sole `Esp32StaWifiDriver` instance.
+    // SAFETY: `HardwareWifiMmioBus::take()` is never called in this binary and
+    // this startup path executes once on Core 0.
+    let wifi_bus = unsafe { HardwareWifiMmioBus::new() };
+    let wifi_driver = Esp32StaWifiDriver::init_in_place_with_external_dma(
+        wifi_driver_slot,
+        wifi_bus,
+        &mut dma_bufs.rx_ring,
+        &mut dma_bufs.tx_slot,
+    );
+    // JUSTIFICATION: Initialize the permanently pinned PSRAM `Esp32StaWifiDriver`
+    // backed by static internal-DRAM `WIFI_DMA_SLOT` (`M-014`, `M-072`) after
+    // calibrated PHY session bring-up.
     // SAFETY:
     // 1. Preconditions: `XtensaPhySession::new()` ran above and was forgotten
     //    to keep PHY calibrated and active for `'static`.
-    // 2. Alignment & Layout: `wifi_driver` is 4-byte aligned in static `.bss`.
-    // 3. Provenance & Lifetime: `&'static mut` from `WIFI_DRIVER_SLOT` is
-    //    permanently pinned and never moved or dropped after DMA ring arming.
-    // 4. Aliasing: Single-shot `WIFI_DRIVER_SLOT::take()` grants sole `&mut`.
+    // 2. Alignment & Layout: `dma_bufs` are 4-byte aligned in static internal
+    //    DRAM `.bss` (`0x3FFA_E000..=0x3FFF_FFFF`); `wifi_driver` is aligned in PSRAM.
+    // 3. Provenance & Lifetime: Both `'static mut` slices live forever and never
+    //    move or drop after DMA ring arming.
+    // 4. Aliasing: Single-shot slot takes grant sole `&mut` ownership.
     // 5. Synchronization: Runs on Core 0 before Core 1 or interrupts use Wi-Fi.
     // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
     let sta_mac = match unsafe { wifi_driver.init(None) } {

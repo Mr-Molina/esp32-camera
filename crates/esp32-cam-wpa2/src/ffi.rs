@@ -7,12 +7,19 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::crypto::hash::zeroize_bytes;
 use crate::handshake::{RxEapolAction, TxDoneAction, WpaStaStateMachine};
 use crate::ie;
+
+/// Maximum EAPOL frame payload length accepted across C FFI.
+const MAX_EAPOL_FRAME_LEN: usize = 2048;
+
+/// Maximum IEEE 802.11 Information Element TLV length (2-byte header + 255-byte body).
+const MAX_WPA_IE_LEN: usize = 257;
 
 /// Station SSID representation matching C ABI.
 #[repr(C)]
@@ -143,27 +150,36 @@ pub struct WpaFuncs {
     // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t.
     // SAFETY: STA-only stub taking 16-bit unicast flag.
     pub wpa_michael_mic_failure: Option<unsafe extern "C" fn(u16) -> c_int>,
-    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t.
-    // SAFETY: STA-only no-op stub returning 0.
-    pub wpa_config_set_unsafe: Option<unsafe extern "C" fn() -> c_int>,
-    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t.
-    // SAFETY: STA-only no-op stub returning 0.
-    pub wpa_config_set_int: Option<unsafe extern "C" fn() -> c_int>,
-    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t.
-    // SAFETY: STA-only no-op stub.
-    pub wpa_sta_rx_eapol_retry: Option<unsafe extern "C" fn()>,
-    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t.
-    // SAFETY: STA-only no-op stub.
-    pub wpa_sta_rx_mgmt: Option<unsafe extern "C" fn()>,
+    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t
+    // slot 18 (`wpa3_build_sae_msg(bssid, msg_type, len) -> *mut u8`).
+    // SAFETY: STA-only stub ignoring arguments and returning null.
+    pub wpa_config_set_unsafe: Option<unsafe extern "C" fn(*mut u8, u32, *mut usize) -> *mut u8>,
+    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t
+    // slot 19 (`wpa3_parse_sae_msg(buf, len, msg_type, status) -> c_int`).
+    // SAFETY: STA-only stub ignoring arguments and returning -1.
+    pub wpa_config_set_int: Option<unsafe extern "C" fn(*mut u8, usize, u32, u16) -> c_int>,
+    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t
+    // slot 20 (`wpa3_hostap_handle_auth(buf, len, msg_type, status, bssid) -> c_int`).
+    // SAFETY: STA-only stub ignoring arguments and returning -1.
+    pub wpa_sta_rx_eapol_retry:
+        Option<unsafe extern "C" fn(*mut u8, usize, u32, u16, *mut u8) -> c_int>,
+    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t
+    // slot 21 (`wpa_sta_rx_mgmt(type, frame, len, sender, rssi, ch, tsf) -> c_int`).
+    // SAFETY: STA-only stub ignoring management frame parameters and returning 0.
+    pub wpa_sta_rx_mgmt:
+        Option<unsafe extern "C" fn(u8, *mut u8, usize, *mut u8, i8, u8, u64) -> c_int>,
     // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t.
     // SAFETY: STA-only no-op stub.
     pub wpa_config_done: Option<unsafe extern "C" fn()>,
-    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t.
-    // SAFETY: STA-only no-op stub returning 0.
-    pub wpa_config_set_array: Option<unsafe extern "C" fn() -> c_int>,
-    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t.
-    // SAFETY: STA-only no-op stub returning 0.
-    pub wpa_config_set_byte_array: Option<unsafe extern "C" fn() -> c_int>,
+    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t
+    // slot 23 (`owe_build_dhie(group) -> *mut u8`).
+    // SAFETY: STA-only stub returning null.
+    pub wpa_config_set_array: Option<unsafe extern "C" fn(u16) -> *mut u8>,
+    // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t
+    // slot 24 (`owe_process_assoc_resp(rsn_ie, rsn_len, dh_ie, dh_len) -> c_int`).
+    // SAFETY: STA-only stub ignoring pointers and returning -1.
+    pub wpa_config_set_byte_array:
+        Option<unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> c_int>,
     // JUSTIFICATION: C-ABI jump table slot matching ESP-IDF wpa_funcs_t.
     // SAFETY: STA-only no-op stub.
     pub wpa_sta_clear_curr_pmksa: Option<unsafe extern "C" fn()>,
@@ -206,6 +222,7 @@ pub(crate) struct SpinMutexGuard<'a, T> {
     mutex: &'a SpinMutex<T>,
     #[cfg(target_arch = "xtensa")]
     prev_ps: u32,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl<T> SpinMutex<T> {
@@ -246,6 +263,7 @@ impl<T> SpinMutex<T> {
             mutex: self,
             #[cfg(target_arch = "xtensa")]
             prev_ps,
+            _not_send: PhantomData,
         }
     }
 }
@@ -422,15 +440,69 @@ unsafe extern "C" fn wpa_config_bss_stub(_val: *const c_char, _len: c_int) -> c_
     0
 }
 
-// JUSTIFICATION: Safe non-null stub for unused WpaFuncs integer config slots.
-// SAFETY: Stateless no-op returning 0; performs no memory operations.
-unsafe extern "C" fn wpa_noop_c_int_stub() -> c_int {
+// JUSTIFICATION: Safe non-null stub matching ESP-IDF wpa_funcs_t slot 18 (`wpa3_build_sae_msg`).
+// SAFETY: Stateless stub returning null; never dereferences parameters.
+unsafe extern "C" fn wpa3_build_sae_msg_stub(
+    _bssid: *mut u8,
+    _msg_type: u32,
+    _len: *mut usize,
+) -> *mut u8 {
+    core::ptr::null_mut()
+}
+
+// JUSTIFICATION: Safe non-null stub matching ESP-IDF wpa_funcs_t slot 19 (`wpa3_parse_sae_msg`).
+// SAFETY: Stateless stub returning -1; never dereferences parameters.
+unsafe extern "C" fn wpa3_parse_sae_msg_stub(
+    _buf: *mut u8,
+    _len: usize,
+    _msg_type: u32,
+    _status: u16,
+) -> c_int {
+    -1
+}
+
+// JUSTIFICATION: Safe non-null stub matching ESP-IDF wpa_funcs_t slot 20 (`wpa3_hostap_handle_auth`).
+// SAFETY: Stateless stub returning -1; never dereferences parameters.
+unsafe extern "C" fn wpa3_hostap_handle_auth_stub(
+    _buf: *mut u8,
+    _len: usize,
+    _msg_type: u32,
+    _status: u16,
+    _bssid: *mut u8,
+) -> c_int {
+    -1
+}
+
+// JUSTIFICATION: Safe non-null stub matching ESP-IDF wpa_funcs_t slot 21 (`wpa_sta_rx_mgmt`).
+// SAFETY: Stateless stub returning 0; never dereferences frame pointers.
+unsafe extern "C" fn wpa_sta_rx_mgmt_stub(
+    _frame_type: u8,
+    _frame: *mut u8,
+    _len: usize,
+    _sender: *mut u8,
+    _rssi: i8,
+    _channel: u8,
+    _current_tsf: u64,
+) -> c_int {
     0
 }
 
-// JUSTIFICATION: Safe non-null stub for unused WpaFuncs void callback slots.
-// SAFETY: Stateless no-op; performs no memory operations.
-unsafe extern "C" fn wpa_noop_void_stub() {}
+// JUSTIFICATION: Safe non-null stub matching ESP-IDF wpa_funcs_t slot 23 (`owe_build_dhie`).
+// SAFETY: Stateless stub returning null; performs no memory operations.
+unsafe extern "C" fn owe_build_dhie_stub(_group: u16) -> *mut u8 {
+    core::ptr::null_mut()
+}
+
+// JUSTIFICATION: Safe non-null stub matching ESP-IDF wpa_funcs_t slot 24 (`owe_process_assoc_resp`).
+// SAFETY: Stateless stub returning -1; never dereferences IE pointers.
+unsafe extern "C" fn owe_process_assoc_resp_stub(
+    _rsn_ie: *const u8,
+    _rsn_len: usize,
+    _dh_ie: *const u8,
+    _dh_len: usize,
+) -> c_int {
+    -1
+}
 
 /// Static callback jump table registered with the ESP32 WiFi driver.
 pub static WPA_FUNCS: WpaFuncs = WpaFuncs {
@@ -452,13 +524,13 @@ pub static WPA_FUNCS: WpaFuncs = WpaFuncs {
     wpa_parse_wpa_ie: Some(wpa_parse_wpa_ie_wrapper),
     wpa_config_bss: Some(wpa_config_bss_stub),
     wpa_michael_mic_failure: Some(crate::stubs::wpa_michael_mic_failure),
-    wpa_config_set_unsafe: Some(wpa_noop_c_int_stub),
-    wpa_config_set_int: Some(wpa_noop_c_int_stub),
-    wpa_sta_rx_eapol_retry: Some(wpa_noop_void_stub),
-    wpa_sta_rx_mgmt: Some(wpa_noop_void_stub),
+    wpa_config_set_unsafe: Some(wpa3_build_sae_msg_stub),
+    wpa_config_set_int: Some(wpa3_parse_sae_msg_stub),
+    wpa_sta_rx_eapol_retry: Some(wpa3_hostap_handle_auth_stub),
+    wpa_sta_rx_mgmt: Some(wpa_sta_rx_mgmt_stub),
     wpa_config_done: Some(crate::stubs::wpa_config_done),
-    wpa_config_set_array: Some(wpa_noop_c_int_stub),
-    wpa_config_set_byte_array: Some(wpa_noop_c_int_stub),
+    wpa_config_set_array: Some(owe_build_dhie_stub),
+    wpa_config_set_byte_array: Some(owe_process_assoc_resp_stub),
     wpa_sta_clear_curr_pmksa: Some(crate::stubs::wpa_sta_clear_curr_pmksa),
     wpa_config_reload: Some(crate::stubs::wpa_config_reload),
 };
@@ -472,8 +544,12 @@ pub unsafe extern "C" fn wpa_attach() -> u8 {
     });
     // JUSTIFICATION: Registering EAPOL TX completion callback with driver.
     // SAFETY: eapol_txcb has static lifetime and matches required C signature.
-    unsafe {
-        driver::esp_wifi_register_eapol_txdonecb_internal(Some(eapol_txcb));
+    let rc = unsafe { driver::esp_wifi_register_eapol_txdonecb_internal(Some(eapol_txcb)) };
+    if rc != 0 {
+        with_state(|state| {
+            state.attached = false;
+        });
+        return 0;
     }
     1
 }
@@ -488,6 +564,9 @@ pub unsafe extern "C" fn wpa_deattach() -> u8 {
     }
     with_state(|state| {
         state.sm.reset();
+        if state.pmk_caching_disabled {
+            state.sm.clear_pmk();
+        }
         state.attached = false;
     });
     1
@@ -512,6 +591,9 @@ pub unsafe extern "C" fn wpa_sta_connected_cb(bssid: *mut u8) {
 pub unsafe extern "C" fn wpa_sta_disconnected_cb(_reason: u8) {
     with_state(|state| {
         state.sm.on_disconnected();
+        if state.pmk_caching_disabled {
+            state.sm.clear_pmk();
+        }
     });
 }
 
@@ -720,6 +802,10 @@ pub unsafe extern "C" fn wpa_sta_connect(bssid: *mut u8) -> c_int {
         None
     };
     let connect_res = with_state(|state| {
+        if state.pmk_caching_disabled {
+            state.sm.clear_pmk();
+            pmk_opt?;
+        }
         state.own_mac = own_mac;
         state.bssid = bssid_arr;
         match state.sm.start_connect_with_pmk(
@@ -748,14 +834,25 @@ pub unsafe extern "C" fn wpa_sta_connect(bssid: *mut u8) -> c_int {
     let Some(assoc_len) = connect_res else {
         return -1;
     };
+    if assoc_len > assoc_buf_copy.len() {
+        return -1;
+    }
+    let Ok(assoc_len_u16) = u16::try_from(assoc_len) else {
+        return -1;
+    };
 
     let ie_type = if proto == ie::WPA_PROTO_WPA { 3 } else { 4 };
     let opp_type = if ie_type == 3 { 4 } else { 3 };
     // JUSTIFICATION: Clear opposite AppIE slot and register AssocReq IE copy.
-    // SAFETY: assoc_buf_copy holds assoc_len bytes; driver copies on flag == 0.
+    // SAFETY: assoc_buf_copy holds assoc_len bytes (validated <= len and u16);
+    // driver copies on flag == 0.
     unsafe {
         driver::esp_wifi_unset_appie_internal(opp_type);
-        driver::esp_wifi_set_appie_internal(ie_type, assoc_buf_copy.as_ptr(), assoc_len as u16, 0);
+        let set_rc =
+            driver::esp_wifi_set_appie_internal(ie_type, assoc_buf_copy.as_ptr(), assoc_len_u16, 0);
+        if set_rc != 0 {
+            return -1;
+        }
         driver::esp_wifi_sta_connect_internal(bssid)
     }
 }
@@ -763,7 +860,7 @@ pub unsafe extern "C" fn wpa_sta_connect(bssid: *mut u8) -> c_int {
 // JUSTIFICATION: C callback for received EAPOL frames.
 // SAFETY: Validates pointers and lengths before processing EAPOL payload.
 pub unsafe extern "C" fn wpa_sm_rx_eapol(src_addr: *mut u8, buf: *mut u8, len: usize) -> c_int {
-    if src_addr.is_null() || buf.is_null() || len == 0 {
+    if src_addr.is_null() || buf.is_null() || len == 0 || len > MAX_EAPOL_FRAME_LEN {
         return -1;
     }
 
@@ -782,7 +879,7 @@ pub unsafe extern "C" fn wpa_sm_rx_eapol(src_addr: *mut u8, buf: *mut u8, len: u
     }
 
     // JUSTIFICATION: Creating immutable slice from driver EAPOL buffer.
-    // SAFETY: buf is checked non-null and len valid bytes are present.
+    // SAFETY: buf is non-null and 1 <= len <= MAX_EAPOL_FRAME_LEN (<= isize::MAX).
     let eapol_slice = unsafe { core::slice::from_raw_parts(buf, len) };
 
     let (action, bssid, own_mac) = with_state(|state| {
@@ -794,11 +891,16 @@ pub unsafe extern "C" fn wpa_sm_rx_eapol(src_addr: *mut u8, buf: *mut u8, len: u
     match action {
         Ok(RxEapolAction::Ignore) => 0,
         Ok(RxEapolAction::SendFrame(frame)) => {
-            let total_len = 14 + frame.len;
-            if total_len > 400 {
+            let mut tx_buf = [0u8; 400];
+            if frame.len > frame.data.len() {
                 return -1;
             }
-            let mut tx_buf = [0u8; 400];
+            let Some(total_len) = 14usize.checked_add(frame.len) else {
+                return -1;
+            };
+            if total_len > tx_buf.len() {
+                return -1;
+            }
             tx_buf[0..6].copy_from_slice(&bssid);
             tx_buf[6..12].copy_from_slice(&own_mac);
             tx_buf[12] = 0x88;
@@ -857,12 +959,13 @@ pub unsafe extern "C" fn eapol_txcb(eapol_payload: *mut u8, len: usize, tx_failu
         (act, state.bssid)
     });
 
-    if let TxDoneAction::InstallAndComplete(pi) = action {
+    if let TxDoneAction::InstallAndComplete(mut pi) = action {
+        let mut install_ok = true;
         if pi.install_ptk {
             let zero_seq = [0u8; 8];
             // JUSTIFICATION: Configuring Pairwise Transient Key in WiFi driver.
             // SAFETY: Pointers to bssid, zero_seq, and ptk_key are valid.
-            unsafe {
+            let rc = unsafe {
                 driver::esp_wifi_set_sta_key_internal(
                     pi.ptk_alg,
                     bssid.as_ptr(),
@@ -873,13 +976,16 @@ pub unsafe extern "C" fn eapol_txcb(eapol_payload: *mut u8, len: usize, tx_failu
                     pi.ptk_key.as_ptr(),
                     pi.ptk_key_len,
                     0x2C,
-                );
+                )
+            };
+            if rc != 0 {
+                install_ok = false;
             }
         }
-        if pi.gtk_len > 0 {
+        if install_ok && pi.gtk_len > 0 {
             // JUSTIFICATION: Configuring Group Temporal Key in WiFi driver.
             // SAFETY: Pointers to bssid, gtk_rsc, and gtk are valid.
-            unsafe {
+            let rc = unsafe {
                 driver::esp_wifi_set_sta_key_internal(
                     pi.gtk_alg,
                     bssid.as_ptr(),
@@ -890,10 +996,13 @@ pub unsafe extern "C" fn eapol_txcb(eapol_payload: *mut u8, len: usize, tx_failu
                     pi.gtk.as_ptr(),
                     pi.gtk_len,
                     0x14,
-                );
+                )
+            };
+            if rc != 0 {
+                install_ok = false;
             }
         }
-        if pi.has_igtk {
+        if install_ok && pi.has_igtk {
             let mut igtk_struct = WifiWpaIgtk {
                 keyid: pi.igtk_idx.to_le_bytes(),
                 pn: pi.igtk_pn,
@@ -901,12 +1010,28 @@ pub unsafe extern "C" fn eapol_txcb(eapol_payload: *mut u8, len: usize, tx_failu
             };
             // JUSTIFICATION: Configuring Integrity GTK in WiFi driver.
             // SAFETY: Passing valid pointer to stack-allocated WifiWpaIgtk.
-            unsafe {
-                driver::esp_wifi_set_igtk_internal(0, &igtk_struct);
-            }
+            let rc = unsafe { driver::esp_wifi_set_igtk_internal(0, &igtk_struct) };
             zeroize_bytes(&mut igtk_struct.igtk);
+            if rc != 0 {
+                install_ok = false;
+            }
         }
-        if pi.notify_auth_done {
+        zeroize_bytes(&mut pi.ptk_key);
+        zeroize_bytes(&mut pi.gtk);
+        zeroize_bytes(&mut pi.igtk);
+        if !install_ok {
+            with_state(|state| {
+                state.sm.on_disconnected();
+                if state.pmk_caching_disabled {
+                    state.sm.clear_pmk();
+                }
+            });
+            // JUSTIFICATION: Abort authorization and deauthenticate on driver key install failure.
+            // SAFETY: IEEE 802.11 reason code 15 (4-way handshake failure) is an 8-bit value.
+            unsafe {
+                driver::esp_wifi_deauthenticate_internal(15);
+            }
+        } else if pi.notify_auth_done {
             // JUSTIFICATION: Notifying WiFi driver that 4-way handshake completed.
             // SAFETY: Safe notification without pointer parameters.
             unsafe {
@@ -923,7 +1048,7 @@ pub unsafe extern "C" fn wpa_parse_wpa_ie_wrapper(
     wpa_ie_len: usize,
     data: *mut WifiWpaIe,
 ) -> c_int {
-    if wpa_ie.is_null() || data.is_null() || wpa_ie_len == 0 {
+    if wpa_ie.is_null() || data.is_null() || wpa_ie_len == 0 || wpa_ie_len > MAX_WPA_IE_LEN {
         return -1;
     }
     let mut out = WifiWpaIe {
@@ -1063,7 +1188,7 @@ pub fn link_wpa2() -> usize {
     a ^ b ^ c ^ d ^ e
 }
 
-#[cfg(all(not(test), target_arch = "xtensa"))]
+#[cfg(all(not(test), any(target_arch = "xtensa", target_os = "none")))]
 mod driver {
     use super::*;
 
@@ -1114,7 +1239,7 @@ mod driver {
     }
 }
 
-#[cfg(all(not(test), not(target_arch = "xtensa")))]
+#[cfg(all(not(test), not(target_arch = "xtensa"), not(target_os = "none")))]
 #[allow(dead_code)]
 mod driver {
     use super::*;
@@ -1416,6 +1541,11 @@ pub mod driver {
         pub ap_rsn_ie_len: usize,
         pub deinit_log: [u8; 8],
         pub deinit_log_len: usize,
+        pub fail_txdonecb_reg: bool,
+        pub fail_set_appie: bool,
+        pub fail_ptk_install: bool,
+        pub fail_gtk_install: bool,
+        pub fail_igtk_install: bool,
     }
 
     impl MockDriver {
@@ -1470,6 +1600,11 @@ pub mod driver {
                 ap_rsn_ie_len: 0,
                 deinit_log: [0; 8],
                 deinit_log_len: 0,
+                fail_txdonecb_reg: false,
+                fail_set_appie: false,
+                fail_ptk_install: false,
+                fail_gtk_install: false,
+                fail_igtk_install: false,
             }
         }
 
@@ -1549,10 +1684,30 @@ pub mod driver {
         with_mock(|m| m.authmode)
     }
 
+    std::thread_local! {
+        static SSID_SNAP: UnsafeCell<WifiSsid> = const {
+            UnsafeCell::new(WifiSsid {
+                len: 0,
+                ssid: [0; 32],
+            })
+        };
+        static PWD_SNAP: UnsafeCell<[u8; 65]> = const { UnsafeCell::new([0; 65]) };
+        static IE_SNAP: UnsafeCell<[u8; 128]> = const { UnsafeCell::new([0; 128]) };
+    }
+
     // JUSTIFICATION: Mock profile SSID query for host unit tests.
-    // SAFETY: Returns pointer to static mock SSID structure.
+    // SAFETY: Copies SSID under MOCK lock into thread-local storage so no raw
+    // pointer escapes `SpinMutex<MockDriver>`.
     pub unsafe extern "C" fn esp_wifi_sta_get_prof_ssid_internal() -> *const WifiSsid {
-        with_mock(|m| &m.mock_ssid as *const _)
+        let snap = with_mock(|m| m.mock_ssid);
+        SSID_SNAP.with(|cell| {
+            // JUSTIFICATION: Updating thread-local snapshot slot on the current thread.
+            // SAFETY: Thread-local slot is exclusively accessed by the current thread.
+            unsafe {
+                core::ptr::write(cell.get(), snap);
+            }
+            cell.get() as *const WifiSsid
+        })
     }
 
     // JUSTIFICATION: Mock MAC address query for host unit tests.
@@ -1587,9 +1742,18 @@ pub mod driver {
     }
 
     // JUSTIFICATION: Mock password query for host unit tests.
-    // SAFETY: Returns pointer to static mock password array.
+    // SAFETY: Copies password under MOCK lock into thread-local storage so no
+    // raw pointer escapes `SpinMutex<MockDriver>`.
     pub unsafe extern "C" fn esp_wifi_sta_get_prof_password_internal() -> *const u8 {
-        with_mock(|m| m.mock_pwd.as_ptr())
+        let snap = with_mock(|m| m.mock_pwd);
+        PWD_SNAP.with(|cell| {
+            // JUSTIFICATION: Updating thread-local password snapshot on current thread.
+            // SAFETY: Thread-local slot is exclusively accessed by the current thread.
+            unsafe {
+                core::ptr::write(cell.get(), snap);
+            }
+            cell.get().cast::<u8>() as *const u8
+        })
     }
 
     // JUSTIFICATION: Mock application IE registration for host unit tests.
@@ -1601,6 +1765,9 @@ pub mod driver {
         flag: u8,
     ) -> c_int {
         with_mock(|m| {
+            if m.fail_set_appie {
+                return -1;
+            }
             let len_usize = len as usize;
             if ie_type == 3 {
                 m.appie_3_len = len_usize;
@@ -1623,8 +1790,8 @@ pub mod driver {
                     }
                 }
             }
-        });
-        0
+            0
+        })
     }
 
     // JUSTIFICATION: Mock PMF enablement query for host unit tests.
@@ -1654,18 +1821,30 @@ pub mod driver {
     }
 
     // JUSTIFICATION: Mock cached IE query for host unit tests.
-    // SAFETY: bssid checked non-null; returns pointer to mock IE buffer or null.
+    // SAFETY: bssid checked non-null; copies IE into thread-local storage so no
+    // raw pointer escapes `SpinMutex<MockDriver>`.
     pub unsafe extern "C" fn esp_wifi_sta_get_ie(bssid: *const u8, ie_type: u8) -> *const u8 {
         if bssid.is_null() || (ie_type != 0x30 && ie_type != 0xDD) {
             return core::ptr::null();
         }
-        with_mock(|m| {
+        let snap = with_mock(|m| {
             if m.ap_rsn_ie_len > 0 && m.ap_rsn_ie[0] == ie_type {
-                m.ap_rsn_ie.as_ptr()
+                Some(m.ap_rsn_ie)
             } else {
-                core::ptr::null()
+                None
             }
-        })
+        });
+        match snap {
+            Some(buf) => IE_SNAP.with(|cell| {
+                // JUSTIFICATION: Updating thread-local IE snapshot on current thread.
+                // SAFETY: Thread-local slot is exclusively accessed by the current thread.
+                unsafe {
+                    core::ptr::write(cell.get(), buf);
+                }
+                cell.get().cast::<u8>() as *const u8
+            }),
+            None => core::ptr::null(),
+        }
     }
 
     // JUSTIFICATION: Mock application IE unsetting for host unit tests.
@@ -1731,6 +1910,9 @@ pub mod driver {
     ) -> c_int {
         with_mock(|m| {
             if key_idx == 0 {
+                if m.fail_ptk_install {
+                    return -1;
+                }
                 m.ptk_installed = true;
                 m.ptk_alg = alg;
                 m.ptk_flag = key_flag;
@@ -1743,6 +1925,9 @@ pub mod driver {
                     }
                 }
             } else {
+                if m.fail_gtk_install {
+                    return -1;
+                }
                 m.gtk_installed = true;
                 m.gtk_alg = alg;
                 m.gtk_idx = key_idx;
@@ -1756,8 +1941,8 @@ pub mod driver {
                     }
                 }
             }
-        });
-        0
+            0
+        })
     }
 
     // JUSTIFICATION: Mock IGTK configuration handler for host unit tests.
@@ -1766,10 +1951,15 @@ pub mod driver {
         _ifx: u8,
         igtk: *const WifiWpaIgtk,
     ) -> c_int {
-        if !igtk.is_null() {
-            with_mock(|m| m.igtk_installed = true);
-        }
-        0
+        with_mock(|m| {
+            if m.fail_igtk_install {
+                return -1;
+            }
+            if !igtk.is_null() {
+                m.igtk_installed = true;
+            }
+            0
+        })
     }
 
     // JUSTIFICATION: Mock EAPOL TX done callback registration for host tests.
@@ -1780,13 +1970,16 @@ pub mod driver {
         fn_cb: Option<unsafe extern "C" fn(*mut u8, usize, u8)>,
     ) -> c_int {
         with_mock(|m| {
+            if fn_cb.is_some() && m.fail_txdonecb_reg {
+                return -1;
+            }
             if fn_cb.is_none() {
                 m.push_event(2);
             }
             m.txdonecb_registered = fn_cb.is_some();
             m.txdonecb = fn_cb;
-        });
-        0
+            0
+        })
     }
 
     // JUSTIFICATION: Mock WPA callback registration handler for host tests.
@@ -2072,10 +2265,10 @@ mod tests {
             pbkdf2(
                 pass.as_ptr().cast::<core::ffi::c_char>(),
                 salt.as_ptr().cast::<core::ffi::c_char>(),
-                salt.len() as u32,
+                salt.len(),
                 iters,
                 out.as_mut_ptr(),
-                out.len() as u32,
+                out.len(),
             )
         };
         assert_eq!(rc, 0);
@@ -2125,8 +2318,23 @@ mod tests {
             ffi_wpa_ap_get_peer_spp_msg(core::ptr::null_mut(), &mut cap, &mut req);
             assert_eq!((cap, req), (0, 0));
             assert_eq!(wpa_config_bss_stub(core::ptr::null(), 0), 0);
-            assert_eq!(wpa_noop_c_int_stub(), 0);
-            wpa_noop_void_stub();
+            assert!(
+                wpa3_build_sae_msg_stub(core::ptr::null_mut(), 0, core::ptr::null_mut()).is_null()
+            );
+            assert_eq!(wpa3_parse_sae_msg_stub(core::ptr::null_mut(), 0, 0, 0), -1);
+            assert_eq!(
+                wpa3_hostap_handle_auth_stub(core::ptr::null_mut(), 0, 0, 0, core::ptr::null_mut()),
+                -1
+            );
+            assert_eq!(
+                wpa_sta_rx_mgmt_stub(0, core::ptr::null_mut(), 0, core::ptr::null_mut(), 0, 0, 0),
+                0
+            );
+            assert!(owe_build_dhie_stub(19).is_null());
+            assert_eq!(
+                owe_process_assoc_resp_stub(core::ptr::null(), 0, core::ptr::null(), 0),
+                -1
+            );
             crate::stubs::wpa_config_done();
             crate::stubs::wpa_config_reload();
             crate::stubs::wpa_sta_clear_curr_pmksa();
@@ -2427,5 +2635,313 @@ mod tests {
             assert_eq!(s.assoc_len, 28);
             assert_eq!(&s.assoc_ie[20..28], &expected_mgmt_tail);
         });
+    }
+
+    #[test]
+    fn test_spin_mutex_guard_is_not_send_or_sync() {
+        trait NotSendFallback {
+            fn is_send(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NotSendFallback for &T {}
+
+        trait NotSyncFallback {
+            fn is_sync(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NotSyncFallback for &T {}
+
+        struct Check<T>(PhantomData<T>);
+        impl<T: Send> Check<T> {
+            fn is_send(&self) -> bool {
+                true
+            }
+        }
+        impl<T: Sync> Check<T> {
+            fn is_sync(&self) -> bool {
+                true
+            }
+        }
+
+        let c_u32 = Check::<u32>(PhantomData);
+        let c_guard = Check::<SpinMutexGuard<'static, u32>>(PhantomData);
+        assert!(c_u32.is_send());
+        assert!(c_u32.is_sync());
+        assert!(!(&c_guard).is_send());
+        assert!(!(&c_guard).is_sync());
+    }
+
+    #[test]
+    fn test_eapol_txcb_aborts_auth_and_deauths_on_key_install_failure() {
+        let _guard = lock_test();
+        let ap_rsn_pmf_28b: [u8; 28] = [
+            0x30, 0x1a, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x80, 0x00, 0x00, 0x00, 0x00, 0x0f, 0xac, 0x06,
+        ];
+        for fail_mode in [0u8, 1, 2] {
+            driver::reset_mock();
+            // JUSTIFICATION: Initializing supplicant for key-install fault injection test.
+            // SAFETY: Standard test setup sequence.
+            unsafe {
+                esp_supplicant_init();
+                wpa_attach();
+            }
+
+            let psk_hex = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\0";
+            driver::with_mock(|m| {
+                m.is_wpa = false;
+                m.is_rsn = true;
+                m.authmode = 3;
+                m.pairwise_cipher = 3;
+                m.group_cipher = 3;
+                m.mock_ssid.len = 8;
+                m.mock_ssid.ssid[..8].copy_from_slice(b"TestSSID");
+                m.mock_pwd[..psk_hex.len()].copy_from_slice(psk_hex);
+                if fail_mode == 2 {
+                    m.pmf_enabled = 1;
+                    m.pmf_cfg = [1, 0];
+                    m.mgmt_group_cipher = 6;
+                    m.ap_rsn_ie[..28].copy_from_slice(&ap_rsn_pmf_28b);
+                    m.ap_rsn_ie_len = 28;
+                    m.fail_igtk_install = true;
+                } else {
+                    m.ap_rsn_ie[..22].copy_from_slice(&AP_RSN_22B);
+                    m.ap_rsn_ie_len = 22;
+                    if fail_mode == 0 {
+                        m.fail_ptk_install = true;
+                    } else {
+                        m.fail_gtk_install = true;
+                    }
+                }
+            });
+
+            let mut bssid = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+            // JUSTIFICATION: Starting connection with valid bssid.
+            // SAFETY: bssid is a valid 6-byte stack array.
+            let conn_rc = unsafe { wpa_sta_connect(bssid.as_mut_ptr()) };
+            assert_eq!(conn_rc, 0);
+
+            let mut m1 = [0u8; 99];
+            m1[0] = 2;
+            m1[1] = 3;
+            m1[3] = 95;
+            m1[4] = 2;
+            m1[5] = 0x00;
+            m1[6] = 0x8a;
+            m1[8] = 16;
+            m1[16] = 1;
+            m1[17..49].fill(0xAA);
+            // JUSTIFICATION: Driving M1 so state machine derives PTK.
+            // SAFETY: bssid and m1 are valid stack buffers.
+            let m1_rc = unsafe { wpa_sm_rx_eapol(bssid.as_mut_ptr(), m1.as_mut_ptr(), m1.len()) };
+            assert_eq!(m1_rc, 0);
+
+            let mut last_tx = [0u8; 512];
+            let mut last_len = 0;
+            driver::with_mock(|m| {
+                last_len = m.last_tx_len;
+                last_tx[..last_len].copy_from_slice(&m.last_tx_buf[..last_len]);
+            });
+            let mut snonce = [0u8; 32];
+            snonce.copy_from_slice(&last_tx[31..63]);
+            let pmk = [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+                0x89, 0xab, 0xcd, 0xef,
+            ];
+            let own_mac = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+            let ptk = crate::kdf::wpa_pmk_to_ptk(
+                &pmk,
+                b"Pairwise key expansion",
+                &own_mac,
+                &bssid,
+                &snonce,
+                &[0xAA; 32],
+                false,
+            );
+            let gtk = [0x77u8; 16];
+            let (mut m3, m3_len) = if fail_mode == 2 {
+                // Build encrypted M3 carrying 28B PMF RSN IE + 24B GTK KDE + 30B IGTK KDE (padded to 88B).
+                let mut plain = [0u8; 88];
+                plain[..28].copy_from_slice(&ap_rsn_pmf_28b);
+                plain[28] = 0xDD;
+                plain[29] = 22;
+                plain[30..33].copy_from_slice(&[0x00, 0x0F, 0xAC]);
+                plain[33] = 0x01;
+                plain[34] = 0x01;
+                plain[35] = 0x00;
+                plain[36..52].copy_from_slice(&gtk);
+                plain[52] = 0xDD;
+                plain[53] = 28;
+                plain[54..57].copy_from_slice(&[0x00, 0x0F, 0xAC]);
+                plain[57] = 0x09;
+                plain[58..60].copy_from_slice(&4u16.to_le_bytes());
+                plain[60..66].copy_from_slice(&[1, 0, 0, 0, 0, 0]);
+                plain[66..82].fill(0x88);
+                plain[82] = 0xDD;
+                let mut wrapped = [0u8; 96];
+                aes_wrap(&ptk.kek, &plain, &mut wrapped).expect("aes_wrap pmf m3");
+                let total = 99 + wrapped.len();
+                let mut buf = [0u8; 220];
+                buf[0] = 2;
+                buf[1] = 3;
+                buf[2..4].copy_from_slice(&((total - 4) as u16).to_be_bytes());
+                buf[4] = 2;
+                buf[5..7].copy_from_slice(&0x13cau16.to_be_bytes());
+                buf[9..17].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 2]);
+                buf[17..49].fill(0xAA);
+                buf[97..99].copy_from_slice(&(wrapped.len() as u16).to_be_bytes());
+                buf[99..total].copy_from_slice(&wrapped);
+                let mic = crate::crypto::hash::hmac_sha1_vector(&ptk.kck, &[&buf[..total]]);
+                buf[81..97].copy_from_slice(&mic[..16]);
+                (buf, total)
+            } else {
+                let (m3_small, len) = build_encrypted_m3(
+                    [0, 0, 0, 0, 0, 0, 0, 2],
+                    [0xAA; 32],
+                    &AP_RSN_22B,
+                    &gtk,
+                    &ptk,
+                );
+                let mut buf = [0u8; 220];
+                buf[..len].copy_from_slice(&m3_small[..len]);
+                (buf, len)
+            };
+            // JUSTIFICATION: Driving M3 to arm pending key install.
+            // SAFETY: bssid and m3 are valid stack buffers.
+            let m3_rc = unsafe { wpa_sm_rx_eapol(bssid.as_mut_ptr(), m3.as_mut_ptr(), m3_len) };
+            assert_eq!(m3_rc, 0);
+
+            let mut m4_tx = [0u8; 512];
+            let mut m4_len = 0;
+            driver::with_mock(|m| {
+                m4_len = m.last_tx_len;
+                m4_tx[..m4_len].copy_from_slice(&m.last_tx_buf[..m4_len]);
+            });
+
+            // JUSTIFICATION: Invoking eapol_txcb with injected PTK/GTK/IGTK driver failure.
+            // SAFETY: Valid M4 EAPOL payload starting at offset 14.
+            unsafe {
+                eapol_txcb(m4_tx[14..].as_mut_ptr(), m4_len - 14, 0);
+            }
+            driver::with_mock(|m| {
+                assert!(!m.auth_done_called);
+                assert!(m.deauth_called);
+                assert_eq!(m.deauth_reason, 15);
+                match fail_mode {
+                    0 => {
+                        assert!(!m.ptk_installed);
+                        assert!(!m.gtk_installed);
+                        assert!(!m.igtk_installed);
+                    }
+                    1 => {
+                        assert!(m.ptk_installed);
+                        assert!(!m.gtk_installed);
+                        assert!(!m.igtk_installed);
+                    }
+                    _ => {
+                        assert!(m.ptk_installed);
+                        assert!(m.gtk_installed);
+                        assert!(!m.igtk_installed);
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn test_wpa_attach_set_appie_length_guards_and_pmk_caching_disabled() {
+        let _guard = lock_test();
+        driver::reset_mock();
+
+        // wpa_attach must fail and leave state.attached == false if txdonecb registration fails.
+        driver::with_mock(|m| m.fail_txdonecb_reg = true);
+        // JUSTIFICATION: Testing wpa_attach failure propagation.
+        // SAFETY: Synchronized global test state.
+        assert_eq!(unsafe { wpa_attach() }, 0);
+        with_state(|s| assert!(!s.attached));
+
+        // wpa_sta_connect must abort and not connect if esp_wifi_set_appie_internal fails.
+        driver::reset_mock();
+        // JUSTIFICATION: Re-attaching with healthy mock driver.
+        // SAFETY: Synchronized global test state.
+        unsafe {
+            esp_supplicant_init();
+            assert_eq!(wpa_attach(), 1);
+        }
+        let psk_hex = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\0";
+        driver::with_mock(|m| {
+            m.is_wpa = false;
+            m.is_rsn = true;
+            m.authmode = 3;
+            m.pairwise_cipher = 3;
+            m.group_cipher = 3;
+            m.mock_ssid.len = 8;
+            m.mock_ssid.ssid[..8].copy_from_slice(b"TestSSID");
+            m.mock_pwd[..psk_hex.len()].copy_from_slice(psk_hex);
+            m.ap_rsn_ie[..22].copy_from_slice(&AP_RSN_22B);
+            m.ap_rsn_ie_len = 22;
+            m.fail_set_appie = true;
+        });
+        let mut bssid = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        // JUSTIFICATION: Testing wpa_sta_connect failure on set_appie error.
+        // SAFETY: bssid is a valid 6-byte stack buffer.
+        assert_eq!(unsafe { wpa_sta_connect(bssid.as_mut_ptr()) }, -1);
+        driver::with_mock(|m| assert_eq!(m.connected_bssid, [0u8; 6]));
+
+        // Oversized lengths in wpa_sm_rx_eapol and wpa_parse_wpa_ie_wrapper must return -1.
+        let mut dummy = [0u8; 16];
+        let mut out_ie = WifiWpaIe {
+            proto: 0,
+            pairwise_cipher: 0,
+            group_cipher: 0,
+            key_mgmt: 0,
+            capabilities: 0,
+            num_pmkid: 0,
+            pmkid: core::ptr::null(),
+            mgmt_group_cipher: 0,
+            rsnxe_capa: 0,
+        };
+        // JUSTIFICATION: Testing length upper-bound guards before slice::from_raw_parts.
+        // SAFETY: Guards reject oversized lengths before dereferencing beyond buffer.
+        unsafe {
+            assert_eq!(
+                wpa_sm_rx_eapol(bssid.as_mut_ptr(), dummy.as_mut_ptr(), usize::MAX),
+                -1
+            );
+            assert_eq!(
+                wpa_sm_rx_eapol(
+                    bssid.as_mut_ptr(),
+                    dummy.as_mut_ptr(),
+                    MAX_EAPOL_FRAME_LEN + 1
+                ),
+                -1
+            );
+            assert_eq!(
+                wpa_parse_wpa_ie_wrapper(dummy.as_ptr(), usize::MAX, &mut out_ie),
+                -1
+            );
+            assert_eq!(
+                wpa_parse_wpa_ie_wrapper(dummy.as_ptr(), MAX_WPA_IE_LEN + 1, &mut out_ie),
+                -1
+            );
+        }
+
+        // PMK caching disabled: connect succeeds with PSK, then disconnect clears PMK so
+        // reconnect with empty password (attempting cached PMK reuse) fails.
+        driver::with_mock(|m| m.fail_set_appie = false);
+        // JUSTIFICATION: Testing PMK caching disablement across connect/disconnect/reconnect.
+        // SAFETY: Valid pointers and synchronized global state.
+        unsafe {
+            assert_eq!(esp_supplicant_disable_pmk_caching(1), 0);
+            assert_eq!(wpa_sta_connect(bssid.as_mut_ptr()), 0);
+            wpa_sta_disconnected_cb(3);
+        }
+        driver::with_mock(|m| m.mock_pwd.fill(0));
+        // JUSTIFICATION: Reconnect without passphrase must fail when PMK caching is disabled.
+        // SAFETY: bssid is a valid 6-byte stack buffer.
+        assert_eq!(unsafe { wpa_sta_connect(bssid.as_mut_ptr()) }, -1);
     }
 }

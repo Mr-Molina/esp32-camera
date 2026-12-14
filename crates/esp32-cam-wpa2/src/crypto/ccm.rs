@@ -81,8 +81,7 @@ fn ccm_init_cbc_mac(
         for (xb, ab) in x.iter_mut().zip(aad_block.iter()) {
             *xb ^= *ab;
         }
-        let in_blk = x;
-        aes.encrypt_block(&in_blk, &mut x);
+        aes.encrypt_block_in_place(&mut x);
 
         let mut offset = to_copy;
         while offset < aad.len() {
@@ -90,8 +89,7 @@ fn ccm_init_cbc_mac(
             for (xb, &ab) in x[..chunk].iter_mut().zip(&aad[offset..offset + chunk]) {
                 *xb ^= ab;
             }
-            let in_blk = x;
-            aes.encrypt_block(&in_blk, &mut x);
+            aes.encrypt_block_in_place(&mut x);
             offset += chunk;
         }
         zeroize_bytes(&mut aad_block);
@@ -102,9 +100,15 @@ fn ccm_init_cbc_mac(
 }
 
 /// AES-CCM authenticated encryption (RFC 3610) with L=2 over split plaintext
-/// (`plain_parts[0] || plain_parts[1]`).
-fn aes_ccm_ae_split(
-    key: &[u8; 16],
+/// (`plain_parts[0] || plain_parts[1]`), using a pre-expanded [`Aes128Key`].
+///
+/// # Errors
+///
+/// Returns [`CcmError`] if `m_len_tag` is not an even value in `4..=16`,
+/// `plain_parts` total length `> u16::MAX`, `aad.len() >= 0xFF00`, output slices
+/// are too small, or the CTR counter overflows.
+pub fn aes_ccm_ae_split_with_key(
+    aes: &Aes128Key,
     nonce: &[u8; 13],
     m_len_tag: usize,
     plain_parts: [&[u8]; 2],
@@ -126,8 +130,7 @@ fn aes_ccm_ae_split(
         return Err(CcmError::BufferTooSmall);
     }
 
-    let aes = Aes128Key::new(key);
-    let mut x = ccm_init_cbc_mac(&aes, nonce, m_len_tag, plain_len, aad);
+    let mut x = ccm_init_cbc_mac(aes, nonce, m_len_tag, plain_len, aad);
 
     let mut a = [0u8; 16];
     a[0] = 1; // L - 1
@@ -174,15 +177,13 @@ fn aes_ccm_ae_split(
             slice = &slice[chunk..];
 
             if blk_pos == 16 {
-                let in_blk = x;
-                aes.encrypt_block(&in_blk, &mut x);
+                aes.encrypt_block_in_place(&mut x);
                 blk_pos = 0;
             }
         }
     }
     if blk_pos > 0 {
-        let in_blk = x;
-        aes.encrypt_block(&in_blk, &mut x);
+        aes.encrypt_block_in_place(&mut x);
     }
 
     // Encrypt authentication tag
@@ -199,6 +200,21 @@ fn aes_ccm_ae_split(
     zeroize_bytes(&mut a);
     zeroize_bytes(&mut s);
     Ok(())
+}
+
+/// AES-CCM authenticated encryption (RFC 3610) with L=2 over split plaintext
+/// (`plain_parts[0] || plain_parts[1]`).
+fn aes_ccm_ae_split(
+    key: &[u8; 16],
+    nonce: &[u8; 13],
+    m_len_tag: usize,
+    plain_parts: [&[u8]; 2],
+    aad: &[u8],
+    crypt_out: &mut [u8],
+    tag_out: &mut [u8],
+) -> Result<(), CcmError> {
+    let aes = Aes128Key::new(key);
+    aes_ccm_ae_split_with_key(&aes, nonce, m_len_tag, plain_parts, aad, crypt_out, tag_out)
 }
 
 /// AES-CCM authenticated encryption (RFC 3610) with L=2.
@@ -220,15 +236,16 @@ pub fn aes_ccm_ae(
     aes_ccm_ae_split(key, nonce, m_len_tag, [plain, &[]], aad, crypt_out, tag_out)
 }
 
-/// AES-CCM authenticated decryption (RFC 3610) with L=2.
+/// AES-CCM authenticated decryption (RFC 3610) with L=2, using a pre-expanded
+/// [`Aes128Key`].
 ///
 /// # Errors
 ///
 /// Returns [`CcmError`] if parameters are invalid, buffers are undersized, the
 /// CTR counter overflows, or the authentication tag does not match (in which
 /// case `plain_out[..crypt.len()]` is volatile-zeroized).
-pub fn aes_ccm_ad(
-    key: &[u8; 16],
+pub fn aes_ccm_ad_with_key(
+    aes: &Aes128Key,
     nonce: &[u8; 13],
     m_len_tag: usize,
     crypt: &[u8],
@@ -246,8 +263,7 @@ pub fn aes_ccm_ad(
         return Err(CcmError::BufferTooSmall);
     }
 
-    let aes = Aes128Key::new(key);
-    let mut x = ccm_init_cbc_mac(&aes, nonce, m_len_tag, crypt.len(), aad);
+    let mut x = ccm_init_cbc_mac(aes, nonce, m_len_tag, crypt.len(), aad);
 
     let mut a = [0u8; 16];
     a[0] = 1; // L - 1
@@ -283,8 +299,7 @@ pub fn aes_ccm_ad(
             *dst = pt;
             *xb ^= pt;
         }
-        let in_blk = x;
-        aes.encrypt_block(&in_blk, &mut x);
+        aes.encrypt_block_in_place(&mut x);
     }
 
     a[14..16].copy_from_slice(&0u16.to_be_bytes());
@@ -309,6 +324,26 @@ pub fn aes_ccm_ad(
         zeroize_bytes(&mut plain_out[..crypt.len()]);
         Err(CcmError::AuthFailed)
     }
+}
+
+/// AES-CCM authenticated decryption (RFC 3610) with L=2.
+///
+/// # Errors
+///
+/// Returns [`CcmError`] if parameters are invalid, buffers are undersized, the
+/// CTR counter overflows, or the authentication tag does not match (in which
+/// case `plain_out[..crypt.len()]` is volatile-zeroized).
+pub fn aes_ccm_ad(
+    key: &[u8; 16],
+    nonce: &[u8; 13],
+    m_len_tag: usize,
+    crypt: &[u8],
+    aad: &[u8],
+    tag: &[u8],
+    plain_out: &mut [u8],
+) -> Result<(), CcmError> {
+    let aes = Aes128Key::new(key);
+    aes_ccm_ad_with_key(&aes, nonce, m_len_tag, crypt, aad, tag, plain_out)
 }
 
 /// Parsed 802.11 MAC header metadata required for CCMP AAD/nonce construction.
@@ -504,7 +539,13 @@ pub fn ccmp_encrypt_frame(
         pn[1], // PN4
         pn[0], // PN5
     ];
-    let (mut aad, aad_len, mut nonce) = ccmp_aad_nonce(&frame[..hdrlen], &iv)?;
+    let meta = parse_hdr_meta(&frame[..hdrlen], true).map_err(map_mpdu_to_ccm_error)?;
+    if meta.hdr_len != hdrlen {
+        return Err(CcmError::InvalidHeader);
+    }
+    let pn_u64 = ccmp_pn_from_iv(&iv);
+    let (mut aad, aad_len, mut nonce) =
+        build_aad_and_nonce_from_meta(&frame[..hdrlen], meta, pn_u64);
     if aad_len > MAX_CCM_AAD_LEN {
         zeroize_bytes(&mut aad);
         zeroize_bytes(&mut nonce);
@@ -519,8 +560,7 @@ pub fn ccmp_encrypt_frame(
         for (xb, &pb) in x[..blk.len()].iter_mut().zip(blk.iter()) {
             *xb ^= pb;
         }
-        let in_blk = x;
-        aes.encrypt_block(&in_blk, &mut x);
+        aes.encrypt_block_in_place(&mut x);
     }
 
     // CTR encrypt in reverse block order directly from `frame[hdrlen..len]`
@@ -720,8 +760,8 @@ pub fn ccmp_build_aad(header: &[u8], out: &mut [u8; 30]) -> Result<usize, CcmpMp
     Ok(build_aad_from_meta(header, meta, out))
 }
 
-fn ccmp_encrypt_mpdu_parts(
-    tk: &[u8; 16],
+fn ccmp_encrypt_mpdu_parts_with_key(
+    aes: &Aes128Key,
     key_id: u8,
     pn: u64,
     hdr: &[u8],
@@ -773,8 +813,8 @@ fn ccmp_encrypt_mpdu_parts(
     let payload_start = hdr_len + 8;
     let (crypt_out, tag_out) = out_mpdu[payload_start..total_len].split_at_mut(plain_len);
 
-    let res = aes_ccm_ae_split(
-        tk,
+    let res = aes_ccm_ae_split_with_key(
+        aes,
         &nonce,
         8,
         plain_parts,
@@ -789,6 +829,18 @@ fn ccmp_encrypt_mpdu_parts(
     res?;
 
     Ok(total_len)
+}
+
+fn ccmp_encrypt_mpdu_parts(
+    tk: &[u8; 16],
+    key_id: u8,
+    pn: u64,
+    hdr: &[u8],
+    plain_parts: [&[u8]; 2],
+    out_mpdu: &mut [u8],
+) -> Result<usize, CcmpMpduError> {
+    let aes = Aes128Key::new(tk);
+    ccmp_encrypt_mpdu_parts_with_key(&aes, key_id, pn, hdr, plain_parts, out_mpdu)
 }
 
 /// Encrypts an 802.11 MPDU payload using CCMP-128 and constructs the output
@@ -844,6 +896,23 @@ pub fn ccmp_encrypt_mpdu_split(
     ccmp_encrypt_mpdu_parts(tk, key_id, pn, hdr, [llc_snap, payload], out_mpdu)
 }
 
+/// Encrypts a split 802.11 MPDU using a pre-expanded [`Aes128Key`].
+///
+/// # Errors
+///
+/// Same error conditions as [`ccmp_encrypt_mpdu_split`].
+pub fn ccmp_encrypt_mpdu_split_with_key(
+    aes: &Aes128Key,
+    key_id: u8,
+    pn: u64,
+    hdr: &[u8],
+    llc_snap: &[u8; 8],
+    payload: &[u8],
+    out_mpdu: &mut [u8],
+) -> Result<usize, CcmpMpduError> {
+    ccmp_encrypt_mpdu_parts_with_key(aes, key_id, pn, hdr, [llc_snap, payload], out_mpdu)
+}
+
 /// Decrypts a CCMP-128 protected MPDU and extracts plaintext, Key ID, and
 /// Packet Number.
 ///
@@ -860,8 +929,13 @@ pub fn ccmp_encrypt_mpdu_split(
 /// Returns [`CcmpMpduError::InvalidPacketNumber`] if extracted PN is zero.
 /// Returns [`CcmpMpduError::InvalidInputLength`] if payload exceeds `u16::MAX`.
 /// Returns [`CcmpMpduError::MicMismatch`] if CCMP-128 MIC check fails.
-pub fn ccmp_decrypt_mpdu(
-    tk: &[u8; 16],
+/// Decrypts a CCMP-128 protected MPDU using a pre-expanded [`Aes128Key`].
+///
+/// # Errors
+///
+/// Same error conditions as [`ccmp_decrypt_mpdu`].
+pub fn ccmp_decrypt_mpdu_with_key(
+    aes: &Aes128Key,
     mpdu: &[u8],
     out_plaintext: &mut [u8],
 ) -> Result<(usize, u8, u64), CcmpMpduError> {
@@ -903,8 +977,8 @@ pub fn ccmp_decrypt_mpdu(
     let ciphertext = &mpdu[hdr_len + 8..hdr_len + 8 + pt_len];
     let mic = &mpdu[hdr_len + 8 + pt_len..hdr_len + 16 + pt_len];
 
-    let res = aes_ccm_ad(
-        tk,
+    let res = aes_ccm_ad_with_key(
+        aes,
         &nonce,
         8,
         ciphertext,
@@ -919,6 +993,15 @@ pub fn ccmp_decrypt_mpdu(
     res?;
 
     Ok((pt_len, key_id, pn))
+}
+
+pub fn ccmp_decrypt_mpdu(
+    tk: &[u8; 16],
+    mpdu: &[u8],
+    out_plaintext: &mut [u8],
+) -> Result<(usize, u8, u64), CcmpMpduError> {
+    let aes = Aes128Key::new(tk);
+    ccmp_decrypt_mpdu_with_key(&aes, mpdu, out_plaintext)
 }
 
 /// Checked RC4 stream cipher with initial byte skip (RFC 4345 / WPA1 v1).
@@ -1721,5 +1804,19 @@ mod tests {
         assert_eq!(rx_key_id, key_id);
         assert_eq!(rx_pn, pn);
         assert_eq!(dec_plain, plaintext);
+    }
+
+    #[test]
+    fn test_ccmp_encrypt_frame_rejects_mismatched_hdrlen() {
+        let tk = [0x11u8; 16];
+        let mut frame = [0u8; 64];
+        // Non-QoS Data frame has a 24-byte MAC header.
+        frame[0] = 0x08;
+        frame[1] = 0x01;
+        // Supplying hdrlen = 26 (> parsed 24) must be rejected.
+        assert_eq!(
+            ccmp_encrypt_frame(&tk, &mut frame, 32, 26, &[0, 0, 0, 0, 0, 1], 0),
+            Err(CcmError::InvalidHeader)
+        );
     }
 }

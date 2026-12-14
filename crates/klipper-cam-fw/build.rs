@@ -9,6 +9,270 @@
 //! `tests/wp09_build_policy.rs` can exercise it without a toolchain.
 
 use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+/// Pure-Rust ESP32 application linker script for `esp-hal 1.3.x`, which moved
+/// `linkall.x` out of `esp-hal` while still emitting `hal-defaults.x` and
+/// `esp_hal_*.x` fragments into its build `OUT_DIR`.
+const ESP32_LINKALL_X: &str = r#"/* Pure-Rust ESP32 linker script for klipper-cam-fw (esp-hal 1.3.x). */
+
+ENTRY(Reset)
+
+RESERVE_DRAM = 0;
+
+MEMORY
+{
+  reserved_cache_seg     : ORIGIN = 0x40070000, len = 64k
+  vectors_seg ( RX )     : ORIGIN = 0x40080000, len =  1k
+  iram_seg ( RX )        : ORIGIN = 0x40080400, len = 128k - 0x400
+  dram_seg ( RW )        : ORIGIN = 0x3FFAE000 + 8K + RESERVE_DRAM, len = 192K - RESERVE_DRAM
+  reserved_rom_data_pro  : ORIGIN = 0x3ffe0000, len = 1088
+  reserved_rom_data_app  : ORIGIN = 0x3ffe3f20, len = 1072
+  reserved_rom_stack_pro : ORIGIN = 0x3ffe1320, len = 11264
+  reserved_rom_stack_app : ORIGIN = 0x3ffe5230, len = 11264
+  dram2_seg              : ORIGIN = 0x3ffe7e30, len = 98768
+  irom_seg ( RX )        : ORIGIN = 0x400D0020, len = 3M - 0x20
+  drom_seg ( R )         : ORIGIN = 0x3F400020, len = 4M - 0x20
+  rtc_fast_iram_seg(RWX) : ORIGIN = 0x400C0000, len = 8k
+  rtc_fast_dram_seg(RW)  : ORIGIN = 0x3FF80000, len = 8k
+  rtc_slow_seg(RW)       : ORIGIN = 0x50000000, len = 8k
+}
+
+REGION_ALIAS("ROTEXT", irom_seg);
+REGION_ALIAS("RWTEXT", iram_seg);
+REGION_ALIAS("RODATA", drom_seg);
+REGION_ALIAS("RWDATA", dram_seg);
+REGION_ALIAS("RTC_FAST_RWTEXT", rtc_fast_iram_seg);
+REGION_ALIAS("RTC_FAST_RWDATA", rtc_fast_dram_seg);
+
+INCLUDE "exception.x"
+
+SECTIONS
+{
+  INCLUDE "esp_hal_rwtext_sections.x"
+
+  .rwtext : ALIGN(4)
+  {
+    . = ALIGN(4);
+    _rwtext_start = .;
+    INCLUDE "esp_hal_rwtext.x"
+    *(.rwtext.literal .rwtext .rwtext.literal.* .rwtext.*)
+    . = ALIGN(4);
+  } > RWTEXT
+
+  .rwtext.wifi :
+  {
+    . = ALIGN(4);
+    INCLUDE "esp_hal_rwtext_radio.x"
+    . = ALIGN(4);
+    _rwtext_end = .;
+    _rwtext_len = . - ORIGIN(RWTEXT);
+  } > RWTEXT
+
+  .data : ALIGN(4)
+  {
+    _data_start = ABSOLUTE(.);
+    . = ALIGN(4);
+    INCLUDE "esp_hal_rwdata.x"
+    *(.sdata .sdata.* .sdata2 .sdata2.*);
+    *(.data .data.*);
+    *(.data1)
+    _data_end = ABSOLUTE(.);
+    . = ALIGN(4);
+  } > RWDATA
+
+  _sidata = LOADADDR(.data);
+
+  .data.wifi :
+  {
+    . = ALIGN(4);
+    *(.dram1 .dram1.*)
+    . = ALIGN(4);
+  } > RWDATA
+
+  .bss (NOLOAD) : ALIGN(4)
+  {
+    _bss_start = ABSOLUTE(.);
+    . = ALIGN(4);
+    *(.dynsbss)
+    *(.sbss)
+    *(.sbss.*)
+    *(.gnu.linkonce.sb.*)
+    *(.scommon)
+    *(.sbss2)
+    *(.sbss2.*)
+    *(.gnu.linkonce.sb2.*)
+    *(.dynbss)
+    *(.sbss .sbss.* .bss .bss.*);
+    *(.share.mem)
+    *(.gnu.linkonce.b.*)
+    *(COMMON)
+    _bss_end = ABSOLUTE(.);
+    . = ALIGN(4);
+  } > RWDATA
+
+  .noinit (NOLOAD) : ALIGN(4)
+  {
+    . = ALIGN(4);
+    *(.noinit .noinit.*)
+    *(.uninit .uninit.*)
+    . = ALIGN(4);
+    _noinit_end = .;
+  } > RWDATA
+
+  .flash.appdesc : ALIGN(4)
+  {
+    KEEP(*(.flash.appdesc));
+    KEEP(*(.flash.appdesc.*));
+  } > RODATA
+
+  .rodata_merge : ALIGN(4)
+  {
+    . = ALIGN(ALIGNOF(.rodata));
+  } > RODATA
+
+  .rodata : ALIGN(4)
+  {
+    . = ALIGN(4);
+    _rodata_start = ABSOLUTE(.);
+    *(.rodata .rodata.*)
+    *(.srodata .srodata.*)
+    . = ALIGN(4);
+    _rodata_end = ABSOLUTE(.);
+  } > RODATA
+
+  .rodata.wifi : ALIGN(4)
+  {
+    . = ALIGN(4);
+    *(.rodata_wlog_*.*)
+    . = ALIGN(4);
+  } > RODATA
+
+  INCLUDE "esp_hal_init_sections.x"
+
+  .text : ALIGN(4)
+  {
+    INCLUDE "esp_hal_text_radio.x"
+    *(.literal)
+    *(.text.__post_init)
+    *(.text.__pre_init)
+    *(.literal.* .text .text.*)
+  } > ROTEXT
+
+  .rtc_fast.text :
+  {
+    . = ALIGN(4);
+    *(.rtc_fast.literal .rtc_fast.text .rtc_fast.literal.* .rtc_fast.text.*)
+    . = ALIGN(4);
+  } > RTC_FAST_RWTEXT AT > RODATA
+
+  .rtc_fast.dummy (NOLOAD) :
+  {
+    _rtc_dummy_start = ABSOLUTE(.);
+    . = . + SIZEOF(.rtc_fast.text);
+    _rtc_dummy_end = ABSOLUTE(.);
+  } > RTC_FAST_RWDATA
+
+  .rtc_fast.data :
+  {
+    . = ALIGN(4);
+    _rtc_fast_data_start = ABSOLUTE(.);
+    *(.rtc_fast.data .rtc_fast.data.*)
+    _rtc_fast_data_end = ABSOLUTE(.);
+    . = ALIGN(4);
+  } > RTC_FAST_RWDATA AT > RODATA
+
+  _rtc_fast_sidata = LOADADDR(.rtc_fast.data);
+
+  .rtc_fast.bss (NOLOAD) :
+  {
+    . = ALIGN(4);
+    _rtc_fast_bss_start = ABSOLUTE(.);
+    *(.rtc_fast.bss .rtc_fast.bss.*)
+    _rtc_fast_bss_end = ABSOLUTE(.);
+    . = ALIGN(4);
+  } > RTC_FAST_RWDATA
+
+  .rtc_fast.persistent (NOLOAD) :
+  {
+    . = ALIGN(4);
+    _rtc_fast_persistent_start = ABSOLUTE(.);
+    *(.rtc_fast.persistent .rtc_fast.persistent.*)
+    _rtc_fast_persistent_end = ABSOLUTE(.);
+    . = ALIGN(4);
+  } > RTC_FAST_RWDATA
+
+  .rtc_slow.text :
+  {
+    . = ALIGN(4);
+    *(.rtc_slow.literal .rtc_slow.text .rtc_slow.literal.* .rtc_slow.text.*)
+    . = ALIGN(4);
+  } > rtc_slow_seg AT > RODATA
+
+  .rtc_slow.data :
+  {
+    . = ALIGN(4);
+    _rtc_slow_data_start = ABSOLUTE(.);
+    *(.rtc_slow.data .rtc_slow.data.*)
+    _rtc_slow_data_end = ABSOLUTE(.);
+    . = ALIGN(4);
+  } > rtc_slow_seg AT > RODATA
+
+  _rtc_slow_sidata = LOADADDR(.rtc_slow.data);
+
+  .rtc_slow.bss (NOLOAD) :
+  {
+    . = ALIGN(4);
+    _rtc_slow_bss_start = ABSOLUTE(.);
+    *(.rtc_slow.bss .rtc_slow.bss.*)
+    _rtc_slow_bss_end = ABSOLUTE(.);
+    . = ALIGN(4);
+  } > rtc_slow_seg
+
+  .rtc_slow.persistent (NOLOAD) :
+  {
+    . = ALIGN(4);
+    _rtc_slow_persistent_start = ABSOLUTE(.);
+    *(.rtc_slow.persistent .rtc_slow.persistent.*)
+    _rtc_slow_persistent_end = ABSOLUTE(.);
+    . = ALIGN(4);
+  } > rtc_slow_seg
+
+  .stack (NOLOAD) : ALIGN(4)
+  {
+    _stack_end = ABSOLUTE(.);
+    _stack_end_cpu0 = ABSOLUTE(.);
+    . = ORIGIN(RWDATA) + LENGTH(RWDATA);
+    . = ALIGN(4);
+    _stack_start = ABSOLUTE(.);
+    _stack_start_cpu0 = ABSOLUTE(.);
+  } > RWDATA
+
+  .dram2_uninit (NOLOAD) : ALIGN(4)
+  {
+    *(.dram2_uninit)
+    . = ALIGN(4);
+    _dram2_uninit_bss_start = ABSOLUTE(.);
+    *(.dram2_uninit_bss .dram2_uninit_bss.*)
+    . = ALIGN(4);
+    _dram2_uninit_bss_end = ABSOLUTE(.);
+  } > dram2_seg
+
+  .espressif.metadata 0 (INFO) :
+  {
+    KEEP(*(.espressif.metadata));
+  }
+
+  .eh_frame 0 (INFO) :
+  {
+    KEEP(*(.eh_frame));
+  }
+}
+
+INCLUDE "esp_hal_config.x"
+INCLUDE "hal-defaults.x"
+"#;
 
 /// Copy of `config::DEFAULT_OTA_TOKEN` (a build script cannot depend on its
 /// own crate); `tests/wp09_build_policy.rs` keeps the two in sync.
@@ -151,5 +415,12 @@ fn main() {
         &lookup,
     ) {
         panic!("klipper-cam-fw release build refused: {reason}");
+    }
+
+    if target_arch == "xtensa" {
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
+        fs::write(out_dir.join("linkall.x"), ESP32_LINKALL_X)
+            .expect("failed to write ESP32 linkall.x");
+        println!("cargo:rustc-link-search={}", out_dir.display());
     }
 }

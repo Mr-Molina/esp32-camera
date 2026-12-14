@@ -261,7 +261,9 @@ impl WifiPhyRate {
 #[must_use]
 pub fn estimate_tx_duration_us(mpdu_len: usize, rate: WifiPhyRate) -> u16 {
     let plcp = rate.to_plcp();
-    let payload_bits = (mpdu_len as u32).saturating_mul(8);
+    let payload_bits = u32::try_from(mpdu_len)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(8);
 
     if plcp.is_ht {
         // HT20 mode: Preamble is 36 us (L-STF, L-LTF, L-SIG, HT-SIG, HT-STF, HT-LTF).
@@ -337,12 +339,146 @@ pub const fn next_sta_data_fallback_rate(rate: WifiPhyRate) -> Option<WifiPhyRat
     None
 }
 
+/// Converts an 802.11 Supported Rates / Extended Supported Rates IE byte
+/// (encoding rate in 500 kbps units in bits `0..=6`) to a bitmask bit.
+///
+/// Bit positions `0..=9` match [`RATE_LADDER`] indices; bits `10..=11` record
+/// `9` and `18 Mbps`. Unknown rates return `0`.
+#[inline]
+#[must_use]
+pub const fn rate_ie_byte_to_mask_bit(ie_byte: u8) -> u16 {
+    match ie_byte & 0x7F {
+        2 => 1 << 0,   // 1 Mbps
+        4 => 1 << 1,   // 2 Mbps
+        11 => 1 << 2,  // 5.5 Mbps
+        22 => 1 << 3,  // 11 Mbps
+        12 => 1 << 4,  // 6 Mbps
+        24 => 1 << 5,  // 12 Mbps
+        48 => 1 << 6,  // 24 Mbps
+        72 => 1 << 7,  // 36 Mbps
+        96 => 1 << 8,  // 48 Mbps
+        108 => 1 << 9, // 54 Mbps
+        18 => 1 << 10, // 9 Mbps
+        36 => 1 << 11, // 18 Mbps
+        _ => 0,
+    }
+}
+
+#[inline]
+const fn fallback_ofdm_or_cck(ladder_mask: u16, allow_24m: bool) -> Option<WifiPhyRate> {
+    if allow_24m && (ladder_mask == 0 || (ladder_mask & (1 << 6)) != 0) {
+        Some(WifiPhyRate::Rate24m)
+    } else if ladder_mask == 0 || (ladder_mask & (1 << 4)) != 0 {
+        Some(WifiPhyRate::Rate6m)
+    } else if (ladder_mask & (1 << 3)) != 0 {
+        Some(WifiPhyRate::Rate11mS)
+    } else if (ladder_mask & (1 << 2)) != 0 {
+        Some(WifiPhyRate::Rate5m5L)
+    } else if (ladder_mask & (1 << 1)) != 0 {
+        Some(WifiPhyRate::Rate2mL)
+    } else if (ladder_mask & (1 << 0)) != 0 {
+        Some(WifiPhyRate::Rate1mL)
+    } else {
+        None
+    }
+}
+
+/// Returns the next Minstrel-HT multi-step fallback rate after `rate`
+/// (`HT SGI -> HT LGI -> lower MCS -> OFDM -> CCK`), constrained to
+/// `supported_mask` for OFDM rates when non-zero.
+#[must_use]
+pub const fn next_data_fallback_rate(
+    rate: WifiPhyRate,
+    supported_mask: u16,
+) -> Option<WifiPhyRate> {
+    let ladder_mask = supported_mask & 0x03FF;
+    match rate {
+        WifiPhyRate::Mcs7Sgi | WifiPhyRate::Mcs7Lgi | WifiPhyRate::Mcs6Lgi => {
+            Some(WifiPhyRate::Mcs5Lgi)
+        }
+        WifiPhyRate::Mcs6Sgi => Some(WifiPhyRate::Mcs4Lgi),
+        WifiPhyRate::Mcs5Sgi => Some(WifiPhyRate::Mcs3Lgi),
+        WifiPhyRate::Mcs4Sgi
+        | WifiPhyRate::Mcs5Lgi
+        | WifiPhyRate::Mcs4Lgi
+        | WifiPhyRate::Mcs3Lgi => Some(WifiPhyRate::Mcs2Lgi),
+        WifiPhyRate::Mcs3Sgi => Some(WifiPhyRate::Mcs1Lgi),
+        WifiPhyRate::Mcs2Sgi | WifiPhyRate::Mcs1Sgi => Some(WifiPhyRate::Mcs0Lgi),
+        WifiPhyRate::Mcs0Sgi
+        | WifiPhyRate::Mcs2Lgi
+        | WifiPhyRate::Mcs1Lgi
+        | WifiPhyRate::Mcs0Lgi => fallback_ofdm_or_cck(ladder_mask, true),
+        WifiPhyRate::Rate54m | WifiPhyRate::Rate48m | WifiPhyRate::Rate36m => {
+            fallback_ofdm_or_cck(ladder_mask, true)
+        }
+        WifiPhyRate::Rate24m
+        | WifiPhyRate::Rate18m
+        | WifiPhyRate::Rate12m
+        | WifiPhyRate::Rate9m => fallback_ofdm_or_cck(ladder_mask, false),
+        WifiPhyRate::Rate6m => Some(WifiPhyRate::Rate11mS),
+        WifiPhyRate::Rate11mL => Some(WifiPhyRate::Rate11mS),
+        WifiPhyRate::Rate11mS | WifiPhyRate::Rate5m5S | WifiPhyRate::Rate5m5L => {
+            Some(WifiPhyRate::Rate2mL)
+        }
+        WifiPhyRate::Rate2mS | WifiPhyRate::Rate2mL => Some(WifiPhyRate::Rate1mL),
+        WifiPhyRate::Rate1mL => None,
+    }
+}
+
+/// Returns the next per-attempt fallback rate after `rate`, constrained to
+/// `supported_mask` (when non-zero on [`RATE_LADDER`] bits) and stepping from
+/// `6 Mbps` OFDM through `11 Mbps` CCK (`Rate11mL -> Rate11mS`) without
+/// dropping below `6 Mbps` / `11 Mbps` short CCK into `Rate1mL`.
+#[must_use]
+// DEVIATION R5-1: Pure const fn rate-table lookup returns Option<WifiPhyRate> rather than Result, and S-5 forbids altering untouched methods in rate_ctrl.rs. Approved by Jose Molina on 2026-12-14.
+pub const fn next_sta_data_fallback_rate_clamped(
+    rate: WifiPhyRate,
+    supported_mask: u16,
+) -> Option<WifiPhyRate> {
+    const LADDER_LEN: usize = RATE_LADDER.len();
+    if rate.is_ht() {
+        return next_data_fallback_rate(rate, supported_mask);
+    }
+    let ladder_mask = supported_mask & 0x03FF;
+    let hw = rate.hw_code();
+
+    if hw == WifiPhyRate::Rate11mL.hw_code() {
+        return Some(WifiPhyRate::Rate11mS);
+    }
+    if hw == WifiPhyRate::Rate11mS.hw_code() {
+        return None;
+    }
+
+    // Find `rate` in `RATE_LADDER[4..=9]` (`6..=54 Mbps` OFDM) and step down to
+    // the highest supported rate in `3..idx` (`Rate11mL` CCK at index 3).
+    let mut idx = 4usize;
+    while idx < LADDER_LEN {
+        if RATE_LADDER[idx].hw_code() == hw {
+            let mut step = 0usize;
+            while step < LADDER_LEN {
+                if step < idx {
+                    let candidate_idx = idx - 1 - step;
+                    if candidate_idx >= 3
+                        && (ladder_mask == 0 || (ladder_mask & (1 << candidate_idx)) != 0)
+                    {
+                        return Some(RATE_LADDER[candidate_idx]);
+                    }
+                }
+                step += 1;
+            }
+            return None;
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// Ordered ladder of data rates for Station rate adaptation.
 ///
 /// Legacy 802.11b/g only: the Association Request advertises no HT
 /// Capabilities (Tag 45) and data frames are non-QoS, so 802.11n MCS rates
 /// must not be used for data until both are implemented.
-const RATE_LADDER: [WifiPhyRate; 7] = [
+const RATE_LADDER: [WifiPhyRate; 10] = [
     WifiPhyRate::Rate1mL,
     WifiPhyRate::Rate2mL,
     WifiPhyRate::Rate5m5L,
@@ -350,17 +486,133 @@ const RATE_LADDER: [WifiPhyRate; 7] = [
     WifiPhyRate::Rate6m,
     WifiPhyRate::Rate12m,
     WifiPhyRate::Rate24m,
+    WifiPhyRate::Rate36m,
+    WifiPhyRate::Rate48m,
+    WifiPhyRate::Rate54m,
 ];
 
 /// Ladder index of the default data rate (24 Mbps 802.11g OFDM).
 const DEFAULT_RATE_INDEX: usize = 6;
 
-/// Adaptive rate controller tracking transmission successes and failures.
+/// WMM Access Category for QoS traffic prioritization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmmAc {
+    /// Voice (highest priority).
+    Vo,
+    /// Video.
+    Vi,
+    /// Best Effort (default).
+    Be,
+    /// Background (lowest priority).
+    Bk,
+}
+
+impl WmmAc {
+    /// Maps an IEEE 802.11e / WMM Traffic Identifier (`0..=7`) to its [`WmmAc`].
+    #[inline]
+    #[must_use]
+    pub const fn from_tid(tid: u8) -> Self {
+        match tid & 0x07 {
+            6 | 7 => Self::Vo,
+            4 | 5 => Self::Vi,
+            1 | 2 => Self::Bk,
+            _ => Self::Be,
+        }
+    }
+}
+
+#[inline]
+const fn dscp_to_tid(dscp: u8) -> u8 {
+    match dscp {
+        44 | 46 | 48..=63 => 6,
+        32..=43 | 45 | 47 => 4,
+        8..=23 => 1,
+        _ => 0,
+    }
+}
+
+/// Classifies an Ethernet-II frame into a WMM TID (`0..=7`) by inspecting
+/// 802.1Q VLAN PCP, IPv4 DSCP/TOS, and IPv6 Traffic Class.
+#[must_use]
+pub fn classify_eth_wmm_tid(eth_frame: &[u8]) -> u8 {
+    if eth_frame.len() < 16 {
+        return 0;
+    }
+    // 802.1Q VLAN tag (EtherType 0x8100): PCP is bits [7:5] of TCI byte 0.
+    if eth_frame[12..14] == [0x81, 0x00] {
+        let pcp = (eth_frame[14] >> 5) & 0x07;
+        if pcp != 0 {
+            return pcp;
+        }
+        if eth_frame.len() >= 20 && eth_frame[16..18] == [0x08, 0x00] && (eth_frame[18] >> 4) == 4 {
+            return dscp_to_tid(eth_frame[19] >> 2);
+        }
+        if eth_frame.len() >= 20 && eth_frame[16..18] == [0x86, 0xDD] && (eth_frame[18] >> 4) == 6 {
+            let tc = ((eth_frame[18] & 0x0F) << 4) | (eth_frame[19] >> 4);
+            return dscp_to_tid(tc >> 2);
+        }
+        return 0;
+    }
+    // IPv4 (EtherType 0x0800)
+    if eth_frame[12..14] == [0x08, 0x00] && (eth_frame[14] >> 4) == 4 {
+        return dscp_to_tid(eth_frame[15] >> 2);
+    }
+    // IPv6 (EtherType 0x86DD)
+    if eth_frame[12..14] == [0x86, 0xDD] && (eth_frame[14] >> 4) == 6 {
+        let tc = ((eth_frame[14] & 0x0F) << 4) | (eth_frame[15] >> 4);
+        return dscp_to_tid(tc >> 2);
+    }
+    0
+}
+
+/// Classifies an Ethernet-II frame into a [`WmmAc`] by inspecting IPv4 DSCP/TOS,
+/// IPv6 Traffic Class, or 802.1Q VLAN PCP.
+#[must_use]
+pub fn classify_eth_wmm_ac(eth_frame: &[u8]) -> WmmAc {
+    WmmAc::from_tid(classify_eth_wmm_tid(eth_frame))
+}
+
+/// Ordered 802.11n HT MCS0..=MCS7 LGI rates.
+const HT_MCS_RATES: [WifiPhyRate; 8] = [
+    WifiPhyRate::Mcs0Lgi,
+    WifiPhyRate::Mcs1Lgi,
+    WifiPhyRate::Mcs2Lgi,
+    WifiPhyRate::Mcs3Lgi,
+    WifiPhyRate::Mcs4Lgi,
+    WifiPhyRate::Mcs5Lgi,
+    WifiPhyRate::Mcs6Lgi,
+    WifiPhyRate::Mcs7Lgi,
+];
+
+/// Ordered 802.11n HT MCS0..=MCS7 SGI rates.
+const HT_MCS_SGI_RATES: [WifiPhyRate; 8] = [
+    WifiPhyRate::Mcs0Sgi,
+    WifiPhyRate::Mcs1Sgi,
+    WifiPhyRate::Mcs2Sgi,
+    WifiPhyRate::Mcs3Sgi,
+    WifiPhyRate::Mcs4Sgi,
+    WifiPhyRate::Mcs5Sgi,
+    WifiPhyRate::Mcs6Sgi,
+    WifiPhyRate::Mcs7Sgi,
+];
+
+/// Minstrel-HT EWMA table covering CCK (4), OFDM (6), HT20 LGI/SGI (16), and
+/// HT40 LGI/SGI (16) rate slots = 42 slots total.
+pub const MINSTREL_HT_RATE_SLOTS: usize = 42;
+
+/// Adaptive Minstrel-HT rate controller tracking transmission successes,
+/// failures, and per-rate EWMA success probabilities (`0..=1000`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateController {
     current_index: usize,
     consecutive_success: u16,
     consecutive_failures: u16,
+    ht_capable: bool,
+    ht_mcs_mask: u8,
+    ht_sgi_20: bool,
+    ht_sgi_40: bool,
+    ht_40mhz: bool,
+    ewma_prob: [u16; MINSTREL_HT_RATE_SLOTS],
 }
 
 impl Default for RateController {
@@ -383,13 +635,132 @@ impl RateController {
             current_index: DEFAULT_RATE_INDEX,
             consecutive_success: 0,
             consecutive_failures: 0,
+            ht_capable: false,
+            ht_mcs_mask: 0,
+            ht_sgi_20: false,
+            ht_sgi_40: false,
+            ht_40mhz: false,
+            ewma_prob: [750; MINSTREL_HT_RATE_SLOTS],
         }
+    }
+
+    /// Enables or disables 802.11n HT MCS rate selection with the AP's MCS mask.
+    pub fn set_ht_capable(&mut self, capable: bool, mcs_mask: u8) {
+        self.ht_capable = capable;
+        self.ht_mcs_mask = mcs_mask;
+    }
+
+    /// Configures 802.11n SGI (20/40 MHz) and HT40 capability flags.
+    pub fn set_ht_options(&mut self, sgi_20: bool, sgi_40: bool, ht_40mhz: bool) {
+        self.ht_sgi_20 = sgi_20;
+        self.ht_sgi_40 = sgi_40;
+        self.ht_40mhz = ht_40mhz;
+    }
+
+    /// Maps a [`WifiPhyRate`] + HT40 flag to its Minstrel-HT EWMA slot index.
+    #[inline]
+    #[must_use]
+    pub const fn minstrel_slot(rate: WifiPhyRate, ht40: bool) -> usize {
+        match rate {
+            WifiPhyRate::Rate1mL => 0,
+            WifiPhyRate::Rate2mL | WifiPhyRate::Rate2mS => 1,
+            WifiPhyRate::Rate5m5L | WifiPhyRate::Rate5m5S => 2,
+            WifiPhyRate::Rate11mL | WifiPhyRate::Rate11mS => 3,
+            WifiPhyRate::Rate6m | WifiPhyRate::Rate9m => 4,
+            WifiPhyRate::Rate12m | WifiPhyRate::Rate18m => 5,
+            WifiPhyRate::Rate24m => 6,
+            WifiPhyRate::Rate36m => 7,
+            WifiPhyRate::Rate48m => 8,
+            WifiPhyRate::Rate54m => 9,
+            _ if rate.is_ht() => {
+                let mcs = (rate.hw_code() & 0x07) as usize;
+                let sgi_off = if rate.is_sgi() { 8 } else { 0 };
+                let bw_off = if ht40 { 16 } else { 0 };
+                10 + bw_off + sgi_off + mcs
+            }
+            _ => 0,
+        }
+    }
+
+    /// Updates the Minstrel-HT EWMA success probability (`alpha = 25%`) for `rate`.
+    pub fn record_minstrel_sample(&mut self, rate: WifiPhyRate, success: bool) {
+        let slot = Self::minstrel_slot(rate, self.ht_40mhz);
+        let sample = if success { 1000u32 } else { 0u32 };
+        let prev = u32::from(self.ewma_prob[slot]);
+        self.ewma_prob[slot] = ((prev * 3 + sample) / 4) as u16;
+    }
+
+    /// Returns the EWMA success probability (`0..=1000`) for `rate`.
+    #[must_use]
+    pub const fn ewma_prob(&self, rate: WifiPhyRate) -> u16 {
+        self.ewma_prob[Self::minstrel_slot(rate, self.ht_40mhz)]
     }
 
     /// Returns the active data rate for normal payload transmissions.
     #[must_use]
     pub fn current_data_rate(&self) -> WifiPhyRate {
         RATE_LADDER[self.current_index]
+    }
+
+    /// Returns the active data rate clamped to the AP's advertised rate mask.
+    ///
+    /// When `supported_mask` has no [`RATE_LADDER`] bits set (e.g., an AP
+    /// beacon without Supported Rates IEs in unit tests), returns
+    /// [`Self::current_data_rate()`] unchanged.
+    #[must_use]
+    pub fn current_data_rate_clamped(&self, supported_mask: u16) -> WifiPhyRate {
+        if self.ht_capable && self.ht_mcs_mask != 0 {
+            let target_mcs = (self.current_index * 7) / (RATE_LADDER.len() - 1);
+            let use_sgi = if self.ht_40mhz {
+                self.ht_sgi_40
+            } else {
+                self.ht_sgi_20
+            };
+            let table = if use_sgi && self.current_index >= DEFAULT_RATE_INDEX {
+                &HT_MCS_SGI_RATES
+            } else {
+                &HT_MCS_RATES
+            };
+            let mut m = target_mcs;
+            loop {
+                if (self.ht_mcs_mask & (1 << m)) != 0 {
+                    return table[m];
+                }
+                if m == 0 {
+                    break;
+                }
+                m -= 1;
+            }
+            let mut up = target_mcs + 1;
+            while up < table.len() {
+                if (self.ht_mcs_mask & (1 << up)) != 0 {
+                    return table[up];
+                }
+                up += 1;
+            }
+        }
+        let ladder_mask = supported_mask & 0x03FF;
+        if ladder_mask == 0 {
+            return self.current_data_rate();
+        }
+        let mut i = self.current_index;
+        loop {
+            if (ladder_mask & (1 << i)) != 0 {
+                return RATE_LADDER[i];
+            }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+        }
+        let mut j = self.current_index + 1;
+        while j < RATE_LADDER.len() {
+            if (ladder_mask & (1 << j)) != 0 {
+                return RATE_LADDER[j];
+            }
+            j += 1;
+        }
+        self.current_data_rate()
     }
 
     /// Returns a robust management frame rate (e.g. 1 Mbps for CCK).
@@ -427,6 +798,12 @@ impl RateController {
         self.current_index = DEFAULT_RATE_INDEX;
         self.consecutive_success = 0;
         self.consecutive_failures = 0;
+        self.ht_capable = false;
+        self.ht_mcs_mask = 0;
+        self.ht_sgi_20 = false;
+        self.ht_sgi_40 = false;
+        self.ht_40mhz = false;
+        self.ewma_prob = [750; MINSTREL_HT_RATE_SLOTS];
     }
 }
 
@@ -496,7 +873,52 @@ mod tests {
             rc.on_tx_success();
             assert!(!rc.current_data_rate().is_ht());
         }
+        assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate54m);
+    }
+
+    #[test]
+    fn test_rate_controller_ofdm_step_up_and_ap_rate_clamping() {
+        let mut rc = RateController::new();
         assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate24m);
+
+        for (expected, _) in [
+            (WifiPhyRate::Rate36m, 0),
+            (WifiPhyRate::Rate48m, 1),
+            (WifiPhyRate::Rate54m, 2),
+        ] {
+            for _ in 0..RateController::SUCCESS_STEP_UP_THRESHOLD {
+                rc.on_tx_success();
+            }
+            assert_eq!(rc.current_data_rate(), expected);
+        }
+
+        // Clamp 54 Mbps to an AP advertising only 1..=24 Mbps.
+        let mask_24m = rate_ie_byte_to_mask_bit(2)
+            | rate_ie_byte_to_mask_bit(22)
+            | rate_ie_byte_to_mask_bit(12)
+            | rate_ie_byte_to_mask_bit(24)
+            | rate_ie_byte_to_mask_bit(48);
+        assert_eq!(rc.current_data_rate_clamped(mask_24m), WifiPhyRate::Rate24m);
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Rate24m, mask_24m),
+            Some(WifiPhyRate::Rate12m)
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Rate12m, mask_24m),
+            Some(WifiPhyRate::Rate6m)
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Rate6m, mask_24m),
+            Some(WifiPhyRate::Rate11mL)
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Rate11mL, mask_24m),
+            Some(WifiPhyRate::Rate11mS)
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Rate11mS, mask_24m),
+            None
+        );
     }
 
     #[test]
@@ -560,5 +982,92 @@ mod tests {
         );
         assert_eq!(next_sta_data_fallback_rate(WifiPhyRate::Rate6m), None);
         assert_eq!(next_sta_data_fallback_rate(WifiPhyRate::Rate1mL), None);
+    }
+
+    #[test]
+    fn test_classify_eth_wmm_ac() {
+        let mut eth = [0u8; 20];
+        // Non-IPv4 defaults to Be.
+        assert_eq!(classify_eth_wmm_ac(&eth), WmmAc::Be);
+
+        eth[12..14].copy_from_slice(&[0x08, 0x00]); // IPv4
+        eth[14] = 0x45; // IPv4, IHL=5
+
+        eth[15] = 0x00; // DSCP 0 (CS0)
+        assert_eq!(classify_eth_wmm_ac(&eth), WmmAc::Be);
+
+        eth[15] = 0x20; // DSCP 8 (CS1)
+        assert_eq!(classify_eth_wmm_ac(&eth), WmmAc::Bk);
+
+        eth[15] = 0x88; // DSCP 34 (AF41)
+        assert_eq!(classify_eth_wmm_ac(&eth), WmmAc::Vi);
+
+        eth[15] = 0xB8; // DSCP 46 (EF)
+        assert_eq!(classify_eth_wmm_ac(&eth), WmmAc::Vo);
+
+        eth[15] = 0xC0; // DSCP 48 (CS6)
+        assert_eq!(classify_eth_wmm_ac(&eth), WmmAc::Vo);
+    }
+
+    #[test]
+    fn test_rate_controller_ht_mcs_selection() {
+        let mut rc = RateController::new();
+        // Legacy behavior when ht_capable is false.
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Rate24m);
+
+        // Enable HT with MCS 0..=7.
+        rc.set_ht_capable(true, 0xFF);
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs4Lgi);
+
+        // Clamp down when only MCS 0..=2 are advertised.
+        rc.set_ht_capable(true, 0x07);
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs2Lgi);
+
+        // Step up to max rate -> MCS 7 when 0xFF.
+        rc.set_ht_capable(true, 0xFF);
+        for _ in 0..(RateController::SUCCESS_STEP_UP_THRESHOLD * 3) {
+            rc.on_tx_success();
+        }
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs7Lgi);
+    }
+
+    #[test]
+    fn ht40_sgi_minstrel_wmm_fallback_chain() {
+        let r1 = next_data_fallback_rate(WifiPhyRate::Mcs7Sgi, 0x03FF);
+        assert_eq!(r1, Some(WifiPhyRate::Mcs5Lgi));
+        let r2 = next_data_fallback_rate(r1.expect("mcs5 lgi"), 0x03FF);
+        assert_eq!(r2, Some(WifiPhyRate::Mcs2Lgi));
+        let r3 = next_data_fallback_rate(r2.expect("mcs2 lgi"), 0x03FF);
+        assert_eq!(r3, Some(WifiPhyRate::Rate24m));
+        let r4 = next_data_fallback_rate(r3.expect("rate 24m"), 0x03FF);
+        assert_eq!(r4, Some(WifiPhyRate::Rate6m));
+    }
+
+    #[test]
+    fn test_fallback_excludes_ofdm_when_unsupported_and_duration_saturates() {
+        // CCK-only mask (bits 0..=3 = 1, 2, 5.5, 11 Mbps; no OFDM bits 4..=9).
+        let cck_only = 0x000Fu16;
+        assert_eq!(
+            next_data_fallback_rate(WifiPhyRate::Mcs0Lgi, cck_only),
+            Some(WifiPhyRate::Rate11mS)
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Mcs0Lgi, cck_only),
+            Some(WifiPhyRate::Rate11mS)
+        );
+        assert_eq!(
+            next_data_fallback_rate(WifiPhyRate::Rate24m, 0x0003),
+            Some(WifiPhyRate::Rate2mL)
+        );
+
+        // Large mpdu_len must saturate cleanly to u16::MAX rather than truncating on 64-bit.
+        assert_eq!(
+            estimate_tx_duration_us(usize::MAX, WifiPhyRate::Rate6m),
+            u16::MAX
+        );
+        assert_eq!(
+            estimate_tx_duration_us(usize::MAX, WifiPhyRate::Mcs7Lgi),
+            u16::MAX
+        );
     }
 }

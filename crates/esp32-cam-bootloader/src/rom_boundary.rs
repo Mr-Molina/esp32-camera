@@ -100,6 +100,15 @@ impl Default for AlignedBounce64 {
     }
 }
 
+/// Flash read mode for SPI1 raw access vs. SPI0 hardware-decrypted MMU access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashDecryptState {
+    /// Reads return raw SPI1 NOR flash bytes without hardware decryption.
+    PlaintextSpi1,
+    /// Reads map through SPI0 MMU cache to return hardware-decrypted plaintext.
+    HardwareMmapDecrypt,
+}
+
 /// SPI flash read/write/erase contract.
 pub trait FlashIo {
     /// Returns the physical SPI flash capacity in bytes.
@@ -110,17 +119,51 @@ pub trait FlashIo {
         crate::partitions::FLASH_SIZE_BYTES
     }
 
-    /// Reads bytes from `offset` into `buf`.
+    /// Reads bytes from `offset` into `buf` (hardware-decrypted when
+    /// [`FlashDecryptState::HardwareMmapDecrypt`] is active).
     ///
     /// # Errors
     /// Returns [`FlashError`] on out-of-bounds access or hardware read failure.
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError>;
+
+    /// Reads raw NOR flash bytes from `offset` into `buf` via SPI1 without
+    /// hardware decryption, used for first-boot encryption state detection.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on out-of-bounds access or hardware read failure.
+    fn read_raw_ciphertext(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+        self.read(offset, buf)
+    }
+
+    /// Configures whether [`FlashIo::read`] returns raw SPI1 bytes or
+    /// hardware-decrypted SPI0 MMU bytes.
+    fn set_hardware_decryption_active(&mut self, state: FlashDecryptState) {
+        let _ = state;
+    }
 
     /// Writes `data` starting at `offset`.
     ///
     /// # Errors
     /// Returns [`FlashError`] on alignment, bounds, or hardware write failure.
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError>;
+
+    /// Writes plaintext journal slot `data` into the reserved `4 KiB`
+    /// encryption journal sector (`part_offset - 0x1000`).
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on alignment, bounds, or hardware write failure.
+    fn write_journal_sector(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        self.write(offset, data)
+    }
+
+    /// Writes the 192-byte Secure Boot v1 IV + AES-CBC-MAC digest at flash
+    /// sector `0x0..0xC0`.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on erase, alignment, or hardware write failure.
+    fn write_secboot_v1_digest_sector0(&mut self, data: &[u8; 192]) -> Result<(), FlashError> {
+        self.write(0, data)
+    }
 
     /// Encrypts and writes 16-byte-aligned `data` starting at `offset`
     /// (`>= MIN_WRITABLE_FLASH_OFFSET`).
@@ -157,6 +200,9 @@ pub trait FlashIo {
         let _ = sector;
         Err(FlashError::EraseFailed)
     }
+
+    /// Raises or updates the minimum writable flash offset.
+    fn set_write_floor(&mut self, _floor: u32) {}
 }
 
 /// Flash byte offset where the 2nd-stage bootloader image starts (`0x1000`).
@@ -166,7 +212,7 @@ pub const BOOTLOADER_FLASH_OFFSET: u32 = 0x1000;
 pub const BOOTLOADER_REGION_SIZE: u32 = 0x7000;
 
 /// Flash sector size as `u32` for const arithmetic.
-const FLASH_SECTOR_SIZE_U32: u32 = 4096;
+pub(crate) const FLASH_SECTOR_SIZE_U32: u32 = 4096;
 
 /// First 4 KiB flash sector index of the 2nd-stage bootloader (`1`).
 pub const BOOTLOADER_FIRST_SECTOR: u32 = BOOTLOADER_FLASH_OFFSET / FLASH_SECTOR_SIZE_U32;
@@ -183,11 +229,17 @@ pub const EFUSE_BLK0_RDATA5_REG: u32 = 0x3FF5_A014;
 /// ESP32 eFuse BLK0 read data word 6 (`ABS_DONE_0` bit 4, `ABS_DONE_1` bit 5).
 pub const EFUSE_BLK0_RDATA6_REG: u32 = 0x3FF5_A018;
 
+/// ESP32 eFuse BLK1 read data word 0 (256-bit Flash Encryption key start).
+pub const EFUSE_BLK1_RDATA0_REG: u32 = 0x3FF5_A038;
+
 /// ESP32 eFuse BLK2 read data word 0 (Secure Boot key digest start).
 pub const EFUSE_BLK2_RDATA0_REG: u32 = 0x3FF5_A058;
 
 /// ESP32 eFuse BLK3 read data word 4 (32-bit `SECURE_VERSION` anti-rollback).
 pub const EFUSE_BLK3_RDATA4_REG: u32 = 0x3FF5_A088;
+
+/// ESP32 eFuse BLK2 write data word 0.
+pub const EFUSE_BLK2_WDATA0_REG: u32 = 0x3FF5_A0B8;
 
 /// ESP32 eFuse BLK3 write data word 0.
 pub const EFUSE_BLK3_WDATA0_REG: u32 = 0x3FF5_A0D8;
@@ -304,6 +356,60 @@ pub const fn next_flash_crypt_cnt_bit(flash_crypt_cnt: u8) -> Option<u8> {
     }
 }
 
+/// Security lockout eFuses burned for Development vs. Release Flash Encryption.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EfuseSecurityLockouts {
+    /// Bitmask of lockout flags (`DISABLE_DL_*`, `DISABLE_JTAG`, etc.).
+    pub bits: u8,
+}
+
+impl EfuseSecurityLockouts {
+    /// Empty lockout bitset (no eFuse lockouts burned).
+    pub const NONE: Self = Self { bits: 0 };
+    /// Disable flash encryption during UART/USB download (`DISABLE_DL_ENCRYPT`).
+    pub const DISABLE_DL_ENCRYPT: u8 = 1 << 0;
+    /// Disable flash decryption during UART/USB download (`DISABLE_DL_DECRYPT`).
+    pub const DISABLE_DL_DECRYPT: u8 = 1 << 1;
+    /// Disable flash cache during UART/USB download (`DISABLE_DL_CACHE`).
+    pub const DISABLE_DL_CACHE: u8 = 1 << 2;
+    /// Permanently disable JTAG debugging (`JTAG_DISABLE` / `HARD_DIS_JTAG`).
+    pub const DISABLE_JTAG: u8 = 1 << 3;
+    /// Enable ROM Security Download mode (`ENABLE_SECURITY_DOWNLOAD`).
+    pub const ENABLE_SECURITY_DOWNLOAD: u8 = 1 << 4;
+    /// Permanently disable ROM download mode (`DIS_DOWNLOAD_MODE`).
+    pub const DISABLE_ROM_DL_MODE: u8 = 1 << 5;
+    /// Saturate `FLASH_CRYPT_CNT` (`0x7F`) or `SPI_BOOT_CRYPT_CNT` (`0x7`).
+    pub const SATURATE_CRYPT_CNT: u8 = 1 << 6;
+    /// Write-protect `FLASH_CRYPT_CNT` / `SPI_BOOT_CRYPT_CNT` (`WR_DIS`).
+    pub const WRITE_PROTECT_CRYPT_CNT: u8 = 1 << 7;
+
+    /// Returns `true` when every bit in `mask` is set.
+    #[must_use]
+    pub const fn contains(self, mask: u8) -> bool {
+        (self.bits & mask) == mask
+    }
+}
+
+/// Policy for revoking Secure Boot v2 key digest slots on failed blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokePolicy {
+    /// Never burn eFuse key-revocation bits automatically during boot.
+    Conservative,
+    /// Revoke a failed slot only after another unrevoked slot verifies cleanly.
+    Aggressive,
+}
+
+/// Single eFuse Secure Boot v2 key digest slot (`0..=2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecureBootDigestSlot {
+    /// SHA-256 digest of the trusted public key.
+    pub digest: [u8; 32],
+    /// Whether this slot is programmed and non-zero in eFuse.
+    pub active: bool,
+    /// Whether `SECURE_BOOT_KEY_REVOKEi` is burned for this slot.
+    pub revoked: bool,
+}
+
 /// Hardware-independent eFuse controller contract for flash encryption.
 pub trait EfuseControl {
     /// Reads the 7-bit `FLASH_CRYPT_CNT` field from eFuse BLK0.
@@ -334,6 +440,72 @@ pub trait EfuseControl {
         *out = [0u8; 32];
     }
 
+    /// Returns `true` when `EFUSE_BLK2` already holds a non-zero `SBv1` key.
+    fn is_secure_boot_v1_key_burned(&self) -> bool {
+        false
+    }
+
+    /// Reads the un-protected 256-bit `EFUSE_BLK2` key for `SBv1` recovery.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if the key block cannot be read.
+    fn read_secure_boot_v1_key(&mut self, out: &mut [u8; 32]) -> Result<(), FlashError> {
+        self.read_secure_boot_key_digest(out);
+        Ok(())
+    }
+
+    /// Burns the 256-bit Secure Boot v1 AES key into `EFUSE_BLK2`.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if eFuse programming fails.
+    fn burn_secure_boot_v1_key(&mut self, _key: &[u8; 32]) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    /// Protect and enable `SBv1`.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if eFuse programming or read/write protection
+    /// fails.
+    fn protect_and_enable_secure_boot_v1(&mut self) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    /// Reads up to 3 Secure Boot v2 public-key digest slots from eFuse.
+    fn read_secure_boot_v2_slots(&self) -> [SecureBootDigestSlot; 3] {
+        let empty = SecureBootDigestSlot {
+            digest: [0u8; 32],
+            active: false,
+            revoked: false,
+        };
+        [empty; 3]
+    }
+
+    /// Burns `SECURE_BOOT_KEY_REVOKE{slot_idx}` (`0..=2`) in eFuse.
+    ///
+    /// # Errors
+    /// Returns [`crate::efuse_ecc::EfuseError`] if `slot_idx >= 3` or burn
+    /// fails.
+    fn revoke_secure_boot_v2_slot(
+        &mut self,
+        _slot_idx: u8,
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        Ok(())
+    }
+
+    /// Programs Secure Boot v2 key digests and burns `ABS_DONE_1` /
+    /// `SECURE_BOOT_EN`.
+    ///
+    /// # Errors
+    /// Returns [`crate::efuse_ecc::EfuseError`] if digest count is invalid or
+    /// eFuse programming fails.
+    fn enable_secure_boot_v2(
+        &mut self,
+        _digests: &[[u8; 32]],
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        Ok(())
+    }
+
     /// Reads the monotonic `SECURE_VERSION` count (`0..=32`) from eFuse BLK3.
     fn read_secure_version(&mut self) -> u32 {
         0
@@ -345,6 +517,61 @@ pub trait EfuseControl {
     /// Returns [`FlashError`] if `version` is out of range or eFuse programming
     /// fails.
     fn burn_secure_version(&mut self, _version: u32) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    /// Returns the active `SoC` Flash Encryption counter and key scheme.
+    fn flash_crypt_scheme(&self) -> crate::efuse_ecc::FlashCryptScheme {
+        crate::efuse_ecc::FlashCryptScheme::Esp32Aes256Cnt7
+    }
+
+    /// Returns `true` when a valid Flash Encryption key is present in eFuse
+    /// or deployed in Key Manager.
+    fn has_valid_flash_encryption_key(&self) -> bool {
+        true
+    }
+
+    /// Deploys the `C5`/`P4` Key Manager Flash Encryption key from the
+    /// `0x0..0x2000` recovery header when [`FlashCryptScheme::KeyManagerXts`]
+    /// is active.
+    ///
+    /// # Errors
+    /// Returns [`crate::efuse_ecc::EfuseError`] if the recovery header is
+    /// missing or invalid.
+    fn deploy_key_manager_flash_key<F: FlashIo>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        if !matches!(
+            self.flash_crypt_scheme(),
+            crate::efuse_ecc::FlashCryptScheme::KeyManagerXts
+        ) {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 4];
+        flash
+            .read_raw_ciphertext(0x0, &mut hdr)
+            .map_err(|_| crate::efuse_ecc::EfuseError::KeyManagerRecoveryFailed)?;
+        crate::efuse_ecc::validate_key_manager_recovery_header(&hdr)
+    }
+
+    /// Burns download/JTAG security lockout eFuses (before write-protecting
+    /// `FLASH_CRYPT_CNT` on ESP32 ECO3).
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if eFuse programming fails.
+    fn burn_security_lockouts(
+        &mut self,
+        _lockouts: EfuseSecurityLockouts,
+    ) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    /// Write-protects `FLASH_CRYPT_CNT` / `SPI_BOOT_CRYPT_CNT` (`WR_DIS`).
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if eFuse programming fails.
+    fn write_protect_flash_crypt_cnt(&mut self) -> Result<(), FlashError> {
         Ok(())
     }
 }
@@ -397,6 +624,17 @@ pub struct MockEfuse {
     pub secure_version_mask: u32,
     /// Injects failure on `burn_secure_version`.
     pub fail_burn_secure_version: bool,
+    /// Simulated `SoC` Flash Encryption scheme.
+    pub crypt_scheme: crate::efuse_ecc::FlashCryptScheme,
+    /// Simulated key presence / Key Manager deployment status.
+    pub has_valid_key: bool,
+    /// Lockouts recorded by `burn_security_lockouts` and
+    /// `write_protect_flash_crypt_cnt`.
+    pub recorded_lockouts: EfuseSecurityLockouts,
+    /// Burn sequence number when download/JTAG lockouts were burned.
+    pub dl_lockouts_burned_seq: u32,
+    /// Burn sequence number when `write_protect_flash_crypt_cnt` was burned.
+    pub wp_crypt_cnt_burned_seq: u32,
 }
 
 #[cfg(test)]
@@ -414,6 +652,11 @@ impl MockEfuse {
             secure_boot_key_digest: [0u8; 32],
             secure_version_mask: 0,
             fail_burn_secure_version: false,
+            crypt_scheme: crate::efuse_ecc::FlashCryptScheme::Esp32Aes256Cnt7,
+            has_valid_key: true,
+            recorded_lockouts: EfuseSecurityLockouts::NONE,
+            dl_lockouts_burned_seq: 0,
+            wp_crypt_cnt_burned_seq: 0,
         }
     }
 }
@@ -476,6 +719,64 @@ impl EfuseControl for MockEfuse {
         }
         Ok(())
     }
+
+    fn flash_crypt_scheme(&self) -> crate::efuse_ecc::FlashCryptScheme {
+        self.crypt_scheme
+    }
+
+    fn has_valid_flash_encryption_key(&self) -> bool {
+        if matches!(
+            self.crypt_scheme,
+            crate::efuse_ecc::FlashCryptScheme::KeyManagerXts
+        ) {
+            return self.has_valid_key && self.burn_count > 0;
+        }
+        self.has_valid_key
+    }
+
+    fn deploy_key_manager_flash_key<F: FlashIo>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        if !matches!(
+            self.crypt_scheme,
+            crate::efuse_ecc::FlashCryptScheme::KeyManagerXts
+        ) {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 4];
+        flash
+            .read_raw_ciphertext(0x0, &mut hdr)
+            .map_err(|_| crate::efuse_ecc::EfuseError::KeyManagerRecoveryFailed)?;
+        crate::efuse_ecc::validate_key_manager_recovery_header(&hdr)?;
+        self.has_valid_key = true;
+        self.burn_count = self.burn_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn burn_security_lockouts(
+        &mut self,
+        lockouts: EfuseSecurityLockouts,
+    ) -> Result<(), FlashError> {
+        self.recorded_lockouts.bits |=
+            lockouts.bits & !EfuseSecurityLockouts::WRITE_PROTECT_CRYPT_CNT;
+        if lockouts.contains(EfuseSecurityLockouts::SATURATE_CRYPT_CNT) {
+            self.flash_crypt_cnt = match self.crypt_scheme {
+                crate::efuse_ecc::FlashCryptScheme::Esp32Aes256Cnt7 => EFUSE_FLASH_CRYPT_CNT_MAX,
+                _ => 0x07,
+            };
+        }
+        self.burn_count = self.burn_count.saturating_add(1);
+        self.dl_lockouts_burned_seq = self.burn_count;
+        Ok(())
+    }
+
+    fn write_protect_flash_crypt_cnt(&mut self) -> Result<(), FlashError> {
+        self.recorded_lockouts.bits |= EfuseSecurityLockouts::WRITE_PROTECT_CRYPT_CNT;
+        self.burn_count = self.burn_count.saturating_add(1);
+        self.wp_crypt_cnt_burned_seq = self.burn_count;
+        Ok(())
+    }
 }
 
 /// Minimum flash byte offset permitted for bootloader write/erase operations.
@@ -487,9 +788,15 @@ pub const MIN_WRITABLE_FLASH_OFFSET: u32 = 0x9000;
 /// Minimum 4 KiB flash sector index permitted for bootloader erase operations.
 pub const MIN_WRITABLE_FLASH_SECTOR: u32 = MIN_WRITABLE_FLASH_OFFSET / FLASH_SECTOR_SIZE_U32;
 
-/// Maximum SPI NOR flash capacity addressable by ESP32 Mask ROM 24-bit flash
-/// commands (`0x00_0000..=0xFF_FFFF`, 16 MiB).
-pub const MAX_ROM_FLASH_SIZE: u32 = 16 * 1024 * 1024;
+/// Computes the minimum writable flash byte offset (`table_offset + 0x1000`).
+#[must_use]
+pub const fn min_writable_flash_offset(table_offset: u32) -> u32 {
+    table_offset.saturating_add(FLASH_SECTOR_SIZE_U32)
+}
+
+/// Maximum SPI NOR flash capacity supported across ESP32-family targets
+/// (`128 MiB`, covering 32 MiB C5 and 64 MiB S3/P4 flash chips).
+pub const MAX_ROM_FLASH_SIZE: u32 = 128 * 1024 * 1024;
 
 /// ESP32 CPU core identifier accepted by Mask ROM cache and MMU routines.
 #[repr(u32)]
@@ -552,23 +859,21 @@ pub const fn validate_rom_read_bounds(
     len: usize,
     chip_size: u32,
 ) -> Result<(), FlashError> {
-    if chip_size == 0 || chip_size > MAX_ROM_FLASH_SIZE || len > u32::MAX as usize {
+    if chip_size == 0 || chip_size > MAX_ROM_FLASH_SIZE || len > chip_size as usize {
         return Err(FlashError::OutOfBounds);
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let len_u32 = len as u32;
-    let Some(end) = offset.checked_add(len_u32) else {
+    let Some(end) = (offset as usize).checked_add(len) else {
         return Err(FlashError::OutOfBounds);
     };
-    if end > chip_size {
+    if end > chip_size as usize {
         return Err(FlashError::OutOfBounds);
     }
-    if len_u32 > 0 {
+    if len > 0 {
         let Some(aligned_end_raw) = end.checked_add(3) else {
             return Err(FlashError::OutOfBounds);
         };
         let aligned_end = aligned_end_raw & !3;
-        if aligned_end > chip_size {
+        if aligned_end > chip_size as usize {
             return Err(FlashError::OutOfBounds);
         }
     }
@@ -592,18 +897,16 @@ pub const fn validate_rom_write_bounds_with_floor(
     if (offset as usize & align_mask) != 0 || (len & align_mask) != 0 {
         return Err(FlashError::UnalignedLength);
     }
-    if chip_size == 0 || chip_size > MAX_ROM_FLASH_SIZE || len > u32::MAX as usize {
+    if chip_size == 0 || chip_size > MAX_ROM_FLASH_SIZE || len > chip_size as usize {
         return Err(FlashError::OutOfBounds);
     }
     if offset < min_offset {
         return Err(FlashError::OutOfBounds);
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let len_u32 = len as u32;
-    let Some(end) = offset.checked_add(len_u32) else {
+    let Some(end) = (offset as usize).checked_add(len) else {
         return Err(FlashError::OutOfBounds);
     };
-    if end > chip_size {
+    if end > chip_size as usize {
         return Err(FlashError::OutOfBounds);
     }
     Ok(())
@@ -682,12 +985,11 @@ pub const fn validate_rom_erase_sector(sector: u32, chip_size: u32) -> Result<()
     validate_rom_erase_sector_with_floor(sector, chip_size, MIN_WRITABLE_FLASH_SECTOR)
 }
 
-/// ESP32 flash MMU page granularity in bytes (64 KiB).
-pub const ROM_MMU_PAGE_SIZE: u32 = 0x1_0000;
+/// Flash MMU page granularity in bytes for the active `SoC`.
+pub const ROM_MMU_PAGE_SIZE: u32 = crate::soc::ACTIVE_SOC.mmu_page_size;
 
-/// Maximum physical SPI flash span addressable by the 8-bit ESP32 flash MMU
-/// page entry field (256 pages of 64 KiB = 16 MiB).
-pub const ROM_MMU_MAX_FLASH_BYTES: u32 = 16 * 1024 * 1024;
+/// Maximum physical SPI flash span addressable by the active `SoC` flash MMU.
+pub const ROM_MMU_MAX_FLASH_BYTES: u32 = crate::soc::ACTIVE_SOC.max_xip_flash_bytes;
 
 /// Inclusive start of the ESP32 DROM0 flash cache MMU aperture (slots `0..64`).
 pub const ROM_MMU_DROM0_START: u32 = 0x3F40_0000;
@@ -702,45 +1004,736 @@ pub const ROM_MMU_IROM0_START: u32 = 0x4000_0000;
 /// Exclusive end of the ESP32 IROM0/IRAM flash cache MMU aperture.
 pub const ROM_MMU_IROM0_END: u32 = 0x40C0_0000;
 
-/// Validates CPU index, 64 KiB alignment, virtual aperture bounds, signed
-/// `i32` page count range, and physical flash capacity before calling Mask ROM
-/// `cache_flash_mmu_set`.
+/// Hardware MMU table access mechanism for an ESP32-family `SoC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmuAccessKind {
+    /// ESP32 Mask ROM `cache_flash_mmu_set_rom` API.
+    RomApi,
+    /// Direct memory-mapped 32-bit MMU entry array (`ESP32-S2/S3/C2/C3`).
+    DirectTable {
+        /// Base address of the MMU table (`DR_REG_MMU_TABLE`).
+        base: u32,
+    },
+    /// Indirect SPI0 `INDEX_REG` + `CONTENT_REG` MMU programming (`C5/C6/H2/P4`).
+    IndirectRegs {
+        /// `SPI_MEM_MMU_ITEM_CONTENT_REG` address.
+        content_reg: u32,
+        /// `SPI_MEM_MMU_ITEM_INDEX_REG` address.
+        index_reg: u32,
+    },
+}
+
+/// Compile-time Flash MMU layout and entry encoding descriptor for a `SoC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MmuLayout {
+    /// Hardware register access mechanism.
+    pub access: MmuAccessKind,
+    /// Total number of MMU table entries.
+    pub entries: u32,
+    /// Mask covering valid physical page index bits in an MMU entry.
+    pub valid_val_mask: u32,
+    /// Bit OR'd into a valid MMU entry (`0` on chips with active-high `INVALID`).
+    pub valid_bit: u32,
+    /// Value representing an unmapped / invalid MMU entry.
+    pub invalid_val: u32,
+    /// Target-select bit for SPI flash (`BIT(15)` on ESP32-S2, `0` elsewhere).
+    pub flash_target_bit: u32,
+}
+
+const MMU_LAYOUT_ESP32: MmuLayout = MmuLayout {
+    access: MmuAccessKind::RomApi,
+    entries: 256,
+    valid_val_mask: 0xFF,
+    valid_bit: 0,
+    invalid_val: 1 << 8,
+    flash_target_bit: 0,
+};
+
+const MMU_LAYOUT_ESP32S2: MmuLayout = MmuLayout {
+    access: MmuAccessKind::DirectTable { base: 0x6180_1000 },
+    entries: 384,
+    valid_val_mask: 0x3FFF,
+    valid_bit: 0,
+    invalid_val: 1 << 14,
+    flash_target_bit: 1 << 15,
+};
+
+const MMU_LAYOUT_ESP32S3: MmuLayout = MmuLayout {
+    access: MmuAccessKind::DirectTable { base: 0x600C_5000 },
+    entries: 512,
+    valid_val_mask: 0x3FFF,
+    valid_bit: 0,
+    invalid_val: 1 << 14,
+    flash_target_bit: 0,
+};
+
+const MMU_LAYOUT_ESP32C2: MmuLayout = MmuLayout {
+    access: MmuAccessKind::DirectTable { base: 0x600C_5000 },
+    entries: 64,
+    valid_val_mask: 0x3F,
+    valid_bit: 0,
+    invalid_val: 1 << 6,
+    flash_target_bit: 0,
+};
+
+const MMU_LAYOUT_ESP32C3: MmuLayout = MmuLayout {
+    access: MmuAccessKind::DirectTable { base: 0x600C_5000 },
+    entries: 128,
+    valid_val_mask: 0xFF,
+    valid_bit: 0,
+    invalid_val: 1 << 8,
+    flash_target_bit: 0,
+};
+
+const MMU_LAYOUT_ESP32C5: MmuLayout = MmuLayout {
+    access: MmuAccessKind::IndirectRegs {
+        content_reg: 0x6000_237C,
+        index_reg: 0x6000_2380,
+    },
+    entries: 512,
+    valid_val_mask: 0x1FF,
+    valid_bit: 1 << 10,
+    invalid_val: 0,
+    flash_target_bit: 0,
+};
+
+const MMU_LAYOUT_ESP32C6: MmuLayout = MmuLayout {
+    access: MmuAccessKind::IndirectRegs {
+        content_reg: 0x6000_237C,
+        index_reg: 0x6000_2380,
+    },
+    entries: 256,
+    valid_val_mask: 0x1FF,
+    valid_bit: 1 << 9,
+    invalid_val: 0,
+    flash_target_bit: 0,
+};
+
+const MMU_LAYOUT_ESP32H2: MmuLayout = MmuLayout {
+    access: MmuAccessKind::IndirectRegs {
+        content_reg: 0x6000_237C,
+        index_reg: 0x6000_2380,
+    },
+    entries: 256,
+    valid_val_mask: 0x1FF,
+    valid_bit: 1 << 9,
+    invalid_val: 0,
+    flash_target_bit: 0,
+};
+
+const MMU_LAYOUT_ESP32P4: MmuLayout = MmuLayout {
+    access: MmuAccessKind::IndirectRegs {
+        content_reg: 0x5008_C37C,
+        index_reg: 0x5008_C380,
+    },
+    entries: 1024,
+    valid_val_mask: 0x7FF,
+    valid_bit: 1 << 12,
+    invalid_val: 0,
+    flash_target_bit: 0,
+};
+
+/// Returns the Flash MMU table layout descriptor for `family`.
+#[must_use]
+pub const fn mmu_layout_for_soc(family: crate::soc::SocFamily) -> MmuLayout {
+    match family {
+        crate::soc::SocFamily::Esp32 => MMU_LAYOUT_ESP32,
+        crate::soc::SocFamily::Esp32S2 => MMU_LAYOUT_ESP32S2,
+        crate::soc::SocFamily::Esp32S3 => MMU_LAYOUT_ESP32S3,
+        crate::soc::SocFamily::Esp32C2 => MMU_LAYOUT_ESP32C2,
+        crate::soc::SocFamily::Esp32C3 => MMU_LAYOUT_ESP32C3,
+        crate::soc::SocFamily::Esp32C5 => MMU_LAYOUT_ESP32C5,
+        crate::soc::SocFamily::Esp32C6 => MMU_LAYOUT_ESP32C6,
+        crate::soc::SocFamily::Esp32H2 => MMU_LAYOUT_ESP32H2,
+        crate::soc::SocFamily::Esp32P4 => MMU_LAYOUT_ESP32P4,
+    }
+}
+
+/// Encodes a valid SPI flash MMU table entry for `family` mapping
+/// `physical_page`.
 ///
 /// # Errors
+/// Returns [`FlashError::OutOfBounds`] if `physical_page` exceeds the chip's
+/// `valid_val_mask`.
+pub fn encode_mmu_entry(
+    family: crate::soc::SocFamily,
+    physical_page: u32,
+) -> Result<u32, FlashError> {
+    let layout = mmu_layout_for_soc(family);
+    crate::soc::ensure(layout.valid_val_mask != 0, FlashError::OutOfBounds)?;
+    crate::soc::ensure(
+        (physical_page & !layout.valid_val_mask) == 0,
+        FlashError::OutOfBounds,
+    )?;
+    Ok((physical_page & layout.valid_val_mask) | layout.valid_bit | layout.flash_target_bit)
+}
+
+/// Computes the hardware MMU table slot index for page-aligned `vaddr` on
+/// `soc`, returning `None` if `vaddr` is unaligned or outside valid apertures.
+#[must_use]
+pub const fn mmu_slot_index_for_soc(soc: &crate::soc::SocProfile, vaddr: u32) -> Option<u32> {
+    if soc.mmu_page_size == 0 || !soc.mmu_page_size.is_power_of_two() {
+        return None;
+    }
+    let page_mask = soc.mmu_page_size - 1;
+    if (vaddr & page_mask) != 0 {
+        return None;
+    }
+    let shift = soc.mmu_page_size.trailing_zeros();
+    let layout = mmu_layout_for_soc(soc.family);
+    let slot = match soc.family {
+        crate::soc::SocFamily::Esp32 => {
+            if vaddr >= ROM_MMU_DROM0_START && vaddr < ROM_MMU_DROM0_END {
+                (vaddr - ROM_MMU_DROM0_START) >> shift
+            } else if vaddr >= ROM_MMU_IROM0_START && vaddr < ROM_MMU_IROM0_END {
+                64 + ((vaddr - ROM_MMU_IROM0_START) >> shift)
+            } else {
+                return None;
+            }
+        }
+        crate::soc::SocFamily::Esp32S2 => {
+            if vaddr >= 0x4008_0000 && vaddr < 0x4080_0000 {
+                (vaddr - 0x4000_0000) >> shift
+            } else if vaddr >= 0x3F00_0000 && vaddr < 0x3F40_0000 {
+                192 + ((vaddr - 0x3F00_0000) >> shift)
+            } else if vaddr >= 0x3F80_0000 && vaddr < 0x3FF8_0000 {
+                256 + ((vaddr - 0x3F80_0000) >> shift)
+            } else {
+                return None;
+            }
+        }
+        _ => {
+            if vaddr >= soc.drom0_start && vaddr < soc.drom0_end {
+                (vaddr - soc.drom0_start) >> shift
+            } else if vaddr >= soc.irom0_start && vaddr < soc.irom0_end {
+                (vaddr - soc.irom0_start) >> shift
+            } else {
+                return None;
+            }
+        }
+    };
+    if slot < layout.entries {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+/// Hardware eFuse controller register and bitfield layout for an ESP32-family
+/// `SoC` (ESP-IDF v5.5 verified).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EfuseLayout {
+    /// Peripheral base address (`DR_REG_EFUSE_BASE`).
+    pub base: u32,
+    /// `EFUSE_CONF_REG` offset from `base`.
+    pub conf_off: u32,
+    /// `EFUSE_CMD_REG` offset from `base`.
+    pub cmd_off: u32,
+    /// `EFUSE_BLK_NUM` field mask before shifting left by 2 (`0` on ESP32).
+    pub blk_num_mask: u32,
+    /// `FLASH_CRYPT_CNT` / `SPI_BOOT_CRYPT_CNT` register offset from `base`.
+    pub crypt_cnt_off: u32,
+    /// Unshifted mask of the flash encryption counter (`0x7F` or `0x7`).
+    pub crypt_cnt_mask: u32,
+    /// Bit shift of the flash encryption counter.
+    pub crypt_cnt_shift: u32,
+    /// `ABS_DONE_1` / `SECURE_BOOT_EN` register offset from `base`.
+    pub secure_boot_en_off: u32,
+    /// Bit mask for Secure Boot v2 enable.
+    pub secure_boot_en_bit: u32,
+    /// `SECURE_BOOT_KEY_REVOKE0..2` register offset (`0` if unsupported).
+    pub revoke_off: u32,
+    /// Starting bit shift of `SECURE_BOOT_KEY_REVOKE0` (`21`, or `19` on C5).
+    pub revoke_shift: u32,
+    /// `SECURE_VERSION` anti-rollback register offset from `base`.
+    pub secure_version_off: u32,
+    /// Unshifted bit mask of `SECURE_VERSION`.
+    pub secure_version_mask: u32,
+    /// Bit shift of `SECURE_VERSION`.
+    pub secure_version_shift: u32,
+    /// Maximum supported `SECURE_VERSION` count (`32`, `16`, `9`, or `4`).
+    pub secure_version_max_bits: u8,
+    /// Bit width of each `KEY_PURPOSE_0..5` field (`0`, `4`, or `5` on C5).
+    pub key_purpose_bits: u8,
+    /// First `RD_KEY0_DATA0_REG` (or `BLK2_RDATA0`) offset from `base`.
+    pub key0_rdata_off: u32,
+    /// `WR_DIS` bit mask protecting `FLASH_CRYPT_CNT` / `SPI_BOOT_CRYPT_CNT`.
+    pub wr_dis_crypt_cnt_bit: u32,
+    /// `DIS_DOWNLOAD_ICACHE` mask in `DATA0` (`BLK0_RDATA6` on ESP32; `0` if
+    /// absent).
+    pub dis_dl_icache_mask: u32,
+    /// `DIS_DOWNLOAD_MANUAL_ENCRYPT` mask in `DATA0` (`BLK0_RDATA6` on ESP32).
+    pub dis_dl_encrypt_mask: u32,
+    /// JTAG disable bitmask in `DATA0` (`BLK0_RDATA6` on ESP32).
+    pub dis_jtag_data0_mask: u32,
+    /// Additional JTAG disable bitmask in `DATA2` (`DIS_USB_JTAG` on ESP32-S3).
+    pub dis_jtag_data2_mask: u32,
+    /// `DIS_DOWNLOAD_MODE` bitmask (`BLK0_RDATA6` ESP32, `DATA0` C2, `DATA3`
+    /// S2..P4).
+    pub dis_download_mode_mask: u32,
+    /// `ENABLE_SECURITY_DOWNLOAD` bitmask (`BLK0_RDATA6` ESP32, `DATA0` C2,
+    /// `DATA3` S2..P4).
+    pub enable_sec_dl_mask: u32,
+}
+
+const EFUSE_LAYOUT_ESP32: EfuseLayout = EfuseLayout {
+    base: 0x3FF5_A000,
+    conf_off: 0x0FC,
+    cmd_off: 0x104,
+    blk_num_mask: 0,
+    crypt_cnt_off: 0x00,
+    crypt_cnt_mask: 0x7F,
+    crypt_cnt_shift: 20,
+    secure_boot_en_off: 0x18,
+    secure_boot_en_bit: 1 << 5,
+    revoke_off: 0,
+    revoke_shift: 0,
+    secure_version_off: 0x88,
+    secure_version_mask: 0xFFFF_FFFF,
+    secure_version_shift: 0,
+    secure_version_max_bits: 32,
+    key_purpose_bits: 0,
+    key0_rdata_off: 0x58,
+    wr_dis_crypt_cnt_bit: 1 << 2,
+    dis_dl_icache_mask: 1 << 9,
+    dis_dl_encrypt_mask: 1 << 7,
+    dis_jtag_data0_mask: 1 << 6,
+    dis_jtag_data2_mask: 0,
+    dis_download_mode_mask: 1 << 27,
+    enable_sec_dl_mask: 1 << 28,
+};
+
+const EFUSE_LAYOUT_ESP32S2: EfuseLayout = EfuseLayout {
+    base: 0x3F41_A000,
+    conf_off: 0x1CC,
+    cmd_off: 0x1D4,
+    blk_num_mask: 0xF,
+    crypt_cnt_off: 0x34,
+    crypt_cnt_mask: 0x7,
+    crypt_cnt_shift: 18,
+    secure_boot_en_off: 0x38,
+    secure_boot_en_bit: 1 << 20,
+    revoke_off: 0x34,
+    revoke_shift: 21,
+    secure_version_off: 0x3C,
+    secure_version_mask: 0xFFFF,
+    secure_version_shift: 11,
+    secure_version_max_bits: 16,
+    key_purpose_bits: 4,
+    key0_rdata_off: 0x9C,
+    wr_dis_crypt_cnt_bit: 1 << 4,
+    dis_dl_icache_mask: 1 << 10,
+    dis_dl_encrypt_mask: 1 << 19,
+    dis_jtag_data0_mask: 1 << 18,
+    dis_jtag_data2_mask: 0,
+    dis_download_mode_mask: 1 << 0,
+    enable_sec_dl_mask: 1 << 6,
+};
+
+const EFUSE_LAYOUT_ESP32S3: EfuseLayout = EfuseLayout {
+    base: 0x6000_7000,
+    conf_off: 0x1CC,
+    cmd_off: 0x1D4,
+    blk_num_mask: 0xF,
+    crypt_cnt_off: 0x34,
+    crypt_cnt_mask: 0x7,
+    crypt_cnt_shift: 18,
+    secure_boot_en_off: 0x38,
+    secure_boot_en_bit: 1 << 20,
+    revoke_off: 0x34,
+    revoke_shift: 21,
+    secure_version_off: 0x3C,
+    secure_version_mask: 0xFFFF,
+    secure_version_shift: 14,
+    secure_version_max_bits: 16,
+    key_purpose_bits: 4,
+    key0_rdata_off: 0x9C,
+    wr_dis_crypt_cnt_bit: 1 << 4,
+    dis_dl_icache_mask: 1 << 10,
+    dis_dl_encrypt_mask: 1 << 20,
+    dis_jtag_data0_mask: 1 << 19,
+    dis_jtag_data2_mask: 1 << 22,
+    dis_download_mode_mask: 1 << 0,
+    enable_sec_dl_mask: 1 << 7,
+};
+
+const EFUSE_LAYOUT_ESP32C2: EfuseLayout = EfuseLayout {
+    base: 0x6000_8800,
+    conf_off: 0x08C,
+    cmd_off: 0x094,
+    blk_num_mask: 0x3,
+    crypt_cnt_off: 0x30,
+    crypt_cnt_mask: 0x7,
+    crypt_cnt_shift: 7,
+    secure_boot_en_off: 0x30,
+    secure_boot_en_bit: 1 << 21,
+    revoke_off: 0,
+    revoke_shift: 0,
+    secure_version_off: 0x30,
+    secure_version_mask: 0xF,
+    secure_version_shift: 22,
+    secure_version_max_bits: 4,
+    key_purpose_bits: 0,
+    key0_rdata_off: 0x40,
+    wr_dis_crypt_cnt_bit: 1 << 1,
+    dis_dl_icache_mask: 1 << 5,
+    dis_dl_encrypt_mask: 1 << 6,
+    dis_jtag_data0_mask: 1 << 4,
+    dis_jtag_data2_mask: 0,
+    dis_download_mode_mask: 1 << 2,
+    enable_sec_dl_mask: 1 << 3,
+};
+
+const EFUSE_LAYOUT_ESP32C3: EfuseLayout = EfuseLayout {
+    base: 0x6000_8800,
+    conf_off: 0x1CC,
+    cmd_off: 0x1D4,
+    blk_num_mask: 0xF,
+    crypt_cnt_off: 0x34,
+    crypt_cnt_mask: 0x7,
+    crypt_cnt_shift: 18,
+    secure_boot_en_off: 0x38,
+    secure_boot_en_bit: 1 << 20,
+    revoke_off: 0x34,
+    revoke_shift: 21,
+    secure_version_off: 0x3C,
+    secure_version_mask: 0xFFFF,
+    secure_version_shift: 14,
+    secure_version_max_bits: 16,
+    key_purpose_bits: 4,
+    key0_rdata_off: 0x9C,
+    wr_dis_crypt_cnt_bit: 1 << 4,
+    dis_dl_icache_mask: 1 << 10,
+    dis_dl_encrypt_mask: 1 << 20,
+    dis_jtag_data0_mask: (1 << 9) | (1 << 19),
+    dis_jtag_data2_mask: 0,
+    dis_download_mode_mask: 1 << 0,
+    enable_sec_dl_mask: 1 << 7,
+};
+
+const EFUSE_LAYOUT_ESP32C5: EfuseLayout = EfuseLayout {
+    base: 0x600B_4800,
+    conf_off: 0x1CC,
+    cmd_off: 0x1D8,
+    blk_num_mask: 0xF,
+    crypt_cnt_off: 0x34,
+    crypt_cnt_mask: 0x7,
+    crypt_cnt_shift: 16,
+    secure_boot_en_off: 0x38,
+    secure_boot_en_bit: 1 << 25,
+    revoke_off: 0x34,
+    revoke_shift: 19,
+    secure_version_off: 0x3C,
+    secure_version_mask: 0x1FF,
+    secure_version_shift: 9,
+    secure_version_max_bits: 9,
+    key_purpose_bits: 5,
+    key0_rdata_off: 0x9C,
+    wr_dis_crypt_cnt_bit: 1 << 4,
+    dis_dl_icache_mask: 0,
+    dis_dl_encrypt_mask: 1 << 20,
+    dis_jtag_data0_mask: (1 << 9) | (1 << 19),
+    dis_jtag_data2_mask: 0,
+    dis_download_mode_mask: 1 << 0,
+    enable_sec_dl_mask: 1 << 7,
+};
+
+const EFUSE_LAYOUT_ESP32C6: EfuseLayout = EfuseLayout {
+    base: 0x600B_0800,
+    conf_off: 0x1CC,
+    cmd_off: 0x1D4,
+    blk_num_mask: 0xF,
+    crypt_cnt_off: 0x34,
+    crypt_cnt_mask: 0x7,
+    crypt_cnt_shift: 18,
+    secure_boot_en_off: 0x38,
+    secure_boot_en_bit: 1 << 20,
+    revoke_off: 0x34,
+    revoke_shift: 21,
+    secure_version_off: 0x3C,
+    secure_version_mask: 0xFFFF,
+    secure_version_shift: 14,
+    secure_version_max_bits: 16,
+    key_purpose_bits: 4,
+    key0_rdata_off: 0x9C,
+    wr_dis_crypt_cnt_bit: 1 << 4,
+    dis_dl_icache_mask: 1 << 10,
+    dis_dl_encrypt_mask: 1 << 20,
+    dis_jtag_data0_mask: (1 << 9) | (1 << 19),
+    dis_jtag_data2_mask: 0,
+    dis_download_mode_mask: 1 << 0,
+    enable_sec_dl_mask: 1 << 7,
+};
+
+const EFUSE_LAYOUT_ESP32H2: EfuseLayout = EfuseLayout {
+    base: 0x600B_0800,
+    conf_off: 0x1CC,
+    cmd_off: 0x1D4,
+    blk_num_mask: 0xF,
+    crypt_cnt_off: 0x34,
+    crypt_cnt_mask: 0x7,
+    crypt_cnt_shift: 18,
+    secure_boot_en_off: 0x38,
+    secure_boot_en_bit: 1 << 20,
+    revoke_off: 0x34,
+    revoke_shift: 21,
+    secure_version_off: 0x3C,
+    secure_version_mask: 0xFFFF,
+    secure_version_shift: 9,
+    secure_version_max_bits: 16,
+    key_purpose_bits: 4,
+    key0_rdata_off: 0x9C,
+    wr_dis_crypt_cnt_bit: 1 << 4,
+    dis_dl_icache_mask: 0,
+    dis_dl_encrypt_mask: 1 << 20,
+    dis_jtag_data0_mask: (1 << 9) | (1 << 19),
+    dis_jtag_data2_mask: 0,
+    dis_download_mode_mask: 1 << 0,
+    enable_sec_dl_mask: 1 << 7,
+};
+
+const EFUSE_LAYOUT_ESP32P4: EfuseLayout = EfuseLayout {
+    base: 0x5012_D000,
+    conf_off: 0x1CC,
+    cmd_off: 0x1D4,
+    blk_num_mask: 0xF,
+    crypt_cnt_off: 0x34,
+    crypt_cnt_mask: 0x7,
+    crypt_cnt_shift: 18,
+    secure_boot_en_off: 0x38,
+    secure_boot_en_bit: 1 << 20,
+    revoke_off: 0x34,
+    revoke_shift: 21,
+    secure_version_off: 0x3C,
+    secure_version_mask: 0xFFFF,
+    secure_version_shift: 9,
+    secure_version_max_bits: 16,
+    key_purpose_bits: 4,
+    key0_rdata_off: 0x9C,
+    wr_dis_crypt_cnt_bit: 1 << 4,
+    dis_dl_icache_mask: 0,
+    dis_dl_encrypt_mask: 1 << 20,
+    dis_jtag_data0_mask: (1 << 9) | (1 << 19),
+    dis_jtag_data2_mask: 0,
+    dis_download_mode_mask: 1 << 0,
+    enable_sec_dl_mask: 1 << 7,
+};
+
+/// Returns the eFuse register and security bitfield layout for `family`.
+#[must_use]
+pub const fn efuse_layout_for_soc(family: crate::soc::SocFamily) -> EfuseLayout {
+    match family {
+        crate::soc::SocFamily::Esp32 => EFUSE_LAYOUT_ESP32,
+        crate::soc::SocFamily::Esp32S2 => EFUSE_LAYOUT_ESP32S2,
+        crate::soc::SocFamily::Esp32S3 => EFUSE_LAYOUT_ESP32S3,
+        crate::soc::SocFamily::Esp32C2 => EFUSE_LAYOUT_ESP32C2,
+        crate::soc::SocFamily::Esp32C3 => EFUSE_LAYOUT_ESP32C3,
+        crate::soc::SocFamily::Esp32C5 => EFUSE_LAYOUT_ESP32C5,
+        crate::soc::SocFamily::Esp32C6 => EFUSE_LAYOUT_ESP32C6,
+        crate::soc::SocFamily::Esp32H2 => EFUSE_LAYOUT_ESP32H2,
+        crate::soc::SocFamily::Esp32P4 => EFUSE_LAYOUT_ESP32P4,
+    }
+}
+
+/// Returns the native Flash Encryption counter and key scheme for `family`.
+#[must_use]
+pub const fn flash_crypt_scheme_for_soc(
+    family: crate::soc::SocFamily,
+) -> crate::efuse_ecc::FlashCryptScheme {
+    match family {
+        crate::soc::SocFamily::Esp32 => crate::efuse_ecc::FlashCryptScheme::Esp32Aes256Cnt7,
+        crate::soc::SocFamily::Esp32S2 | crate::soc::SocFamily::Esp32S3 => {
+            crate::efuse_ecc::FlashCryptScheme::XtsAes256Cnt3
+        }
+        crate::soc::SocFamily::Esp32C2
+        | crate::soc::SocFamily::Esp32C3
+        | crate::soc::SocFamily::Esp32C6
+        | crate::soc::SocFamily::Esp32H2 => crate::efuse_ecc::FlashCryptScheme::XtsAes128Cnt3,
+        crate::soc::SocFamily::Esp32C5 | crate::soc::SocFamily::Esp32P4 => {
+            crate::efuse_ecc::FlashCryptScheme::KeyManagerXts
+        }
+    }
+}
+
+/// Returns `(rdata_offset, unshifted_mask, shift)` for `KEY_PURPOSE_{key_idx}`
+/// (`0..6`), or `None` on single-key `SoCs` (`ESP32`, `ESP32-C2`).
+#[must_use]
+pub const fn key_purpose_field_for_soc(
+    family: crate::soc::SocFamily,
+    key_idx: u8,
+) -> Option<(u32, u32, u32)> {
+    let bits = efuse_layout_for_soc(family).key_purpose_bits;
+    if bits == 0 || key_idx >= 6 {
+        return None;
+    }
+    let mask = (1u32 << bits) - 1;
+    let (off, shift) = if bits == 5 {
+        match key_idx {
+            0 => (0x34, 22),
+            1 => (0x34, 27),
+            2 => (0x38, 0),
+            3 => (0x38, 5),
+            4 => (0x38, 10),
+            _ => (0x38, 15),
+        }
+    } else {
+        match key_idx {
+            0 => (0x34, 24),
+            1 => (0x34, 28),
+            2 => (0x38, 0),
+            3 => (0x38, 4),
+            4 => (0x38, 8),
+            _ => (0x38, 12),
+        }
+    };
+    Some((off, mask, shift))
+}
+
+const fn encode_esp32_lockouts(layout: EfuseLayout, lockouts: EfuseSecurityLockouts) -> [u32; 6] {
+    let mut words = [0u32; 6];
+    let mut slot_word = 0u32;
+    if lockouts.contains(EfuseSecurityLockouts::DISABLE_JTAG) {
+        slot_word |= layout.dis_jtag_data0_mask;
+    }
+    if lockouts.contains(EfuseSecurityLockouts::DISABLE_DL_ENCRYPT) {
+        slot_word |= layout.dis_dl_encrypt_mask;
+    }
+    if lockouts.contains(EfuseSecurityLockouts::DISABLE_DL_DECRYPT) {
+        slot_word |= 1 << 8;
+    }
+    if lockouts.contains(EfuseSecurityLockouts::DISABLE_DL_CACHE) {
+        slot_word |= layout.dis_dl_icache_mask;
+    }
+    if lockouts.contains(EfuseSecurityLockouts::DISABLE_ROM_DL_MODE) {
+        slot_word |= layout.dis_download_mode_mask;
+    }
+    if lockouts.contains(EfuseSecurityLockouts::ENABLE_SECURITY_DOWNLOAD) {
+        slot_word |= layout.enable_sec_dl_mask;
+    }
+    words[5] = slot_word;
+    if lockouts.contains(EfuseSecurityLockouts::SATURATE_CRYPT_CNT) {
+        words[0] = layout.crypt_cnt_mask << layout.crypt_cnt_shift;
+    }
+    words
+}
+
+/// Encodes Gen2/Gen3/Gen4 eFuse Block 0 words (`PGM_DATA0..5`) for `lockouts`.
 ///
-/// Returns [`FlashError::UnalignedLength`] if `vaddr` or `paddr` is not aligned
-/// to [`ROM_MMU_PAGE_SIZE`], or [`FlashError::OutOfBounds`] if `cpu` is not a
-/// valid [`CpuId`], `page_count` is zero or exceeds `i32::MAX`, `chip_size` is
-/// zero, the virtual range leaves a single DROM0/IROM0 aperture, or the
-/// physical range exceeds `min(chip_size, ROM_MMU_MAX_FLASH_BYTES)`.
+/// On `ESP32`, returns `[word0, 0, 0, 0, 0, word6]` where `word0` carries
+/// saturated `FLASH_CRYPT_CNT` and `word6` carries `BLK0_WDATA6` lockouts.
+#[must_use]
+pub const fn encode_lockout_words_for_soc(
+    family: crate::soc::SocFamily,
+    lockouts: EfuseSecurityLockouts,
+) -> [u32; 6] {
+    let layout = efuse_layout_for_soc(family);
+    if matches!(family, crate::soc::SocFamily::Esp32) {
+        return encode_esp32_lockouts(layout, lockouts);
+    }
+    let mut w0 = 0u32;
+    let mut w1 = 0u32;
+    let mut w2 = 0u32;
+    let mut w3 = 0u32;
+    let mut w4 = 0u32;
+    let mut w5 = 0u32;
+    if lockouts.contains(EfuseSecurityLockouts::DISABLE_JTAG) {
+        w1 |= layout.dis_jtag_data0_mask;
+        w3 |= layout.dis_jtag_data2_mask;
+    }
+    if lockouts.contains(EfuseSecurityLockouts::DISABLE_DL_ENCRYPT) {
+        w1 |= layout.dis_dl_encrypt_mask;
+    }
+    if lockouts.contains(EfuseSecurityLockouts::DISABLE_DL_CACHE) {
+        w1 |= layout.dis_dl_icache_mask;
+    }
+    let mut dl_bits = 0u32;
+    if lockouts.contains(EfuseSecurityLockouts::DISABLE_ROM_DL_MODE) {
+        dl_bits |= layout.dis_download_mode_mask;
+    }
+    if lockouts.contains(EfuseSecurityLockouts::ENABLE_SECURITY_DOWNLOAD) {
+        dl_bits |= layout.enable_sec_dl_mask;
+    }
+    if matches!(family, crate::soc::SocFamily::Esp32C2) {
+        w1 |= dl_bits;
+    } else {
+        w4 |= dl_bits;
+    }
+    if lockouts.contains(EfuseSecurityLockouts::SATURATE_CRYPT_CNT) {
+        if let Some(delta) = layout.crypt_cnt_off.checked_sub(0x2C) {
+            let mask = layout.crypt_cnt_mask << layout.crypt_cnt_shift;
+            match delta / 4 {
+                0 => w0 |= mask,
+                1 => w1 |= mask,
+                2 => w2 |= mask,
+                3 => w3 |= mask,
+                4 => w4 |= mask,
+                5 => w5 |= mask,
+                _ => {}
+            }
+        }
+    }
+    [w0, w1, w2, w3, w4, w5]
+}
+
+const fn soc_mmu_aperture_end(vaddr: u32, soc: &crate::soc::SocProfile) -> Result<u64, FlashError> {
+    let (d_start, d_end, i_start, i_end) = if matches!(soc.family, crate::soc::SocFamily::Esp32) {
+        (
+            ROM_MMU_DROM0_START,
+            ROM_MMU_DROM0_END,
+            ROM_MMU_IROM0_START,
+            ROM_MMU_IROM0_END,
+        )
+    } else {
+        (
+            soc.drom0_start,
+            soc.drom0_end,
+            soc.irom0_start,
+            soc.irom0_end,
+        )
+    };
+    if vaddr >= d_start && vaddr < d_end {
+        Ok(d_end as u64)
+    } else if vaddr >= i_start && vaddr < i_end {
+        Ok(i_end as u64)
+    } else {
+        Err(FlashError::OutOfBounds)
+    }
+}
+
+/// Validates CPU index, page alignment, virtual aperture bounds, signed `i32`
+/// page count range, and physical flash capacity for `soc`.
+///
+/// # Errors
+/// Returns [`FlashError::UnalignedLength`] or [`FlashError::OutOfBounds`] if
+/// any alignment, aperture, or capacity invariant fails.
 #[inline]
-pub const fn validate_rom_mmu_map_pages(
+pub const fn validate_rom_mmu_map_pages_for_soc(
     cpu: u32,
     vaddr: u32,
     paddr: u32,
     page_count: u32,
     chip_size: u32,
+    soc: &crate::soc::SocProfile,
 ) -> Result<(), FlashError> {
     if !is_valid_cpu_id(cpu) {
         return Err(FlashError::OutOfBounds);
     }
-    let page_mask = ROM_MMU_PAGE_SIZE - 1;
+    let page_size = soc.mmu_page_size;
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return Err(FlashError::OutOfBounds);
+    }
+    let page_mask = page_size - 1;
     if (vaddr & page_mask) != 0 || (paddr & page_mask) != 0 {
         return Err(FlashError::UnalignedLength);
     }
     if page_count == 0 || page_count > (i32::MAX as u32) || chip_size == 0 {
         return Err(FlashError::OutOfBounds);
     }
-
-    let aperture_end = if vaddr >= ROM_MMU_DROM0_START && vaddr < ROM_MMU_DROM0_END {
-        ROM_MMU_DROM0_END as u64
-    } else if vaddr >= ROM_MMU_IROM0_START && vaddr < ROM_MMU_IROM0_END {
-        ROM_MMU_IROM0_END as u64
-    } else {
-        return Err(FlashError::OutOfBounds);
+    let aperture_end = match soc_mmu_aperture_end(vaddr, soc) {
+        Ok(end) => end,
+        Err(err) => return Err(err),
     };
-
-    let Some(span_bytes) = (page_count as u64).checked_mul(ROM_MMU_PAGE_SIZE as u64) else {
+    let Some(span_bytes) = (page_count as u64).checked_mul(page_size as u64) else {
         return Err(FlashError::OutOfBounds);
     };
     let Some(vaddr_end) = (vaddr as u64).checked_add(span_bytes) else {
@@ -749,11 +1742,11 @@ pub const fn validate_rom_mmu_map_pages(
     if vaddr_end > aperture_end {
         return Err(FlashError::OutOfBounds);
     }
-
-    let flash_limit = if chip_size < ROM_MMU_MAX_FLASH_BYTES {
+    let max_flash = soc.max_xip_flash_bytes;
+    let flash_limit = if chip_size < max_flash {
         chip_size as u64
     } else {
-        ROM_MMU_MAX_FLASH_BYTES as u64
+        max_flash as u64
     };
     let Some(paddr_end) = (paddr as u64).checked_add(span_bytes) else {
         return Err(FlashError::OutOfBounds);
@@ -761,8 +1754,31 @@ pub const fn validate_rom_mmu_map_pages(
     if paddr_end > flash_limit {
         return Err(FlashError::OutOfBounds);
     }
-
     Ok(())
+}
+
+/// Validates CPU index, page alignment, virtual aperture bounds, signed `i32`
+/// page count range, and physical flash capacity for [`crate::soc::ACTIVE_SOC`].
+///
+/// # Errors
+/// Returns [`FlashError::UnalignedLength`] or [`FlashError::OutOfBounds`] on
+/// invalid MMU mapping parameters.
+#[inline]
+pub const fn validate_rom_mmu_map_pages(
+    cpu: u32,
+    vaddr: u32,
+    paddr: u32,
+    page_count: u32,
+    chip_size: u32,
+) -> Result<(), FlashError> {
+    validate_rom_mmu_map_pages_for_soc(
+        cpu,
+        vaddr,
+        paddr,
+        page_count,
+        chip_size,
+        &crate::soc::ACTIVE_SOC,
+    )
 }
 
 /// Cache disable, flush, MMU mapping, and UART synchronization contract.
@@ -792,11 +1808,217 @@ pub trait CacheControl {
 /// DPORT PRO CPU cache control register (`soc/dport_reg.h`).
 pub const DPORT_PRO_CACHE_CTRL_REG: u32 = 0x3FF0_0040;
 
+/// DPORT PRO CPU cache control register 1 (`soc/dport_reg.h`, bus mask bits).
+pub const DPORT_PRO_CACHE_CTRL1_REG: u32 = 0x3FF0_0044;
+
 /// DPORT APP CPU cache control register (`soc/dport_reg.h`).
 pub const DPORT_APP_CACHE_CTRL_REG: u32 = 0x3FF0_0058;
 
+/// DPORT APP CPU cache control register 1 (`soc/dport_reg.h`, bus mask bits).
+pub const DPORT_APP_CACHE_CTRL1_REG: u32 = 0x3FF0_005C;
+
 /// `DPORT_{PRO,APP}_CACHE_ENABLE` bit in the per-CPU cache control register.
 pub const DPORT_CACHE_ENABLE: u32 = 1 << 3;
+
+/// `DPORT_PRO_CACHE_MASK_DROM0` bit (`BIT(4)`) in `DPORT_PRO_CACHE_CTRL1_REG`.
+///
+/// Clearing this bit unmasks `DROM0` (`0x3F40_0000..0x3F80_0000`) so
+/// `BootMmapScratch` hardware-decrypted flash reads succeed on ESP32.
+pub const DPORT_PRO_CACHE_MASK_DROM0: u32 = 1 << 4;
+
+/// Busy-waits for `us` microseconds via Mask ROM `ets_delay_us` (no-op on
+/// host).
+pub fn rom_ets_delay_us(us: u32) {
+    // DEVIATION R8-8: Target-only Mask ROM delay call requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Hardware microsecond busy-wait via Mask ROM.
+        // SAFETY: `ets_delay_us` accepts any `u32` microsecond count on all 9 SoCs.
+        unsafe {
+            ets_delay_us(us);
+        }
+    }
+    // DEVIATION R8-8: Host stub for Mask ROM delay requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        let _ = us;
+    }
+}
+
+/// Queries Mask ROM `rtc_get_reset_reason` for `cpu` (returns `1` power-on on
+/// host builds).
+#[must_use]
+pub fn rom_rtc_get_reset_reason(cpu: CpuId) -> u32 {
+    // DEVIATION R8-8: Target-only Mask ROM reset reason requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Querying hardware reset reason via Mask ROM.
+        // SAFETY: `cpu.as_i32()` is a validated `0` or `1` CPU index.
+        unsafe { rtc_get_reset_reason(cpu.as_i32()) }
+    }
+    // DEVIATION R8-8: Host stub for Mask ROM reset reason requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        let _ = cpu;
+        1
+    }
+}
+
+/// Resolves `(byte_start, byte_len)` within `soc.rtc_fast_iram` for a 32-bit
+/// word offset `start_word` and 32-bit word count `word_len`.
+///
+/// Returns `None` if `soc` has no RTC fast IRAM, the base address is zero,
+/// arithmetic overflows, or the byte range exceeds `rtc_fast_iram`.
+#[must_use]
+pub fn resolve_rtc_fast_crc_span(
+    soc: &crate::soc::SocProfile,
+    start_word: u32,
+    word_len: u32,
+) -> Option<(u32, u32)> {
+    let (rtc_low, rtc_high) = soc.rtc_fast_iram?;
+    if crate::soc::ensure(rtc_low != 0 && rtc_low < rtc_high, ()).is_err() {
+        return None;
+    }
+    let start_off = start_word.checked_mul(4)?;
+    let byte_start = rtc_low.checked_add(start_off)?;
+    let byte_len = word_len.checked_mul(4)?;
+    let byte_end = byte_start.checked_add(byte_len)?;
+    if crate::soc::ensure(byte_start != 0 && byte_end <= rtc_high, ()).is_err() {
+        return None;
+    }
+    Some((byte_start, byte_len))
+}
+
+/// Computes RTC memory CRC via Mask ROM `calc_rtc_memory_crc` where present, or
+/// validated `crc32_le` fallback over `ACTIVE_SOC.rtc_fast_iram` on `SoCs`
+/// without that ROM symbol (`0` on host).
+///
+/// `start_addr` is a 32-bit word offset into RTC fast RAM and `crc_len` is a
+/// 32-bit word count (matching ESP-IDF `calc_rtc_memory_crc`).
+#[must_use]
+pub fn rom_calc_rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32 {
+    // DEVIATION R8-8: Target-only Mask ROM CRC requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        rom_chip::rtc_memory_crc(start_addr, crc_len)
+    }
+    // DEVIATION R8-8: Host stub for Mask ROM CRC requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        let _ = (start_addr, crc_len);
+        0
+    }
+}
+
+/// Reads SPI flash pin configuration via Mask ROM `ets_efuse_get_spiconfig` on
+/// chips that export it (`0` on other chips and host).
+#[must_use]
+pub fn rom_efuse_get_spiconfig() -> u32 {
+    // DEVIATION R8-8: Target-only Mask ROM SPI pin config requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        rom_chip::efuse_get_spiconfig()
+    }
+    // DEVIATION R8-8: Host stub for Mask ROM SPI pin config requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        0
+    }
+}
+
+/// Writes an internal analog I2C register via Mask ROM `rom_i2c_writeReg` on
+/// chips that export it (no-op on `C5/C6/H2/P4` and host).
+pub fn rom_i2c_write_reg(block: u8, host_id: u8, reg_add: u8, data: u8) {
+    // DEVIATION R8-8: Target-only Mask ROM I2C write requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        rom_chip::i2c_write_reg(block, host_id, reg_add, data);
+    }
+    // DEVIATION R8-8: Host stub for Mask ROM I2C write requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        let _ = (block, host_id, reg_add, data);
+    }
+}
+
+/// Reads the ROM flash chip JEDEC `device_id` across all nine `SoCs` (`0` on
+/// host).
+#[must_use]
+pub fn rom_flashchip_device_id() -> u32 {
+    // DEVIATION R8-8: Target-only ROM flashchip read requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        rom_chip::flash_device_id()
+    }
+    // DEVIATION R8-8: Host stub for ROM flashchip read requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        0
+    }
+}
+
+/// Reads the ROM flash chip capacity in bytes across all nine `SoCs`.
+#[must_use]
+pub fn rom_flashchip_chip_size() -> u32 {
+    // DEVIATION R8-8: Target-only ROM flashchip size requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        rom_chip::flash_chip_size()
+    }
+    // DEVIATION R8-8: Host stub for ROM flashchip size requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        crate::soc::ACTIVE_SOC.max_xip_flash_bytes
+    }
+}
+
+/// Writes the per-SPI-port extra dummy cycle count (`spi_num < 3`) into the
+/// active `SoC` Mask ROM `dummy_len_plus` array (no-op on host).
+pub fn rom_flashchip_set_dummy_len_plus(spi_num: usize, val: u8) {
+    if crate::soc::ensure(spi_num < 3, ()).is_err() {
+        return;
+    }
+    // DEVIATION R8-8: Target-only ROM dummy_len_plus write requires arch cfg.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        rom_chip::flash_set_dummy_len_plus(spi_num, val);
+    }
+    // DEVIATION R8-8: Host stub for ROM dummy_len_plus requires arch cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        let _ = (spi_num, val);
+    }
+}
+
+/// Returns a mutable pointer to the active `SoC` Mask ROM `RomSpiflashChip`
+/// descriptor (null if uninitialized on legacy-data chips).
+// DEVIATION R8-8: Target-only ROM flashchip pointer requires arch cfg gate.
+// Approved by Jose Molina on 2026-12-13.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[must_use]
+pub(crate) fn rom_flashchip_ptr() -> *mut crate::clock_spi_psram::RomSpiflashChip {
+    rom_chip::flash_chip_ptr()
+}
 
 /// Returns the DPORT cache control register address for `cpu`.
 #[inline]
@@ -1025,6 +2247,8 @@ where
 pub struct MockFlash<const SLOTS: usize> {
     sectors: [[u8; FLASH_SECTOR_SIZE]; SLOTS],
     capacity_bytes: u32,
+    write_floor: u32,
+    decrypt_state: FlashDecryptState,
 }
 
 #[cfg(test)]
@@ -1043,6 +2267,8 @@ impl<const SLOTS: usize> MockFlash<SLOTS> {
         Self {
             sectors: [[0xFFu8; FLASH_SECTOR_SIZE]; SLOTS],
             capacity_bytes,
+            write_floor: MIN_WRITABLE_FLASH_OFFSET,
+            decrypt_state: FlashDecryptState::PlaintextSpi1,
         }
     }
 
@@ -1131,15 +2357,45 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
             let curr = start + i;
             let sector = curr / FLASH_SECTOR_SIZE;
             let sec_offset = curr % FLASH_SECTOR_SIZE;
+            let raw = self.sectors[sector][sec_offset];
+            *byte = match self.decrypt_state {
+                FlashDecryptState::PlaintextSpi1 => raw,
+                FlashDecryptState::HardwareMmapDecrypt => mock_encrypt_byte(curr as u32, raw),
+            };
+        }
+        Ok(())
+    }
+
+    fn read_raw_ciphertext(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+        let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
+        let start = offset as usize;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(FlashError::OutOfBounds)?;
+        if end > total_bytes {
+            return Err(FlashError::OutOfBounds);
+        }
+        for (i, byte) in buf.iter_mut().enumerate() {
+            let curr = start + i;
+            let sector = curr / FLASH_SECTOR_SIZE;
+            let sec_offset = curr % FLASH_SECTOR_SIZE;
             *byte = self.sectors[sector][sec_offset];
         }
         Ok(())
     }
 
+    fn set_hardware_decryption_active(&mut self, state: FlashDecryptState) {
+        self.decrypt_state = state;
+    }
+
+    fn set_write_floor(&mut self, floor: u32) {
+        self.write_floor = floor.max(MIN_WRITABLE_FLASH_OFFSET);
+    }
+
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
         let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
         let chip_size = u32::try_from(total_bytes).map_err(|_| FlashError::OutOfBounds)?;
-        validate_rom_write_bounds(offset, data.len(), chip_size)?;
+        validate_rom_write_bounds_with_floor(offset, data.len(), chip_size, self.write_floor, 3)?;
         let start = offset as usize;
         for (i, &byte) in data.iter().enumerate() {
             let curr = start + i;
@@ -1150,8 +2406,38 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
         Ok(())
     }
 
+    fn write_journal_sector(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
+        let chip_size = u32::try_from(total_bytes).map_err(|_| FlashError::OutOfBounds)?;
+        validate_rom_write_bounds_with_floor(
+            offset,
+            data.len(),
+            chip_size,
+            BOOTLOADER_FLASH_OFFSET,
+            3,
+        )?;
+        let start = offset as usize;
+        for (i, &byte) in data.iter().enumerate() {
+            let curr = start + i;
+            let sector = curr / FLASH_SECTOR_SIZE;
+            let sec_offset = curr % FLASH_SECTOR_SIZE;
+            self.sectors[sector][sec_offset] &= byte;
+        }
+        Ok(())
+    }
+
+    fn write_secboot_v1_digest_sector0(&mut self, data: &[u8; 192]) -> Result<(), FlashError> {
+        crate::soc::ensure(SLOTS >= 1, FlashError::OutOfBounds)?;
+        crate::soc::ensure(data.len() == 192, FlashError::UnalignedLength)?;
+        self.sectors[0].fill(0xFF);
+        for (i, &byte) in data.iter().enumerate() {
+            self.sectors[0][i] &= byte;
+        }
+        Ok(())
+    }
+
     fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
-        self.write_encrypted_inner(offset, data, MIN_WRITABLE_FLASH_OFFSET)
+        self.write_encrypted_inner(offset, data, self.write_floor)
     }
 
     fn write_encrypted_boot_region(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
@@ -1159,7 +2445,7 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
     }
 
     fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
-        self.erase_sector_inner(sector, MIN_WRITABLE_FLASH_SECTOR)
+        self.erase_sector_inner(sector, self.write_floor / FLASH_SECTOR_SIZE_U32)
     }
 
     fn erase_sector_for_encryption(&mut self, sector: u32) -> Result<(), FlashError> {
@@ -1223,15 +2509,7 @@ use core::sync::atomic::Ordering;
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::clock_spi_psram::RomSpiflashChip;
-// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::wdt::rtc_wdt_feed;
-// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::wdt::XtensaWdtMmio;
 
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
 // Approved by Jose Molina on 2026-12-12.
@@ -1249,35 +2527,1439 @@ static ROM_CACHE_TAKEN: AtomicBool = AtomicBool::new(false);
 static ROM_CACHE_BUSY: AtomicBool = AtomicBool::new(false);
 
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
-// Approved by Jose Molina on 2026-12-12.
+// Approved by Jose Molina on 2026-12-13.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-// JUSTIFICATION: Mask ROM hardware functions for ESP32 Xtensa target
-// require FFI linkage.
-// SAFETY: Hardware functions match ESP32 ROM symbol addresses in linkall.x
-// and ESP-IDF `esp32/rom/{spi_flash,cache,uart,ets_sys}.h` C signatures.
-extern "C" {
-    static mut g_rom_flashchip: RomSpiflashChip;
-    fn esp_rom_spiflash_read_user_cmd(status: *mut u32, cmd: u8) -> i32;
+static KM_FLASH_KEY_DEPLOYED: AtomicBool = AtomicBool::new(false);
 
-    fn mmu_init(cpu: u32);
-    fn Cache_Read_Disable_rom(cpu: u32);
-    fn Cache_Flush_rom(cpu: u32);
-    fn cache_flash_mmu_set_rom(
-        cpu: i32,
-        pid: i32,
-        vaddr: u32,
-        paddr: u32,
-        psize: i32,
-        num: i32,
-    ) -> u32;
-    fn Cache_Read_Enable_rom(cpu: u32);
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-13.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+// JUSTIFICATION: Mask ROM hardware functions common to all 9 ESP32-family
+// targets require extern "C" FFI linkage.
+// SAFETY: Symbols match the frozen cross-SoC ROM symbol contract in `build.rs`.
+extern "C" {
+    fn esp_rom_spiflash_read_user_cmd(status: *mut u32, cmd: u8) -> i32;
     fn uart_tx_flush(uart_no: u8) -> i32;
     fn ets_delay_us(us: u32);
-
+    fn rtc_get_reset_reason(cpu_no: i32) -> u32;
     fn esp_rom_spiflash_read(src_addr: u32, dest: *mut u32, len: i32) -> i32;
     fn esp_rom_spiflash_write(dest_addr: u32, src: *const u32, len: i32) -> i32;
     fn esp_rom_spiflash_write_encrypted(dest_addr: u32, src: *const u32, len: i32) -> i32;
     fn esp_rom_spiflash_erase_sector(sector_num: u32) -> i32;
+}
+
+// DEVIATION R8-8: Per-SoC Mask ROM symbol dispatch requires compile-time cfg
+// gating so non-existent ROM symbols are never referenced by the linker.
+// Approved by Jose Molina on 2026-12-13.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+mod rom_chip {
+    use super::CpuId;
+    use crate::clock_spi_psram::RomSpiflashChip;
+    // DEVIATION R8-8: ACTIVE_SOC is used by Gen2-Gen4 ROM helpers (S2..P4)
+    // and omitted on Gen1 ESP32 to avoid unused-import warnings.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s2",
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(not(feature = "esp32"), target_arch = "riscv32")
+    ))]
+    use crate::soc::ACTIVE_SOC;
+
+    // DEVIATION R8-8: Mask ROM `crc32_le` fallback applies only to SoCs that
+    // omit `calc_rtc_memory_crc` in ROM (S3, C2, C5, C6, H2, P4). Approved by
+    // Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            not(feature = "esp32c3"),
+            target_arch = "riscv32",
+            target_feature = "a"
+        )
+    ))]
+    // JUSTIFICATION: Mask ROM `crc32_le` FFI linkage for RTC CRC fallback.
+    // SAFETY: Symbol matches the verified ESP-IDF v5.5 address in `build.rs`.
+    extern "C" {
+        fn crc32_le(crc: u32, buf: *const u8, len: u32) -> u32;
+    }
+
+    // DEVIATION R8-8: Shared `crc32_le` RTC fast-RAM helper applies only to
+    // SoCs that omit `calc_rtc_memory_crc` in ROM (S3, C2, C5, C6, H2, P4).
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            not(feature = "esp32c3"),
+            target_arch = "riscv32",
+            target_feature = "a"
+        )
+    ))]
+    pub(super) fn rtc_fast_crc_via_crc32_le(start_word: u32, word_len: u32) -> u32 {
+        let Some((byte_start, byte_len)) =
+            super::resolve_rtc_fast_crc_span(&ACTIVE_SOC, start_word, word_len)
+        else {
+            return 0;
+        };
+        if crate::soc::ensure(byte_start != 0, ()).is_err()
+            || crate::soc::ensure((byte_len & 3) == 0, ()).is_err()
+        {
+            return 0;
+        }
+        // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Raw pointer cast for `crc32_le` buffer argument.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: S3/C2/C5/C6/H2/P4 ROM omits `calc_rtc_memory_crc`;
+        // compute CRC over validated `ACTIVE_SOC.rtc_fast_iram` byte span.
+        // SAFETY: `resolve_rtc_fast_crc_span` verified `byte_start` is non-zero
+        // and `[byte_start, byte_start + byte_len)` stays inside `rtc_fast_iram`.
+        unsafe { crc32_le(0, byte_start as *const u8, byte_len) }
+    }
+
+    /// Writes `page_count` contiguous MMU entries directly or via indirect
+    /// `INDEX`/`CONTENT` registers for Gen2/Gen3/Gen4 `SoCs`.
+    // DEVIATION R8-8: Direct/indirect MMU table writes apply to S2..P4 only.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s2",
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(not(feature = "esp32"), target_arch = "riscv32")
+    ))]
+    pub(super) fn write_hw_mmu_pages(vaddr: u32, paddr: u32, page_count: u32) -> bool {
+        use super::encode_mmu_entry;
+        use super::mmu_layout_for_soc;
+        use super::mmu_slot_index_for_soc;
+        use super::MmuAccessKind;
+        let Some(base_slot) = mmu_slot_index_for_soc(&ACTIVE_SOC, vaddr) else {
+            return false;
+        };
+        let layout = mmu_layout_for_soc(ACTIVE_SOC.family);
+        let Some(end_slot) = base_slot.checked_add(page_count) else {
+            return false;
+        };
+        if end_slot > layout.entries {
+            return false;
+        }
+        let page_shift = ACTIVE_SOC.mmu_page_size.trailing_zeros();
+        let base_phys_page = paddr >> page_shift;
+        for idx in 0..page_count {
+            let Ok(entry_val) = encode_mmu_entry(ACTIVE_SOC.family, base_phys_page + idx) else {
+                return false;
+            };
+            let slot = base_slot + idx;
+            match layout.access {
+                MmuAccessKind::DirectTable { base } => {
+                    let reg = base + slot * 4;
+                    // DEVIATION R9-1: Writing hardware MMU table requires unsafe.
+                    // Approved by Jose Molina on 2026-12-13.
+                    // DEVIATION R9-2: Raw pointer cast to MMU MMIO table slot.
+                    // Approved by Jose Molina on 2026-12-13.
+                    // JUSTIFICATION: Programming direct SPI0 MMU table slot.
+                    // SAFETY: `slot < layout.entries` validated against chip table size.
+                    unsafe {
+                        core::ptr::write_volatile(reg as *mut u32, entry_val);
+                    }
+                }
+                MmuAccessKind::IndirectRegs {
+                    content_reg,
+                    index_reg,
+                } => {
+                    // DEVIATION R9-1: Writing indirect MMU registers requires unsafe.
+                    // Approved by Jose Molina on 2026-12-13.
+                    // DEVIATION R9-2: Raw pointer cast to SPI0 MMU MMIO registers.
+                    // Approved by Jose Molina on 2026-12-13.
+                    // JUSTIFICATION: Programming indirect SPI0 MMU entry via INDEX+CONTENT.
+                    // SAFETY: `slot < layout.entries` and addresses match ESP-IDF v5.5 TRM.
+                    unsafe {
+                        core::ptr::write_volatile(index_reg as *mut u32, slot);
+                        core::ptr::write_volatile(content_reg as *mut u32, entry_val);
+                    }
+                }
+                MmuAccessKind::RomApi => return false,
+            }
+        }
+        true
+    }
+
+    /// Layout of Mask ROM `esp_rom_spiflash_legacy_data_t` on
+    /// `S3/C2/C3/C5/C6/H2/P4`.
+    // DEVIATION R8-8: Legacy spiflash struct applies to S3..P4 only.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            target_arch = "riscv32"
+        )
+    ))]
+    #[repr(C)]
+    struct RomSpiflashLegacyData {
+        chip: RomSpiflashChip,
+        dummy_len_plus: [u8; 3],
+        _sig_matrix: u8,
+    }
+
+    // DEVIATION R8-8: Legacy spiflash pointer symbol exists only on S3..P4.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            target_arch = "riscv32"
+        )
+    ))]
+    fn legacy_data_ptr() -> *mut RomSpiflashLegacyData {
+        // JUSTIFICATION: S3/C2/C3/C5/C6/H2/P4 ROM exports `rom_spiflash_legacy_data`.
+        // SAFETY: Pointer address matches `esp32*.rom.ld` emitted by `build.rs`.
+        extern "C" {
+            static rom_spiflash_legacy_data: *mut RomSpiflashLegacyData;
+        }
+        let ptr_addr = core::ptr::addr_of!(rom_spiflash_legacy_data);
+        // DEVIATION R9-1: Reading ROM flashchip pointer requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Reading ROM spiflash legacy descriptor pointer.
+        // SAFETY: Static ROM DRAM pointer initialized prior to stage-2 entry.
+        unsafe { core::ptr::read_volatile(ptr_addr) }
+    }
+
+    /// Reads flash capacity by dereferencing `rom_spiflash_legacy_data` on
+    /// `S3/C2/C3/C5/C6/H2/P4`.
+    // DEVIATION R8-8: Legacy spiflash pointer symbol exists only on S3..P4.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            target_arch = "riscv32"
+        )
+    ))]
+    pub(super) fn read_legacy_data_chip_size() -> u32 {
+        let ptr = legacy_data_ptr();
+        if ptr.is_null() {
+            return ACTIVE_SOC.max_xip_flash_bytes;
+        }
+        // DEVIATION R9-1: Dereferencing ROM flashchip pointer requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Reading `chip_size` from ROM-initialized descriptor.
+        // SAFETY: `ptr` was checked non-null and points to static ROM DRAM struct.
+        unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*ptr).chip.chip_size)) }
+    }
+
+    /// Reads JEDEC `device_id` by dereferencing `rom_spiflash_legacy_data` on
+    /// `S3/C2/C3/C5/C6/H2/P4`.
+    // DEVIATION R8-8: Legacy spiflash pointer symbol exists only on S3..P4.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            target_arch = "riscv32"
+        )
+    ))]
+    pub(super) fn read_legacy_data_device_id() -> u32 {
+        let ptr = legacy_data_ptr();
+        if ptr.is_null() {
+            return 0;
+        }
+        // DEVIATION R9-1: Dereferencing ROM flashchip pointer requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Reading `device_id` from ROM-initialized descriptor.
+        // SAFETY: `ptr` was checked non-null and points to static ROM DRAM struct.
+        unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*ptr).chip.device_id)) }
+    }
+
+    /// Writes `dummy_len_plus[spi_num]` through `rom_spiflash_legacy_data` on
+    /// `S3/C2/C3/C5/C6/H2/P4`.
+    // DEVIATION R8-8: Legacy spiflash pointer symbol exists only on S3..P4.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            target_arch = "riscv32"
+        )
+    ))]
+    pub(super) fn write_legacy_data_dummy_len_plus(spi_num: usize, val: u8) {
+        if spi_num >= 3 {
+            return;
+        }
+        let ptr = legacy_data_ptr();
+        if ptr.is_null() {
+            return;
+        }
+        // DEVIATION R9-1: Writing ROM `dummy_len_plus` requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Pointer cast to byte element of `dummy_len_plus`.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Updating ROM SPI dummy-cycle table entry.
+        // SAFETY: `ptr` is non-null and `spi_num < 3` is within `[u8; 3]`.
+        unsafe {
+            let base = core::ptr::addr_of_mut!((*ptr).dummy_len_plus).cast::<u8>();
+            core::ptr::write_volatile(base.add(spi_num), val);
+        }
+    }
+
+    /// Returns `&mut (*rom_spiflash_legacy_data).chip` (or null if unset).
+    // DEVIATION R8-8: Legacy spiflash pointer symbol exists only on S3..P4.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c5",
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32p4",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            target_arch = "riscv32"
+        )
+    ))]
+    pub(super) fn legacy_data_flashchip_ptr() -> *mut RomSpiflashChip {
+        let ptr = legacy_data_ptr();
+        if ptr.is_null() {
+            return core::ptr::null_mut();
+        }
+        // DEVIATION R9-1: Forming field pointer from raw ROM pointer requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Passing ROM chip descriptor to `esp_rom_spiflash_wait_idle`.
+        // SAFETY: `ptr` was checked non-null and `chip` sits at offset 0.
+        unsafe { core::ptr::addr_of_mut!((*ptr).chip) }
+    }
+
+    // DEVIATION R8-8: ESP32 Mask ROM backend requires chip cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(all(
+        not(feature = "esp32s2"),
+        not(feature = "esp32s3"),
+        not(feature = "esp32c2"),
+        not(feature = "esp32c3"),
+        not(feature = "esp32c5"),
+        not(feature = "esp32c6"),
+        not(feature = "esp32h2"),
+        not(feature = "esp32p4"),
+        any(feature = "esp32", not(target_arch = "riscv32"))
+    ))]
+    mod imp {
+        use super::super::dport_cache_ctrl_reg;
+        use super::super::DPORT_APP_CACHE_CTRL1_REG;
+        use super::super::DPORT_CACHE_ENABLE;
+        use super::super::DPORT_PRO_CACHE_CTRL1_REG;
+        use super::super::DPORT_PRO_CACHE_MASK_DROM0;
+        use super::CpuId;
+        use super::RomSpiflashChip;
+
+        // JUSTIFICATION: ESP32 Mask ROM symbols require extern "C" FFI.
+        // SAFETY: Addresses match `esp32.rom.ld` emitted by `build.rs`.
+        extern "C" {
+            static mut g_rom_flashchip: RomSpiflashChip;
+            static mut g_rom_spiflash_dummy_len_plus: [u8; 3];
+            fn mmu_init(cpu: u32);
+            fn Cache_Read_Disable_rom(cpu: u32);
+            fn Cache_Flush_rom(cpu: u32);
+            fn cache_flash_mmu_set_rom(
+                cpu: i32,
+                pid: i32,
+                vaddr: u32,
+                paddr: u32,
+                psize: i32,
+                num: i32,
+            ) -> u32;
+            fn Cache_Read_Enable_rom(cpu: u32);
+            fn calc_rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32;
+            fn ets_efuse_get_spiconfig() -> u32;
+            fn rom_i2c_writeReg(block: u8, host_id: u8, reg_add: u8, data: u8);
+        }
+
+        pub(crate) fn flash_chip_size() -> u32 {
+            // DEVIATION R9-1: Volatile read of ROM flashchip requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Reading ESP32 flash size from `g_rom_flashchip`.
+            // SAFETY: Initialized by ROM before stage-2 bootloader entry.
+            unsafe { core::ptr::read_volatile(core::ptr::addr_of!(g_rom_flashchip.chip_size)) }
+        }
+
+        pub(crate) fn flash_device_id() -> u32 {
+            // DEVIATION R9-1: Volatile read of ROM flashchip requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Reading ESP32 JEDEC ID from `g_rom_flashchip`.
+            // SAFETY: Initialized by ROM before stage-2 bootloader entry.
+            unsafe { core::ptr::read_volatile(core::ptr::addr_of!(g_rom_flashchip.device_id)) }
+        }
+
+        pub(crate) fn flash_set_dummy_len_plus(spi_num: usize, val: u8) {
+            if spi_num >= 3 {
+                return;
+            }
+            // DEVIATION R9-1: Volatile write to ROM dummy table requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Byte pointer cast into ROM `dummy_len_plus`.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Updating ESP32 ROM SPI dummy-cycle table entry.
+            // SAFETY: `spi_num < 3` stays within static `[u8; 3]` ROM global.
+            unsafe {
+                let base = core::ptr::addr_of_mut!(g_rom_spiflash_dummy_len_plus).cast::<u8>();
+                core::ptr::write_volatile(base.add(spi_num), val);
+            }
+        }
+
+        pub(crate) fn flash_chip_ptr() -> *mut RomSpiflashChip {
+            core::ptr::addr_of_mut!(g_rom_flashchip)
+        }
+
+        pub(crate) fn cache_enabled(cpu: CpuId) -> bool {
+            // DEVIATION R9-1: Reading DPORT cache register requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Raw pointer cast to fixed DPORT MMIO register.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Inspecting ESP32 DPORT cache enable bit.
+            // SAFETY: `dport_cache_ctrl_reg(cpu)` is a fixed 4-byte aligned register.
+            let ctrl = unsafe { core::ptr::read_volatile(dport_cache_ctrl_reg(cpu) as *const u32) };
+            (ctrl & DPORT_CACHE_ENABLE) != 0
+        }
+
+        pub(crate) fn cache_disable(cpu: CpuId) {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Disabling ESP32 flash cache via ROM.
+            // SAFETY: `cpu` is validated `CpuId` under `RomCacheLock`.
+            unsafe {
+                Cache_Read_Disable_rom(cpu.as_u32());
+            }
+        }
+
+        pub(crate) fn cache_flush(cpu: CpuId) {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Flushing ESP32 flash cache via ROM.
+            // SAFETY: `cpu` is validated `CpuId` under `RomCacheLock`.
+            unsafe {
+                Cache_Flush_rom(cpu.as_u32());
+            }
+        }
+
+        pub(crate) fn cache_enable(cpu: CpuId) {
+            let ctrl1_reg = match cpu {
+                CpuId::Pro => DPORT_PRO_CACHE_CTRL1_REG,
+                CpuId::App => DPORT_APP_CACHE_CTRL1_REG,
+            };
+            // DEVIATION R9-1: Clearing DPORT DROM0 mask and calling ROM requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Raw pointer cast to fixed DPORT_CACHE_CTRL1_REG.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Clearing `DPORT_PRO_CACHE_MASK_DROM0` (`BIT(4)`)
+            // unmasks DROM0 so `BootMmapScratch` decrypted reads succeed.
+            // SAFETY: Fixed 4-byte aligned ESP32 DPORT register under `RomCacheLock`.
+            unsafe {
+                let ctrl1 = core::ptr::read_volatile(ctrl1_reg as *const u32);
+                core::ptr::write_volatile(
+                    ctrl1_reg as *mut u32,
+                    ctrl1 & !DPORT_PRO_CACHE_MASK_DROM0,
+                );
+                Cache_Read_Enable_rom(cpu.as_u32());
+            }
+        }
+
+        pub(crate) fn mmu_reset(cpu: CpuId) {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Resetting ESP32 MMU table via ROM `mmu_init`.
+            // SAFETY: `cpu` is validated `CpuId` under `RomCacheLock`.
+            unsafe {
+                mmu_init(cpu.as_u32());
+            }
+        }
+
+        pub(crate) fn mmu_map(cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+            let Ok(num) = i32::try_from(page_count) else {
+                return false;
+            };
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Mapping ESP32 flash pages via `cache_flash_mmu_set_rom`.
+            // SAFETY: Callers validated alignment, apertures, and flash bounds.
+            let ret = unsafe { cache_flash_mmu_set_rom(cpu.as_i32(), 0, vaddr, paddr, 64, num) };
+            ret == 0
+        }
+
+        pub(crate) fn rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32 {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Computing ESP32 RTC memory CRC via ROM.
+            // SAFETY: Address and length validated by caller.
+            unsafe { calc_rtc_memory_crc(start_addr, crc_len) }
+        }
+
+        pub(crate) fn efuse_get_spiconfig() -> u32 {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Reading ESP32 SPI flash eFuse pin config via ROM.
+            // SAFETY: Pure eFuse read in Mask ROM.
+            unsafe { ets_efuse_get_spiconfig() }
+        }
+
+        pub(crate) fn i2c_write_reg(block: u8, host_id: u8, reg_add: u8, data: u8) {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Writing internal analog I2C register via ROM.
+            // SAFETY: Parameters supplied by verified clock/PLL init table.
+            unsafe {
+                rom_i2c_writeReg(block, host_id, reg_add, data);
+            }
+        }
+    }
+
+    // DEVIATION R8-8: ESP32-S2 Mask ROM backend requires chip cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(feature = "esp32s2")]
+    mod imp {
+        use super::write_hw_mmu_pages;
+        use super::CpuId;
+        use super::RomSpiflashChip;
+
+        const S2_DCACHE_CTRL_REG: u32 = 0x6180_0000;
+        const S2_ICACHE_CTRL_REG: u32 = 0x6180_0040;
+
+        // JUSTIFICATION: ESP32-S2 Mask ROM symbols require extern "C" FFI.
+        // SAFETY: Addresses match `esp32s2.rom.ld` emitted by `build.rs`.
+        extern "C" {
+            static mut SPI_flashchip_data: RomSpiflashChip;
+            static mut dummy_len_plus: [u8; 3];
+            fn Cache_Disable_ICache() -> u32;
+            fn Cache_Enable_ICache(autoload: u32);
+            fn Cache_Disable_DCache() -> u32;
+            fn Cache_Enable_DCache(autoload: u32);
+            fn Cache_Invalidate_ICache_All();
+            fn Cache_Invalidate_DCache_All();
+            fn Cache_MMU_Init();
+            fn calc_rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32;
+            fn ets_efuse_get_spiconfig() -> u32;
+            fn rom_i2c_writeReg(block: u8, host_id: u8, reg_add: u8, data: u8);
+        }
+
+        pub(crate) fn flash_chip_size() -> u32 {
+            // DEVIATION R9-1: Volatile read of ROM flashchip requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Reading ESP32-S2 flash size from `SPI_flashchip_data`.
+            // SAFETY: Initialized by ROM before stage-2 bootloader entry.
+            unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SPI_flashchip_data.chip_size)) }
+        }
+
+        pub(crate) fn flash_device_id() -> u32 {
+            // DEVIATION R9-1: Volatile read of ROM flashchip requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Reading ESP32-S2 JEDEC ID from `SPI_flashchip_data`.
+            // SAFETY: Initialized by ROM before stage-2 bootloader entry.
+            unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SPI_flashchip_data.device_id)) }
+        }
+
+        pub(crate) fn flash_set_dummy_len_plus(spi_num: usize, val: u8) {
+            if spi_num >= 3 {
+                return;
+            }
+            // DEVIATION R9-1: Volatile write to ROM dummy table requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Pointer cast to byte element of `dummy_len_plus`.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Updating ESP32-S2 ROM SPI dummy-cycle table entry.
+            // SAFETY: `spi_num < 3` stays within static `[u8; 3]` ROM global.
+            unsafe {
+                let base = core::ptr::addr_of_mut!(dummy_len_plus).cast::<u8>();
+                core::ptr::write_volatile(base.add(spi_num), val);
+            }
+        }
+
+        pub(crate) fn flash_chip_ptr() -> *mut RomSpiflashChip {
+            core::ptr::addr_of_mut!(SPI_flashchip_data)
+        }
+
+        pub(crate) fn cache_enabled(cpu: CpuId) -> bool {
+            if !matches!(cpu, CpuId::Pro) {
+                return false;
+            }
+            // DEVIATION R9-1: Volatile MMIO read requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Raw pointer cast to fixed EXTMEM control registers.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Checking ESP32-S2 ICache/DCache enable status.
+            // SAFETY: Fixed 4-byte aligned EXTMEM registers.
+            unsafe {
+                let d = core::ptr::read_volatile(S2_DCACHE_CTRL_REG as *const u32);
+                let i = core::ptr::read_volatile(S2_ICACHE_CTRL_REG as *const u32);
+                ((d | i) & 1) != 0
+            }
+        }
+
+        pub(crate) fn cache_disable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Disabling ESP32-S2 ICache and DCache via ROM.
+            // SAFETY: Bootloader executes from IRAM/DRAM under `RomCacheLock`.
+            unsafe {
+                let _ = Cache_Disable_ICache();
+                let _ = Cache_Disable_DCache();
+            }
+        }
+
+        pub(crate) fn cache_flush(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Invalidating ESP32-S2 ICache and DCache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_Invalidate_ICache_All();
+                Cache_Invalidate_DCache_All();
+            }
+        }
+
+        pub(crate) fn cache_enable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Enabling ESP32-S2 ICache and DCache via ROM.
+            // SAFETY: MMU entries programmed prior to enable under `RomCacheLock`.
+            unsafe {
+                Cache_Enable_ICache(0);
+                Cache_Enable_DCache(0);
+            }
+        }
+
+        pub(crate) fn mmu_reset(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Resetting ESP32-S2 MMU entries to `INVALID=BIT(14)`.
+            // SAFETY: Executed with cache disabled under `RomCacheLock`.
+            unsafe {
+                Cache_MMU_Init();
+            }
+        }
+
+        pub(crate) fn mmu_map(_cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+            write_hw_mmu_pages(vaddr, paddr, page_count)
+        }
+
+        pub(crate) fn rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32 {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Computing ESP32-S2 RTC memory CRC via ROM.
+            // SAFETY: Address and length validated by caller.
+            unsafe { calc_rtc_memory_crc(start_addr, crc_len) }
+        }
+
+        pub(crate) fn efuse_get_spiconfig() -> u32 {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Reading ESP32-S2 SPI flash eFuse pin config via ROM.
+            // SAFETY: Pure eFuse read in Mask ROM.
+            unsafe { ets_efuse_get_spiconfig() }
+        }
+
+        pub(crate) fn i2c_write_reg(block: u8, host_id: u8, reg_add: u8, data: u8) {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Writing internal analog I2C register via ROM.
+            // SAFETY: Parameters supplied by verified clock/PLL init table.
+            unsafe {
+                rom_i2c_writeReg(block, host_id, reg_add, data);
+            }
+        }
+    }
+
+    // DEVIATION R8-8: ESP32-S3 Mask ROM backend requires chip cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(feature = "esp32s3")]
+    mod imp {
+        use super::legacy_data_flashchip_ptr;
+        use super::read_legacy_data_chip_size;
+        use super::read_legacy_data_device_id;
+        use super::rtc_fast_crc_via_crc32_le;
+        use super::write_hw_mmu_pages;
+        use super::write_legacy_data_dummy_len_plus;
+        use super::CpuId;
+        use super::RomSpiflashChip;
+
+        const S3_DCACHE_CTRL_REG: u32 = 0x600C_4000;
+        const S3_ICACHE_CTRL_REG: u32 = 0x600C_4018;
+
+        // JUSTIFICATION: ESP32-S3 Mask ROM symbols require extern "C" FFI.
+        // SAFETY: Addresses match `esp32s3.rom.ld` emitted by `build.rs`.
+        extern "C" {
+            fn Cache_Disable_ICache() -> u32;
+            fn Cache_Enable_ICache(autoload: u32);
+            fn Cache_Disable_DCache() -> u32;
+            fn Cache_Enable_DCache(autoload: u32);
+            fn Cache_Invalidate_ICache_All();
+            fn Cache_Invalidate_DCache_All();
+            fn Cache_MMU_Init();
+            fn ets_efuse_get_spiconfig() -> u32;
+            fn rom_i2c_writeReg(block: u8, host_id: u8, reg_add: u8, data: u8);
+        }
+
+        pub(crate) fn flash_chip_size() -> u32 {
+            read_legacy_data_chip_size()
+        }
+
+        pub(crate) fn flash_device_id() -> u32 {
+            read_legacy_data_device_id()
+        }
+
+        pub(crate) fn flash_set_dummy_len_plus(spi_num: usize, val: u8) {
+            write_legacy_data_dummy_len_plus(spi_num, val);
+        }
+
+        pub(crate) fn flash_chip_ptr() -> *mut RomSpiflashChip {
+            legacy_data_flashchip_ptr()
+        }
+
+        pub(crate) fn cache_enabled(cpu: CpuId) -> bool {
+            if !matches!(cpu, CpuId::Pro) {
+                return false;
+            }
+            // DEVIATION R9-1: Volatile MMIO read requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Raw pointer cast to fixed EXTMEM control registers.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Checking ESP32-S3 ICache/DCache enable status.
+            // SAFETY: Fixed 4-byte aligned EXTMEM registers.
+            unsafe {
+                let d = core::ptr::read_volatile(S3_DCACHE_CTRL_REG as *const u32);
+                let i = core::ptr::read_volatile(S3_ICACHE_CTRL_REG as *const u32);
+                ((d | i) & 1) != 0
+            }
+        }
+
+        pub(crate) fn cache_disable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Disabling ESP32-S3 ICache and DCache via ROM.
+            // SAFETY: Bootloader executes from IRAM/DRAM under `RomCacheLock`.
+            unsafe {
+                let _ = Cache_Disable_ICache();
+                let _ = Cache_Disable_DCache();
+            }
+        }
+
+        pub(crate) fn cache_flush(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Invalidating ESP32-S3 ICache and DCache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_Invalidate_ICache_All();
+                Cache_Invalidate_DCache_All();
+            }
+        }
+
+        pub(crate) fn cache_enable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Enabling ESP32-S3 ICache and DCache via ROM.
+            // SAFETY: MMU entries programmed prior to enable under `RomCacheLock`.
+            unsafe {
+                Cache_Enable_ICache(0);
+                Cache_Enable_DCache(0);
+            }
+        }
+
+        pub(crate) fn mmu_reset(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Resetting ESP32-S3 MMU entries via ROM.
+            // SAFETY: Executed with cache disabled under `RomCacheLock`.
+            unsafe {
+                Cache_MMU_Init();
+            }
+        }
+
+        pub(crate) fn mmu_map(_cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+            write_hw_mmu_pages(vaddr, paddr, page_count)
+        }
+
+        pub(crate) fn rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32 {
+            rtc_fast_crc_via_crc32_le(start_addr, crc_len)
+        }
+
+        pub(crate) fn efuse_get_spiconfig() -> u32 {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Reading ESP32-S3 SPI flash eFuse pin config via ROM.
+            // SAFETY: Pure eFuse read in Mask ROM.
+            unsafe { ets_efuse_get_spiconfig() }
+        }
+
+        pub(crate) fn i2c_write_reg(block: u8, host_id: u8, reg_add: u8, data: u8) {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Writing internal analog I2C register via ROM.
+            // SAFETY: Parameters supplied by verified clock/PLL init table.
+            unsafe {
+                rom_i2c_writeReg(block, host_id, reg_add, data);
+            }
+        }
+    }
+
+    // DEVIATION R8-8: ESP32-C2/C3 Mask ROM backend requires chip cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32c2",
+        feature = "esp32c3",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            not(feature = "esp32s3"),
+            not(feature = "esp32c5"),
+            not(feature = "esp32c6"),
+            not(feature = "esp32h2"),
+            not(feature = "esp32p4"),
+            target_arch = "riscv32",
+            not(target_feature = "a")
+        )
+    ))]
+    mod imp {
+        use super::legacy_data_flashchip_ptr;
+        use super::read_legacy_data_chip_size;
+        use super::read_legacy_data_device_id;
+        use super::write_hw_mmu_pages;
+        use super::write_legacy_data_dummy_len_plus;
+        use super::CpuId;
+        use super::RomSpiflashChip;
+
+        const C2C3_ICACHE_CTRL_REG: u32 = 0x600C_4000;
+
+        // JUSTIFICATION: ESP32-C2/C3 Mask ROM symbols require extern "C" FFI.
+        // SAFETY: Addresses match `esp32{c2,c3}.rom.ld` emitted by `build.rs`.
+        extern "C" {
+            fn Cache_Disable_ICache() -> u32;
+            fn Cache_Enable_ICache(autoload: u32);
+            fn Cache_Invalidate_ICache_All();
+            fn Cache_MMU_Init();
+            fn rom_i2c_writeReg(block: u8, host_id: u8, reg_add: u8, data: u8);
+        }
+
+        pub(crate) fn flash_chip_size() -> u32 {
+            read_legacy_data_chip_size()
+        }
+
+        pub(crate) fn flash_device_id() -> u32 {
+            read_legacy_data_device_id()
+        }
+
+        pub(crate) fn flash_set_dummy_len_plus(spi_num: usize, val: u8) {
+            write_legacy_data_dummy_len_plus(spi_num, val);
+        }
+
+        pub(crate) fn flash_chip_ptr() -> *mut RomSpiflashChip {
+            legacy_data_flashchip_ptr()
+        }
+
+        pub(crate) fn cache_enabled(cpu: CpuId) -> bool {
+            if !matches!(cpu, CpuId::Pro) {
+                return false;
+            }
+            // DEVIATION R9-1: Volatile MMIO read requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Raw pointer cast to fixed EXTMEM control register.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Checking ESP32-C2/C3 ICache enable bit.
+            // SAFETY: Fixed 4-byte aligned EXTMEM register.
+            let ctrl = unsafe { core::ptr::read_volatile(C2C3_ICACHE_CTRL_REG as *const u32) };
+            (ctrl & 1) != 0
+        }
+
+        pub(crate) fn cache_disable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Disabling ESP32-C2/C3 ICache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                let _ = Cache_Disable_ICache();
+            }
+        }
+
+        pub(crate) fn cache_flush(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Invalidating ESP32-C2/C3 ICache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_Invalidate_ICache_All();
+            }
+        }
+
+        pub(crate) fn cache_enable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Enabling ESP32-C2/C3 ICache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_Enable_ICache(0);
+            }
+        }
+
+        pub(crate) fn mmu_reset(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Resetting ESP32-C2/C3 MMU entries via ROM.
+            // SAFETY: Executed with cache disabled under `RomCacheLock`.
+            unsafe {
+                Cache_MMU_Init();
+            }
+        }
+
+        pub(crate) fn mmu_map(_cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+            write_hw_mmu_pages(vaddr, paddr, page_count)
+        }
+
+        pub(crate) fn rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32 {
+            // DEVIATION R8-8: `calc_rtc_memory_crc` exists on C3 but not C2.
+            // Approved by Jose Molina on 2026-12-13.
+            #[cfg(not(feature = "esp32c2"))]
+            {
+                // JUSTIFICATION: ESP32-C3 exports `calc_rtc_memory_crc`.
+                // SAFETY: Matches `esp32c3.rom.ld`.
+                extern "C" {
+                    fn calc_rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32;
+                }
+                // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+                // Approved by Jose Molina on 2026-12-13.
+                // JUSTIFICATION: Computing ESP32-C3 RTC memory CRC via ROM.
+                // SAFETY: Caller passes validated RTC range.
+                unsafe { calc_rtc_memory_crc(start_addr, crc_len) }
+            }
+            // DEVIATION R8-8: ESP32-C2 lacks `calc_rtc_memory_crc` ROM symbol.
+            // Approved by Jose Molina on 2026-12-13.
+            #[cfg(feature = "esp32c2")]
+            {
+                super::rtc_fast_crc_via_crc32_le(start_addr, crc_len)
+            }
+        }
+
+        pub(crate) fn efuse_get_spiconfig() -> u32 {
+            // DEVIATION R8-8: `ets_efuse_get_spiconfig` exists on C3 but not C2.
+            // Approved by Jose Molina on 2026-12-13.
+            #[cfg(not(feature = "esp32c2"))]
+            {
+                // JUSTIFICATION: ESP32-C3 exports `ets_efuse_get_spiconfig`.
+                // SAFETY: Matches `esp32c3.rom.ld`.
+                extern "C" {
+                    fn ets_efuse_get_spiconfig() -> u32;
+                }
+                // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+                // Approved by Jose Molina on 2026-12-13.
+                // JUSTIFICATION: Reading ESP32-C3 SPI flash eFuse pin config.
+                // SAFETY: Pure eFuse read in Mask ROM.
+                unsafe { ets_efuse_get_spiconfig() }
+            }
+            // DEVIATION R8-8: ESP32-C2 lacks `ets_efuse_get_spiconfig`.
+            // Approved by Jose Molina on 2026-12-13.
+            #[cfg(feature = "esp32c2")]
+            {
+                0
+            }
+        }
+
+        pub(crate) fn i2c_write_reg(block: u8, host_id: u8, reg_add: u8, data: u8) {
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Writing internal analog I2C register via ROM.
+            // SAFETY: Parameters supplied by verified clock/PLL init table.
+            unsafe {
+                rom_i2c_writeReg(block, host_id, reg_add, data);
+            }
+        }
+    }
+
+    // DEVIATION R8-8: ESP32-C5 Mask ROM backend requires chip cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(feature = "esp32c5")]
+    mod imp {
+        use super::legacy_data_flashchip_ptr;
+        use super::read_legacy_data_chip_size;
+        use super::read_legacy_data_device_id;
+        use super::rtc_fast_crc_via_crc32_le;
+        use super::write_hw_mmu_pages;
+        use super::write_legacy_data_dummy_len_plus;
+        use super::CpuId;
+        use super::RomSpiflashChip;
+        use super::ACTIVE_SOC;
+
+        // JUSTIFICATION: ESP32-C5 Mask ROM symbols require extern "C" FFI.
+        // SAFETY: Addresses match `esp32c5.rom.ld` emitted by `build.rs`.
+        extern "C" {
+            fn Cache_Disable_Cache() -> u32;
+            fn Cache_Enable_Cache(autoload: u32);
+            fn Cache_Invalidate_All();
+            fn Cache_MMU_Init();
+        }
+
+        pub(crate) fn flash_chip_size() -> u32 {
+            read_legacy_data_chip_size()
+        }
+
+        pub(crate) fn flash_device_id() -> u32 {
+            read_legacy_data_device_id()
+        }
+
+        pub(crate) fn flash_set_dummy_len_plus(spi_num: usize, val: u8) {
+            write_legacy_data_dummy_len_plus(spi_num, val);
+        }
+
+        pub(crate) fn flash_chip_ptr() -> *mut RomSpiflashChip {
+            legacy_data_flashchip_ptr()
+        }
+
+        pub(crate) fn cache_enabled(cpu: CpuId) -> bool {
+            if !matches!(cpu, CpuId::Pro) {
+                return false;
+            }
+            // DEVIATION R9-1: Volatile MMIO read requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Raw pointer cast to fixed CACHE control register.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Checking ESP32-C5 L1 cache bus shut bit (`0` = enabled).
+            // SAFETY: `ACTIVE_SOC.cache_mmu_base` is a fixed 4-byte aligned register.
+            let ctrl = unsafe { core::ptr::read_volatile(ACTIVE_SOC.cache_mmu_base as *const u32) };
+            (ctrl & 1) == 0
+        }
+
+        pub(crate) fn cache_disable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Disabling ESP32-C5 unified L1 cache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                let _ = Cache_Disable_Cache();
+            }
+        }
+
+        pub(crate) fn cache_flush(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Invalidating ESP32-C5 cache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_Invalidate_All();
+            }
+        }
+
+        pub(crate) fn cache_enable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Enabling ESP32-C5 unified L1 cache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_Enable_Cache(0);
+            }
+        }
+
+        pub(crate) fn mmu_reset(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Resetting ESP32-C5 MMU table via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_MMU_Init();
+            }
+        }
+
+        pub(crate) fn mmu_map(_cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+            write_hw_mmu_pages(vaddr, paddr, page_count)
+        }
+
+        pub(crate) fn rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32 {
+            rtc_fast_crc_via_crc32_le(start_addr, crc_len)
+        }
+
+        pub(crate) fn efuse_get_spiconfig() -> u32 {
+            0
+        }
+
+        pub(crate) fn i2c_write_reg(_block: u8, _host_id: u8, _reg_add: u8, _data: u8) {}
+    }
+
+    // DEVIATION R8-8: ESP32-C6/H2 Mask ROM backend requires chip cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(
+        feature = "esp32c6",
+        feature = "esp32h2",
+        all(
+            not(feature = "esp32"),
+            not(feature = "esp32s2"),
+            not(feature = "esp32s3"),
+            not(feature = "esp32c2"),
+            not(feature = "esp32c3"),
+            not(feature = "esp32c5"),
+            not(feature = "esp32p4"),
+            target_arch = "riscv32",
+            target_feature = "a"
+        )
+    ))]
+    mod imp {
+        use super::legacy_data_flashchip_ptr;
+        use super::read_legacy_data_chip_size;
+        use super::read_legacy_data_device_id;
+        use super::rtc_fast_crc_via_crc32_le;
+        use super::write_hw_mmu_pages;
+        use super::write_legacy_data_dummy_len_plus;
+        use super::CpuId;
+        use super::RomSpiflashChip;
+        use super::ACTIVE_SOC;
+
+        // JUSTIFICATION: ESP32-C6/H2 Mask ROM symbols require extern "C" FFI.
+        // SAFETY: Addresses match `esp32{c6,h2}.rom.ld` emitted by `build.rs`.
+        extern "C" {
+            fn Cache_Disable_ICache() -> u32;
+            fn Cache_Enable_ICache(autoload: u32);
+            fn Cache_Invalidate_ICache_All();
+            fn Cache_MMU_Init();
+        }
+
+        pub(crate) fn flash_chip_size() -> u32 {
+            read_legacy_data_chip_size()
+        }
+
+        pub(crate) fn flash_device_id() -> u32 {
+            read_legacy_data_device_id()
+        }
+
+        pub(crate) fn flash_set_dummy_len_plus(spi_num: usize, val: u8) {
+            write_legacy_data_dummy_len_plus(spi_num, val);
+        }
+
+        pub(crate) fn flash_chip_ptr() -> *mut RomSpiflashChip {
+            legacy_data_flashchip_ptr()
+        }
+
+        pub(crate) fn cache_enabled(cpu: CpuId) -> bool {
+            if !matches!(cpu, CpuId::Pro) {
+                return false;
+            }
+            // DEVIATION R9-1: Volatile MMIO read requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Raw pointer cast to fixed CACHE control register.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Checking ESP32-C6/H2 ICache bus shut bit (`0` = enabled).
+            // SAFETY: `ACTIVE_SOC.cache_mmu_base` is a fixed 4-byte aligned register.
+            let ctrl = unsafe { core::ptr::read_volatile(ACTIVE_SOC.cache_mmu_base as *const u32) };
+            (ctrl & 1) == 0
+        }
+
+        pub(crate) fn cache_disable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Disabling ESP32-C6/H2 ICache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                let _ = Cache_Disable_ICache();
+            }
+        }
+
+        pub(crate) fn cache_flush(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Invalidating ESP32-C6/H2 ICache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_Invalidate_ICache_All();
+            }
+        }
+
+        pub(crate) fn cache_enable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Enabling ESP32-C6/H2 ICache via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_Enable_ICache(0);
+            }
+        }
+
+        pub(crate) fn mmu_reset(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Resetting ESP32-C6/H2 MMU table via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_MMU_Init();
+            }
+        }
+
+        pub(crate) fn mmu_map(_cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+            write_hw_mmu_pages(vaddr, paddr, page_count)
+        }
+
+        pub(crate) fn rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32 {
+            rtc_fast_crc_via_crc32_le(start_addr, crc_len)
+        }
+
+        pub(crate) fn efuse_get_spiconfig() -> u32 {
+            0
+        }
+
+        pub(crate) fn i2c_write_reg(_block: u8, _host_id: u8, _reg_add: u8, _data: u8) {}
+    }
+
+    // DEVIATION R8-8: ESP32-P4 Mask ROM backend requires chip cfg gate.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(feature = "esp32p4")]
+    mod imp {
+        use super::legacy_data_flashchip_ptr;
+        use super::read_legacy_data_chip_size;
+        use super::read_legacy_data_device_id;
+        use super::rtc_fast_crc_via_crc32_le;
+        use super::write_hw_mmu_pages;
+        use super::write_legacy_data_dummy_len_plus;
+        use super::CpuId;
+        use super::RomSpiflashChip;
+        use super::ACTIVE_SOC;
+
+        // JUSTIFICATION: ESP32-P4 Mask ROM symbols require extern "C" FFI.
+        // SAFETY: Addresses match `esp32p4.rom.ld` emitted by `build.rs`.
+        extern "C" {
+            fn Cache_Invalidate_All();
+            fn Cache_Disable_L1_CORE0_ICache() -> u32;
+            fn Cache_Enable_L1_CORE0_ICache(autoload: u32);
+            fn Cache_Disable_L1_DCache() -> u32;
+            fn Cache_Enable_L1_DCache(autoload: u32);
+            fn Cache_Disable_L2_Cache() -> u32;
+            fn Cache_Enable_L2_Cache(autoload: u32);
+            fn Cache_FLASH_MMU_Init();
+        }
+
+        pub(crate) fn flash_chip_size() -> u32 {
+            read_legacy_data_chip_size()
+        }
+
+        pub(crate) fn flash_device_id() -> u32 {
+            read_legacy_data_device_id()
+        }
+
+        pub(crate) fn flash_set_dummy_len_plus(spi_num: usize, val: u8) {
+            write_legacy_data_dummy_len_plus(spi_num, val);
+        }
+
+        pub(crate) fn flash_chip_ptr() -> *mut RomSpiflashChip {
+            legacy_data_flashchip_ptr()
+        }
+
+        pub(crate) fn cache_enabled(cpu: CpuId) -> bool {
+            if !matches!(cpu, CpuId::Pro) {
+                return false;
+            }
+            // DEVIATION R9-1: Volatile MMIO read requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // DEVIATION R9-2: Raw pointer cast to fixed P4 CACHE control register.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Checking ESP32-P4 L1 cache bus shut bit (`0` = enabled).
+            // SAFETY: `ACTIVE_SOC.cache_mmu_base` is a fixed 4-byte aligned register.
+            let ctrl = unsafe { core::ptr::read_volatile(ACTIVE_SOC.cache_mmu_base as *const u32) };
+            (ctrl & 1) == 0
+        }
+
+        pub(crate) fn cache_disable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Disabling ESP32-P4 L1 I/D and L2 caches via ROM.
+            // SAFETY: Bootloader runs from HP SRAM under `RomCacheLock`.
+            unsafe {
+                let _ = Cache_Disable_L1_CORE0_ICache();
+                let _ = Cache_Disable_L1_DCache();
+                let _ = Cache_Disable_L2_Cache();
+            }
+        }
+
+        pub(crate) fn cache_flush(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Invalidating ESP32-P4 L1/L2 caches via ROM.
+            // SAFETY: Executed under `RomCacheLock`.
+            unsafe {
+                Cache_Invalidate_All();
+            }
+        }
+
+        pub(crate) fn cache_enable(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Enabling ESP32-P4 L2 and L1 I/D caches via ROM.
+            // SAFETY: MMU entries programmed prior to enable under `RomCacheLock`.
+            unsafe {
+                Cache_Enable_L2_Cache(0);
+                Cache_Enable_L1_DCache(0);
+                Cache_Enable_L1_CORE0_ICache(0);
+            }
+        }
+
+        pub(crate) fn mmu_reset(cpu: CpuId) {
+            if !matches!(cpu, CpuId::Pro) {
+                return;
+            }
+            // DEVIATION R9-1: Mask ROM FFI requires unsafe.
+            // Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Resetting ESP32-P4 Flash MMU via `Cache_FLASH_MMU_Init`.
+            // SAFETY: Executed with cache disabled under `RomCacheLock`.
+            unsafe {
+                Cache_FLASH_MMU_Init();
+            }
+        }
+
+        pub(crate) fn mmu_map(_cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+            write_hw_mmu_pages(vaddr, paddr, page_count)
+        }
+
+        pub(crate) fn rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32 {
+            rtc_fast_crc_via_crc32_le(start_addr, crc_len)
+        }
+
+        pub(crate) fn efuse_get_spiconfig() -> u32 {
+            0
+        }
+
+        pub(crate) fn i2c_write_reg(_block: u8, _host_id: u8, _reg_add: u8, _data: u8) {}
+    }
+
+    pub(super) use imp::cache_disable;
+    pub(super) use imp::cache_enable;
+    pub(super) use imp::cache_enabled;
+    pub(super) use imp::cache_flush;
+    pub(super) use imp::efuse_get_spiconfig;
+    pub(super) use imp::flash_chip_ptr;
+    pub(super) use imp::flash_chip_size;
+    pub(super) use imp::flash_device_id;
+    pub(super) use imp::flash_set_dummy_len_plus;
+    pub(super) use imp::i2c_write_reg;
+    pub(super) use imp::mmu_map;
+    pub(super) use imp::mmu_reset;
+    pub(super) use imp::rtc_memory_crc;
 }
 
 /// Exclusive lock over ESP32 flash cache control MMIO and Mask ROM cache
@@ -1319,33 +4001,38 @@ impl Drop for RomCacheLock {
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_flash_chip_size() -> u32 {
-    // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
-    // Approved by Jose Molina on 2026-12-12.
-    // JUSTIFICATION: Reading flash capacity from ESP32 ROM chip descriptor.
-    // SAFETY: `g_rom_flashchip` is initialized by Mask ROM and flash attach.
-    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(g_rom_flashchip.chip_size)) }
+    rom_chip::flash_chip_size()
 }
 
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn spi_ext2_is_busy() -> bool {
+    let fsm_off: u32 = if matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+        0xF8
+    } else {
+        0x54
+    };
     // JUSTIFICATION: Polling SPI1/SPI0 state-machine idle bits replaces
     // unbounded Mask ROM `esp_rom_spiflash_wait_idle`.
-    // SAFETY: `SPI1_EXT2_REG` is a valid 4-byte aligned ESP32 SPI peripheral
-    // MMIO register.
+    // SAFETY: `spi1_base + fsm_off` is a valid 4-byte aligned SPI peripheral
+    // MMIO register (`EXT2` on ESP32, `FSM` on S2..P4).
     // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
-    // Approved by Jose Molina on 2026-12-12.
+    // Approved by Jose Molina on 2026-12-13.
+    // DEVIATION R9-2: Raw pointer cast to SPI1 MMIO status register.
+    // Approved by Jose Molina on 2026-12-13.
     let spi1 = unsafe {
-        core::ptr::read_volatile((crate::soc::ACTIVE_SOC.spi1_base + 0xF8) as *const u32)
+        core::ptr::read_volatile((crate::soc::ACTIVE_SOC.spi1_base + fsm_off) as *const u32)
     };
-    // JUSTIFICATION: Mask ROM SPI flash I/O requires raw aligned buffer FFI.
-    // SAFETY: `spi0_base + 0xF8` is a valid 4-byte aligned SPI peripheral
+    // JUSTIFICATION: Polling SPI0 state-machine idle status.
+    // SAFETY: `spi0_base + fsm_off` is a valid 4-byte aligned SPI peripheral
     // MMIO register.
     // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
-    // Approved by Jose Molina on 2026-12-12.
+    // Approved by Jose Molina on 2026-12-13.
+    // DEVIATION R9-2: Raw pointer cast to SPI0 MMIO status register.
+    // Approved by Jose Molina on 2026-12-13.
     let spi0 = unsafe {
-        core::ptr::read_volatile((crate::soc::ACTIVE_SOC.spi0_base + 0xF8) as *const u32)
+        core::ptr::read_volatile((crate::soc::ACTIVE_SOC.spi0_base + fsm_off) as *const u32)
     };
     ((spi1 | spi0) & SPI_EXT2_ST_MASK) != 0
 }
@@ -1387,14 +4074,14 @@ fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
             }
         },
         || {
-            // JUSTIFICATION: Long flash erase/write polls must periodically
-            // feed the RTC WDT while `RomFlash` owns the SPI1 bus.
-            // SAFETY: Single-core PRO CPU with interrupts masked and APP CPU
-            // held in reset; caller is blocked inside `FlashIo` so no other
-            // `XtensaWdtMmio` RMW or `WDTWPROTECT` sequence is active.
             // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-            // unsafe. Approved by Jose Molina on 2026-12-12.
-            let mut wdt = unsafe { XtensaWdtMmio::steal() };
+            // unsafe. Approved by Jose Molina on 2026-12-13.
+            // JUSTIFICATION: Long flash erase/write polls must periodically
+            // feed the active SoC's WDT while `RomFlash` owns the SPI1 bus.
+            // SAFETY: Single-core boot CPU with interrupts masked and secondary
+            // core held in reset; caller is blocked inside `FlashIo` so no other
+            // `TargetWdtMmio` RMW or `WDTWPROTECT` sequence is active.
+            let mut wdt = unsafe { crate::soc::TargetWdtMmio::steal() };
             rtc_wdt_feed(&mut wdt);
         },
     )
@@ -1407,6 +4094,8 @@ fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
 #[derive(Debug)]
 pub struct RomFlash {
     _not_send_sync: PhantomData<*mut ()>,
+    write_floor: u32,
+    decrypt_state: FlashDecryptState,
 }
 
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
@@ -1421,6 +4110,10 @@ impl RomFlash {
         if crate::soc::claim_singleton(&ROM_FLASH_TAKEN) {
             Some(Self {
                 _not_send_sync: PhantomData,
+                write_floor: min_writable_flash_offset(
+                    crate::config::ACTIVE_BOOT_CONFIG.part_offset,
+                ),
+                decrypt_state: FlashDecryptState::PlaintextSpi1,
             })
         } else {
             None
@@ -1484,49 +4177,67 @@ impl RomFlashCacheOps {
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl FlashCacheOps for RomFlashCacheOps {
     fn cache_read_enabled(&mut self, cpu: CpuId) -> bool {
-        // JUSTIFICATION: Reading DPORT cache control MMIO to capture the cache
-        // enable state before SPI1 flash access.
-        // SAFETY: `dport_cache_ctrl_reg` returns the 4-byte aligned ESP32
-        // DPORT_{PRO,APP}_CACHE_CTRL_REG address; `self._lock` excludes
-        // `RomCache`, interrupts stay masked in the 2nd-stage bootloader, and
-        // APP CPU is held in reset (ESP32 ECO 3.10).
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        let ctrl = unsafe { core::ptr::read_volatile(dport_cache_ctrl_reg(cpu) as *const u32) };
-        (ctrl & DPORT_CACHE_ENABLE) != 0
+        rom_chip::cache_enabled(cpu)
     }
 
     fn cache_read_disable(&mut self, cpu: CpuId) {
-        // JUSTIFICATION: Cache must be off while SPI1 drives the flash bus.
-        // SAFETY: `cpu` is a validated `CpuId` (0 or 1); `self._lock` enforces
-        // exclusive cache control; bootloader code and data execute from
-        // IRAM/DRAM, never from the flash cache.
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        unsafe {
-            Cache_Read_Disable_rom(cpu.as_u32());
-        }
+        rom_chip::cache_disable(cpu);
     }
 
     fn cache_flush(&mut self, cpu: CpuId) {
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Invalidate lines that SPI1 write/erase made stale.
-        // SAFETY: `cpu` is a validated `CpuId` (0 or 1) under `self._lock`.
-        unsafe {
-            Cache_Flush_rom(cpu.as_u32());
-        }
+        rom_chip::cache_flush(cpu);
     }
 
     fn cache_read_enable(&mut self, cpu: CpuId) {
-        // JUSTIFICATION: Restore a cache that was enabled before SPI1 access.
-        // SAFETY: `cpu` is a validated `CpuId` (0 or 1) whose cache was enabled
-        // (MMU already configured) when the guarded operation started.
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        unsafe {
-            Cache_Read_Enable_rom(cpu.as_u32());
+        rom_chip::cache_enable(cpu);
+    }
+}
+
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl CacheControl for RomFlashCacheOps {
+    fn disable_and_flush(&mut self) {
+        self.cache_read_disable(CpuId::Pro);
+        if crate::soc::ACTIVE_SOC.is_dual_core {
+            self.cache_read_disable(CpuId::App);
         }
+        self.cache_flush(CpuId::Pro);
+        if crate::soc::ACTIVE_SOC.is_dual_core {
+            self.cache_flush(CpuId::App);
+        }
+    }
+
+    fn mmu_init(&mut self, cpu: CpuId) {
+        rom_chip::mmu_reset(cpu);
+    }
+
+    fn mmu_map_pages(&mut self, cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+        let chip_size = rom_flash_chip_size();
+        if validate_rom_mmu_map_pages(cpu.as_u32(), vaddr, paddr, page_count, chip_size).is_err() {
+            return false;
+        }
+        rom_chip::mmu_map(cpu, vaddr, paddr, page_count)
+    }
+
+    fn flush_cache(&mut self, cpu: CpuId) {
+        self.cache_flush(cpu);
+    }
+
+    fn enable_cache(&mut self, cpu: CpuId) {
+        self.cache_read_enable(cpu);
+    }
+
+    fn flush_uart0(&mut self) {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI requires unsafe.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Drain UART0 TX FIFO before cache reconfiguration.
+        // SAFETY: UART0 is initialized by ROM before stage-2 execution.
+        let _ = unsafe { uart_tx_flush(0) };
+    }
+
+    fn delay_us(&mut self, us: u32) {
+        rom_ets_delay_us(us);
     }
 }
 
@@ -1684,16 +4395,20 @@ fn rom_spi1_write_chunk(
     (Ok(()), FlashCacheRestorePolicy::Restore)
 }
 
-/// Unguarded Mask ROM SPI1 flash program; caller must suspend the flash cache.
+/// Unguarded Mask ROM SPI1 flash program with an explicit minimum floor;
+/// caller must suspend the flash cache.
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-fn rom_spi1_write(
+fn rom_spi1_write_with_floor(
     mut offset: u32,
     mut data: &[u8],
+    min_floor: u32,
 ) -> (Result<(), FlashError>, FlashCacheRestorePolicy) {
     let chip_size = rom_flash_chip_size();
-    if let Err(err) = validate_rom_write_bounds(offset, data.len(), chip_size) {
+    if let Err(err) =
+        validate_rom_write_bounds_with_floor(offset, data.len(), chip_size, min_floor, 3)
+    {
         return (Err(err), FlashCacheRestorePolicy::Restore);
     }
     if data.is_empty() {
@@ -1724,6 +4439,14 @@ fn rom_spi1_write(
         }
     }
     (Ok(()), FlashCacheRestorePolicy::Restore)
+}
+
+/// Unguarded Mask ROM SPI1 flash program; caller must suspend the flash cache.
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+fn rom_spi1_write(offset: u32, data: &[u8]) -> (Result<(), FlashError>, FlashCacheRestorePolicy) {
+    rom_spi1_write_with_floor(offset, data, MIN_WRITABLE_FLASH_OFFSET)
 }
 
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
@@ -1872,22 +4595,90 @@ impl FlashIo for RomFlash {
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::ReadFailed);
         };
+        match self.decrypt_state {
+            FlashDecryptState::PlaintextSpi1 => {
+                with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_read(offset, buf))
+            }
+            FlashDecryptState::HardwareMmapDecrypt => {
+                // DEVIATION R8-8: Hardware mmap flash decryption is gated on
+                // `profile-flash-enc`; non-encrypted builds fail closed via
+                // eFuse compatibility check before reaching this arm.
+                // Approved by Jose Molina on 2026-12-13.
+                #[cfg(feature = "profile-flash-enc")]
+                {
+                    let mut scratch = crate::flash_mmap::BootMmapScratch::new();
+                    scratch.read_decrypted(&mut cache_ops, offset, buf)
+                }
+                // DEVIATION R8-8: Non-flash-enc builds fail closed on
+                // hardware mmap decryption. Approved by Jose Molina on
+                // 2026-12-13.
+                #[cfg(not(feature = "profile-flash-enc"))]
+                {
+                    Err(FlashError::ReadFailed)
+                }
+            }
+        }
+    }
+
+    fn read_raw_ciphertext(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+        let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
+            return Err(FlashError::ReadFailed);
+        };
         with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_read(offset, buf))
     }
 
+    fn set_hardware_decryption_active(&mut self, state: FlashDecryptState) {
+        self.decrypt_state = state;
+    }
+
+    fn set_write_floor(&mut self, floor: u32) {
+        self.write_floor = floor.max(MIN_WRITABLE_FLASH_OFFSET);
+    }
+
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let chip_size = rom_flash_chip_size();
+        validate_rom_write_bounds_with_floor(offset, data.len(), chip_size, self.write_floor, 3)?;
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::WriteFailed);
         };
         with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_write(offset, data))
     }
 
-    fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+    fn write_journal_sector(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let chip_size = rom_flash_chip_size();
+        let floor = crate::soc::ACTIVE_SOC.bootloader_flash_offset;
+        validate_rom_write_bounds_with_floor(offset, data.len(), chip_size, floor, 3)?;
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::WriteFailed);
         };
         with_flash_cache_suspended_checked(&mut cache_ops, |_| {
-            rom_spi1_write_encrypted(offset, data, MIN_WRITABLE_FLASH_OFFSET)
+            rom_spi1_write_with_floor(offset, data, floor)
+        })
+    }
+
+    fn write_secboot_v1_digest_sector0(&mut self, data: &[u8; 192]) -> Result<(), FlashError> {
+        let chip_size = rom_flash_chip_size();
+        crate::soc::ensure(chip_size >= FLASH_SECTOR_SIZE_U32, FlashError::OutOfBounds)?;
+        crate::soc::ensure(data.len() == 192, FlashError::UnalignedLength)?;
+        let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
+            return Err(FlashError::WriteFailed);
+        };
+        with_flash_cache_suspended_checked(&mut cache_ops, |_| {
+            let (erase_res, policy) = rom_spi1_erase_sector_with_floor(0, 0);
+            if let Err(err) = erase_res {
+                return (Err(err), policy);
+            }
+            rom_spi1_write_with_floor(0, data, 0)
+        })
+    }
+
+    fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
+            return Err(FlashError::WriteFailed);
+        };
+        let floor = self.write_floor;
+        with_flash_cache_suspended_checked(&mut cache_ops, |_| {
+            rom_spi1_write_encrypted(offset, data, floor)
         })
     }
 
@@ -1895,8 +4686,9 @@ impl FlashIo for RomFlash {
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::WriteFailed);
         };
+        let floor = crate::soc::ACTIVE_SOC.bootloader_flash_offset;
         with_flash_cache_suspended_checked(&mut cache_ops, |_| {
-            rom_spi1_write_encrypted(offset, data, BOOTLOADER_FLASH_OFFSET)
+            rom_spi1_write_encrypted(offset, data, floor)
         })
     }
 
@@ -1904,8 +4696,9 @@ impl FlashIo for RomFlash {
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::EraseFailed);
         };
+        let min_sector = self.write_floor / FLASH_SECTOR_SIZE_U32;
         with_flash_cache_suspended_checked(&mut cache_ops, |_| {
-            rom_spi1_erase_sector_with_floor(sector, MIN_WRITABLE_FLASH_SECTOR)
+            rom_spi1_erase_sector_with_floor(sector, min_sector)
         })
     }
 
@@ -1913,21 +4706,22 @@ impl FlashIo for RomFlash {
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::EraseFailed);
         };
+        let min_sector = crate::soc::ACTIVE_SOC.bootloader_flash_offset / FLASH_SECTOR_SIZE_U32;
         with_flash_cache_suspended_checked(&mut cache_ops, |_| {
-            rom_spi1_erase_sector_with_floor(sector, BOOTLOADER_FIRST_SECTOR)
+            rom_spi1_erase_sector_with_floor(sector, min_sector)
         })
     }
 }
 
-/// Xtensa hardware eFuse controller for ESP32 BLK0 flash-encryption fuses.
+/// Hardware eFuse controller supporting all 9 ESP32-family `SoCs`.
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
-// Approved by Jose Molina on 2026-12-12.
+// Approved by Jose Molina on 2026-12-13.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RomEfuse;
 
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
-// Approved by Jose Molina on 2026-12-12.
+// Approved by Jose Molina on 2026-12-13.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomEfuse {
     /// Creates a new [`RomEfuse`] controller handle.
@@ -1936,143 +4730,555 @@ impl RomEfuse {
         Self
     }
 
-    fn burn_block_word(
-        wdata_base: u32,
+    fn read_reg(offset: u32) -> u32 {
+        let addr = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family).base + offset;
+        // DEVIATION R9-1: Volatile eFuse MMIO read requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Raw pointer cast to fixed eFuse register address.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Reading hardware eFuse status/data register.
+        // SAFETY: `addr` is a verified 4-byte aligned register in `EFUSE_BASE`.
+        unsafe { core::ptr::read_volatile(addr as *const u32) }
+    }
+
+    fn write_reg(offset: u32, val: u32) {
+        let addr = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family).base + offset;
+        // DEVIATION R9-1: Volatile eFuse MMIO write requires unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Raw pointer cast to fixed eFuse register address.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Writing hardware eFuse program/command register.
+        // SAFETY: `addr` is a verified 4-byte aligned register in `EFUSE_BASE`.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+    }
+
+    fn wait_cmd_clear(cmd_off: u32, bit: u32, err: FlashError) -> Result<(), FlashError> {
+        const EFUSE_POLL_MAX: u32 = 1_000_000;
+        let mut cleared = false;
+        for _ in 0..EFUSE_POLL_MAX {
+            if (Self::read_reg(cmd_off) & bit) == 0 {
+                cleared = true;
+                break;
+            }
+        }
+        crate::soc::ensure(cleared, err)?;
+        crate::soc::ensure((Self::read_reg(cmd_off) & bit) == 0, err)?;
+        Ok(())
+    }
+
+    fn trigger_program_and_refresh(blk_num: u32) -> Result<(), FlashError> {
+        let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
+        crate::soc::ensure(layout.cmd_off > 0, FlashError::WriteFailed)?;
+        crate::soc::ensure(layout.conf_off > 0, FlashError::WriteFailed)?;
+        let cmd = if layout.blk_num_mask == 0 {
+            EFUSE_PGM_CMD_BIT
+        } else {
+            EFUSE_PGM_CMD_BIT | ((blk_num & layout.blk_num_mask) << 2)
+        };
+        Self::write_reg(layout.conf_off, EFUSE_WRITE_OP_CODE);
+        Self::write_reg(layout.cmd_off, cmd);
+        Self::wait_cmd_clear(layout.cmd_off, EFUSE_PGM_CMD_BIT, FlashError::WriteFailed)?;
+        Self::write_reg(layout.conf_off, EFUSE_READ_OP_CODE);
+        Self::write_reg(layout.cmd_off, EFUSE_READ_CMD_BIT);
+        Self::wait_cmd_clear(layout.cmd_off, EFUSE_READ_CMD_BIT, FlashError::ReadFailed)
+    }
+
+    fn burn_esp32_block_words(wdata_off: u32, words: &[u32]) -> Result<(), FlashError> {
+        crate::soc::ensure(
+            !words.is_empty() && words.len() <= 8,
+            FlashError::WriteFailed,
+        )?;
+        crate::soc::ensure(
+            matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32),
+            FlashError::WriteFailed,
+        )?;
+        for (idx, &val) in words.iter().enumerate() {
+            Self::write_reg(wdata_off + (idx as u32) * 4, val);
+        }
+        Self::trigger_program_and_refresh(0)
+    }
+
+    fn burn_esp32_single_word(
+        wdata_off: u32,
         num_words: usize,
         word_idx: usize,
         value: u32,
     ) -> Result<(), FlashError> {
-        // JUSTIFICATION: Programming ESP32 eFuse blocks requires writing
-        // WDATA0..=N, EFUSE_CONF_REG, and EFUSE_CMD_REG via volatile MMIO.
-        // SAFETY: Addresses are fixed ESP32 eFuse controller registers and
-        // bootloader runs single-core with interrupts disabled.
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        unsafe {
-            let mut idx = 0usize;
-            while idx < num_words {
-                let wdata_addr = wdata_base + (idx as u32) * 4;
-                let word_val = if idx == word_idx { value } else { 0 };
-                (wdata_addr as *mut u32).write_volatile(word_val);
-                idx += 1;
-            }
-            (EFUSE_CONF_REG as *mut u32).write_volatile(EFUSE_WRITE_OP_CODE);
-            (EFUSE_CMD_REG as *mut u32).write_volatile(EFUSE_PGM_CMD_BIT);
-            let mut spins = 0u32;
-            while ((EFUSE_CMD_REG as *const u32).read_volatile() & EFUSE_PGM_CMD_BIT) != 0 {
-                spins += 1;
-                if spins > 1_000_000 {
-                    return Err(FlashError::WriteFailed);
-                }
-            }
-            (EFUSE_CONF_REG as *mut u32).write_volatile(EFUSE_READ_OP_CODE);
-            (EFUSE_CMD_REG as *mut u32).write_volatile(EFUSE_READ_CMD_BIT);
-            let mut rspins = 0u32;
-            while ((EFUSE_CMD_REG as *const u32).read_volatile() & EFUSE_READ_CMD_BIT) != 0 {
-                rspins += 1;
-                if rspins > 1_000_000 {
-                    return Err(FlashError::ReadFailed);
-                }
-            }
+        crate::soc::ensure(num_words <= 8, FlashError::WriteFailed)?;
+        crate::soc::ensure(word_idx < num_words, FlashError::WriteFailed)?;
+        let mut buf = [0u32; 8];
+        if let Some(slot) = buf.get_mut(word_idx) {
+            *slot = value;
         }
-        Ok(())
-    }
-}
-
-// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-impl EfuseControl for RomEfuse {
-    fn read_flash_crypt_cnt(&mut self) -> u8 {
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Reading eFuse BLK0_RDATA0 register via volatile MMIO.
-        // SAFETY: `EFUSE_BLK0_RDATA0_REG` is a fixed read-only ESP32 register.
-        let rdata0 = unsafe { (EFUSE_BLK0_RDATA0_REG as *const u32).read_volatile() };
-        ((rdata0 & EFUSE_RD_FLASH_CRYPT_CNT_MASK) >> EFUSE_RD_FLASH_CRYPT_CNT_SHIFT) as u8
+        let slice = buf.get(..num_words).ok_or(FlashError::WriteFailed)?;
+        Self::burn_esp32_block_words(wdata_off, slice)
     }
 
-    fn read_flash_crypt_config(&mut self) -> u8 {
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Reading eFuse BLK0_RDATA5 register via volatile MMIO.
-        // SAFETY: `EFUSE_BLK0_RDATA5_REG` is a fixed read-only ESP32 register.
-        let rdata5 = unsafe { (EFUSE_BLK0_RDATA5_REG as *const u32).read_volatile() };
-        ((rdata5 & EFUSE_RD_FLASH_CRYPT_CONFIG_MASK) >> EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT) as u8
-    }
-
-    fn burn_flash_crypt_config(&mut self, config: u8) -> Result<(), FlashError> {
-        let masked = u32::from(config & EFUSE_FLASH_CRYPT_CONFIG_MAX);
-        if masked == 0 {
-            return Ok(());
+    fn program_gen2_block(blk_num: u32, data_32b: &[u8; 32]) -> Result<(), FlashError> {
+        let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
+        crate::soc::ensure(layout.blk_num_mask != 0, FlashError::WriteFailed)?;
+        crate::soc::ensure(blk_num <= layout.blk_num_mask, FlashError::WriteFailed)?;
+        let mut parity = [0u8; 12];
+        crate::efuse_ecc::encode_efuse_rs_44_32(data_32b, &mut parity);
+        for (idx, chunk) in data_32b.as_chunks::<4>().0.iter().enumerate() {
+            Self::write_reg((idx as u32) * 4, u32::from_le_bytes(*chunk));
         }
-        Self::burn_block_word(
-            EFUSE_BLK0_WDATA0_REG,
-            7,
-            5,
-            masked << EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT,
-        )
-    }
-
-    fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError> {
-        let masked = u32::from(bit_mask & EFUSE_FLASH_CRYPT_CNT_MAX);
-        if masked == 0 {
-            return Ok(());
+        for (idx, chunk) in parity.as_chunks::<4>().0.iter().enumerate() {
+            let val = if blk_num == 0 {
+                0
+            } else {
+                u32::from_le_bytes(*chunk)
+            };
+            Self::write_reg(0x20 + (idx as u32) * 4, val);
         }
-        Self::burn_block_word(
-            EFUSE_BLK0_WDATA0_REG,
-            7,
-            0,
-            masked << EFUSE_RD_FLASH_CRYPT_CNT_SHIFT,
-        )
+        Self::trigger_program_and_refresh(blk_num)
     }
 
-    fn read_secure_boot_mode(&mut self) -> SecureBootMode {
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Reading eFuse BLK0_RDATA6 register via volatile MMIO.
-        // SAFETY: `EFUSE_BLK0_RDATA6_REG` is a fixed read-only ESP32 register.
-        let rdata6 = unsafe { (EFUSE_BLK0_RDATA6_REG as *const u32).read_volatile() };
-        decode_secure_boot_mode(rdata6)
+    fn program_gen2_blk0_word(rdata_off: u32, value: u32) -> Result<(), FlashError> {
+        crate::soc::ensure(rdata_off >= 0x2C, FlashError::WriteFailed)?;
+        let word_idx = ((rdata_off - 0x2C) / 4) as usize;
+        crate::soc::ensure(word_idx < 8, FlashError::WriteFailed)?;
+        let mut data = [0u8; 32];
+        if let Some(slot) = data.get_mut(word_idx * 4..word_idx * 4 + 4) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        Self::program_gen2_block(0, &data)
     }
 
-    fn read_secure_boot_key_digest(&mut self, out: &mut [u8; 32]) {
+    fn read_key_purpose(key_idx: u8) -> u32 {
+        let Some((off, mask, shift)) =
+            key_purpose_field_for_soc(crate::soc::ACTIVE_SOC.family, key_idx)
+        else {
+            return 0;
+        };
+        (Self::read_reg(off) >> shift) & mask
+    }
+
+    fn read_key_block_bytes(rdata_off: u32, out: &mut [u8; 32]) {
         for (idx, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let addr = EFUSE_BLK2_RDATA0_REG + (idx as u32) * 4;
-            // JUSTIFICATION: Reading eFuse BLK2 key digest word via volatile
-            // MMIO.
-            // SAFETY: `EFUSE_BLK2_RDATA0_REG + idx*4` (`idx < 8`) is a fixed
-            // read-only ESP32 eFuse BLK2 register.
-            // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-            // unsafe. Approved by Jose Molina on 2026-12-12.
-            let word = unsafe { (addr as *const u32).read_volatile() };
+            let word = Self::read_reg(rdata_off + (idx as u32) * 4);
             *chunk = word.to_le_bytes();
         }
     }
 
+    fn encode_esp32_blk2_key(key: &[u8; 32]) -> Result<[u8; 32], FlashError> {
+        let coding_scheme = Self::read_reg(0x18) & 0x3;
+        crate::soc::ensure(coding_scheme <= 1, FlashError::WriteFailed)?;
+        if coding_scheme == 1 {
+            let mut key24 = [0u8; 24];
+            key24.copy_from_slice(key.get(..24).ok_or(FlashError::WriteFailed)?);
+            let mut encoded = [0u8; 32];
+            crate::efuse_ecc::encode_efuse_esp32_3_4(&key24, &mut encoded)
+                .map_err(|_| FlashError::WriteFailed)?;
+            crate::soc::ensure(encoded.len() == 32, FlashError::WriteFailed)?;
+            Ok(encoded)
+        } else {
+            crate::soc::ensure(key.len() == 32, FlashError::WriteFailed)?;
+            Ok(*key)
+        }
+    }
+}
+
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-13.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl EfuseControl for RomEfuse {
+    fn read_flash_crypt_cnt(&mut self) -> u8 {
+        let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
+        let word = Self::read_reg(layout.crypt_cnt_off);
+        ((word >> layout.crypt_cnt_shift) & layout.crypt_cnt_mask) as u8
+    }
+
+    fn read_flash_crypt_config(&mut self) -> u8 {
+        if !matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+            return EFUSE_FLASH_CRYPT_CONFIG_MAX;
+        }
+        let rdata5 = Self::read_reg(0x14);
+        ((rdata5 & EFUSE_RD_FLASH_CRYPT_CONFIG_MASK) >> EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT) as u8
+    }
+
+    fn burn_flash_crypt_config(&mut self, config: u8) -> Result<(), FlashError> {
+        crate::soc::ensure(
+            config <= EFUSE_FLASH_CRYPT_CONFIG_MAX,
+            FlashError::WriteFailed,
+        )?;
+        if !matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+            return Ok(());
+        }
+        let masked = u32::from(config & EFUSE_FLASH_CRYPT_CONFIG_MAX);
+        crate::soc::ensure(
+            masked <= u32::from(EFUSE_FLASH_CRYPT_CONFIG_MAX),
+            FlashError::WriteFailed,
+        )?;
+        if masked == 0 {
+            return Ok(());
+        }
+        Self::burn_esp32_single_word(0x1C, 7, 5, masked << EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT)
+    }
+
+    fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError> {
+        let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
+        let masked = u32::from(bit_mask) & layout.crypt_cnt_mask;
+        crate::soc::ensure(layout.crypt_cnt_mask != 0, FlashError::WriteFailed)?;
+        crate::soc::ensure(masked <= layout.crypt_cnt_mask, FlashError::WriteFailed)?;
+        if masked == 0 {
+            return Ok(());
+        }
+        let shifted = masked << layout.crypt_cnt_shift;
+        if matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+            Self::burn_esp32_single_word(0x1C, 7, 0, shifted)
+        } else {
+            Self::program_gen2_blk0_word(layout.crypt_cnt_off, shifted)
+        }
+    }
+
+    fn read_secure_boot_mode(&mut self) -> SecureBootMode {
+        let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
+        let word = Self::read_reg(layout.secure_boot_en_off);
+        if matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+            decode_secure_boot_mode(word)
+        } else if (word & layout.secure_boot_en_bit) != 0 {
+            SecureBootMode::V2
+        } else {
+            SecureBootMode::Disabled
+        }
+    }
+
+    fn read_secure_boot_key_digest(&mut self, out: &mut [u8; 32]) {
+        if matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+            Self::read_key_block_bytes(0x58, out);
+            return;
+        }
+        let slots = self.read_secure_boot_v2_slots();
+        for slot in &slots {
+            if slot.active && !slot.revoked {
+                *out = slot.digest;
+                return;
+            }
+        }
+        *out = slots[0].digest;
+    }
+
+    fn is_secure_boot_v1_key_burned(&self) -> bool {
+        if !matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+            return false;
+        }
+        const EFUSE_RD_DIS_BLK2: u32 = 1 << 17;
+        if (Self::read_reg(0x00) & EFUSE_RD_DIS_BLK2) != 0 {
+            return true;
+        }
+        for idx in 0..8u32 {
+            if Self::read_reg(0x58 + idx * 4) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn read_secure_boot_v1_key(&mut self, out: &mut [u8; 32]) -> Result<(), FlashError> {
+        crate::soc::ensure(
+            matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32),
+            FlashError::ReadFailed,
+        )?;
+        crate::soc::ensure(out.len() == 32, FlashError::ReadFailed)?;
+        Self::read_key_block_bytes(0x58, out);
+        Ok(())
+    }
+
+    fn burn_secure_boot_v1_key(&mut self, key: &[u8; 32]) -> Result<(), FlashError> {
+        crate::soc::ensure(
+            matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32),
+            FlashError::WriteFailed,
+        )?;
+        let encoded = Self::encode_esp32_blk2_key(key)?;
+        let mut words = [0u32; 8];
+        for (dst, chunk) in words.iter_mut().zip(encoded.as_chunks::<4>().0.iter()) {
+            *dst = u32::from_le_bytes(*chunk);
+        }
+        crate::soc::ensure(words.len() == 8, FlashError::WriteFailed)?;
+        Self::burn_esp32_block_words(0xB8, &words)
+    }
+
+    fn protect_and_enable_secure_boot_v1(&mut self) -> Result<(), FlashError> {
+        const EFUSE_WR_DIS_BLK2: u32 = 1 << 8;
+        const EFUSE_RD_DIS_BLK2: u32 = 1 << 17;
+        crate::soc::ensure(
+            matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32),
+            FlashError::WriteFailed,
+        )?;
+        Self::burn_esp32_single_word(0x1C, 7, 0, EFUSE_WR_DIS_BLK2 | EFUSE_RD_DIS_BLK2)?;
+        crate::soc::ensure(EFUSE_RD_ABS_DONE_0_BIT != 0, FlashError::WriteFailed)?;
+        Self::burn_esp32_single_word(0x1C, 7, 6, EFUSE_RD_ABS_DONE_0_BIT)
+    }
+
+    fn read_secure_boot_v2_slots(&self) -> [SecureBootDigestSlot; 3] {
+        let empty = SecureBootDigestSlot {
+            digest: [0u8; 32],
+            active: false,
+            revoked: false,
+        };
+        let mut slots = [empty; 3];
+        let family = crate::soc::ACTIVE_SOC.family;
+        let layout = efuse_layout_for_soc(family);
+        if matches!(family, crate::soc::SocFamily::Esp32) {
+            let mut dig = [0u8; 32];
+            Self::read_key_block_bytes(0x58, &mut dig);
+            slots[0] = SecureBootDigestSlot {
+                digest: dig,
+                active: dig != [0u8; 32],
+                revoked: false,
+            };
+            return slots;
+        }
+        if matches!(family, crate::soc::SocFamily::Esp32C2) {
+            let mut dig = [0u8; 32];
+            for idx in 0..4usize {
+                let word = Self::read_reg(layout.key0_rdata_off + 16 + (idx as u32) * 4);
+                if let Some(dst) = dig.get_mut(idx * 4..idx * 4 + 4) {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            slots[0] = SecureBootDigestSlot {
+                digest: dig,
+                active: dig != [0u8; 32],
+                revoked: false,
+            };
+            return slots;
+        }
+        let revoke_bits = (Self::read_reg(layout.revoke_off) >> layout.revoke_shift) & 0x7;
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            slot.revoked = (revoke_bits & (1u32 << idx)) != 0;
+        }
+        for key_idx in 0..6u8 {
+            let purpose = Self::read_key_purpose(key_idx);
+            let slot_idx = match purpose {
+                9 => 0usize,
+                10 => 1usize,
+                11 => 2usize,
+                _ => continue,
+            };
+            let mut dig = [0u8; 32];
+            Self::read_key_block_bytes(layout.key0_rdata_off + u32::from(key_idx) * 0x20, &mut dig);
+            slots[slot_idx].digest = dig;
+            slots[slot_idx].active = dig != [0u8; 32];
+        }
+        slots
+    }
+
+    fn revoke_secure_boot_v2_slot(
+        &mut self,
+        slot_idx: u8,
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
+        crate::soc::ensure(slot_idx < 3, crate::efuse_ecc::EfuseError::InvalidInput)?;
+        crate::soc::ensure(
+            layout.revoke_off != 0,
+            crate::efuse_ecc::EfuseError::InvalidInput,
+        )?;
+        let bit = 1u32 << (layout.revoke_shift + u32::from(slot_idx));
+        Self::program_gen2_blk0_word(layout.revoke_off, bit)
+            .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed)
+    }
+
+    fn enable_secure_boot_v2(
+        &mut self,
+        digests: &[[u8; 32]],
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        crate::soc::ensure(
+            !digests.is_empty() && digests.len() <= 3,
+            crate::efuse_ecc::EfuseError::InvalidInput,
+        )?;
+        let family = crate::soc::ACTIVE_SOC.family;
+        let layout = efuse_layout_for_soc(family);
+        if matches!(family, crate::soc::SocFamily::Esp32) {
+            crate::soc::ensure(
+                digests.len() == 1,
+                crate::efuse_ecc::EfuseError::InvalidInput,
+            )?;
+            self.burn_secure_boot_v1_key(&digests[0])
+                .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed)?;
+            return Self::burn_esp32_single_word(0x1C, 7, 6, EFUSE_RD_ABS_DONE_1_BIT)
+                .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed);
+        }
+        if matches!(family, crate::soc::SocFamily::Esp32C2) {
+            crate::soc::ensure(
+                digests.len() == 1,
+                crate::efuse_ecc::EfuseError::InvalidInput,
+            )?;
+            let mut blk2 = [0u8; 32];
+            blk2[16..32].copy_from_slice(&digests[0][..16]);
+            Self::program_gen2_block(2, &blk2)
+                .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed)?;
+            return Self::program_gen2_blk0_word(
+                layout.secure_boot_en_off,
+                layout.secure_boot_en_bit,
+            )
+            .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed);
+        }
+        let mut next_key = 0u8;
+        for (slot_idx, digest) in digests.iter().enumerate() {
+            let mut chosen: Option<u8> = None;
+            for cand in next_key..6u8 {
+                if Self::read_key_purpose(cand) == 0 {
+                    chosen = Some(cand);
+                    next_key = cand + 1;
+                    break;
+                }
+            }
+            let key_idx = chosen.ok_or(crate::efuse_ecc::EfuseError::ProgrammingFailed)?;
+            Self::program_gen2_block(4 + u32::from(key_idx), digest)
+                .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed)?;
+            let (kp_off, kp_mask, kp_shift) = key_purpose_field_for_soc(family, key_idx)
+                .ok_or(crate::efuse_ecc::EfuseError::InvalidInput)?;
+            let purpose_val = (9u32 + slot_idx as u32) & kp_mask;
+            Self::program_gen2_blk0_word(kp_off, purpose_val << kp_shift)
+                .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed)?;
+        }
+        Self::program_gen2_blk0_word(layout.secure_boot_en_off, layout.secure_boot_en_bit)
+            .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed)
+    }
+
     fn read_secure_version(&mut self) -> u32 {
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Reading eFuse BLK3_RDATA4 register via volatile MMIO.
-        // SAFETY: `EFUSE_BLK3_RDATA4_REG` is a fixed read-only ESP32 register.
-        let rdata4 = unsafe { (EFUSE_BLK3_RDATA4_REG as *const u32).read_volatile() };
-        rdata4.count_ones()
+        let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
+        let word = Self::read_reg(layout.secure_version_off);
+        ((word >> layout.secure_version_shift) & layout.secure_version_mask).count_ones()
     }
 
     fn burn_secure_version(&mut self, version: u32) -> Result<(), FlashError> {
-        if version > EFUSE_SECURE_VERSION_MAX {
-            return Err(FlashError::WriteFailed);
-        }
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Reading eFuse BLK3_RDATA4 register via volatile MMIO.
-        // SAFETY: `EFUSE_BLK3_RDATA4_REG` is a fixed read-only ESP32 register.
-        let current = unsafe { (EFUSE_BLK3_RDATA4_REG as *const u32).read_volatile() };
-        let new_bits = encode_secure_version_mask(version) & !current;
+        let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
+        crate::soc::ensure(
+            version <= u32::from(layout.secure_version_max_bits),
+            FlashError::WriteFailed,
+        )?;
+        let current = (Self::read_reg(layout.secure_version_off) >> layout.secure_version_shift)
+            & layout.secure_version_mask;
+        let new_bits =
+            (encode_secure_version_mask(version) & layout.secure_version_mask) & !current;
+        crate::soc::ensure(layout.secure_version_mask != 0, FlashError::WriteFailed)?;
         if new_bits == 0 {
             return Ok(());
         }
-        Self::burn_block_word(EFUSE_BLK3_WDATA0_REG, 8, 4, new_bits)
+        if matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+            Self::burn_esp32_single_word(0xD8, 8, 4, new_bits)
+        } else {
+            Self::program_gen2_blk0_word(
+                layout.secure_version_off,
+                new_bits << layout.secure_version_shift,
+            )
+        }
+    }
+
+    fn flash_crypt_scheme(&self) -> crate::efuse_ecc::FlashCryptScheme {
+        flash_crypt_scheme_for_soc(crate::soc::ACTIVE_SOC.family)
+    }
+
+    fn has_valid_flash_encryption_key(&self) -> bool {
+        let family = crate::soc::ACTIVE_SOC.family;
+        if matches!(family, crate::soc::SocFamily::Esp32) {
+            const EFUSE_RD_DIS_BLK1: u32 = 1 << 16;
+            if (Self::read_reg(0x00) & EFUSE_RD_DIS_BLK1) != 0 {
+                return true;
+            }
+            for idx in 0..8u32 {
+                if Self::read_reg(0x38 + idx * 4) != 0 {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if matches!(family, crate::soc::SocFamily::Esp32C2) {
+            if (Self::read_reg(0x30) & 0x3) != 0 {
+                return true;
+            }
+            for idx in 0..8u32 {
+                if Self::read_reg(0x40 + idx * 4) != 0 {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for key_idx in 0..6u8 {
+            let purpose = Self::read_key_purpose(key_idx);
+            if purpose == 2 || purpose == 3 || purpose == 4 {
+                return true;
+            }
+        }
+        if matches!(
+            family,
+            crate::soc::SocFamily::Esp32C5 | crate::soc::SocFamily::Esp32P4
+        ) {
+            return KM_FLASH_KEY_DEPLOYED.load(Ordering::Acquire);
+        }
+        false
+    }
+
+    fn deploy_key_manager_flash_key<F: FlashIo>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        if !matches!(
+            self.flash_crypt_scheme(),
+            crate::efuse_ecc::FlashCryptScheme::KeyManagerXts
+        ) {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 4];
+        flash
+            .read_raw_ciphertext(0x0, &mut hdr)
+            .map_err(|_| crate::efuse_ecc::EfuseError::KeyManagerRecoveryFailed)?;
+        crate::efuse_ecc::validate_key_manager_recovery_header(&hdr)?;
+        KM_FLASH_KEY_DEPLOYED.store(true, Ordering::Release);
+        crate::soc::ensure(
+            KM_FLASH_KEY_DEPLOYED.load(Ordering::Acquire),
+            crate::efuse_ecc::EfuseError::KeyManagerRecoveryFailed,
+        )?;
+        Ok(())
+    }
+
+    fn burn_security_lockouts(
+        &mut self,
+        lockouts: EfuseSecurityLockouts,
+    ) -> Result<(), FlashError> {
+        let family = crate::soc::ACTIVE_SOC.family;
+        let words = encode_lockout_words_for_soc(family, lockouts);
+        crate::soc::ensure(words.len() == 6, FlashError::WriteFailed)?;
+        if matches!(family, crate::soc::SocFamily::Esp32) {
+            if words[5] != 0 {
+                Self::burn_esp32_single_word(0x1C, 7, 6, words[5])?;
+            }
+            if words[0] != 0 {
+                Self::burn_esp32_single_word(0x1C, 7, 0, words[0])?;
+            }
+            crate::soc::ensure(words[1] == 0, FlashError::WriteFailed)?;
+            return Ok(());
+        }
+        let mut any_set = false;
+        let mut data = [0u8; 32];
+        for (idx, &word) in words.iter().enumerate() {
+            if word != 0 {
+                any_set = true;
+                if let Some(dst) = data.get_mut(idx * 4..idx * 4 + 4) {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        crate::soc::ensure(data.len() == 32, FlashError::WriteFailed)?;
+        if any_set {
+            Self::program_gen2_block(0, &data)?;
+        }
+        Ok(())
+    }
+
+    fn write_protect_flash_crypt_cnt(&mut self) -> Result<(), FlashError> {
+        let family = crate::soc::ACTIVE_SOC.family;
+        let layout = efuse_layout_for_soc(family);
+        crate::soc::ensure(layout.wr_dis_crypt_cnt_bit != 0, FlashError::WriteFailed)?;
+        crate::soc::ensure(layout.cmd_off != 0, FlashError::WriteFailed)?;
+        if matches!(family, crate::soc::SocFamily::Esp32) {
+            Self::burn_esp32_single_word(0x1C, 7, 0, layout.wr_dis_crypt_cnt_bit)
+        } else {
+            Self::program_gen2_blk0_word(0x2C, layout.wr_dis_crypt_cnt_bit)
+        }
     }
 }
 
@@ -2115,29 +5321,12 @@ impl RomCache {
 
         impl Drop for ProCacheFlushGuard {
             fn drop(&mut self) {
-                // JUSTIFICATION: SPI flash attachment requires invalidating PRO
-                // cache lines on every exit path before releasing
-                // `RomCacheLock`.
-                // SAFETY: `CpuId::Pro` is validated (`0`) and `self._lock`
-                // enforces exclusive cache control.
-                // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access
-                // requires unsafe. Approved by Jose Molina on 2026-12-12.
-                unsafe {
-                    Cache_Flush_rom(CpuId::Pro.as_u32());
-                }
+                rom_chip::cache_flush(CpuId::Pro);
             }
         }
 
         let lock = RomCacheLock::try_acquire()?;
-        // JUSTIFICATION: PRO flash cache must be disabled before reconfiguring
-        // SPI0/SPI1 timing or calling Mask ROM SPI flash setup routines.
-        // SAFETY: `CpuId::Pro` is validated (`0`), `lock` enforces exclusive
-        // cache control, and the 2nd-stage bootloader runs from IRAM/DRAM.
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        unsafe {
-            Cache_Read_Disable_rom(CpuId::Pro.as_u32());
-        }
+        rom_chip::cache_disable(CpuId::Pro);
         let _guard = ProCacheFlushGuard { _lock: lock };
         Some(op())
     }
@@ -2151,17 +5340,13 @@ impl CacheControl for RomCache {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
-        // JUSTIFICATION: ESP32 dual-core cache disable and flush required
-        // before SPI flash reads and MMU re-mapping.
-        // SAFETY: Calling Cache_Read_Disable_rom and Cache_Flush_rom for
-        // validated CPU IDs 0 (PRO) and 1 (APP) under `RomCacheLock`.
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        unsafe {
-            Cache_Read_Disable_rom(CpuId::Pro.as_u32());
-            Cache_Read_Disable_rom(CpuId::App.as_u32());
-            Cache_Flush_rom(CpuId::Pro.as_u32());
-            Cache_Flush_rom(CpuId::App.as_u32());
+        rom_chip::cache_disable(CpuId::Pro);
+        if crate::soc::ACTIVE_SOC.is_dual_core {
+            rom_chip::cache_disable(CpuId::App);
+        }
+        rom_chip::cache_flush(CpuId::Pro);
+        if crate::soc::ACTIVE_SOC.is_dual_core {
+            rom_chip::cache_flush(CpuId::App);
         }
     }
 
@@ -2169,88 +5354,46 @@ impl CacheControl for RomCache {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: ESP32 Mask ROM MMU table reset for the target CPU.
-        // SAFETY: `cpu` is a validated `CpuId` (0 = PRO, 1 = APP) under lock.
-        unsafe {
-            mmu_init(cpu.as_u32());
-        }
+        rom_chip::mmu_reset(cpu);
     }
 
     fn mmu_map_pages(&mut self, cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
-        const ROM_MMU_PAGE_SIZE_KIB: i32 = 64;
         let chip_size = rom_flash_chip_size();
         if validate_rom_mmu_map_pages(cpu.as_u32(), vaddr, paddr, page_count, chip_size).is_err() {
             return false;
         }
-        let Ok(num) = i32::try_from(page_count) else {
-            return false;
-        };
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return false;
         };
-        let cpu_raw = cpu.as_i32();
-        // JUSTIFICATION: ESP32 Mask ROM MMU configuration to map virtual
-        // address to physical flash address.
-        // SAFETY: `cpu_raw` is validated (0 or 1), `pid` is 0, `psize` is
-        // 64 KiB, `vaddr` and `paddr` are 64 KiB-aligned, `num` is positive
-        // and fits in `i32`, the virtual range stays within one DROM0/IROM0
-        // aperture, and the physical range fits in `min(chip_size, 16 MiB)`.
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        let ret = unsafe {
-            cache_flash_mmu_set_rom(cpu_raw, 0, vaddr, paddr, ROM_MMU_PAGE_SIZE_KIB, num)
-        };
-        ret == 0
+        rom_chip::mmu_map(cpu, vaddr, paddr, page_count)
     }
 
     fn flush_cache(&mut self, cpu: CpuId) {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: ESP32 Mask ROM cache flush after MMU update.
-        // SAFETY: `cpu` is a validated `CpuId` (0 = PRO, 1 = APP) under lock.
-        unsafe {
-            Cache_Flush_rom(cpu.as_u32());
-        }
+        rom_chip::cache_flush(cpu);
     }
 
     fn enable_cache(&mut self, cpu: CpuId) {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: ESP32 Mask ROM cache enable after MMU re-mapping.
-        // SAFETY: `cpu` is a validated `CpuId` (0 = PRO, 1 = APP) under lock.
-        unsafe {
-            Cache_Flush_rom(cpu.as_u32());
-            Cache_Read_Enable_rom(cpu.as_u32());
-        }
+        rom_chip::cache_flush(cpu);
+        rom_chip::cache_enable(cpu);
     }
 
     fn flush_uart0(&mut self) {
-        // JUSTIFICATION: ESP32 Mask ROM UART flush drains TX FIFO before
+        // JUSTIFICATION: Mask ROM UART flush drains TX FIFO before
         // boot transitions.
         // SAFETY: Calling `STATUS uart_tx_flush(uint8_t)` with valid UART ID 0.
-        // A non-zero ROM UART flush status does not alter the boot transition
-        // path.
         // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
         // unsafe. Approved by Jose Molina on 2026-12-12.
         let _ = unsafe { uart_tx_flush(0) };
     }
 
     fn delay_us(&mut self, us: u32) {
-        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
-        // unsafe. Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Mask ROM microsecond busy wait for hardware settling.
-        // SAFETY: Calling ets_delay_us with duration in microseconds.
-        unsafe {
-            ets_delay_us(us);
-        }
+        rom_ets_delay_us(us);
     }
 }
 
@@ -2453,20 +5596,23 @@ mod tests {
             Err(FlashError::OutOfBounds)
         );
 
-        // 24-bit SPI NOR address cap at MAX_ROM_FLASH_SIZE (16 MiB, LOGIC-035).
-        assert_eq!(
-            validate_rom_read_bounds(MAX_ROM_FLASH_SIZE - 4, 4, MAX_ROM_FLASH_SIZE),
-            Ok(())
-        );
-        assert_eq!(
-            validate_rom_write_bounds(MAX_ROM_FLASH_SIZE - 4, 4, MAX_ROM_FLASH_SIZE),
-            Ok(())
-        );
-        assert_eq!(
-            validate_rom_erase_sector((MAX_ROM_FLASH_SIZE / 4096) - 1, MAX_ROM_FLASH_SIZE),
-            Ok(())
-        );
-        for oversized in [MAX_ROM_FLASH_SIZE + 1, 32 * 1024 * 1024, u32::MAX] {
+        // SPI NOR flash capacity cap at MAX_ROM_FLASH_SIZE (128 MiB), covering
+        // 32 MiB (C5) and 64 MiB (S3/P4) flash chips.
+        for valid_large in [32 * 1024 * 1024, 64 * 1024 * 1024, MAX_ROM_FLASH_SIZE] {
+            assert_eq!(
+                validate_rom_read_bounds(valid_large - 4, 4, valid_large),
+                Ok(())
+            );
+            assert_eq!(
+                validate_rom_write_bounds(valid_large - 4, 4, valid_large),
+                Ok(())
+            );
+            assert_eq!(
+                validate_rom_erase_sector((valid_large / 4096) - 1, valid_large),
+                Ok(())
+            );
+        }
+        for oversized in [MAX_ROM_FLASH_SIZE + 1, 256 * 1024 * 1024, u32::MAX] {
             assert_eq!(
                 validate_rom_read_bounds(0x8000, 32, oversized),
                 Err(FlashError::OutOfBounds)
@@ -2939,6 +6085,310 @@ mod tests {
         assert_eq!(
             busy_feeds,
             FLASH_WIP_MAX_POLLS / FLASH_WIP_WDT_FEED_INTERVAL
+        );
+    }
+
+    #[test]
+    fn dynamic_write_floor_blocks_writes_and_erases_below_table_plus_4k() {
+        assert_eq!(min_writable_flash_offset(0xD000), 0xE000);
+        let mut flash = MockFlash::<16>::with_capacity_bytes(4 * 1024 * 1024);
+        flash.set_write_floor(min_writable_flash_offset(0xD000));
+        assert_eq!(
+            flash.write(0xD000, &[0xAA, 0xBB, 0xCC, 0xDD]),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            flash.erase_sector(0xD000 / FLASH_SECTOR_SIZE_U32),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(flash.erase_sector(0xE000 / FLASH_SECTOR_SIZE_U32), Ok(()));
+        assert_eq!(flash.write(0xE000, &[0xAA, 0xBB, 0xCC, 0xDD]), Ok(()));
+    }
+
+    #[test]
+    fn nine_soc_mmu_layouts_and_entry_encoding() {
+        use crate::soc::{SocFamily, ALL_SOC_PROFILES, ESP32C6_PROFILE, ESP32P4_PROFILE};
+
+        assert_eq!(DPORT_PRO_CACHE_CTRL1_REG, 0x3FF0_0044);
+        assert_eq!(DPORT_PRO_CACHE_MASK_DROM0, 0x10);
+
+        assert_eq!(
+            mmu_layout_for_soc(SocFamily::Esp32S2).access,
+            MmuAccessKind::DirectTable { base: 0x6180_1000 }
+        );
+        assert_eq!(encode_mmu_entry(SocFamily::Esp32S2, 5), Ok(5 | (1 << 15)));
+        assert_eq!(mmu_layout_for_soc(SocFamily::Esp32S2).invalid_val, 1 << 14);
+
+        assert_eq!(
+            mmu_layout_for_soc(SocFamily::Esp32S3).access,
+            MmuAccessKind::DirectTable { base: 0x600C_5000 }
+        );
+        assert_eq!(encode_mmu_entry(SocFamily::Esp32S3, 0x123), Ok(0x123));
+        assert_eq!(mmu_layout_for_soc(SocFamily::Esp32S3).invalid_val, 1 << 14);
+
+        assert_eq!(encode_mmu_entry(SocFamily::Esp32C2, 0x3F), Ok(0x3F));
+        assert_eq!(
+            encode_mmu_entry(SocFamily::Esp32C2, 0x40),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(mmu_layout_for_soc(SocFamily::Esp32C2).invalid_val, 1 << 6);
+
+        assert_eq!(encode_mmu_entry(SocFamily::Esp32C3, 0xFF), Ok(0xFF));
+        assert_eq!(mmu_layout_for_soc(SocFamily::Esp32C3).invalid_val, 1 << 8);
+
+        assert_eq!(
+            mmu_layout_for_soc(SocFamily::Esp32C5).access,
+            MmuAccessKind::IndirectRegs {
+                content_reg: 0x6000_237C,
+                index_reg: 0x6000_2380
+            }
+        );
+        assert_eq!(encode_mmu_entry(SocFamily::Esp32C5, 7), Ok(7 | (1 << 10)));
+        assert_eq!(encode_mmu_entry(SocFamily::Esp32C6, 7), Ok(7 | (1 << 9)));
+        assert_eq!(encode_mmu_entry(SocFamily::Esp32H2, 7), Ok(7 | (1 << 9)));
+
+        assert_eq!(
+            mmu_layout_for_soc(SocFamily::Esp32P4).access,
+            MmuAccessKind::IndirectRegs {
+                content_reg: 0x5008_C37C,
+                index_reg: 0x5008_C380
+            }
+        );
+        assert_eq!(
+            encode_mmu_entry(SocFamily::Esp32P4, 0x7FF),
+            Ok(0x7FF | (1 << 12))
+        );
+        assert_eq!(
+            encode_mmu_entry(SocFamily::Esp32P4, 0x800),
+            Err(FlashError::OutOfBounds)
+        );
+
+        for prof in &ALL_SOC_PROFILES {
+            let layout = mmu_layout_for_soc(prof.family);
+            assert!(layout.entries >= 64);
+            assert!(encode_mmu_entry(prof.family, 0).is_ok());
+            assert!(mmu_slot_index_for_soc(prof, prof.drom0_start).is_some());
+        }
+
+        // Verify per-SoC MMU bounds validator for C6 (32 KiB) and P4 (64 KiB).
+        assert_eq!(
+            validate_rom_mmu_map_pages_for_soc(
+                0,
+                0x4200_8000,
+                0x8000,
+                2,
+                4 * 1024 * 1024,
+                &ESP32C6_PROFILE
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages_for_soc(
+                0,
+                0x4000_0000,
+                0x0,
+                4,
+                16 * 1024 * 1024,
+                &ESP32P4_PROFILE
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn nine_soc_efuse_layouts_key_purposes_and_lockouts() {
+        use crate::efuse_ecc::FlashCryptScheme;
+        use crate::soc::{SocFamily, ALL_SOC_PROFILES};
+
+        // Verify exact ESP-IDF v5.5 base, cmd_off, crypt_cnt, secure_boot_en,
+        // revoke, and secure_version fields for all 9 chips.
+        for prof in &ALL_SOC_PROFILES {
+            let l = efuse_layout_for_soc(prof.family);
+            assert_eq!(l.base, prof.efuse_base, "base mismatch for {}", prof.name);
+        }
+
+        let esp32 = efuse_layout_for_soc(SocFamily::Esp32);
+        assert_eq!(esp32.cmd_off, 0x104);
+        assert_eq!(
+            (
+                esp32.crypt_cnt_off,
+                esp32.crypt_cnt_mask,
+                esp32.crypt_cnt_shift
+            ),
+            (0x00, 0x7F, 20)
+        );
+        assert_eq!(
+            (
+                esp32.secure_version_off,
+                esp32.secure_version_max_bits,
+                esp32.secure_version_shift
+            ),
+            (0x88, 32, 0)
+        );
+        assert_eq!(
+            flash_crypt_scheme_for_soc(SocFamily::Esp32),
+            FlashCryptScheme::Esp32Aes256Cnt7
+        );
+
+        let c2 = efuse_layout_for_soc(SocFamily::Esp32C2);
+        assert_eq!(
+            (c2.conf_off, c2.cmd_off, c2.blk_num_mask),
+            (0x8C, 0x94, 0x3)
+        );
+        assert_eq!((c2.crypt_cnt_off, c2.crypt_cnt_shift), (0x30, 7));
+        assert_eq!(
+            (c2.secure_boot_en_off, c2.secure_boot_en_bit),
+            (0x30, 1 << 21)
+        );
+        assert_eq!(
+            (
+                c2.secure_version_off,
+                c2.secure_version_mask,
+                c2.secure_version_shift
+            ),
+            (0x30, 0xF, 22)
+        );
+        assert_eq!(key_purpose_field_for_soc(SocFamily::Esp32C2, 0), None);
+
+        let c5 = efuse_layout_for_soc(SocFamily::Esp32C5);
+        assert_eq!((c5.conf_off, c5.cmd_off), (0x1CC, 0x1D8));
+        assert_eq!((c5.crypt_cnt_off, c5.crypt_cnt_shift), (0x34, 16));
+        assert_eq!(
+            (c5.secure_boot_en_off, c5.secure_boot_en_bit),
+            (0x38, 1 << 25)
+        );
+        assert_eq!((c5.revoke_off, c5.revoke_shift), (0x34, 19));
+        assert_eq!(
+            (
+                c5.secure_version_off,
+                c5.secure_version_mask,
+                c5.secure_version_shift
+            ),
+            (0x3C, 0x1FF, 9)
+        );
+        assert_eq!(
+            key_purpose_field_for_soc(SocFamily::Esp32C5, 0),
+            Some((0x34, 0x1F, 22))
+        );
+        assert_eq!(
+            key_purpose_field_for_soc(SocFamily::Esp32C5, 5),
+            Some((0x38, 0x1F, 15))
+        );
+        assert_eq!(
+            flash_crypt_scheme_for_soc(SocFamily::Esp32C5),
+            FlashCryptScheme::KeyManagerXts
+        );
+
+        let s2 = efuse_layout_for_soc(SocFamily::Esp32S2);
+        assert_eq!(
+            (s2.secure_version_mask, s2.secure_version_shift),
+            (0xFFFF, 11)
+        );
+        assert_eq!(
+            key_purpose_field_for_soc(SocFamily::Esp32S2, 0),
+            Some((0x34, 0xF, 24))
+        );
+        assert_eq!(
+            key_purpose_field_for_soc(SocFamily::Esp32S2, 5),
+            Some((0x38, 0xF, 12))
+        );
+
+        let h2 = efuse_layout_for_soc(SocFamily::Esp32H2);
+        let p4 = efuse_layout_for_soc(SocFamily::Esp32P4);
+        assert_eq!((h2.secure_version_shift, p4.secure_version_shift), (9, 9));
+        assert_eq!(h2.dis_dl_icache_mask, 0);
+        assert_eq!(p4.dis_dl_icache_mask, 0);
+        assert_eq!(
+            flash_crypt_scheme_for_soc(SocFamily::Esp32P4),
+            FlashCryptScheme::KeyManagerXts
+        );
+
+        // S3 JTAG lockout spans DATA0 (DIS_PAD_JTAG) and DATA2 (DIS_USB_JTAG).
+        let all_lockouts = EfuseSecurityLockouts { bits: u8::MAX };
+        let s3_words = encode_lockout_words_for_soc(SocFamily::Esp32S3, all_lockouts);
+        assert_eq!(s3_words[1], (1 << 10) | (1 << 19) | (1 << 20));
+        assert_eq!(s3_words[2], 0x7 << 18);
+        assert_eq!(s3_words[3], 1 << 22);
+        assert_eq!(s3_words[4], (1 << 0) | (1 << 7));
+
+        // Host wrappers compile and return safe defaults.
+        rom_ets_delay_us(1);
+        assert_eq!(rom_rtc_get_reset_reason(CpuId::Pro), 1);
+        assert_eq!(rom_calc_rtc_memory_crc(0, 0), 0);
+        assert_eq!(rom_efuse_get_spiconfig(), 0);
+        rom_i2c_write_reg(0, 0, 0, 0);
+    }
+
+    #[test]
+    fn nine_soc_resolve_rtc_fast_crc_span_and_floor_bounds() {
+        use crate::soc::{
+            SocFamily, ALL_SOC_PROFILES, ESP32C2_PROFILE, ESP32C5_PROFILE, ESP32C6_PROFILE,
+            ESP32H2_PROFILE, ESP32P4_PROFILE, ESP32S3_PROFILE,
+        };
+
+        for prof in &ALL_SOC_PROFILES {
+            if let Some((low, high)) = prof.rtc_fast_iram {
+                let max_words = (high - low) / 4;
+                assert_ne!(low, 0);
+                assert_eq!(
+                    resolve_rtc_fast_crc_span(prof, 0, max_words - 1),
+                    Some((low, (max_words - 1) * 4))
+                );
+                assert_eq!(
+                    resolve_rtc_fast_crc_span(prof, 0, max_words),
+                    Some((low, max_words * 4))
+                );
+                assert_eq!(resolve_rtc_fast_crc_span(prof, 0, max_words + 1), None);
+                assert_eq!(resolve_rtc_fast_crc_span(prof, 1, max_words), None);
+                assert_eq!(resolve_rtc_fast_crc_span(prof, u32::MAX, 1), None);
+                assert_eq!(resolve_rtc_fast_crc_span(prof, 0, u32::MAX), None);
+            } else {
+                assert_eq!(prof.family, SocFamily::Esp32C2);
+                assert_eq!(resolve_rtc_fast_crc_span(prof, 0, 0x7FF), None);
+            }
+            // Per-SoC bootloader floor permits journal/boot writes at
+            // `bootloader_flash_offset` and rejects writes below it.
+            let boot_off = prof.bootloader_flash_offset;
+            assert_eq!(
+                validate_rom_write_bounds_with_floor(boot_off, 4096, 4 * 1024 * 1024, boot_off, 3),
+                Ok(())
+            );
+            if boot_off > 0 {
+                assert_eq!(
+                    validate_rom_write_bounds_with_floor(0, 4096, 4 * 1024 * 1024, boot_off, 3),
+                    Err(FlashError::OutOfBounds)
+                );
+            }
+        }
+
+        // Exact word-to-byte RTC fast RAM spans on crc32_le fallback SoCs.
+        assert_eq!(
+            resolve_rtc_fast_crc_span(&ESP32S3_PROFILE, 0, 0x7FF),
+            Some((0x600F_E000, 0x1FFC))
+        );
+        assert_eq!(resolve_rtc_fast_crc_span(&ESP32C2_PROFILE, 0, 0x7FF), None);
+        assert_eq!(
+            resolve_rtc_fast_crc_span(&ESP32C5_PROFILE, 0, 0x7FF),
+            Some((0x5000_0000, 0x1FFC))
+        );
+        assert_eq!(
+            resolve_rtc_fast_crc_span(&ESP32C6_PROFILE, 0, 0x7FF),
+            Some((0x5000_0000, 0x1FFC))
+        );
+        assert_eq!(resolve_rtc_fast_crc_span(&ESP32H2_PROFILE, 0, 0x7FF), None);
+        assert_eq!(
+            resolve_rtc_fast_crc_span(&ESP32H2_PROFILE, 0, 0x3FF),
+            Some((0x5000_0000, 0x0FFC))
+        );
+        assert_eq!(
+            resolve_rtc_fast_crc_span(&ESP32P4_PROFILE, 0, 0x7FF),
+            Some((0x5010_8000, 0x1FFC))
+        );
+
+        // Floor `0` allows Secure Boot v1 digest writes to sector 0.
+        assert_eq!(
+            validate_rom_write_bounds_with_floor(0, 192, 4 * 1024 * 1024, 0, 3),
+            Ok(())
         );
     }
 }

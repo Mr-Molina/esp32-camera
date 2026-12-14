@@ -2,7 +2,157 @@
 //!
 //! Compliant with IEEE 802.11i-2004, IEEE 802.11-2016, and RFC 2898.
 
-use crate::crypto::hash::{ct_eq, hmac_sha1_vector, hmac_sha256_vector, zeroize_bytes};
+use crate::crypto::hash::{
+    ct_eq, hmac_sha1_vector, hmac_sha256_vector, sha1, zeroize_bytes, zeroize_u32s,
+};
+
+const SHA1_IV: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+
+fn sha1_compress(state: &mut [u32; 5], block: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    for (i, &val) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | (!b & d), 0x5a827999u32),
+            20..=39 => (b ^ c ^ d, 0x6ed9eba1u32),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32),
+            _ => (b ^ c ^ d, 0xca62c1d6u32),
+        };
+        let t = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(val);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = t;
+    }
+    for (s, v) in state.iter_mut().zip([a, b, c, d, e].iter()) {
+        *s = s.wrapping_add(*v);
+    }
+    zeroize_u32s(&mut w);
+}
+
+/// Precomputed inner/outer SHA-1 pad compression states for HMAC-SHA1.
+struct HmacSha1Ctx {
+    ipad_state: [u32; 5],
+    opad_state: [u32; 5],
+}
+
+impl Drop for HmacSha1Ctx {
+    fn drop(&mut self) {
+        zeroize_u32s(&mut self.ipad_state);
+        zeroize_u32s(&mut self.opad_state);
+    }
+}
+
+impl HmacSha1Ctx {
+    fn new(key: &[u8]) -> Self {
+        let mut k = [0u8; 64];
+        if key.len() > 64 {
+            let mut digest = sha1(key);
+            k[..20].copy_from_slice(&digest);
+            zeroize_bytes(&mut digest);
+        } else {
+            k[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0u8; 64];
+        let mut opad = [0u8; 64];
+        for i in 0..64 {
+            ipad[i] = k[i] ^ 0x36;
+            opad[i] = k[i] ^ 0x5c;
+        }
+        let mut ipad_state = SHA1_IV;
+        let mut opad_state = SHA1_IV;
+        sha1_compress(&mut ipad_state, &ipad);
+        sha1_compress(&mut opad_state, &opad);
+        zeroize_bytes(&mut k);
+        zeroize_bytes(&mut ipad);
+        zeroize_bytes(&mut opad);
+        Self {
+            ipad_state,
+            opad_state,
+        }
+    }
+
+    fn hmac_digest_20(&self, data: &[u8; 20], out: &mut [u8; 20]) {
+        let mut s = self.ipad_state;
+        let mut block = [0u8; 64];
+        block[..20].copy_from_slice(data);
+        block[20] = 0x80;
+        block[56..64].copy_from_slice(&(672u64).to_be_bytes());
+        sha1_compress(&mut s, &block);
+
+        for (i, &w) in s.iter().enumerate() {
+            block[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        block[20] = 0x80;
+        block[21..56].fill(0);
+        s = self.opad_state;
+        sha1_compress(&mut s, &block);
+
+        for (i, &w) in s.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        zeroize_bytes(&mut block);
+        zeroize_u32s(&mut s);
+    }
+
+    fn hmac_two_slices(&self, a: &[u8], b: &[u8]) -> [u8; 20] {
+        let mut s = self.ipad_state;
+        let mut block = [0u8; 64];
+        let mut pos = 0usize;
+        let mut total_bytes = 64u64;
+        for slice in [a, b] {
+            for &byte in slice {
+                block[pos] = byte;
+                pos += 1;
+                total_bytes = total_bytes.saturating_add(1);
+                if pos == 64 {
+                    sha1_compress(&mut s, &block);
+                    pos = 0;
+                }
+            }
+        }
+        block[pos] = 0x80;
+        pos += 1;
+        if pos > 56 {
+            block[pos..64].fill(0);
+            sha1_compress(&mut s, &block);
+            block.fill(0);
+        } else {
+            block[pos..56].fill(0);
+        }
+        block[56..64].copy_from_slice(&(total_bytes.saturating_mul(8)).to_be_bytes());
+        sha1_compress(&mut s, &block);
+
+        for (i, &w) in s.iter().enumerate() {
+            block[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        block[20] = 0x80;
+        block[21..56].fill(0);
+        block[56..64].copy_from_slice(&(672u64).to_be_bytes());
+        s = self.opad_state;
+        sha1_compress(&mut s, &block);
+
+        let mut out = [0u8; 20];
+        for (i, &w) in s.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        zeroize_bytes(&mut block);
+        zeroize_u32s(&mut s);
+        out
+    }
+}
 
 /// Key derivation error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,16 +174,19 @@ pub fn pbkdf2_hmac_sha1(
         return Err(KdfError);
     }
 
+    let ctx = HmacSha1Ctx::new(passphrase);
     let mut block_idx = 1u32;
     let mut out_offset = 0;
 
     while out_offset < out.len() {
         let be_idx = block_idx.to_be_bytes();
-        let mut u = hmac_sha1_vector(passphrase, &[ssid, &be_idx]);
+        let mut u = ctx.hmac_two_slices(ssid, &be_idx);
         let mut f = u;
+        let mut next_u = [0u8; 20];
 
         for _ in 1..iterations {
-            u = hmac_sha1_vector(passphrase, &[&u]);
+            ctx.hmac_digest_20(&u, &mut next_u);
+            u = next_u;
             for (fb, ub) in f.iter_mut().zip(u.iter()) {
                 *fb ^= *ub;
             }
@@ -41,6 +194,7 @@ pub fn pbkdf2_hmac_sha1(
 
         let chunk = (out.len() - out_offset).min(20);
         out[out_offset..out_offset + chunk].copy_from_slice(&f[..chunk]);
+        zeroize_bytes(&mut next_u);
         zeroize_bytes(&mut u);
         zeroize_bytes(&mut f);
         out_offset += chunk;

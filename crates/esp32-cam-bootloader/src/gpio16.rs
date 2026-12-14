@@ -1,4 +1,5 @@
-//! Early GPIO 16 (PSRAM CS#) pull-up and output drive initialization.
+//! Early GPIO 16 (PSRAM CS#) pull-up and output drive initialization plus
+//! multi-SoC GPIO matrix helpers for strap inputs and custom SPI `WP` pins.
 //!
 //! Enforces Invariants 70, 71, and 72 by ensuring PSRAM chip select is held
 //! deasserted (high) during early boot stages, preventing bus floating and
@@ -6,6 +7,8 @@
 
 // DEVIATION R5-1: 28672-byte flash limit prevents >= 2.0 ensure/fn.
 // Approved by Jose Molina on 2026-12-12.
+
+use crate::soc::{SocFamily, SocProfile};
 
 /// IO MUX configuration register for GPIO 16 (`soc/io_mux_reg.h`).
 pub const IO_MUX_GPIO16_REG: u32 = 0x3FF4_904C;
@@ -159,6 +162,318 @@ pub trait GpioMmio {
         let _ = pin;
         None
     }
+
+    /// Configures `pin` as a digital input with internal pull-up or pull-down.
+    ///
+    /// # Errors
+    /// Returns [`crate::strap::StrapError::InvalidPin`] if `pin` is invalid or
+    /// reserved.
+    fn configure_strap_input(
+        &mut self,
+        pin: u8,
+        pull: crate::strap::StrapPullMode,
+    ) -> Result<(), crate::strap::StrapError> {
+        let _ = pull;
+        crate::soc::ensure(pin <= 39, crate::strap::StrapError::InvalidPin)?;
+        Ok(())
+    }
+
+    /// Routes a custom SPI flash `WP` pin for `QIO`/`QOUT` modes.
+    fn configure_spi_wp_pin(&mut self, pin: u8) {
+        let _ = pin;
+    }
+}
+
+/// Returns the ESP32 `IO_MUX` register address for `pin`, or `None`.
+#[must_use]
+pub const fn io_mux_reg_for_pin(pin: u8) -> Option<u32> {
+    const BASE: u32 = 0x3FF4_9000;
+    let off: u32 = match pin {
+        0 => 0x44,
+        1 => 0x88,
+        2 => 0x40,
+        3 => 0x84,
+        4 => 0x48,
+        5 => 0x6C,
+        12 => 0x34,
+        13 => 0x38,
+        14 => 0x30,
+        15 => 0x3C,
+        16 => 0x4C,
+        17 => 0x50,
+        18 => 0x70,
+        19 => 0x74,
+        21 => 0x7C,
+        22 => 0x80,
+        23 => 0x8C,
+        25 => 0x24,
+        26 => 0x28,
+        27 => 0x2C,
+        32 => 0x1C,
+        33 => 0x20,
+        34 => 0x14,
+        35 => 0x18,
+        36 => 0x04,
+        37 => 0x08,
+        38 => 0x0C,
+        39 => 0x10,
+        _ => return None,
+    };
+    Some(BASE + off)
+}
+
+/// Returns the `IO_MUX` register address for `pin` on any of the nine `SoCs`.
+#[must_use]
+pub const fn io_mux_reg_for_soc_pin(soc: &SocProfile, pin: u8) -> Option<u32> {
+    if matches!(soc.family, SocFamily::Esp32) {
+        return io_mux_reg_for_pin(pin);
+    }
+    let max_pin: u8 = match soc.family {
+        SocFamily::Esp32S2 => 46,
+        SocFamily::Esp32S3 => 48,
+        SocFamily::Esp32C2 => 20,
+        SocFamily::Esp32C3 => 21,
+        SocFamily::Esp32C5 => 28,
+        SocFamily::Esp32C6 => 30,
+        SocFamily::Esp32H2 => 27,
+        SocFamily::Esp32P4 => 54,
+        SocFamily::Esp32 => 39,
+    };
+    if pin > max_pin {
+        return None;
+    }
+    Some(soc.io_mux_base + 0x04 + 4 * (pin as u32))
+}
+
+/// Per-SoC GPIO matrix register offsets and `SIG_IN_SEL` bit position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpioMatrixLayout {
+    /// Byte offset of `GPIO_ENABLE_W1TC_REG` from `gpio_base`.
+    pub enable_w1tc_off: u32,
+    /// Byte offset of `GPIO_IN_REG` from `gpio_base`.
+    pub in_reg_off: u32,
+    /// Byte offset of `GPIO_FUNC0_IN_SEL_CFG_REG` from `gpio_base`.
+    pub func_in_sel_off: u32,
+    /// Byte offset of `GPIO_FUNC0_OUT_SEL_CFG_REG` from `gpio_base`.
+    pub func_out_sel_off: u32,
+    /// Bitmask for `GPIO_SIGn_IN_SEL` in `GPIO_FUNCn_IN_SEL_CFG_REG`.
+    pub sig_in_sel_bit: u32,
+    /// `MCU_SEL` field value selecting the GPIO function (`2` on ESP32, `1` else).
+    pub gpio_mcu_sel: u32,
+}
+
+/// Returns the GPIO matrix layout for `soc` (`periph_regs_v55.md` §3B).
+#[must_use]
+pub const fn gpio_matrix_layout_for_soc(soc: &SocProfile) -> GpioMatrixLayout {
+    match soc.family {
+        SocFamily::Esp32 => GpioMatrixLayout {
+            enable_w1tc_off: 0x28,
+            in_reg_off: 0x3C,
+            func_in_sel_off: 0x130,
+            func_out_sel_off: 0x530,
+            sig_in_sel_bit: 1 << 7,
+            gpio_mcu_sel: 2,
+        },
+        SocFamily::Esp32S2 | SocFamily::Esp32S3 | SocFamily::Esp32C6 | SocFamily::Esp32H2 => {
+            GpioMatrixLayout {
+                enable_w1tc_off: 0x28,
+                in_reg_off: 0x3C,
+                func_in_sel_off: 0x154,
+                func_out_sel_off: 0x554,
+                sig_in_sel_bit: 1 << 7,
+                gpio_mcu_sel: 1,
+            }
+        }
+        SocFamily::Esp32C2 | SocFamily::Esp32C3 => GpioMatrixLayout {
+            enable_w1tc_off: 0x28,
+            in_reg_off: 0x3C,
+            func_in_sel_off: 0x154,
+            func_out_sel_off: 0x554,
+            sig_in_sel_bit: 1 << 6,
+            gpio_mcu_sel: 1,
+        },
+        SocFamily::Esp32C5 => GpioMatrixLayout {
+            enable_w1tc_off: 0x3C,
+            in_reg_off: 0x64,
+            func_in_sel_off: 0x2D4,
+            func_out_sel_off: 0xAD4,
+            sig_in_sel_bit: 1 << 8,
+            gpio_mcu_sel: 1,
+        },
+        SocFamily::Esp32P4 => GpioMatrixLayout {
+            enable_w1tc_off: 0x28,
+            in_reg_off: 0x3C,
+            func_in_sel_off: 0x158,
+            func_out_sel_off: 0x558,
+            sig_in_sel_bit: 1 << 7,
+            gpio_mcu_sel: 1,
+        },
+    }
+}
+
+/// Returns `(SPIWP_IN_IDX, SPIWP_OUT_IDX)` for `soc`, or `None` on ESP32-P4
+/// where MSPI uses dedicated `IOMUX_MSPI` pads (`periph_regs_v55.md` §3C).
+#[must_use]
+pub const fn spi_wp_signal_indices_for_soc(soc: &SocProfile) -> Option<(u32, u32)> {
+    match soc.family {
+        SocFamily::Esp32 => Some((4, 4)),
+        SocFamily::Esp32S2 | SocFamily::Esp32S3 | SocFamily::Esp32C2 | SocFamily::Esp32C3 => {
+            Some((3, 3))
+        }
+        SocFamily::Esp32C5 => Some((60, 60)),
+        SocFamily::Esp32C6 | SocFamily::Esp32H2 => Some((124, 124)),
+        SocFamily::Esp32P4 => None,
+    }
+}
+
+/// Computed MMIO writes required to route a custom SPI flash `WP` pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpiWpPinRegs {
+    /// Target pad `IO_MUX` register address.
+    pub io_mux_reg: u32,
+    /// `IO_MUX` configuration word (`MCU_SEL | DRV=2 | FUN_IE | FUN_PU`).
+    pub io_mux_val: u32,
+    /// `GPIO_FUNC<wp_in>_IN_SEL_CFG_REG` address.
+    pub func_in_sel_reg: u32,
+    /// Value (`SIG_IN_SEL | pin`) written to `func_in_sel_reg`.
+    pub func_in_sel_val: u32,
+    /// `GPIO_FUNC<pin>_OUT_SEL_CFG_REG` address.
+    pub func_out_sel_reg: u32,
+    /// Value (`SPIWP_OUT_IDX`) written to `func_out_sel_reg`.
+    pub func_out_sel_val: u32,
+}
+
+/// Computes the `IO_MUX` and GPIO matrix register writes to route SPI flash
+/// `WP` onto `pin` for `soc`, or `None` if unsupported/out-of-range.
+#[must_use]
+pub const fn spi_wp_pin_regs_for_soc(soc: &SocProfile, pin: u8) -> Option<SpiWpPinRegs> {
+    let Some(io_mux_reg) = io_mux_reg_for_soc_pin(soc, pin) else {
+        return None;
+    };
+    let Some((wp_in_idx, wp_out_idx)) = spi_wp_signal_indices_for_soc(soc) else {
+        return None;
+    };
+    let layout = gpio_matrix_layout_for_soc(soc);
+    let io_mux_val = (layout.gpio_mcu_sel << 12) | (2u32 << 10) | (1u32 << 9) | (1u32 << 8);
+    let func_in_sel_reg = soc.gpio_base + layout.func_in_sel_off + 4 * wp_in_idx;
+    let func_in_sel_val = layout.sig_in_sel_bit | (pin as u32);
+    let func_out_sel_reg = soc.gpio_base + layout.func_out_sel_off + 4 * (pin as u32);
+    Some(SpiWpPinRegs {
+        io_mux_reg,
+        io_mux_val,
+        func_in_sel_reg,
+        func_in_sel_val,
+        func_out_sel_reg,
+        func_out_sel_val: wp_out_idx,
+    })
+}
+
+/// Computed MMIO writes required to configure a strap GPIO as a pulled input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpioInputPullRegs {
+    /// Target pad `IO_MUX` register address.
+    pub io_mux_reg: u32,
+    /// `IO_MUX` configuration word (`MCU_SEL | FUN_IE | pull`).
+    pub io_mux_val: u32,
+    /// `GPIO_ENABLE_W1TC_REG` or `GPIO_ENABLE1_W1TC_REG` address.
+    pub enable_w1tc_reg: u32,
+    /// Bitmask written to `enable_w1tc_reg`.
+    pub enable_w1tc_bit: u32,
+}
+
+/// Computes the `IO_MUX` and `GPIO_ENABLE_W1TC` register writes to configure
+/// `pin` on `soc` as a digital input with internal pull-up or pull-down.
+///
+/// # Errors
+/// Returns [`crate::strap::StrapError::InvalidPin`] if `pin` has no valid
+/// `IO_MUX` pad on `soc`.
+pub fn gpio_input_pull_regs_for_soc(
+    soc: &SocProfile,
+    pin: u8,
+    pull: crate::strap::StrapPullMode,
+) -> Result<GpioInputPullRegs, crate::strap::StrapError> {
+    let io_mux_reg =
+        io_mux_reg_for_soc_pin(soc, pin).ok_or(crate::strap::StrapError::InvalidPin)?;
+    let layout = gpio_matrix_layout_for_soc(soc);
+    let pull_bit = match pull {
+        crate::strap::StrapPullMode::PullUp => 1u32 << 8,
+        crate::strap::StrapPullMode::PullDown => 1u32 << 7,
+    };
+    let io_mux_val = (layout.gpio_mcu_sel << 12) | (1u32 << 9) | pull_bit;
+    let (enable_w1tc_reg, enable_w1tc_bit) = if pin < 32 {
+        (soc.gpio_base + layout.enable_w1tc_off, 1u32 << pin)
+    } else {
+        (
+            soc.gpio_base + layout.enable_w1tc_off + 0x0C,
+            1u32 << (pin - 32),
+        )
+    };
+    crate::soc::ensure(
+        io_mux_reg.trailing_zeros() >= 2,
+        crate::strap::StrapError::InvalidPin,
+    )?;
+    crate::soc::ensure(
+        enable_w1tc_reg.trailing_zeros() >= 2,
+        crate::strap::StrapError::InvalidPin,
+    )?;
+    Ok(GpioInputPullRegs {
+        io_mux_reg,
+        io_mux_val,
+        enable_w1tc_reg,
+        enable_w1tc_bit,
+    })
+}
+
+/// Routes custom SPI flash `WP` onto `pin` through `IO_MUX` and the GPIO
+/// matrix for `soc` using volatile MMIO.
+// DEVIATION R8-8: Target MMIO helpers are target-arch gated.
+// Approved by Jose Molina on 2026-12-13.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub(crate) fn configure_spi_wp_pin_mmio(soc: &SocProfile, pin: u8) {
+    let Some(regs) = spi_wp_pin_regs_for_soc(soc, pin) else {
+        return;
+    };
+    // DEVIATION R9-1: Volatile IO_MUX and GPIO matrix writes for SPI WP.
+    // Approved by Jose Molina on 2026-12-13.
+    // DEVIATION R9-2: Raw pointer casts to verified IO_MUX/GPIO registers.
+    // Approved by Jose Molina on 2026-12-13.
+    // JUSTIFICATION: Route custom SPI flash WP pin for QIO/QOUT flash mode.
+    // SAFETY: Register addresses are derived from `spi_wp_pin_regs_for_soc`
+    // for a validated pin and verified 4-byte-aligned SoC apertures.
+    unsafe {
+        core::ptr::write_volatile(regs.io_mux_reg as *mut u32, regs.io_mux_val);
+        core::ptr::write_volatile(regs.func_in_sel_reg as *mut u32, regs.func_in_sel_val);
+        core::ptr::write_volatile(regs.func_out_sel_reg as *mut u32, regs.func_out_sel_val);
+    }
+}
+
+/// Configures `pin` on `soc` as a digital input with internal pull-up or
+/// pull-down using volatile MMIO.
+///
+/// # Errors
+/// Returns [`crate::strap::StrapError::InvalidPin`] if `pin` has no valid
+/// `IO_MUX` pad on `soc`.
+// DEVIATION R8-8: Target MMIO helpers are target-arch gated.
+// Approved by Jose Molina on 2026-12-13.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub(crate) fn configure_gpio_input_pull_mmio(
+    soc: &SocProfile,
+    pin: u8,
+    pull: crate::strap::StrapPullMode,
+) -> Result<(), crate::strap::StrapError> {
+    let regs = gpio_input_pull_regs_for_soc(soc, pin, pull)?;
+    // DEVIATION R9-1: Volatile MMIO write to IO_MUX and GPIO_ENABLE_W1TC.
+    // Approved by Jose Molina on 2026-12-13.
+    // DEVIATION R9-2: Raw pointer casts to verified IO_MUX/GPIO registers.
+    // Approved by Jose Molina on 2026-12-13.
+    // JUSTIFICATION: Configure strap pin as pulled digital input.
+    // SAFETY: `regs.io_mux_reg` and `regs.enable_w1tc_reg` are verified
+    // 4-byte-aligned MMIO registers for a validated SoC pin.
+    unsafe {
+        core::ptr::write_volatile(regs.enable_w1tc_reg as *mut u32, regs.enable_w1tc_bit);
+        core::ptr::write_volatile(regs.io_mux_reg as *mut u32, regs.io_mux_val);
+    }
+    Ok(())
 }
 
 /// Returns `true` if `pin` is a safe ESP32 user GPIO for boot strap sampling
@@ -289,12 +604,6 @@ pub struct XtensaGpioMmio {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-/// Target hardware GPIO MMIO type alias for Xtensa and RISC-V builds.
-// DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO type alias.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub type TargetGpioMmio = XtensaGpioMmio;
-
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO impl.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
@@ -334,6 +643,8 @@ impl GpioMmio for XtensaGpioMmio {
     fn read_u32(&self, reg: Gpio16ReadReg) -> u32 {
         // DEVIATION R9-1: Volatile MMIO read of verified APB GPIO/eFuse reg.
         // Approved by Jose Molina on 2026-12-12.
+        // DEVIATION R9-2: Raw pointer cast to verified APB GPIO/eFuse reg.
+        // Approved by Jose Molina on 2026-12-13.
         // JUSTIFICATION: Reading verified readable hardware MMIO registers on
         // physical Xtensa SoC during early GPIO 16 (PSRAM CS#) initialization.
         // SAFETY: `Gpio16ReadReg` is a closed `#[repr(u32)]` enum verified at
@@ -346,6 +657,8 @@ impl GpioMmio for XtensaGpioMmio {
     fn write_u32(&mut self, reg: Gpio16WriteReg, val: u32) {
         // DEVIATION R9-1: Volatile MMIO write of verified APB GPIO reg.
         // Approved by Jose Molina on 2026-12-12.
+        // DEVIATION R9-2: Raw pointer cast to verified APB GPIO reg.
+        // Approved by Jose Molina on 2026-12-13.
         // JUSTIFICATION: Writing verified writable hardware MMIO registers on
         // physical Xtensa SoC during early GPIO 16 (PSRAM CS#) initialization.
         // SAFETY: `Gpio16WriteReg` is a closed `#[repr(u32)]` enum verified at
@@ -359,6 +672,8 @@ impl GpioMmio for XtensaGpioMmio {
     fn set_gpio16_out_high(&mut self) {
         // DEVIATION R9-1: Volatile MMIO write to GPIO_OUT_W1TS_REG.
         // Approved by Jose Molina on 2026-12-12.
+        // DEVIATION R9-2: Raw pointer cast to GPIO_OUT_W1TS_REG.
+        // Approved by Jose Molina on 2026-12-13.
         // JUSTIFICATION: Pre-latching GPIO 16 high via the write-only W1TS
         // register before enabling the output driver.
         // SAFETY: `GPIO_OUT_W1TS_REG` is compile-time-verified 4-byte-aligned
@@ -371,12 +686,32 @@ impl GpioMmio for XtensaGpioMmio {
     fn set_gpio16_output_enable(&mut self) {
         // DEVIATION R9-1: Volatile MMIO write to GPIO_ENABLE_W1TS_REG.
         // Approved by Jose Molina on 2026-12-12.
+        // DEVIATION R9-2: Raw pointer cast to GPIO_ENABLE_W1TS_REG.
+        // Approved by Jose Molina on 2026-12-13.
         // JUSTIFICATION: Enabling the GPIO 16 output driver via the write-only
         // W1TS register after pre-latching the output high.
         // SAFETY: `GPIO_ENABLE_W1TS_REG` is compile-time-verified
         // 4-byte-aligned APB MMIO; writing only `GPIO16_BIT` (`1 << 16`) cannot
         // affect any other GPIO pin.
         unsafe { core::ptr::write_volatile(GPIO_ENABLE_W1TS_REG as *mut u32, GPIO16_BIT) }
+    }
+
+    fn configure_strap_input(
+        &mut self,
+        pin: u8,
+        pull: crate::strap::StrapPullMode,
+    ) -> Result<(), crate::strap::StrapError> {
+        let rdata3 = self.read_u32(Gpio16ReadReg::EfuseBlk0Rdata3);
+        let pkg_ver = crate::clock_spi_psram::decode_efuse_pkg_ver(rdata3);
+        crate::soc::ensure(
+            is_valid_strap_gpio(pin, pkg_ver),
+            crate::strap::StrapError::InvalidPin,
+        )?;
+        configure_gpio_input_pull_mmio(&crate::soc::ACTIVE_SOC, pin, pull)
+    }
+
+    fn configure_spi_wp_pin(&mut self, pin: u8) {
+        configure_spi_wp_pin_mmio(&crate::soc::ACTIVE_SOC, pin);
     }
 
     fn read_gpio_level(&mut self, pin: u8) -> Option<bool> {
@@ -389,6 +724,8 @@ impl GpioMmio for XtensaGpioMmio {
             let bit = 1u32 << pin;
             // DEVIATION R9-1: Volatile MMIO R/W on GPIO bank 0 strap pin.
             // Approved by Jose Molina on 2026-12-12.
+            // DEVIATION R9-2: Raw pointer casts to GPIO bank 0 registers.
+            // Approved by Jose Molina on 2026-12-13.
             // JUSTIFICATION: Clear output enable for the strap pin and sample
             // its input register bit on physical Xtensa hardware.
             // SAFETY: `GPIO_ENABLE_W1TC_REG` and `GPIO_IN_REG` are
@@ -403,6 +740,8 @@ impl GpioMmio for XtensaGpioMmio {
             let bit = 1u32 << (pin - 32);
             // DEVIATION R9-1: Volatile MMIO R/W on GPIO bank 1 strap pin.
             // Approved by Jose Molina on 2026-12-12.
+            // DEVIATION R9-2: Raw pointer casts to GPIO bank 1 registers.
+            // Approved by Jose Molina on 2026-12-13.
             // JUSTIFICATION: Clear output enable for the strap pin in bank 1
             // and sample its input register bit on physical Xtensa hardware.
             // SAFETY: `GPIO_ENABLE1_W1TC_REG` and `GPIO_IN1_REG` are
@@ -438,6 +777,10 @@ mod tests {
     use super::*;
 
     use crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG;
+    use crate::soc::{
+        ESP32C2_PROFILE, ESP32C3_PROFILE, ESP32C5_PROFILE, ESP32C6_PROFILE, ESP32H2_PROFILE,
+        ESP32P4_PROFILE, ESP32S2_PROFILE, ESP32S3_PROFILE, ESP32_PROFILE,
+    };
 
     /// Encodes a 4-bit package version into an `EFUSE_BLK0_RDATA3` word
     /// (`[11:9]` low 3 bits, bit 2 = ECO3 4th bit).
@@ -587,8 +930,7 @@ mod tests {
         }
 
         // Case 1: Deep-sleep wake where GPIO16 is latched high by RTC digital
-        // hold
-        // while digital GPIO registers start cleared.
+        // hold while digital GPIO registers start cleared.
         let mut deep_sleep_wake = PadStateMock {
             efuse_rdata3: rdata3_for_pkg(0),
             rtc_pad_hold: GPIO16_DIG_PAD_HOLD_BIT | (1 << 10),
@@ -719,6 +1061,7 @@ mod tests {
         assert!(!prod_src.contains("pub fn release_psram_cs_hold"));
         assert!(!prod_src.contains("RtcCntlHoldForce"));
         assert!(prod_src.contains("pub fn init_gpio16_xtensa(mmio: &mut XtensaGpioMmio)"));
+        assert!(prod_src.contains("configure_spi_wp_pin_mmio(&crate::soc::ACTIVE_SOC, pin)"));
     }
 
     #[test]
@@ -735,8 +1078,8 @@ mod tests {
             assert!(!is_valid_strap_gpio(pin, 0));
             assert!(!is_valid_strap_gpio(pin, 5));
         }
-        // GPIO 16 is rejected on PSRAM CS# packages (0, 1, 7), allowed on
-        // others.
+        // GPIO 16 is rejected on PSRAM CS# packages (0, 1, 7) and allowed on
+        // packages where it is not PSRAM CS# (e.g. 5).
         assert!(!is_valid_strap_gpio(16, 0));
         assert!(!is_valid_strap_gpio(16, 1));
         assert!(!is_valid_strap_gpio(16, 7));
@@ -744,25 +1087,57 @@ mod tests {
     }
 
     #[test]
-    fn gpio16_reg_tables_and_mmio_bounds_are_valid() {
-        let _ = verified_apb_mmio_addr(GPIO_OUT_W1TS_REG);
-        let _ = verified_apb_mmio_addr(GPIO_ENABLE_W1TS_REG);
-        let _ = verified_apb_mmio_addr(GPIO_ENABLE_W1TC_REG);
-        let _ = verified_apb_mmio_addr(GPIO_ENABLE1_W1TC_REG);
-        let _ = verified_apb_mmio_addr(GPIO_IN_REG);
-        let _ = verified_apb_mmio_addr(GPIO_IN1_REG);
+    fn test_spi_wp_pin_regs_and_input_pull_across_all_nine_socs() {
+        let esp32_wp = spi_wp_pin_regs_for_soc(&ESP32_PROFILE, 2).expect("esp32 wp");
+        assert_eq!(esp32_wp.io_mux_reg, 0x3FF4_9040);
+        assert_eq!(esp32_wp.io_mux_val, 0x2B00);
+        assert_eq!(esp32_wp.func_in_sel_reg, 0x3FF4_4130 + 4 * 4);
+        assert_eq!(esp32_wp.func_in_sel_val, (1 << 7) | 2);
+        assert_eq!(esp32_wp.func_out_sel_reg, 0x3FF4_4530 + 2 * 4);
+        assert_eq!(esp32_wp.func_out_sel_val, 4);
 
-        for reg in Gpio16ReadReg::ALL {
-            let addr = verified_apb_mmio_addr(reg.addr());
-            assert_eq!(addr, reg as u32);
-            assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
-        }
+        let s3_wp = spi_wp_pin_regs_for_soc(&ESP32S3_PROFILE, 14).expect("s3 wp");
+        assert_eq!(s3_wp.io_mux_reg, 0x6000_9004 + 14 * 4);
+        assert_eq!(s3_wp.func_in_sel_reg, 0x6000_4154 + 3 * 4);
+        assert_eq!(s3_wp.func_out_sel_val, 3);
 
-        for reg in Gpio16WriteReg::ALL {
-            let addr = verified_apb_mmio_addr(reg.addr());
-            assert_eq!(addr, reg as u32);
-            assert_ne!(addr, crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG);
-            assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
-        }
+        let c2_wp = spi_wp_pin_regs_for_soc(&ESP32C2_PROFILE, 7).expect("c2 wp");
+        assert_eq!(c2_wp.func_in_sel_val, (1 << 6) | 7);
+        let c3_wp = spi_wp_pin_regs_for_soc(&ESP32C3_PROFILE, 7).expect("c3 wp");
+        assert_eq!(c3_wp.func_in_sel_val, (1 << 6) | 7);
+        let s2_wp = spi_wp_pin_regs_for_soc(&ESP32S2_PROFILE, 10).expect("s2 wp");
+        assert_eq!(s2_wp.func_out_sel_val, 3);
+
+        let c5_wp = spi_wp_pin_regs_for_soc(&ESP32C5_PROFILE, 12).expect("c5 wp");
+        assert_eq!(c5_wp.func_in_sel_reg, 0x6009_12D4 + 60 * 4);
+        assert_eq!(c5_wp.func_in_sel_val, (1 << 8) | 12);
+        assert_eq!(c5_wp.func_out_sel_reg, 0x6009_1AD4 + 12 * 4);
+        assert_eq!(c5_wp.func_out_sel_val, 60);
+
+        let c6_wp = spi_wp_pin_regs_for_soc(&ESP32C6_PROFILE, 15).expect("c6 wp");
+        assert_eq!(c6_wp.func_in_sel_reg, 0x6009_1154 + 124 * 4);
+        assert_eq!(c6_wp.func_out_sel_val, 124);
+        let h2_wp = spi_wp_pin_regs_for_soc(&ESP32H2_PROFILE, 15).expect("h2 wp");
+        assert_eq!(h2_wp.func_out_sel_val, 124);
+
+        // ESP32-P4 uses dedicated IOMUX_MSPI pads, not GPIO matrix routing.
+        assert!(spi_wp_pin_regs_for_soc(&ESP32P4_PROFILE, 10).is_none());
+
+        // Pure input-pull register calculation validates pin bounds and offsets.
+        let c5_in =
+            gpio_input_pull_regs_for_soc(&ESP32C5_PROFILE, 10, crate::strap::StrapPullMode::PullUp)
+                .expect("c5 pin 10");
+        assert_eq!(c5_in.io_mux_reg, 0x6009_0004 + 10 * 4);
+        assert_eq!(c5_in.io_mux_val, (1 << 12) | (1 << 9) | (1 << 8));
+        assert_eq!(c5_in.enable_w1tc_reg, 0x6009_103C);
+        assert_eq!(c5_in.enable_w1tc_bit, 1 << 10);
+        assert_eq!(
+            gpio_input_pull_regs_for_soc(
+                &ESP32C2_PROFILE,
+                25,
+                crate::strap::StrapPullMode::PullDown
+            ),
+            Err(crate::strap::StrapError::InvalidPin)
+        );
     }
 }

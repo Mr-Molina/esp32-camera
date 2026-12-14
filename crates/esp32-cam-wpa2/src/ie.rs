@@ -39,6 +39,18 @@ pub const WPA_KEY_MGMT_NONE: u32 = 0x10;
 pub const WPA_KEY_MGMT_FT_PSK: u32 = 0x40;
 pub const WPA_KEY_MGMT_IEEE8021X_SHA256: u32 = 0x80;
 pub const WPA_KEY_MGMT_PSK_SHA256: u32 = 0x100;
+pub const WPA_KEY_MGMT_SAE: u32 = 0x400;
+pub const WPA_KEY_MGMT_FT_SAE: u32 = 0x800;
+pub const WPA_KEY_MGMT_OWE: u32 = 0x1000;
+pub const WPA_KEY_MGMT_SAE_PK: u32 = 0x2000;
+pub const WPA_KEY_MGMT_IEEE8021X_SUITE_B_192: u32 = 0x4000;
+
+/// RSNXE capability bit 5 (octet 0): SAE Hash-to-Element (H2E) supported.
+pub const RSNXE_CAPA_SAE_H2E: u8 = 0x20;
+/// RSNXE capability bit 6 (octet 0): SAE-PK supported.
+pub const RSNXE_CAPA_SAE_PK: u8 = 0x40;
+/// IEEE 802.11 Element ID Extension for RFC 8110 Diffie-Hellman Parameter Element.
+pub const IE_EXT_OWE_DH_PARAM: u8 = 32;
 
 const OUI_RSN: [u8; 3] = [0x00, 0x0F, 0xAC];
 const OUI_WPA: [u8; 3] = [0x00, 0x50, 0xF2];
@@ -56,12 +68,17 @@ const RSN_CIPHERS: [(u32, u8); 10] = [
     (WPA_CIPHER_AES_GMAC_256, 12),
 ];
 
-const RSN_AKMS: [(u32, u8); 5] = [
+const RSN_AKMS: [(u32, u8); 10] = [
     (WPA_KEY_MGMT_IEEE8021X, 1),
     (WPA_KEY_MGMT_PSK, 2),
     (WPA_KEY_MGMT_FT_PSK, 4),
     (WPA_KEY_MGMT_IEEE8021X_SHA256, 5),
     (WPA_KEY_MGMT_PSK_SHA256, 6),
+    (WPA_KEY_MGMT_SAE, 8),
+    (WPA_KEY_MGMT_FT_SAE, 9),
+    (WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, 12),
+    (WPA_KEY_MGMT_OWE, 18),
+    (WPA_KEY_MGMT_SAE_PK, 24),
 ];
 
 const WPA_CIPHERS: [(u32, u8); 5] = [
@@ -440,6 +457,93 @@ pub fn parse_key_data_kdes(key_data: &[u8]) -> Result<ParsedKeyData<'_>, IeError
         pos += total;
     }
     Ok(parsed)
+}
+
+/// Generates an IEEE 802.11 RSN IE supporting multiple AKM suites (e.g. WPA2/WPA3 Transition Mode).
+pub fn gen_rsn_ie_multi_akm(
+    pairwise: u32,
+    group: u32,
+    akms: &[u32],
+    rsn_caps: u16,
+    mgmt_group: u32,
+    out: &mut [u8],
+) -> Result<usize, IeError> {
+    if akms.is_empty() || akms.len() > 4 {
+        return Err(IeError);
+    }
+    let gb = lookup_suite(&RSN_CIPHERS, group).ok_or(IeError)?;
+    let pb = lookup_suite(&RSN_CIPHERS, pairwise).ok_or(IeError)?;
+    let mb = if mgmt_group != 0 {
+        Some(lookup_suite(&RSN_CIPHERS, mgmt_group).ok_or(IeError)?)
+    } else {
+        None
+    };
+    let total = 18 + akms.len() * 4 + if mb.is_some() { 6 } else { 0 };
+    if out.len() < total {
+        return Err(IeError);
+    }
+    out[..4].copy_from_slice(&[0x30, (total - 2) as u8, 0x01, 0x00]);
+    out[4..8].copy_from_slice(&[OUI_RSN[0], OUI_RSN[1], OUI_RSN[2], gb]);
+    out[8..10].copy_from_slice(&[0x01, 0x00]);
+    out[10..14].copy_from_slice(&[OUI_RSN[0], OUI_RSN[1], OUI_RSN[2], pb]);
+    out[14..16].copy_from_slice(&(akms.len() as u16).to_le_bytes());
+    let mut off = 16;
+    for &akm in akms {
+        let ab = lookup_suite(&RSN_AKMS, akm).ok_or(IeError)?;
+        out[off..off + 4].copy_from_slice(&[OUI_RSN[0], OUI_RSN[1], OUI_RSN[2], ab]);
+        off += 4;
+    }
+    out[off..off + 2].copy_from_slice(&rsn_caps.to_le_bytes());
+    off += 2;
+    if let Some(m) = mb {
+        out[off..off + 2].copy_from_slice(&[0x00, 0x00]);
+        out[off + 2..off + 6].copy_from_slice(&[OUI_RSN[0], OUI_RSN[1], OUI_RSN[2], m]);
+    }
+    Ok(total)
+}
+
+/// Builds an IEEE 802.11 RSNXE (Tag 244) advertising SAE H2E capability.
+pub fn build_rsnxe_h2e(capa: u8, out: &mut [u8]) -> Result<usize, IeError> {
+    if out.len() < 3 {
+        return Err(IeError);
+    }
+    out[0] = 244;
+    out[1] = 1;
+    out[2] = capa;
+    Ok(3)
+}
+
+/// Builds an RFC 8110 Diffie-Hellman Parameter Element (Tag 255, Ext ID 32).
+pub fn build_owe_dh_ie(group: u16, pubkey: &[u8], out: &mut [u8]) -> Result<usize, IeError> {
+    if pubkey.is_empty() || pubkey.len() > 250 {
+        return Err(IeError);
+    }
+    let ie_len = 3 + pubkey.len();
+    let total = 2 + ie_len;
+    if out.len() < total {
+        return Err(IeError);
+    }
+    out[0] = 255;
+    out[1] = ie_len as u8;
+    out[2] = IE_EXT_OWE_DH_PARAM;
+    out[3..5].copy_from_slice(&group.to_le_bytes());
+    out[5..5 + pubkey.len()].copy_from_slice(pubkey);
+    Ok(total)
+}
+
+/// Parses an RFC 8110 Diffie-Hellman Parameter Element (Tag 255, Ext ID 32).
+///
+/// Returns `(group, pubkey_slice)`.
+pub fn parse_owe_dh_ie(ie: &[u8]) -> Result<(u16, &[u8]), IeError> {
+    if ie.len() < 6 || ie[0] != 255 {
+        return Err(IeError);
+    }
+    let len = ie[1] as usize;
+    if ie.len() != 2 + len || len < 4 || ie[2] != IE_EXT_OWE_DH_PARAM {
+        return Err(IeError);
+    }
+    let group = u16::from_le_bytes([ie[3], ie[4]]);
+    Ok((group, &ie[5..2 + len]))
 }
 
 #[cfg(test)]

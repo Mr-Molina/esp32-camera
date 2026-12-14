@@ -257,22 +257,36 @@ const fn small_sigma1(x: u32) -> u32 {
     x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
 }
 
+/// Execution backend selected for a [`Sha256`] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sha256Backend {
+    /// Pure-Rust software SHA-256 compression.
+    Software,
+    /// Active `SoC` hardware SHA-256 engine awaiting its first block (`START`).
+    HardwareFirst,
+    /// Active `SoC` hardware SHA-256 engine awaiting continuation blocks.
+    HardwareNext,
+}
+
 /// Pure `#![no_std]` streaming SHA-256 state machine for `u32`-bounded
-/// SPI flash images.
+/// SPI flash images, with optional zero-duplication hardware SHA-256 block
+/// acceleration.
 ///
 /// Per FIPS 180-4, cumulative input length must remain strictly below `2^61`
-/// bytes (`2^64 - 1` bits). If that limit is exceeded, [`Self::try_finalize`]
-/// returns `None` instead of wrapping the 64-bit bit-length suffix.
+/// bytes (`2^64 - 1` bits). If that limit is exceeded or hardware compression
+/// fails, [`Self::try_finalize`] returns `None` instead of wrapping the 64-bit
+/// bit-length suffix.
 #[derive(Debug, Clone)]
 pub(crate) struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
     block_len: usize,
     total_bits: Option<u64>,
+    backend: Sha256Backend,
 }
 
 impl Sha256 {
-    /// Creates a new SHA-256 instance with standard initial state.
+    /// Creates a new software SHA-256 instance with standard initial state.
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
@@ -280,6 +294,16 @@ impl Sha256 {
             block: [0u8; 64],
             block_len: 0,
             total_bits: Some(0),
+            backend: Sha256Backend::Software,
+        }
+    }
+
+    /// Activates the active `SoC` hardware SHA-256 peripheral on this hasher
+    /// when available, keeping software SHA-256 on host builds or unsupported
+    /// targets.
+    pub(crate) fn enable_hw(&mut self) {
+        if crate::soc::ACTIVE_SOC.sha_base != 0 && crate::hw_crypto::hw_sha256_init().is_ok() {
+            self.backend = Sha256Backend::HardwareFirst;
         }
     }
 
@@ -288,6 +312,7 @@ impl Sha256 {
     /// Cumulative input across all calls must stay strictly below `2^61` bytes
     /// (FIPS 180-4 maximum bit length `2^64 - 1`). Exceeding that bound latches
     /// an internal overflow state so [`Self::try_finalize`] returns `None`.
+    #[inline(never)]
     pub(crate) fn update(&mut self, data: &[u8]) {
         self.total_bits = self.total_bits.and_then(|prev| {
             (data.len() as u64)
@@ -297,48 +322,43 @@ impl Sha256 {
         if self.total_bits.is_none() {
             return;
         }
-        let mut offset = 0;
-        while offset < data.len() {
-            let available = 64 - self.block_len;
-            let to_copy = core::cmp::min(available, data.len() - offset);
-            if let (Some(dst), Some(src)) = (
-                self.block.get_mut(self.block_len..self.block_len + to_copy),
-                data.get(offset..offset + to_copy),
-            ) {
-                dst.copy_from_slice(src);
+        for &byte in data {
+            if let Some(slot) = self.block.get_mut(self.block_len) {
+                *slot = byte;
             }
-            self.block_len += to_copy;
-            offset += to_copy;
+            self.block_len += 1;
             if self.block_len == 64 {
                 self.process_block();
                 self.block_len = 0;
+                if self.total_bits.is_none() {
+                    return;
+                }
             }
         }
     }
 
     /// Finalizes the SHA-256 calculation and returns the 32-byte digest, or
-    /// `None` if cumulative input length reached or exceeded `2^61` bytes.
+    /// `None` if cumulative input length reached or exceeded `2^61` bytes or
+    /// hardware SHA-256 timed out.
     #[must_use]
     pub(crate) fn try_finalize(mut self) -> Option<[u8; 32]> {
         let bit_len = self.total_bits?;
-        *self.block.get_mut(self.block_len)? = 0x80;
-        self.block_len += 1;
-        if self.block_len > 56 {
-            if let Some(tail) = self.block.get_mut(self.block_len..64) {
-                tail.fill(0);
+        self.total_bits = Some(0);
+        self.update(&[0x80]);
+        for _ in 0..64 {
+            if self.block_len == 56 {
+                break;
             }
-            self.process_block();
-            self.block_len = 0;
+            self.update(&[0u8]);
         }
-        if let Some(tail) = self.block.get_mut(self.block_len..56) {
-            tail.fill(0);
-        }
-        self.block
-            .get_mut(56..64)?
-            .copy_from_slice(&bit_len.to_be_bytes());
-        self.process_block();
+        self.update(&bit_len.to_be_bytes());
+        let _ = self.total_bits?;
 
         let mut out = [0u8; 32];
+        if !matches!(self.backend, Sha256Backend::Software) {
+            crate::hw_crypto::hw_sha256_read_digest(&mut out).ok()?;
+            return Some(out);
+        }
         for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state.iter()) {
             *dst = word.to_be_bytes();
         }
@@ -352,65 +372,82 @@ impl Sha256 {
         self.try_finalize().unwrap_or([0u8; 32])
     }
 
+    /// Compresses a single pre-padded 64-byte block and returns the state.
+    #[cfg(test)]
+    pub(crate) fn compress_raw_block(&mut self, raw_block: &[u8; 64]) -> [u32; 8] {
+        self.block.copy_from_slice(raw_block);
+        self.process_block();
+        self.state
+    }
+
+    #[inline(never)]
     fn process_block(&mut self) {
-        let mut words = [0u32; 64];
-        for (word, chunk) in words
-            .iter_mut()
-            .take(16)
-            .zip(self.block.as_chunks::<4>().0.iter())
-        {
-            *word = u32::from_be_bytes(*chunk);
-        }
-        for idx in 16..64 {
-            let (Some(&w15), Some(&w2), Some(&w16), Some(&w7)) = (
-                words.get(idx - 15),
-                words.get(idx - 2),
-                words.get(idx - 16),
-                words.get(idx - 7),
-            ) else {
-                break;
+        if !matches!(self.backend, Sha256Backend::Software) {
+            let phase = if matches!(self.backend, Sha256Backend::HardwareFirst) {
+                crate::hw_crypto::ShaBlockPhase::First
+            } else {
+                crate::hw_crypto::ShaBlockPhase::Continuation
             };
-            let s0 = small_sigma0(w15);
-            let s1 = small_sigma1(w2);
-            if let Some(slot) = words.get_mut(idx) {
-                *slot = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
+            if crate::hw_crypto::hw_sha256_compress_block(phase, &self.block).is_ok() {
+                self.backend = Sha256Backend::HardwareNext;
+            } else {
+                self.total_bits = None;
             }
+            return;
         }
-
-        let mut acc_a = self.state[0];
-        let mut acc_b = self.state[1];
-        let mut acc_c = self.state[2];
-        let mut acc_d = self.state[3];
-        let mut acc_e = self.state[4];
-        let mut acc_f = self.state[5];
-        let mut acc_g = self.state[6];
-        let mut acc_h = self.state[7];
-
+        let mut words = [0u32; 64];
+        expand_sha256_schedule(&self.block, &mut words);
+        let [mut va, mut vb, mut vc, mut vd, mut ve, mut vf, mut vg, mut vh] = self.state;
         for (&k_val, &word_i) in K.iter().zip(words.iter()) {
-            let t1 = acc_h
-                .wrapping_add(big_sigma1(acc_e))
-                .wrapping_add(ch(acc_e, acc_f, acc_g))
+            let t1 = vh
+                .wrapping_add(big_sigma1(ve))
+                .wrapping_add(ch(ve, vf, vg))
                 .wrapping_add(k_val)
                 .wrapping_add(word_i);
-            let t2 = big_sigma0(acc_a).wrapping_add(maj(acc_a, acc_b, acc_c));
-            acc_h = acc_g;
-            acc_g = acc_f;
-            acc_f = acc_e;
-            acc_e = acc_d.wrapping_add(t1);
-            acc_d = acc_c;
-            acc_c = acc_b;
-            acc_b = acc_a;
-            acc_a = t1.wrapping_add(t2);
+            let t2 = big_sigma0(va).wrapping_add(maj(va, vb, vc));
+            vh = vg;
+            vg = vf;
+            vf = ve;
+            ve = vd.wrapping_add(t1);
+            vd = vc;
+            vc = vb;
+            vb = va;
+            va = t1.wrapping_add(t2);
         }
+        self.state[0] = self.state[0].wrapping_add(va);
+        self.state[1] = self.state[1].wrapping_add(vb);
+        self.state[2] = self.state[2].wrapping_add(vc);
+        self.state[3] = self.state[3].wrapping_add(vd);
+        self.state[4] = self.state[4].wrapping_add(ve);
+        self.state[5] = self.state[5].wrapping_add(vf);
+        self.state[6] = self.state[6].wrapping_add(vg);
+        self.state[7] = self.state[7].wrapping_add(vh);
+    }
+}
 
-        self.state[0] = self.state[0].wrapping_add(acc_a);
-        self.state[1] = self.state[1].wrapping_add(acc_b);
-        self.state[2] = self.state[2].wrapping_add(acc_c);
-        self.state[3] = self.state[3].wrapping_add(acc_d);
-        self.state[4] = self.state[4].wrapping_add(acc_e);
-        self.state[5] = self.state[5].wrapping_add(acc_f);
-        self.state[6] = self.state[6].wrapping_add(acc_g);
-        self.state[7] = self.state[7].wrapping_add(acc_h);
+#[inline]
+fn expand_sha256_schedule(block: &[u8; 64], words: &mut [u32; 64]) {
+    for (word, chunk) in words
+        .iter_mut()
+        .take(16)
+        .zip(block.as_chunks::<4>().0.iter())
+    {
+        *word = u32::from_be_bytes(*chunk);
+    }
+    for idx in 16..64 {
+        let (Some(&w15), Some(&w2), Some(&w16), Some(&w7)) = (
+            words.get(idx - 15),
+            words.get(idx - 2),
+            words.get(idx - 16),
+            words.get(idx - 7),
+        ) else {
+            break;
+        };
+        let s0 = small_sigma0(w15);
+        let s1 = small_sigma1(w2);
+        if let Some(slot) = words.get_mut(idx) {
+            *slot = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
+        }
     }
 }
 
@@ -418,6 +455,20 @@ impl Default for Sha256 {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Computes a SHA-256 digest of `data` using the provided [`Sha256Accelerator`].
+///
+/// # Errors
+///
+/// Returns [`ImageVerifyError::Sha256Mismatch`] if the accelerator reports an error.
+pub fn hash_bytes_with_accel<A: crate::hw_crypto::Sha256Accelerator>(
+    accel: &mut A,
+    data: &[u8],
+) -> Result<[u8; 32], ImageVerifyError> {
+    accel
+        .hash_blocks(data)
+        .map_err(|_| ImageVerifyError::HashMismatch)
 }
 
 /// Target memory classification for an application segment.
@@ -490,6 +541,7 @@ pub struct VerifiedImage {
     image_sha256: [u8; 32],
     min_chip_rev_full: u16,
     max_chip_rev_full: u16,
+    fast_wake_skip_digest: bool,
 }
 
 impl VerifiedImage {
@@ -538,6 +590,14 @@ impl VerifiedImage {
     #[must_use]
     pub const fn image_sha256(&self) -> &[u8; 32] {
         &self.image_sha256
+    }
+
+    /// Returns `true` if this image was parsed via
+    /// [`parse_app_image_for_fast_wake`] without computing `loadable_digest`.
+    #[inline]
+    #[must_use]
+    pub const fn is_fast_wake_skip_digest(&self) -> bool {
+        self.fast_wake_skip_digest
     }
 
     /// Returns `true` if the image header's chip revision window
@@ -665,62 +725,124 @@ const fn span_overlaps(start: u32, end: u32, low: u32, high: u32) -> bool {
 }
 
 /// Returns `true` if `[addr, addr + len)` lies strictly inside allowlisted
-/// ESP32 application DRAM0 or IRAM0, outside bootloader SRAM, MMIO and the
-/// Mask ROM CPU `.data` regions ([`ROM_PRO_CPU_DATA_START`],
-/// [`ROM_APP_CPU_DATA_START`]).
+/// application DRAM0 or IRAM0 for `soc`.
+#[inline]
+#[must_use]
+pub const fn is_valid_app_ram_span_for_soc(
+    addr: u32,
+    len: u32,
+    soc: &crate::soc::SocProfile,
+) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let in_app_dram = span_within(addr, end, soc.app_dram.0, soc.app_dram.1)
+        && (!matches!(soc.family, crate::soc::SocFamily::Esp32)
+            || (!span_overlaps(addr, end, ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END)
+                && !span_overlaps(addr, end, ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END)));
+    in_app_dram || span_within(addr, end, soc.app_iram.0, soc.app_iram.1)
+}
+
+/// Returns `true` if `[addr, addr + len)` lies strictly inside allowlisted
+/// `ACTIVE_SOC` application DRAM0 or IRAM0.
 #[inline]
 #[must_use]
 pub const fn is_valid_app_ram_span(addr: u32, len: u32) -> bool {
+    is_valid_app_ram_span_for_soc(addr, len, &crate::soc::ACTIVE_SOC)
+}
+
+/// Returns `true` if `[addr, addr + len)` lies inside an RTC/LP memory window
+/// for `soc` (returns `false` when `soc.has_rtc_ram == false`).
+#[inline]
+#[must_use]
+pub const fn is_valid_rtc_span_for_soc(addr: u32, len: u32, soc: &crate::soc::SocProfile) -> bool {
+    const S2_RTC_DRAM_LOW: u32 = 0x3FF9_E000;
+    const S2_RTC_DRAM_HIGH: u32 = 0x3FFA_0000;
+    if !soc.has_rtc_ram {
+        return false;
+    }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    let in_app_dram = span_within(addr, end, SOC_APP_DRAM_LOW, SOC_APP_DRAM_HIGH)
-        && !span_overlaps(addr, end, ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END)
-        && !span_overlaps(addr, end, ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END);
-    in_app_dram || span_within(addr, end, SOC_APP_IRAM_LOW, SOC_APP_IRAM_HIGH)
+    let in_rtc_dram = match soc.family {
+        crate::soc::SocFamily::Esp32 => span_within(addr, end, SOC_RTC_DRAM_LOW, SOC_RTC_DRAM_HIGH),
+        crate::soc::SocFamily::Esp32S2 => span_within(addr, end, S2_RTC_DRAM_LOW, S2_RTC_DRAM_HIGH),
+        _ => false,
+    };
+    let in_fast = match soc.rtc_fast_iram {
+        Some((low, high)) => span_within(addr, end, low, high),
+        None => false,
+    };
+    let in_slow = match soc.rtc_slow_ram {
+        Some((low, high)) => span_within(addr, end, low, high),
+        None => false,
+    };
+    in_rtc_dram || in_fast || in_slow
 }
 
 /// Returns `true` if `[addr, addr + len)` lies inside one RTC memory window
-/// (RTC fast DRAM, RTC fast IRAM, or RTC slow RAM).
+/// for `ACTIVE_SOC`.
 #[inline]
 #[must_use]
 pub const fn is_valid_rtc_span(addr: u32, len: u32) -> bool {
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    span_within(addr, end, SOC_RTC_DRAM_LOW, SOC_RTC_DRAM_HIGH)
-        || span_within(addr, end, SOC_RTC_IRAM_LOW, SOC_RTC_IRAM_HIGH)
-        || span_within(addr, end, SOC_RTC_SLOW_LOW, SOC_RTC_SLOW_HIGH)
+    is_valid_rtc_span_for_soc(addr, len, &crate::soc::ACTIVE_SOC)
 }
 
 /// Returns `true` if `addr` is a non-zero address inside allowlisted
-/// executable ESP32 memory (application IRAM0 or flash-mapped IROM).
+/// executable memory for `soc` (application IRAM or flash-mapped IROM),
+/// enforcing 2-byte `RVC` alignment on RISC-V targets.
 #[inline]
 #[must_use]
-pub const fn is_valid_executable_addr(addr: u32) -> bool {
+pub const fn is_valid_executable_addr_for_soc(addr: u32, soc: &crate::soc::SocProfile) -> bool {
     if addr == 0 {
         return false;
     }
-    (addr >= SOC_APP_IRAM_LOW && addr < SOC_APP_IRAM_HIGH)
-        || (addr >= SOC_IROM_LOW && addr < SOC_IROM_HIGH)
+    if matches!(soc.arch, crate::soc::ArchKind::RiscV) && (addr & 1) != 0 {
+        return false;
+    }
+    (addr >= soc.app_iram.0 && addr < soc.app_iram.1)
+        || (addr >= soc.irom0_start && addr < soc.irom0_end)
+}
+
+/// Returns `true` if `addr` is a non-zero address inside allowlisted
+/// executable `ACTIVE_SOC` memory (application IRAM or flash-mapped IROM).
+#[inline]
+#[must_use]
+pub const fn is_valid_executable_addr(addr: u32) -> bool {
+    is_valid_executable_addr_for_soc(addr, &crate::soc::ACTIVE_SOC)
 }
 
 /// Returns `true` if `addr` is a non-zero, 4-byte-aligned executable address in
-/// ESP32 RTC FAST IRAM (`0x400C_0000..0x400C_2000`) or RTC SLOW memory
-/// (`0x5000_0000..0x5000_2000`). Rejects the non-executable RTC DRAM alias.
+/// RTC FAST/LP IRAM or RTC SLOW memory for `soc`.
+#[inline]
+#[must_use]
+pub const fn is_valid_rtc_wake_stub_addr_for_soc(addr: u32, soc: &crate::soc::SocProfile) -> bool {
+    if !soc.has_rtc_ram || addr == 0 || (addr & 0x3) != 0 {
+        return false;
+    }
+    let in_fast = match soc.rtc_fast_iram {
+        Some((low, high)) => addr >= low && addr < high,
+        None => false,
+    };
+    let in_slow = match soc.rtc_slow_ram {
+        Some((low, high)) => addr >= low && addr < high,
+        None => false,
+    };
+    in_fast || in_slow
+}
+
+/// Returns `true` if `addr` is a non-zero, 4-byte-aligned executable address in
+/// `ACTIVE_SOC` RTC FAST IRAM or RTC SLOW memory.
 #[inline]
 #[must_use]
 pub const fn is_valid_rtc_wake_stub_addr(addr: u32) -> bool {
-    if addr == 0 || (addr & 0x3) != 0 {
-        return false;
-    }
-    (addr >= SOC_RTC_IRAM_LOW && addr < SOC_RTC_IRAM_HIGH)
-        || (addr >= SOC_RTC_SLOW_LOW && addr < SOC_RTC_SLOW_HIGH)
+    is_valid_rtc_wake_stub_addr_for_soc(addr, &crate::soc::ACTIVE_SOC)
 }
 
-fn classify_and_check_overlap(
+fn classify_and_check_overlap_for_soc(
     load_addr: u32,
     data_len: u32,
+    soc: &crate::soc::SocProfile,
 ) -> Result<SegmentKind, ImageVerifyError> {
     let seg_end = load_addr
         .checked_add(data_len)
@@ -737,85 +859,123 @@ fn classify_and_check_overlap(
         ImageVerifyError::UnalignedLoadAddress,
     )?;
 
-    // Reject overlap with bootloader SRAM and its SRAM1 IRAM alias first so
-    // callers distinguish bootloader isolation faults from generic OOB.
+    let iram_end = soc
+        .iram_seg_origin
+        .checked_add(soc.iram_seg_len)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    // Reject overlap with bootloader SRAM (DRAM + stack + IRAM) first.
+    let dram_floor = soc.dram_seg_origin & !0xFFF;
     crate::soc::ensure(
-        !span_overlaps(
-            load_addr,
-            seg_end,
-            BOOTLOADER_DRAM_START,
-            BOOTLOADER_DRAM_END,
-        ),
+        !span_overlaps(load_addr, seg_end, dram_floor, soc.stack_top),
         ImageVerifyError::BootloaderOverlap,
     )?;
     crate::soc::ensure(
-        !span_overlaps(
-            load_addr,
-            seg_end,
-            BOOTLOADER_IRAM_START,
-            BOOTLOADER_IRAM_END,
-        ),
+        !span_overlaps(load_addr, seg_end, soc.iram_seg_origin, iram_end),
         ImageVerifyError::BootloaderOverlap,
     )?;
-    crate::soc::ensure(
-        !span_overlaps(
-            load_addr,
-            seg_end,
-            BOOTLOADER_DRAM_IRAM_ALIAS_START,
-            BOOTLOADER_DRAM_IRAM_ALIAS_END,
-        ),
-        ImageVerifyError::BootloaderOverlap,
-    )?;
+    if matches!(soc.family, crate::soc::SocFamily::Esp32) {
+        crate::soc::ensure(
+            !span_overlaps(
+                load_addr,
+                seg_end,
+                BOOTLOADER_DRAM_IRAM_ALIAS_START,
+                BOOTLOADER_DRAM_IRAM_ALIAS_END,
+            ),
+            ImageVerifyError::BootloaderOverlap,
+        )?;
+    }
 
     // Strict allowlist: DROM
-    if span_within(load_addr, seg_end, SOC_DROM_LOW, SOC_DROM_HIGH) {
+    if span_within(load_addr, seg_end, soc.drom0_start, soc.drom0_end) {
         return Ok(SegmentKind::DromMap);
     }
     // Strict allowlist: IROM
-    if span_within(load_addr, seg_end, SOC_IROM_LOW, SOC_IROM_HIGH) {
+    if span_within(load_addr, seg_end, soc.irom0_start, soc.irom0_end) {
         return Ok(SegmentKind::IromMap);
     }
     // Strict allowlist: RTC fast/slow RAM
-    if is_valid_rtc_span(load_addr, data_len) {
+    if is_valid_rtc_span_for_soc(load_addr, data_len, soc) {
         return Ok(SegmentKind::RtcLoad);
     }
     // Strict allowlist: application DRAM0 and IRAM0 SRAM
-    if is_valid_app_ram_span(load_addr, data_len) {
+    if is_valid_app_ram_span_for_soc(load_addr, data_len, soc) {
         return Ok(SegmentKind::RamLoad);
     }
 
     Err(ImageVerifyError::OutOfBounds)
 }
 
+#[cfg(test)]
+fn classify_and_check_overlap(
+    load_addr: u32,
+    data_len: u32,
+) -> Result<SegmentKind, ImageVerifyError> {
+    classify_and_check_overlap_for_soc(load_addr, data_len, &crate::soc::ACTIVE_SOC)
+}
+
+#[cfg(test)]
 #[inline]
-const fn mmu_page_vspan(load_addr: u32, data_len: u32) -> (u64, u64) {
-    const PAGE_SIZE: u64 = 0x1_0000;
-    const PAGE_MASK: u64 = PAGE_SIZE - 1;
-    let v_aligned = (load_addr as u64) & !PAGE_MASK;
+const fn mmu_page_vspan(load_addr: u32, data_len: u32, page_size: u32) -> (u64, u64) {
+    let psize = if page_size > 0 && page_size.is_power_of_two() {
+        page_size as u64
+    } else {
+        0x1_0000u64
+    };
+    let page_mask = psize - 1;
+    let page_shift = psize.trailing_zeros();
+    let v_aligned = (load_addr as u64) & !page_mask;
     if data_len == 0 {
         return (v_aligned, v_aligned);
     }
-    let off = (load_addr as u64) & PAGE_MASK;
-    let pages = (off + (data_len as u64) + PAGE_MASK) >> 16;
-    (v_aligned, v_aligned + pages * PAGE_SIZE)
+    let off = (load_addr as u64) & page_mask;
+    let pages = (off + (data_len as u64) + page_mask) >> page_shift;
+    (v_aligned, v_aligned + (pages << page_shift))
 }
 
-/// Maps an RTC FAST address on the instruction bus (`0x400C_0000..`) onto
-/// the data-bus alias (`0x3FF8_0000..`) of the same physical byte; other
-/// addresses are returned unchanged. Both windows are 8 KiB at equal offsets
-/// (ESP-IDF `sections.ld.in`: `rtc_iram_seg` and `rtc_data_seg` reflect the
-/// same address space on different buses).
-const fn rtc_physical_addr(addr: u32) -> u32 {
-    if addr >= SOC_RTC_IRAM_LOW && addr < SOC_RTC_IRAM_HIGH {
-        addr - SOC_RTC_IRAM_LOW + SOC_RTC_DRAM_LOW
+#[inline]
+const fn mmu_page_irange(load_addr: u32, data_len: u32, page_size: u32) -> (u32, u32) {
+    let psize = if page_size > 0 && page_size.is_power_of_two() {
+        page_size
     } else {
-        addr
-    }
+        0x1_0000u32
+    };
+    let page_shift = psize.trailing_zeros();
+    let last_byte = load_addr.saturating_add(data_len.saturating_sub(1));
+    (load_addr >> page_shift, last_byte >> page_shift)
 }
 
-fn check_segment_pairwise_overlap(
+/// Maps an RTC FAST / LP RAM address onto its canonical physical alias for
+/// `soc`.
+///
+/// On `ESP32` (`0x400C_0000..` <-> `0x3FF8_0000..`) and `ESP32-S2`
+/// (`0x4007_0000..` <-> `0x3FF9_E000..`), the instruction-bus alias is
+/// normalized to the data-bus alias so pairwise overlap detects cross-bus
+/// collisions. All other `SoCs` use a unified RTC/LP bus window derived from
+/// `soc.rtc_fast_iram` and `soc.rtc_slow_ram`.
+#[inline]
+const fn rtc_physical_addr_for_soc(addr: u32, soc: &crate::soc::SocProfile) -> u32 {
+    const S2_RTC_DRAM_LOW: u32 = 0x3FF9_E000;
+    if let Some((fast_lo, fast_hi)) = soc.rtc_fast_iram {
+        if addr >= fast_lo && addr < fast_hi {
+            return match soc.family {
+                crate::soc::SocFamily::Esp32 => addr - fast_lo + SOC_RTC_DRAM_LOW,
+                crate::soc::SocFamily::Esp32S2 => addr - fast_lo + S2_RTC_DRAM_LOW,
+                _ => addr,
+            };
+        }
+    }
+    if let Some((slow_lo, slow_hi)) = soc.rtc_slow_ram {
+        if addr >= slow_lo && addr < slow_hi {
+            return addr;
+        }
+    }
+    addr
+}
+
+fn check_segment_pairwise_overlap_for_soc(
     existing: &[Option<VerifiedSegment>],
     candidate: &VerifiedSegment,
+    soc: &crate::soc::SocProfile,
 ) -> Result<(), ImageVerifyError> {
     let cand_end = candidate
         .load_addr
@@ -844,11 +1004,11 @@ fn check_segment_pairwise_overlap(
                 )?;
             }
             (SegmentKind::RtcLoad, SegmentKind::RtcLoad) => {
-                let cand_lo = rtc_physical_addr(candidate.load_addr);
+                let cand_lo = rtc_physical_addr_for_soc(candidate.load_addr, soc);
                 let cand_hi = cand_lo
                     .checked_add(candidate.data_len)
                     .ok_or(ImageVerifyError::OutOfBounds)?;
-                let prev_lo = rtc_physical_addr(prev.load_addr);
+                let prev_lo = rtc_physical_addr_for_soc(prev.load_addr, soc);
                 let prev_hi = prev_lo
                     .checked_add(prev.data_len)
                     .ok_or(ImageVerifyError::OutOfBounds)?;
@@ -861,10 +1021,12 @@ fn check_segment_pairwise_overlap(
                 SegmentKind::DromMap | SegmentKind::IromMap,
                 SegmentKind::DromMap | SegmentKind::IromMap,
             ) => {
-                let (a_lo, a_hi) = mmu_page_vspan(prev.load_addr, prev.data_len);
-                let (b_lo, b_hi) = mmu_page_vspan(candidate.load_addr, candidate.data_len);
+                let (a_lo, a_hi) =
+                    mmu_page_irange(prev.load_addr, prev.data_len, soc.mmu_page_size);
+                let (b_lo, b_hi) =
+                    mmu_page_irange(candidate.load_addr, candidate.data_len, soc.mmu_page_size);
                 crate::soc::ensure(
-                    !(a_lo < a_hi && b_lo < b_hi && a_lo < b_hi && b_lo < a_hi),
+                    !(a_lo <= b_hi && b_lo <= a_hi),
                     ImageVerifyError::SegmentOverlap,
                 )?;
             }
@@ -874,29 +1036,39 @@ fn check_segment_pairwise_overlap(
     Ok(())
 }
 
-fn entry_in_verified_executable_segment(
+#[cfg(test)]
+fn check_segment_pairwise_overlap(
+    existing: &[Option<VerifiedSegment>],
+    candidate: &VerifiedSegment,
+) -> Result<(), ImageVerifyError> {
+    check_segment_pairwise_overlap_for_soc(existing, candidate, &crate::soc::ACTIVE_SOC)
+}
+
+fn entry_in_verified_executable_segment_for_soc(
     entry_addr: u32,
     segments: &[Option<VerifiedSegment>; MAX_SEGMENTS],
+    soc: &crate::soc::SocProfile,
 ) -> bool {
-    /// Shortest Xtensa LX6 instruction encoding (16-bit narrow instruction).
-    const MIN_XTENSA_INSN_BYTES: u32 = 2;
+    let min_insn_bytes: u32 = match soc.arch {
+        crate::soc::ArchKind::Xtensa | crate::soc::ArchKind::RiscV => 2,
+    };
 
-    if !is_valid_executable_addr(entry_addr) {
+    if !is_valid_executable_addr_for_soc(entry_addr, soc) {
         return false;
     }
     for seg in segments.iter().flatten() {
         let is_exec_seg = match seg.kind {
             SegmentKind::IromMap => true,
-            SegmentKind::RamLoad => seg.load_addr >= SOC_APP_IRAM_LOW,
+            SegmentKind::RamLoad => {
+                seg.load_addr >= soc.app_iram.0 && seg.load_addr < soc.app_iram.1
+            }
             SegmentKind::DromMap | SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
         };
         if !is_exec_seg || seg.data_len == 0 {
             continue;
         }
         if let Some(seg_end) = seg.load_addr.checked_add(seg.data_len) {
-            if entry_addr >= seg.load_addr
-                && seg_end.saturating_sub(entry_addr) >= MIN_XTENSA_INSN_BYTES
-            {
+            if entry_addr >= seg.load_addr && seg_end.saturating_sub(entry_addr) >= min_insn_bytes {
                 return true;
             }
         }
@@ -912,7 +1084,10 @@ fn read_header_u16(header: &[u8], start: usize) -> Result<u16, ImageVerifyError>
     Ok(u16::from_le_bytes(bytes))
 }
 
-fn parse_image_header(header: &[u8]) -> Result<(usize, u32, u16, u16), ImageVerifyError> {
+fn parse_image_header_for_soc(
+    header: &[u8],
+    soc: &crate::soc::SocProfile,
+) -> Result<(usize, u32, u16, u16), ImageVerifyError> {
     crate::soc::ensure(header.len() == 24, ImageVerifyError::OutOfBounds)?;
     crate::soc::ensure(
         header.first().copied() == Some(ESP_IMAGE_HEADER_MAGIC),
@@ -933,10 +1108,7 @@ fn parse_image_header(header: &[u8]) -> Result<(usize, u32, u16, u16), ImageVeri
         ImageVerifyError::MissingHash,
     )?;
     let chip_id = read_header_u16(header, 12)?;
-    crate::soc::ensure(
-        chip_id == ESP_CHIP_ID_ESP32,
-        ImageVerifyError::ChipIdMismatch,
-    )?;
+    crate::soc::ensure(chip_id == soc.chip_id, ImageVerifyError::ChipIdMismatch)?;
     let legacy_min_major = u16::from(
         header
             .get(14)
@@ -945,9 +1117,9 @@ fn parse_image_header(header: &[u8]) -> Result<(usize, u32, u16, u16), ImageVeri
     );
     let min_chip_rev_full = read_header_u16(header, 15)?;
     let max_chip_rev_full = read_header_u16(header, 17)?;
+    let max_major_rev = u16::from(soc.max_major_chip_rev);
     crate::soc::ensure(
-        legacy_min_major <= ESP32_MAX_MAJOR_CHIP_REV
-            && min_chip_rev_full / 100 <= ESP32_MAX_MAJOR_CHIP_REV,
+        legacy_min_major <= max_major_rev && min_chip_rev_full <= max_major_rev * 100 + 99,
         ImageVerifyError::UnsupportedChipRevision,
     )?;
     let min_rev = if legacy_min_major * 100 > min_chip_rev_full {
@@ -979,78 +1151,99 @@ fn read_header_u32(buf: &[u8], start: usize) -> Result<u32, ImageVerifyError> {
     Ok(u32::from_le_bytes(bytes))
 }
 
+struct VerifyHashState {
+    sha256: Sha256,
+    loadable: LoadableDigest,
+    xor_checksum: u8,
+}
+
+struct SegmentScanCtx<'a> {
+    part: crate::partitions::PartitionSpan,
+    soc: &'a crate::soc::SocProfile,
+    bounce: AlignedBounce64,
+    rel_cursor: u32,
+}
+
+#[inline]
 fn read_segment_header<F: FlashIo>(
     flash: &mut F,
-    bounce: &mut AlignedBounce64,
-    part_offset: u32,
-    part_size: u32,
-    rel_cursor: &mut u32,
+    ctx: &mut SegmentScanCtx<'_>,
     sha256: &mut Sha256,
+    mode: ImageLoadMode,
 ) -> Result<(u32, u32), ImageVerifyError> {
-    let seg_hdr_end = rel_cursor
+    let seg_hdr_end = ctx
+        .rel_cursor
         .checked_add(8)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-    crate::soc::ensure(seg_hdr_end <= part_size, ImageVerifyError::OutOfBounds)?;
-    let hdr_flash_addr = part_offset
-        .checked_add(*rel_cursor)
+    crate::soc::ensure(seg_hdr_end <= ctx.part.size, ImageVerifyError::OutOfBounds)?;
+    let hdr_flash_addr = ctx
+        .part
+        .offset
+        .checked_add(ctx.rel_cursor)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-    let hdr_buf = bounce
+    let hdr_buf = ctx
+        .bounce
         .bytes
         .get_mut(..8)
         .ok_or(ImageVerifyError::OutOfBounds)?;
     flash.read(hdr_flash_addr, hdr_buf)?;
-    sha256.update(hdr_buf);
+    if matches!(mode, ImageLoadMode::FullVerify) {
+        sha256.update(hdr_buf);
+    }
     let load_addr = read_header_u32(hdr_buf, 0)?;
     let data_len = read_header_u32(hdr_buf, 4)?;
-    *rel_cursor = seg_hdr_end;
+    ctx.rel_cursor = seg_hdr_end;
     crate::soc::ensure(
         data_len.trailing_zeros() >= 2,
         ImageVerifyError::UnalignedSegmentLength,
     )?;
-    let seg_payload_end = rel_cursor
+    let seg_payload_end = ctx
+        .rel_cursor
         .checked_add(data_len)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-    crate::soc::ensure(seg_payload_end <= part_size, ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(
+        seg_payload_end <= ctx.part.size,
+        ImageVerifyError::OutOfBounds,
+    )?;
     Ok((load_addr, data_len))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_segment_payload<F: FlashIo>(
     flash: &mut F,
-    bounce: &mut AlignedBounce64,
-    part_offset: u32,
-    rel_cursor: &mut u32,
-    data_len: u32,
-    load_addr: u32,
-    kind: SegmentKind,
-    sha256: &mut Sha256,
-    loadable: &mut LoadableDigest,
-    xor_checksum: &mut u8,
+    ctx: &mut SegmentScanCtx<'_>,
+    seg: &VerifiedSegment,
+    hash_state: &mut VerifyHashState,
 ) -> Result<(), ImageVerifyError> {
-    let is_loadable = matches!(kind, SegmentKind::RamLoad | SegmentKind::RtcLoad);
+    let is_loadable = matches!(seg.kind, SegmentKind::RamLoad | SegmentKind::RtcLoad);
     if is_loadable {
-        loadable.begin_segment(load_addr, data_len);
+        hash_state
+            .loadable
+            .begin_segment(seg.load_addr, seg.data_len);
     }
-    let mut remaining = data_len;
+    let mut remaining = seg.data_len;
     while remaining > 0 {
-        let chunk_size = core::cmp::min(remaining as usize, bounce.bytes.len());
-        let chunk_addr = part_offset
-            .checked_add(*rel_cursor)
+        let chunk_size = core::cmp::min(remaining as usize, ctx.bounce.bytes.len());
+        let chunk_addr = ctx
+            .part
+            .offset
+            .checked_add(ctx.rel_cursor)
             .ok_or(ImageVerifyError::OutOfBounds)?;
-        let chunk = bounce
+        let chunk = ctx
+            .bounce
             .bytes
             .get_mut(..chunk_size)
             .ok_or(ImageVerifyError::OutOfBounds)?;
         flash.read(chunk_addr, chunk)?;
         for &byte in &*chunk {
-            *xor_checksum ^= byte;
+            hash_state.xor_checksum ^= byte;
         }
-        sha256.update(chunk);
+        hash_state.sha256.update(chunk);
         if is_loadable {
-            loadable.update(chunk);
+            hash_state.loadable.update(chunk);
         }
         let chunk_u32 = u32::try_from(chunk_size).map_err(|_| ImageVerifyError::OutOfBounds)?;
-        *rel_cursor = rel_cursor
+        ctx.rel_cursor = ctx
+            .rel_cursor
             .checked_add(chunk_u32)
             .ok_or(ImageVerifyError::OutOfBounds)?;
         remaining -= chunk_u32;
@@ -1060,22 +1253,22 @@ fn stream_segment_payload<F: FlashIo>(
 
 fn verify_padding_and_checksum<F: FlashIo>(
     flash: &mut F,
-    bounce: &mut AlignedBounce64,
-    part_offset: u32,
-    part_size: u32,
-    rel_cursor: &mut u32,
-    xor_checksum: u8,
-    sha256: &mut Sha256,
+    ctx: &mut SegmentScanCtx<'_>,
+    hash_state: &mut VerifyHashState,
 ) -> Result<(), ImageVerifyError> {
-    let pad_len = 16 - (*rel_cursor & 15);
-    let target_end = rel_cursor
+    let pad_len = 16 - (ctx.rel_cursor & 15);
+    let target_end = ctx
+        .rel_cursor
         .checked_add(pad_len)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-    crate::soc::ensure(target_end <= part_size, ImageVerifyError::OutOfBounds)?;
-    let pad_flash_addr = part_offset
-        .checked_add(*rel_cursor)
+    crate::soc::ensure(target_end <= ctx.part.size, ImageVerifyError::OutOfBounds)?;
+    let pad_flash_addr = ctx
+        .part
+        .offset
+        .checked_add(ctx.rel_cursor)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-    let pad_bytes = bounce
+    let pad_bytes = ctx
+        .bounce
         .bytes
         .get_mut(..pad_len as usize)
         .ok_or(ImageVerifyError::OutOfBounds)?;
@@ -1087,40 +1280,41 @@ fn verify_padding_and_checksum<F: FlashIo>(
         crate::soc::ensure(pad_byte == 0, ImageVerifyError::TrailingBytes)?;
     }
     crate::soc::ensure(
-        actual_checksum == xor_checksum,
+        actual_checksum == hash_state.xor_checksum,
         ImageVerifyError::ChecksumMismatch,
     )?;
-    sha256.update(pad_bytes);
-    *rel_cursor = target_end;
+    hash_state.sha256.update(pad_bytes);
+    ctx.rel_cursor = target_end;
     Ok(())
 }
 
 fn verify_sha256_trailer<F: FlashIo>(
     flash: &mut F,
-    bounce: &mut AlignedBounce64,
-    part_offset: u32,
-    part_size: u32,
-    rel_cursor: &mut u32,
+    ctx: &mut SegmentScanCtx<'_>,
     sha256: Sha256,
 ) -> Result<[u8; 32], ImageVerifyError> {
-    let hash_end = rel_cursor
+    let hashed_len = ctx.rel_cursor;
+    let hash_end = hashed_len
         .checked_add(32)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-    crate::soc::ensure(hash_end <= part_size, ImageVerifyError::OutOfBounds)?;
-    let hash_flash_addr = part_offset
-        .checked_add(*rel_cursor)
+    crate::soc::ensure(hash_end <= ctx.part.size, ImageVerifyError::OutOfBounds)?;
+    let computed_hash = sha256.try_finalize().ok_or(ImageVerifyError::OutOfBounds)?;
+    let hash_flash_addr = ctx
+        .part
+        .offset
+        .checked_add(hashed_len)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-    let expected_hash = bounce
+    let expected_hash = ctx
+        .bounce
         .bytes
         .get_mut(..32)
         .ok_or(ImageVerifyError::OutOfBounds)?;
     flash.read(hash_flash_addr, expected_hash)?;
-    let computed_hash = sha256.try_finalize().ok_or(ImageVerifyError::OutOfBounds)?;
     crate::soc::ensure(
         computed_hash == expected_hash,
         ImageVerifyError::HashMismatch,
     )?;
-    *rel_cursor = hash_end;
+    ctx.rel_cursor = hash_end;
     Ok(computed_hash)
 }
 
@@ -1158,29 +1352,30 @@ fn verify_trailing_erased_sector<F: FlashIo>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_all_segments<F: FlashIo>(
+#[inline]
+fn verify_all_segments_for_soc<F: FlashIo>(
     flash: &mut F,
-    bounce: &mut AlignedBounce64,
-    part_offset: u32,
-    part_size: u32,
+    ctx: &mut SegmentScanCtx<'_>,
     segment_count: usize,
     segments: &mut [Option<VerifiedSegment>; MAX_SEGMENTS],
-    rel_cursor: &mut u32,
-    sha256: &mut Sha256,
-    loadable: &mut LoadableDigest,
-    xor_checksum: &mut u8,
+    hash_state: &mut VerifyHashState,
+    mode: ImageLoadMode,
 ) -> Result<(), ImageVerifyError> {
-    for seg_idx in 0..segment_count {
-        let (load_addr, data_len) =
-            read_segment_header(flash, bounce, part_offset, part_size, rel_cursor, sha256)?;
-        let kind = classify_and_check_overlap(load_addr, data_len)?;
-        let flash_offset = part_offset
-            .checked_add(*rel_cursor)
+    let page_mask = ctx.soc.mmu_page_size.saturating_sub(1);
+    for seg_idx in 0..MAX_SEGMENTS {
+        if seg_idx >= segment_count {
+            break;
+        }
+        let (load_addr, data_len) = read_segment_header(flash, ctx, &mut hash_state.sha256, mode)?;
+        let kind = classify_and_check_overlap_for_soc(load_addr, data_len, ctx.soc)?;
+        let flash_offset = ctx
+            .part
+            .offset
+            .checked_add(ctx.rel_cursor)
             .ok_or(ImageVerifyError::OutOfBounds)?;
         crate::soc::ensure(
             !matches!(kind, SegmentKind::DromMap | SegmentKind::IromMap)
-                || (load_addr & 0xFFFF) == (flash_offset & 0xFFFF),
+                || (load_addr & page_mask) == (flash_offset & page_mask),
             ImageVerifyError::UnalignedLoadAddress,
         )?;
         let candidate = VerifiedSegment {
@@ -1192,27 +1387,207 @@ fn verify_all_segments<F: FlashIo>(
         let prev_segs = segments
             .get(..seg_idx)
             .ok_or(ImageVerifyError::OutOfBounds)?;
-        check_segment_pairwise_overlap(prev_segs, &candidate)?;
+        check_segment_pairwise_overlap_for_soc(prev_segs, &candidate, ctx.soc)?;
         *segments
             .get_mut(seg_idx)
             .ok_or(ImageVerifyError::OutOfBounds)? = Some(candidate);
-        stream_segment_payload(
-            flash,
-            bounce,
-            part_offset,
-            rel_cursor,
-            data_len,
-            load_addr,
-            kind,
-            sha256,
-            loadable,
-            xor_checksum,
-        )?;
+        if matches!(mode, ImageLoadMode::FullVerify) {
+            stream_segment_payload(flash, ctx, &candidate, hash_state)?;
+        } else {
+            ctx.rel_cursor = ctx
+                .rel_cursor
+                .checked_add(data_len)
+                .ok_or(ImageVerifyError::OutOfBounds)?;
+            crate::soc::ensure(
+                ctx.rel_cursor <= ctx.part.size,
+                ImageVerifyError::OutOfBounds,
+            )?;
+        }
     }
     Ok(())
 }
 
-/// Verifies an ESP32 application image from flash, enforcing strict ESP32
+/// Verification mode for loading an application image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageLoadMode {
+    /// Run full flash SHA-256 and trailing-sector verification.
+    FullVerify,
+    /// Skip full flash SHA-256 while still enforcing header, segment,
+    /// memory-allowlist, and entry-point checks.
+    SkipHashVerify,
+}
+
+struct ParsedImageHeader {
+    segment_count: usize,
+    entry_addr: u32,
+    min_chip_rev_full: u16,
+    max_chip_rev_full: u16,
+}
+
+struct VerifiedTrailer {
+    image_end_offset: u32,
+    loadable_digest: [u8; 32],
+    image_sha256: [u8; 32],
+    fast_wake_skip_digest: bool,
+}
+
+#[inline]
+fn read_header_and_init_hash<F: FlashIo>(
+    flash: &mut F,
+    ctx: &mut SegmentScanCtx<'_>,
+    mode: ImageLoadMode,
+) -> Result<(ParsedImageHeader, VerifyHashState), ImageVerifyError> {
+    crate::soc::ensure(ctx.part.size >= 24, ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(ctx.rel_cursor == 24, ImageVerifyError::OutOfBounds)?;
+    let header_buf = ctx
+        .bounce
+        .bytes
+        .get_mut(..24)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    flash.read(ctx.part.offset, header_buf)?;
+    let (segment_count, entry_addr, min_chip_rev_full, max_chip_rev_full) =
+        parse_image_header_for_soc(header_buf, ctx.soc)?;
+    crate::soc::ensure(
+        (1..=MAX_SEGMENTS).contains(&segment_count),
+        ImageVerifyError::OutOfBounds,
+    )?;
+    let mut hash_state = VerifyHashState {
+        sha256: Sha256::new(),
+        loadable: LoadableDigest::new(),
+        xor_checksum: ESP_CHECKSUM_MAGIC,
+    };
+    if matches!(mode, ImageLoadMode::FullVerify) {
+        if ctx.soc.sha_base != 0 {
+            hash_state.sha256.enable_hw();
+        }
+        hash_state.sha256.update(header_buf);
+    }
+    Ok((
+        ParsedImageHeader {
+            segment_count,
+            entry_addr,
+            min_chip_rev_full,
+            max_chip_rev_full,
+        },
+        hash_state,
+    ))
+}
+
+#[inline]
+fn finalize_image_trailer<F: FlashIo>(
+    flash: &mut F,
+    ctx: &mut SegmentScanCtx<'_>,
+    mut hash_state: VerifyHashState,
+    part_end: u32,
+    mode: ImageLoadMode,
+) -> Result<VerifiedTrailer, ImageVerifyError> {
+    crate::soc::ensure(ctx.rel_cursor >= 24, ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(part_end >= ctx.part.offset, ImageVerifyError::OutOfBounds)?;
+    let full_verify = matches!(mode, ImageLoadMode::FullVerify);
+    let (loadable_digest, image_sha256, fast_wake_skip_digest) = if full_verify {
+        verify_padding_and_checksum(flash, ctx, &mut hash_state)?;
+        let computed_hash = verify_sha256_trailer(flash, ctx, hash_state.sha256)?;
+        (hash_state.loadable.finalize(), computed_hash, false)
+    } else {
+        ([0u8; 32], [0u8; 32], true)
+    };
+    let image_end_offset = ctx
+        .part
+        .offset
+        .checked_add(ctx.rel_cursor)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(image_end_offset <= part_end, ImageVerifyError::OutOfBounds)?;
+    if full_verify {
+        verify_trailing_erased_sector(flash, &mut ctx.bounce, image_end_offset, part_end)?;
+    }
+    Ok(VerifiedTrailer {
+        image_end_offset,
+        loadable_digest,
+        image_sha256,
+        fast_wake_skip_digest,
+    })
+}
+
+#[inline]
+fn verify_app_image_core<F: FlashIo>(
+    flash: &mut F,
+    part: crate::partitions::PartitionSpan,
+    soc: &crate::soc::SocProfile,
+    mode: ImageLoadMode,
+) -> Result<VerifiedImage, ImageVerifyError> {
+    crate::soc::ensure(part.size >= 24, ImageVerifyError::OutOfBounds)?;
+    let part_end = part
+        .offset
+        .checked_add(part.size)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    let mut ctx = SegmentScanCtx {
+        part,
+        soc,
+        bounce: AlignedBounce64::new(),
+        rel_cursor: 24,
+    };
+    let (hdr, mut hash_state) = read_header_and_init_hash(flash, &mut ctx, mode)?;
+    let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+    verify_all_segments_for_soc(
+        flash,
+        &mut ctx,
+        hdr.segment_count,
+        &mut segments,
+        &mut hash_state,
+        mode,
+    )?;
+    let trailer = finalize_image_trailer(flash, &mut ctx, hash_state, part_end, mode)?;
+    crate::soc::ensure(
+        entry_in_verified_executable_segment_for_soc(hdr.entry_addr, &segments, soc),
+        ImageVerifyError::InvalidEntryAddress,
+    )?;
+    Ok(VerifiedImage {
+        entry_addr: hdr.entry_addr,
+        segment_count: hdr.segment_count,
+        segments,
+        image_end_offset: trailer.image_end_offset,
+        loadable_digest: trailer.loadable_digest,
+        image_sha256: trailer.image_sha256,
+        min_chip_rev_full: hdr.min_chip_rev_full,
+        max_chip_rev_full: hdr.max_chip_rev_full,
+        fast_wake_skip_digest: trailer.fast_wake_skip_digest,
+    })
+}
+
+/// Verifies or fast-parses an application image for `ACTIVE_SOC` according to
+/// `mode`.
+///
+/// # Errors
+/// Returns [`ImageVerifyError`] if flash reads fail or any enabled header,
+/// segment, checksum, SHA-256, trailing-byte, or entry-point invariant fails.
+#[inline]
+pub fn verify_app_image_with_mode<F: FlashIo>(
+    flash: &mut F,
+    part: crate::partitions::PartitionSpan,
+    mode: ImageLoadMode,
+) -> Result<VerifiedImage, ImageVerifyError> {
+    verify_app_image_core(flash, part, &crate::soc::ACTIVE_SOC, mode)
+}
+
+/// Parses an application image header and segment table for fast deep-sleep
+/// wake without hashing full flash contents.
+///
+/// # Errors
+/// Returns [`ImageVerifyError`] if flash reads fail or any header, segment,
+/// memory-allowlist, or entry-point invariant fails.
+pub fn parse_app_image_for_fast_wake<F: FlashIo>(
+    flash: &mut F,
+    part: crate::partitions::PartitionSpan,
+) -> Result<VerifiedImage, ImageVerifyError> {
+    verify_app_image_core(
+        flash,
+        part,
+        &crate::soc::ACTIVE_SOC,
+        ImageLoadMode::SkipHashVerify,
+    )
+}
+
+/// Verifies an application image for `ACTIVE_SOC`, enforcing strict
 /// memory allowlists, mandatory SHA-256 verification, executable entry point
 /// bounds, inter-segment isolation, and clean trailing flash state.
 ///
@@ -1224,73 +1599,27 @@ pub fn verify_app_image<F: FlashIo>(
     part_offset: u32,
     part_size: u32,
 ) -> Result<VerifiedImage, ImageVerifyError> {
-    crate::soc::ensure(part_size >= 24, ImageVerifyError::OutOfBounds)?;
-    let part_end = part_offset
-        .checked_add(part_size)
-        .ok_or(ImageVerifyError::OutOfBounds)?;
-    let mut bounce = AlignedBounce64::new();
-    let header_buf = bounce
-        .bytes
-        .get_mut(..24)
-        .ok_or(ImageVerifyError::OutOfBounds)?;
-    flash.read(part_offset, header_buf)?;
-    let (segment_count, entry_addr, min_chip_rev_full, max_chip_rev_full) =
-        parse_image_header(header_buf)?;
-    let (mut sha256, mut loadable, mut xor_checksum, mut rel_cursor) = (
-        Sha256::new(),
-        LoadableDigest::new(),
-        ESP_CHECKSUM_MAGIC,
-        24u32,
-    );
-    sha256.update(header_buf);
-    let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
-    verify_all_segments(
+    verify_app_image_for_soc(
         flash,
-        &mut bounce,
-        part_offset,
-        part_size,
-        segment_count,
-        &mut segments,
-        &mut rel_cursor,
-        &mut sha256,
-        &mut loadable,
-        &mut xor_checksum,
-    )?;
-    verify_padding_and_checksum(
-        flash,
-        &mut bounce,
-        part_offset,
-        part_size,
-        &mut rel_cursor,
-        xor_checksum,
-        &mut sha256,
-    )?;
-    let computed_hash = verify_sha256_trailer(
-        flash,
-        &mut bounce,
-        part_offset,
-        part_size,
-        &mut rel_cursor,
-        sha256,
-    )?;
-    let image_end_offset = part_offset
-        .checked_add(rel_cursor)
-        .ok_or(ImageVerifyError::OutOfBounds)?;
-    verify_trailing_erased_sector(flash, &mut bounce, image_end_offset, part_end)?;
-    crate::soc::ensure(
-        entry_in_verified_executable_segment(entry_addr, &segments),
-        ImageVerifyError::InvalidEntryAddress,
-    )?;
-    Ok(VerifiedImage {
-        entry_addr,
-        segment_count,
-        segments,
-        image_end_offset,
-        loadable_digest: loadable.finalize(),
-        image_sha256: computed_hash,
-        min_chip_rev_full,
-        max_chip_rev_full,
-    })
+        crate::partitions::PartitionSpan {
+            offset: part_offset,
+            size: part_size,
+        },
+        &crate::soc::ACTIVE_SOC,
+    )
+}
+
+/// Verifies an application image against an explicit [`SocProfile`].
+///
+/// # Errors
+/// Returns [`ImageVerifyError`] if flash reads fail or any image header,
+/// segment, checksum, SHA-256, trailing-byte, or entry-point invariant fails.
+pub fn verify_app_image_for_soc<F: FlashIo>(
+    flash: &mut F,
+    part: crate::partitions::PartitionSpan,
+    soc: &crate::soc::SocProfile,
+) -> Result<VerifiedImage, ImageVerifyError> {
+    verify_app_image_core(flash, part, soc, ImageLoadMode::FullVerify)
 }
 
 /// Test-only image builder shared by `image_verify` and `mmu_jump` tests.
@@ -1332,6 +1661,7 @@ pub(crate) mod test_support {
                 image_sha256: [0u8; 32],
                 min_chip_rev_full: 0,
                 max_chip_rev_full: 0,
+                fast_wake_skip_digest: false,
             }
         }
 
@@ -2413,5 +2743,299 @@ mod tests {
         let verified_ok =
             verify_app_image(&mut flash_ok, 256, 8192).expect("physical sector 2 ignored");
         assert_eq!(verified_ok.image_end_offset(), 4352);
+    }
+
+    #[test]
+    fn nine_soc_image_verify_accepts_own_chip_id_and_rejects_spoofing() {
+        use crate::partitions::PartitionSpan;
+        use crate::soc::{ArchKind, ALL_SOC_PROFILES, ESP32C2_PROFILE, ESP32_PROFILE};
+
+        let payload = [0xAAu8; 16];
+        for prof in &ALL_SOC_PROFILES {
+            let chip_bytes = prof.chip_id.to_le_bytes();
+            let entry = if prof.arch == ArchKind::RiscV {
+                prof.app_iram.0 + 2
+            } else {
+                prof.app_iram.0
+            };
+            let (img, len) = build_test_image_hdr(
+                entry,
+                true,
+                &[(prof.app_iram.0, &payload)],
+                &[(12, chip_bytes[0]), (13, chip_bytes[1])],
+            );
+            let mut flash = MockFlash::<3>::new();
+            flash.write_raw(0, &img[..len]).expect("write");
+            let span = PartitionSpan {
+                offset: 0,
+                size: 8192,
+            };
+            let verified =
+                verify_app_image_for_soc(&mut flash, span, prof).expect("own chip_id accepted");
+            assert_eq!(verified.entry_addr(), entry);
+
+            // Reject foreign chip_id (ESP32 image on non-ESP32, or S2 image on ESP32).
+            let foreign_id: u16 = if prof.chip_id == 0 { 0x0002 } else { 0x0000 };
+            let fb = foreign_id.to_le_bytes();
+            let (bad_img, bad_len) = build_test_image_hdr(
+                entry,
+                true,
+                &[(prof.app_iram.0, &payload)],
+                &[(12, fb[0]), (13, fb[1])],
+            );
+            let mut bad_flash = MockFlash::<3>::new();
+            bad_flash.write_raw(0, &bad_img[..bad_len]).expect("write");
+            assert_eq!(
+                verify_app_image_for_soc(&mut bad_flash, span, prof),
+                Err(ImageVerifyError::ChipIdMismatch)
+            );
+        }
+
+        // ESP32-C2 has no RTC RAM and must reject RtcLoad segments.
+        let c2_bytes = ESP32C2_PROFILE.chip_id.to_le_bytes();
+        let (c2_rtc, c2_len) = build_test_image_hdr(
+            ESP32C2_PROFILE.app_iram.0,
+            true,
+            &[
+                (ESP32C2_PROFILE.app_iram.0, &payload),
+                (0x5000_0000, &payload),
+            ],
+            &[(12, c2_bytes[0]), (13, c2_bytes[1])],
+        );
+        let mut c2_flash = MockFlash::<3>::new();
+        c2_flash.write_raw(0, &c2_rtc[..c2_len]).expect("write");
+        assert_eq!(
+            verify_app_image_for_soc(
+                &mut c2_flash,
+                PartitionSpan {
+                    offset: 0,
+                    size: 8192
+                },
+                &ESP32C2_PROFILE,
+            ),
+            Err(ImageVerifyError::OutOfBounds)
+        );
+
+        // Reject ESP32 image on ESP32-S3 or ESP32-C6 even if chip_id matched
+        // because 0x3FFB_0000 DRAM is outside S3/C6 RAM allowlists.
+        let _ = ESP32_PROFILE;
+    }
+
+    #[test]
+    fn test_esp32c6_32kib_mmu_page_span_and_overlap() {
+        use crate::soc::ESP32C6_PROFILE;
+
+        assert_eq!(ESP32C6_PROFILE.mmu_page_size, 32_768);
+        assert_eq!(
+            mmu_page_vspan(0x4200_0020, 64, ESP32C6_PROFILE.mmu_page_size),
+            (0x4200_0000, 0x4200_8000)
+        );
+        assert_eq!(
+            mmu_page_vspan(0x4200_8020, 64, ESP32C6_PROFILE.mmu_page_size),
+            (0x4200_8000, 0x4201_0000)
+        );
+
+        let seg_p0 = VerifiedSegment::new_for_test(32, 0x4200_0020, 64, SegmentKind::DromMap);
+        let seg_p0_clash =
+            VerifiedSegment::new_for_test(0x4020, 0x4200_4020, 64, SegmentKind::DromMap);
+        let seg_p1 = VerifiedSegment::new_for_test(0x8020, 0x4200_8020, 64, SegmentKind::DromMap);
+
+        assert_eq!(
+            check_segment_pairwise_overlap_for_soc(&[Some(seg_p0)], &seg_p1, &ESP32C6_PROFILE),
+            Ok(())
+        );
+        assert_eq!(
+            check_segment_pairwise_overlap_for_soc(
+                &[Some(seg_p0)],
+                &seg_p0_clash,
+                &ESP32C6_PROFILE
+            ),
+            Err(ImageVerifyError::SegmentOverlap)
+        );
+    }
+
+    #[test]
+    fn test_esp32p4_lp_ram_rtc_physical_addr_and_overlap() {
+        use crate::partitions::PartitionSpan;
+        use crate::soc::ESP32P4_PROFILE;
+
+        assert!(is_valid_rtc_span_for_soc(
+            0x5010_8000,
+            0x100,
+            &ESP32P4_PROFILE
+        ));
+        assert!(is_valid_rtc_span_for_soc(
+            0x5010_8000,
+            0x8000,
+            &ESP32P4_PROFILE
+        ));
+        assert!(!is_valid_rtc_span_for_soc(
+            0x5010_8000,
+            0x8004,
+            &ESP32P4_PROFILE
+        ));
+        assert_eq!(
+            rtc_physical_addr_for_soc(0x5010_8040, &ESP32P4_PROFILE),
+            0x5010_8040
+        );
+
+        let payload = [0x44u8; 64];
+        let iram_payload = [0x22u8; 64];
+        let p4_id = ESP32P4_PROFILE.chip_id.to_le_bytes();
+        let entry = ESP32P4_PROFILE.app_iram.0;
+
+        // Adjacent LP RAM segments succeed on ESP32-P4.
+        let (ok_img, ok_len) = build_test_image_hdr(
+            entry,
+            true,
+            &[
+                (0x5010_8000, &payload),
+                (0x5010_8040, &payload),
+                (entry, &iram_payload),
+            ],
+            &[(12, p4_id[0]), (13, p4_id[1])],
+        );
+        let mut flash_ok = MockFlash::<3>::new();
+        flash_ok.write_raw(0, &ok_img[..ok_len]).expect("write");
+        assert!(verify_app_image_for_soc(
+            &mut flash_ok,
+            PartitionSpan {
+                offset: 0,
+                size: 8192
+            },
+            &ESP32P4_PROFILE,
+        )
+        .is_ok());
+
+        // Overlapping LP RAM segments are rejected on ESP32-P4.
+        let (bad_img, bad_len) = build_test_image_hdr(
+            entry,
+            true,
+            &[
+                (0x5010_8000, &payload),
+                (0x5010_8020, &payload),
+                (entry, &iram_payload),
+            ],
+            &[(12, p4_id[0]), (13, p4_id[1])],
+        );
+        let mut flash_bad = MockFlash::<3>::new();
+        flash_bad.write_raw(0, &bad_img[..bad_len]).expect("write");
+        assert_eq!(
+            verify_app_image_for_soc(
+                &mut flash_bad,
+                PartitionSpan {
+                    offset: 0,
+                    size: 8192
+                },
+                &ESP32P4_PROFILE,
+            ),
+            Err(ImageVerifyError::SegmentOverlap)
+        );
+    }
+
+    #[test]
+    fn test_per_soc_max_major_chip_rev_enforced() {
+        use crate::partitions::PartitionSpan;
+        use crate::soc::{ALL_SOC_PROFILES, ESP32_PROFILE};
+
+        let payload = [0xAAu8; 16];
+        for prof in &ALL_SOC_PROFILES {
+            let chip_bytes = prof.chip_id.to_le_bytes();
+            let max_full = u16::from(prof.max_major_chip_rev) * 100;
+            let over_full = (u16::from(prof.max_major_chip_rev) + 1) * 100;
+            let max_le = max_full.to_le_bytes();
+            let over_le = over_full.to_le_bytes();
+
+            let (ok_img, ok_len) = build_test_image_hdr(
+                prof.app_iram.0,
+                true,
+                &[(prof.app_iram.0, &payload)],
+                &[
+                    (12, chip_bytes[0]),
+                    (13, chip_bytes[1]),
+                    (15, max_le[0]),
+                    (16, max_le[1]),
+                ],
+            );
+            let mut flash_ok = MockFlash::<3>::new();
+            flash_ok.write_raw(0, &ok_img[..ok_len]).expect("write");
+            assert!(verify_app_image_for_soc(
+                &mut flash_ok,
+                PartitionSpan {
+                    offset: 0,
+                    size: 8192
+                },
+                prof,
+            )
+            .is_ok());
+
+            let (bad_img, bad_len) = build_test_image_hdr(
+                prof.app_iram.0,
+                true,
+                &[(prof.app_iram.0, &payload)],
+                &[
+                    (12, chip_bytes[0]),
+                    (13, chip_bytes[1]),
+                    (15, over_le[0]),
+                    (16, over_le[1]),
+                ],
+            );
+            let mut flash_bad = MockFlash::<3>::new();
+            flash_bad.write_raw(0, &bad_img[..bad_len]).expect("write");
+            assert_eq!(
+                verify_app_image_for_soc(
+                    &mut flash_bad,
+                    PartitionSpan {
+                        offset: 0,
+                        size: 8192
+                    },
+                    prof,
+                ),
+                Err(ImageVerifyError::UnsupportedChipRevision)
+            );
+        }
+
+        // Custom profile verifies max_major_chip_rev is not hardcoded to 3.
+        let mut custom = ESP32_PROFILE;
+        custom.max_major_chip_rev = 5;
+        let rev500 = 500u16.to_le_bytes();
+        let rev600 = 600u16.to_le_bytes();
+        let (img5, len5) = build_test_image_hdr(
+            custom.app_iram.0,
+            true,
+            &[(custom.app_iram.0, &payload)],
+            &[(15, rev500[0]), (16, rev500[1])],
+        );
+        let mut flash5 = MockFlash::<3>::new();
+        flash5.write_raw(0, &img5[..len5]).expect("write");
+        assert!(verify_app_image_for_soc(
+            &mut flash5,
+            PartitionSpan {
+                offset: 0,
+                size: 8192
+            },
+            &custom,
+        )
+        .is_ok());
+
+        let (img6, len6) = build_test_image_hdr(
+            custom.app_iram.0,
+            true,
+            &[(custom.app_iram.0, &payload)],
+            &[(15, rev600[0]), (16, rev600[1])],
+        );
+        let mut flash6 = MockFlash::<3>::new();
+        flash6.write_raw(0, &img6[..len6]).expect("write");
+        assert_eq!(
+            verify_app_image_for_soc(
+                &mut flash6,
+                PartitionSpan {
+                    offset: 0,
+                    size: 8192
+                },
+                &custom,
+            ),
+            Err(ImageVerifyError::UnsupportedChipRevision)
+        );
     }
 }

@@ -6,6 +6,7 @@
 use std::env;
 use std::error::Error;
 use std::fmt;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +37,8 @@ PROVIDE(Cache_Read_Enable_rom = 0x40009a84);
 PROVIDE(uart_tx_flush = 0x40009258);
 PROVIDE(ets_printf = 0x40007d54);
 PROVIDE(ets_delay_us = 0x40008534);
+PROVIDE(software_reset = 0x4000824c);
+PROVIDE(crc32_le = 0x4005cfec);
 PROVIDE(esp_rom_spiflash_attach = 0x40062a6c);
 PROVIDE(esp_rom_spiflash_config_readmode = 0x40062b64);
 PROVIDE(esp_rom_spiflash_config_clk = 0x40062bc8);
@@ -95,12 +98,14 @@ SECTIONS
   ASSERT(_stack_top <= 0x3FFF8000, "_stack_top must stay inside bootloader DRAM")
   ASSERT(_data_start >= 0x3FFF0030, ".dram.data starts below reserved DRAM floor")
   ASSERT(_data_end <= _bss_start, ".dram.data overlaps .bss")
-  ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom, "dram_seg overlaps the bootloader stack")
+  ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom,
+    "dram_seg overlaps the bootloader stack")
   ASSERT(_bss_end <= _stack_bottom, ".bss collides with the bootloader stack")
   ASSERT(_data_end <= _stack_bottom, ".dram.data collides with the bootloader stack")
   /* Non-allocatable compiler metadata and DWARF sections mapped explicitly
      so --orphan-handling=error rejects any unexpected allocatable section. */
   .comment 0 : { KEEP(*(.comment)) }
+  .note.esp_boot_cfg 0 (INFO) : { KEEP(*(.note.esp_boot_cfg)) }
   .xtensa.info 0 : { *(.xtensa.info) }
   .xt.lit 0 : { *(.xt.lit .xt.lit.* .gnu.linkonce.p.*) }
   .xt.prop 0 : { *(.xt.prop .xt.prop.* .gnu.linkonce.prop.*) }
@@ -130,18 +135,333 @@ SECTIONS
 }
 "#;
 
+const ROM_PROVIDES_ESP32S2: &str = r"PROVIDE(Cache_Disable_ICache = 0x40018c2c);
+PROVIDE(Cache_Enable_ICache = 0x40018cf8);
+PROVIDE(Cache_Disable_DCache = 0x40018c68);
+PROVIDE(Cache_Enable_DCache = 0x40018d58);
+PROVIDE(Cache_Invalidate_ICache_All = 0x40018420);
+PROVIDE(Cache_Invalidate_DCache_All = 0x4001842c);
+PROVIDE(Cache_MMU_Init = 0x40018dd8);
+PROVIDE(Cache_Ibus_MMU_Set = 0x40018df4);
+PROVIDE(Cache_Dbus_MMU_Set = 0x40018eb0);
+PROVIDE(gpio_matrix_in = 0x40019430);
+PROVIDE(gpio_matrix_out = 0x40019460);
+PROVIDE(uart_tx_flush = 0x40012b40);
+PROVIDE(ets_printf = 0x4000fee0);
+PROVIDE(ets_delay_us = 0x4000d888);
+PROVIDE(software_reset = 0x40010068);
+PROVIDE(crc32_le = 0x400119dc);
+PROVIDE(calc_rtc_memory_crc = 0x4000ffa0);
+PROVIDE(rom_i2c_writeReg = 0x4000a9a8);
+PROVIDE(ets_update_cpu_frequency_rom = 0x4000d8a4);
+PROVIDE(ets_efuse_get_spiconfig = 0x4000e4a0);
+PROVIDE(rtc_get_reset_reason = 0x4000ff58);
+PROVIDE(esp_rom_spiflash_attach = 0x40017004);
+PROVIDE(esp_rom_spiflash_read = 0x4001728c);
+PROVIDE(esp_rom_spiflash_write = 0x400171cc);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x400177e0);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x4001716c);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x40016680);
+PROVIDE(esp_rom_spiflash_config_param = 0x40017500);
+PROVIDE(esp_rom_spiflash_config_clk = 0x400170a0);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x40016f1c);
+PROVIDE(esp_rom_spiflash_read_status = 0x40016084);
+PROVIDE(esp_rom_spiflash_write_status = 0x400162a4);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40015fc8);
+PROVIDE(SPI_read_data = 0x40015ed8);
+PROVIDE(SPI_flashchip_data = 0x3ffffd3c);
+PROVIDE(dummy_len_plus = 0x3ffffd54);
+";
+
+const ROM_PROVIDES_ESP32S3: &str = r"PROVIDE(Cache_Disable_ICache = 0x4000186c);
+PROVIDE(Cache_Enable_ICache = 0x40001878);
+PROVIDE(Cache_Disable_DCache = 0x40001884);
+PROVIDE(Cache_Enable_DCache = 0x40001890);
+PROVIDE(Cache_Invalidate_ICache_All = 0x400016d4);
+PROVIDE(Cache_Invalidate_DCache_All = 0x400016e0);
+PROVIDE(Cache_MMU_Init = 0x40001998);
+PROVIDE(Cache_Ibus_MMU_Set = 0x400019a4);
+PROVIDE(Cache_Dbus_MMU_Set = 0x400019b0);
+PROVIDE(gpio_matrix_in = 0x40001a94);
+PROVIDE(gpio_matrix_out = 0x40001aa0);
+PROVIDE(uart_tx_flush = 0x40000690);
+PROVIDE(ets_printf = 0x400005d0);
+PROVIDE(ets_delay_us = 0x40000600);
+PROVIDE(software_reset = 0x400006d8);
+PROVIDE(crc32_le = 0x40001c98);
+PROVIDE(rom_i2c_writeReg = 0x40005d60);
+PROVIDE(ets_update_cpu_frequency_rom = 0x40001a4c);
+PROVIDE(ets_efuse_get_spiconfig = 0x40001f74);
+PROVIDE(rtc_get_reset_reason = 0x4000057c);
+PROVIDE(esp_rom_spiflash_attach = 0x40000aec);
+PROVIDE(esp_rom_spiflash_read = 0x40000a20);
+PROVIDE(esp_rom_spiflash_write = 0x40000a14);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x4000096c);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x400009fc);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x40000960);
+PROVIDE(esp_rom_spiflash_config_param = 0x40000a50);
+PROVIDE(esp_rom_spiflash_config_clk = 0x40000a98);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x40000aa4);
+PROVIDE(esp_rom_spiflash_read_status = 0x40000ab0);
+PROVIDE(esp_rom_spiflash_write_status = 0x40000ac8);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000a5c);
+PROVIDE(SPI_read_data = 0x40000cd8);
+PROVIDE(spi_flash_read_encrypted = 0x40000b88);
+PROVIDE(rom_spiflash_legacy_data = 0x3fceffe4);
+";
+
+const ROM_PROVIDES_ESP32C2: &str = r"PROVIDE(Cache_Disable_ICache = 0x4000071c);
+PROVIDE(Cache_Enable_ICache = 0x40000720);
+PROVIDE(Cache_Invalidate_ICache_All = 0x40000710);
+PROVIDE(Cache_MMU_Init = 0x40000748);
+PROVIDE(Cache_Ibus_MMU_Set = 0x4000074c);
+PROVIDE(Cache_Dbus_MMU_Set = 0x40000750);
+PROVIDE(gpio_matrix_in = 0x4000078c);
+PROVIDE(gpio_matrix_out = 0x40000790);
+PROVIDE(uart_tx_flush = 0x40000070);
+PROVIDE(ets_printf = 0x40000034);
+PROVIDE(ets_delay_us = 0x40000044);
+PROVIDE(software_reset = 0x40000088);
+PROVIDE(crc32_le = 0x400007fc);
+PROVIDE(rom_i2c_writeReg = 0x400022f4);
+PROVIDE(ets_update_cpu_frequency_rom = 0x40000774);
+PROVIDE(rtc_get_reset_reason = 0x40000018);
+PROVIDE(esp_rom_spiflash_attach = 0x40000178);
+PROVIDE(esp_rom_spiflash_read = 0x4000013c);
+PROVIDE(esp_rom_spiflash_write = 0x40000138);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x40000100);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x40000130);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x400000fc);
+PROVIDE(esp_rom_spiflash_config_param = 0x4000014c);
+PROVIDE(esp_rom_spiflash_config_clk = 0x40000164);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x40000168);
+PROVIDE(esp_rom_spiflash_read_status = 0x4000016c);
+PROVIDE(esp_rom_spiflash_write_status = 0x40000174);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000150);
+PROVIDE(SPI_read_data = 0x400001f8);
+PROVIDE(spi_flash_read_encrypted = 0x40000188);
+PROVIDE(rom_spiflash_legacy_data = 0x3fcdfff0);
+";
+
+const ROM_PROVIDES_ESP32C3: &str = r"PROVIDE(Cache_Disable_ICache = 0x4000051c);
+PROVIDE(Cache_Enable_ICache = 0x40000520);
+PROVIDE(Cache_Invalidate_ICache_All = 0x400004d8);
+PROVIDE(Cache_MMU_Init = 0x4000055c);
+PROVIDE(Cache_Ibus_MMU_Set = 0x40000560);
+PROVIDE(Cache_Dbus_MMU_Set = 0x40000564);
+PROVIDE(gpio_matrix_in = 0x400005a0);
+PROVIDE(gpio_matrix_out = 0x400005a4);
+PROVIDE(uart_tx_flush = 0x40000080);
+PROVIDE(ets_printf = 0x40000040);
+PROVIDE(ets_delay_us = 0x40000050);
+PROVIDE(software_reset = 0x40000090);
+PROVIDE(crc32_le = 0x40000628);
+PROVIDE(calc_rtc_memory_crc = 0x40000038);
+PROVIDE(rom_i2c_writeReg = 0x4000195c);
+PROVIDE(ets_update_cpu_frequency_rom = 0x40000588);
+PROVIDE(ets_efuse_get_spiconfig = 0x4000071c);
+PROVIDE(rtc_get_reset_reason = 0x40000018);
+PROVIDE(esp_rom_spiflash_attach = 0x40000164);
+PROVIDE(esp_rom_spiflash_read = 0x40000130);
+PROVIDE(esp_rom_spiflash_write = 0x4000012c);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x40000110);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x40000128);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x4000010c);
+PROVIDE(esp_rom_spiflash_config_param = 0x40000134);
+PROVIDE(esp_rom_spiflash_config_clk = 0x40000150);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x40000154);
+PROVIDE(esp_rom_spiflash_read_status = 0x40000158);
+PROVIDE(esp_rom_spiflash_write_status = 0x40000160);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000138);
+PROVIDE(SPI_read_data = 0x40000208);
+PROVIDE(spi_flash_read_encrypted = 0x40000198);
+PROVIDE(rom_spiflash_legacy_data = 0x3fcdfff0);
+";
+
+const ROM_PROVIDES_ESP32C5: &str = r"PROVIDE(Cache_Disable_Cache = 0x400006ac);
+PROVIDE(Cache_Enable_Cache = 0x400006b0);
+PROVIDE(Cache_Invalidate_All = 0x40000660);
+PROVIDE(Cache_MMU_Init = 0x400006d0);
+PROVIDE(Cache_MSPI_MMU_Set = 0x400006d4);
+PROVIDE(gpio_matrix_in = 0x40000710);
+PROVIDE(gpio_matrix_out = 0x40000714);
+PROVIDE(uart_tx_flush = 0x40000074);
+PROVIDE(ets_printf = 0x40000024);
+PROVIDE(ets_delay_us = 0x4000003c);
+PROVIDE(software_reset = 0x40000094);
+PROVIDE(crc32_le = 0x40000778);
+PROVIDE(ets_update_cpu_frequency_rom = 0x40000044);
+PROVIDE(rtc_get_reset_reason = 0x40000018);
+PROVIDE(esp_rom_spiflash_attach = 0x400001f0);
+PROVIDE(esp_rom_spiflash_read = 0x40000160);
+PROVIDE(esp_rom_spiflash_write = 0x4000015c);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x40000124);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x40000154);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x40000120);
+PROVIDE(esp_rom_spiflash_config_param = 0x40000170);
+PROVIDE(esp_rom_spiflash_config_clk = 0x40000188);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x4000018c);
+PROVIDE(esp_rom_spiflash_read_status = 0x40000190);
+PROVIDE(esp_rom_spiflash_write_status = 0x40000198);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000174);
+PROVIDE(SPI_read_data = 0x400001d0);
+PROVIDE(spi_flash_read_encrypted = 0x40000200);
+PROVIDE(rom_spiflash_legacy_data = 0x4085ffec);
+";
+
+const ROM_PROVIDES_ESP32C6: &str = r"PROVIDE(Cache_Disable_ICache = 0x40000690);
+PROVIDE(Cache_Enable_ICache = 0x40000694);
+PROVIDE(Cache_Invalidate_ICache_All = 0x4000064c);
+PROVIDE(Cache_MMU_Init = 0x400006b4);
+PROVIDE(Cache_MSPI_MMU_Set = 0x400006b8);
+PROVIDE(gpio_matrix_in = 0x400006d8);
+PROVIDE(gpio_matrix_out = 0x400006dc);
+PROVIDE(uart_tx_flush = 0x40000074);
+PROVIDE(ets_printf = 0x40000028);
+PROVIDE(ets_delay_us = 0x40000040);
+PROVIDE(software_reset = 0x40000090);
+PROVIDE(crc32_le = 0x40000758);
+PROVIDE(ets_update_cpu_frequency_rom = 0x40000048);
+PROVIDE(rtc_get_reset_reason = 0x40000018);
+PROVIDE(esp_rom_spiflash_attach = 0x400001dc);
+PROVIDE(esp_rom_spiflash_read = 0x40000150);
+PROVIDE(esp_rom_spiflash_write = 0x4000014c);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x40000114);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x40000144);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x40000110);
+PROVIDE(esp_rom_spiflash_config_param = 0x40000160);
+PROVIDE(esp_rom_spiflash_config_clk = 0x40000178);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x4000017c);
+PROVIDE(esp_rom_spiflash_read_status = 0x40000180);
+PROVIDE(esp_rom_spiflash_write_status = 0x40000188);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000164);
+PROVIDE(SPI_read_data = 0x400001bc);
+PROVIDE(spi_flash_read_encrypted = 0x400001ec);
+PROVIDE(rom_spiflash_legacy_data = 0x4087ffec);
+";
+
+const ROM_PROVIDES_ESP32H2: &str = r"PROVIDE(Cache_Disable_ICache = 0x40000664);
+PROVIDE(Cache_Enable_ICache = 0x40000668);
+PROVIDE(Cache_Invalidate_ICache_All = 0x40000620);
+PROVIDE(Cache_MMU_Init = 0x40000688);
+PROVIDE(Cache_MSPI_MMU_Set = 0x4000068c);
+PROVIDE(gpio_matrix_in = 0x400006a4);
+PROVIDE(gpio_matrix_out = 0x400006a8);
+PROVIDE(uart_tx_flush = 0x40000074);
+PROVIDE(ets_printf = 0x40000028);
+PROVIDE(ets_delay_us = 0x40000040);
+PROVIDE(software_reset = 0x40000090);
+PROVIDE(crc32_le = 0x40000724);
+PROVIDE(ets_update_cpu_frequency_rom = 0x40000048);
+PROVIDE(rtc_get_reset_reason = 0x40000018);
+PROVIDE(esp_rom_spiflash_attach = 0x400001d4);
+PROVIDE(esp_rom_spiflash_read = 0x40000148);
+PROVIDE(esp_rom_spiflash_write = 0x40000144);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x4000010c);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x4000013c);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x40000108);
+PROVIDE(esp_rom_spiflash_config_param = 0x40000158);
+PROVIDE(esp_rom_spiflash_config_clk = 0x40000170);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x40000174);
+PROVIDE(esp_rom_spiflash_read_status = 0x40000178);
+PROVIDE(esp_rom_spiflash_write_status = 0x40000180);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x4000015c);
+PROVIDE(SPI_read_data = 0x400001b4);
+PROVIDE(spi_flash_read_encrypted = 0x400001e4);
+PROVIDE(rom_spiflash_legacy_data = 0x4084ffec);
+";
+
+const ROM_PROVIDES_ESP32P4: &str = r"PROVIDE(Cache_Invalidate_All = 0x4fc00404);
+PROVIDE(Cache_Disable_L1_CORE0_ICache = 0x4fc004d0);
+PROVIDE(Cache_Enable_L1_CORE0_ICache = 0x4fc004d4);
+PROVIDE(Cache_Disable_L1_DCache = 0x4fc004f0);
+PROVIDE(Cache_Enable_L1_DCache = 0x4fc004f4);
+PROVIDE(Cache_Disable_L2_Cache = 0x4fc00500);
+PROVIDE(Cache_Enable_L2_Cache = 0x4fc00504);
+PROVIDE(Cache_FLASH_MMU_Init = 0x4fc00510);
+PROVIDE(Cache_FLASH_MMU_Set = 0x4fc00518);
+PROVIDE(gpio_matrix_in = 0x4fc00560);
+PROVIDE(gpio_matrix_out = 0x4fc00564);
+PROVIDE(uart_tx_flush = 0x4fc00074);
+PROVIDE(ets_printf = 0x4fc00024);
+PROVIDE(ets_delay_us = 0x4fc0003c);
+PROVIDE(software_reset = 0x4fc00094);
+PROVIDE(crc32_le = 0x4fc005ec);
+PROVIDE(ets_update_cpu_frequency_rom = 0x4fc00044);
+PROVIDE(rtc_get_reset_reason = 0x4fc00018);
+PROVIDE(esp_rom_spiflash_attach = 0x4fc001e8);
+PROVIDE(esp_rom_spiflash_read = 0x4fc00158);
+PROVIDE(esp_rom_spiflash_write = 0x4fc00154);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x4fc0011c);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x4fc0014c);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x4fc00118);
+PROVIDE(esp_rom_spiflash_config_param = 0x4fc00168);
+PROVIDE(esp_rom_spiflash_config_clk = 0x4fc00180);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x4fc00184);
+PROVIDE(esp_rom_spiflash_read_status = 0x4fc00188);
+PROVIDE(esp_rom_spiflash_write_status = 0x4fc00190);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x4fc0016c);
+PROVIDE(SPI_read_data = 0x4fc001c8);
+PROVIDE(spi_flash_read_encrypted = 0x4fc001f8);
+PROVIDE(rom_spiflash_legacy_data = 0x4ffbffe8);
+";
+
+const RISCV_EXTRA_SECTIONS: &str = "  .riscv.attributes 0 : { *(.riscv.attributes) }\n\
+  .symtab 0 : { *(.symtab) }\n\
+  .shstrtab 0 : { *(.shstrtab) }\n\
+  .strtab 0 : { *(.strtab) }\n";
+
+const XTENSA_EXTRA_SECTIONS: &str = "  .xtensa.info 0 : { *(.xtensa.info) }\n\
+  .xt.lit 0 : { *(.xt.lit .xt.lit.* .gnu.linkonce.p.*) }\n\
+  .xt.prop 0 : { *(.xt.prop .xt.prop.* .gnu.linkonce.prop.*) }\n";
+
+const NON_ESP32_IRAM_SECTION: &str = "SECTIONS\n{\n\
+  .iram.text : ALIGN(4)\n  {\n\
+    _iram_start = ABSOLUTE(.);\n\
+    *(.literal .text .literal.* .text.*)\n\
+    . = ALIGN(4);\n\
+    _iram_end = ABSOLUTE(.);\n\
+  } > iram_seg\n";
+
+const NON_ESP32_TAIL_SECTIONS: &str = "  .debug_abbrev 0 : { *(.debug_abbrev) }\n\
+  .debug_frame 0 : { *(.debug_frame) }\n\
+  .debug_info 0 : { *(.debug_info .gnu.linkonce.wi.*) }\n\
+  .debug_line 0 : { *(.debug_line .debug_line.* .debug_line_end) }\n\
+  .debug_str 0 : { *(.debug_str) }\n\
+  /DISCARD/ :\n  {\n    *(.eh_frame*)\n    *(.note*)\n  }\n}\n";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SocTarget {
     Esp32,
     Esp32S2,
     Esp32S3,
+    Esp32C2,
     Esp32C3,
+    Esp32C5,
     Esp32C6,
+    Esp32H2,
+    Esp32P4,
 }
 
 impl SocTarget {
     const fn is_riscv(self) -> bool {
-        matches!(self, Self::Esp32C3 | Self::Esp32C6)
+        matches!(
+            self,
+            Self::Esp32C2
+                | Self::Esp32C3
+                | Self::Esp32C5
+                | Self::Esp32C6
+                | Self::Esp32H2
+                | Self::Esp32P4
+        )
+    }
+
+    const fn bootloader_flash_offset(self) -> u32 {
+        match self {
+            Self::Esp32 | Self::Esp32S2 => 0x1000,
+            Self::Esp32S3 | Self::Esp32C2 | Self::Esp32C3 | Self::Esp32C6 | Self::Esp32H2 => 0x0000,
+            Self::Esp32C5 | Self::Esp32P4 => 0x2000,
+        }
     }
 
     const fn iram_origin(self) -> u32 {
@@ -149,8 +469,12 @@ impl SocTarget {
             Self::Esp32 => 0x4007_8000,
             Self::Esp32S2 => 0x4004_A000,
             Self::Esp32S3 => 0x403C_8700,
+            Self::Esp32C2 => 0x403A_8370,
             Self::Esp32C3 => 0x403C_BF10,
+            Self::Esp32C5 => 0x4084_ABA0,
             Self::Esp32C6 => 0x4086_B910,
+            Self::Esp32H2 => 0x4083_D2D0,
+            Self::Esp32P4 => 0x4FFA_B2C0,
         }
     }
 
@@ -159,8 +483,10 @@ impl SocTarget {
             Self::Esp32 => 0x8000,
             Self::Esp32S2 => 0xB000,
             Self::Esp32S3 => 0xA000,
-            Self::Esp32C3 => 0x9800,
-            Self::Esp32C6 => 0x9D00,
+            Self::Esp32C2 | Self::Esp32C3 => 0x9800,
+            Self::Esp32C5 => 0xAA00,
+            Self::Esp32C6 | Self::Esp32H2 => 0x9D00,
+            Self::Esp32P4 => 0xAD00,
         }
     }
 
@@ -169,8 +495,12 @@ impl SocTarget {
             Self::Esp32 => 0x3FFF_0030,
             Self::Esp32S2 => 0x3FFE_5000,
             Self::Esp32S3 => 0x3FCE_2700,
+            Self::Esp32C2 => 0x3FCD_5B70,
             Self::Esp32C3 => 0x3FCD_5710,
+            Self::Esp32C5 => 0x4085_55A0,
             Self::Esp32C6 => 0x4087_5610,
+            Self::Esp32H2 => 0x4084_6FD0,
+            Self::Esp32P4 => 0x4FFB_5FC0,
         }
     }
 
@@ -178,7 +508,13 @@ impl SocTarget {
         match self {
             Self::Esp32 => 0x5FC0,
             Self::Esp32S2 => 0x5B00,
-            Self::Esp32S3 | Self::Esp32C3 | Self::Esp32C6 => 0x5000,
+            Self::Esp32S3
+            | Self::Esp32C2
+            | Self::Esp32C3
+            | Self::Esp32C5
+            | Self::Esp32C6
+            | Self::Esp32H2
+            | Self::Esp32P4 => 0x5000,
         }
     }
 
@@ -186,93 +522,27 @@ impl SocTarget {
         match self {
             Self::Esp32 => 0x3FFF_7FF0,
             Self::Esp32S2 => 0x3FFE_CB00,
-            Self::Esp32S3 => 0x3FCE_96F0,
-            Self::Esp32C3 => 0x3FCD_C700,
-            Self::Esp32C6 => 0x4087_C600,
+            Self::Esp32S3 => 0x3FCE_9700,
+            Self::Esp32C2 => 0x3FCD_CB70,
+            Self::Esp32C3 => 0x3FCD_C710,
+            Self::Esp32C5 => 0x4085_C5A0,
+            Self::Esp32C6 => 0x4087_C610,
+            Self::Esp32H2 => 0x4084_DFD0,
+            Self::Esp32P4 => 0x4FFB_CFC0,
         }
     }
 
     const fn rom_provides(self) -> &'static str {
         match self {
             Self::Esp32 => "",
-            Self::Esp32S2 => {
-                "PROVIDE(Cache_Disable_ICache = 0x40018c2c);\n\
-                 PROVIDE(Cache_Enable_ICache = 0x40018cf8);\n\
-                 PROVIDE(Cache_Invalidate_ICache_All = 0x40018420);\n\
-                 PROVIDE(uart_tx_flush = 0x40012b40);\n\
-                 PROVIDE(ets_printf = 0x4000fee0);\n\
-                 PROVIDE(ets_delay_us = 0x4000d888);\n\
-                 PROVIDE(esp_rom_spiflash_attach = 0x40017004);\n\
-                 PROVIDE(ets_update_cpu_frequency_rom = 0x4000d8a4);\n\
-                 PROVIDE(ets_efuse_get_spiconfig = 0x4000e4a0);\n\
-                 PROVIDE(rtc_get_reset_reason = 0x4000ff58);\n"
-            }
-            Self::Esp32S3 => {
-                "PROVIDE(Cache_Disable_ICache = 0x4000186c);\n\
-                 PROVIDE(Cache_Enable_ICache = 0x40001878);\n\
-                 PROVIDE(Cache_Invalidate_ICache_All = 0x400016d4);\n\
-                 PROVIDE(uart_tx_flush = 0x40000690);\n\
-                 PROVIDE(ets_printf = 0x400005d0);\n\
-                 PROVIDE(ets_delay_us = 0x40000600);\n\
-                 PROVIDE(esp_rom_spiflash_read = 0x40000a20);\n\
-                 PROVIDE(esp_rom_spiflash_write = 0x40000a14);\n\
-                 PROVIDE(esp_rom_spiflash_write_encrypted = 0x4000096c);\n\
-                 PROVIDE(esp_rom_spiflash_erase_sector = 0x400009fc);\n\
-                 PROVIDE(esp_rom_spiflash_wait_idle = 0x40000960);\n\
-                 PROVIDE(esp_rom_spiflash_config_param = 0x40000a50);\n\
-                 PROVIDE(esp_rom_spiflash_config_clk = 0x40000a98);\n\
-                 PROVIDE(esp_rom_spiflash_config_readmode = 0x40000aa4);\n\
-                 PROVIDE(esp_rom_spiflash_read_status = 0x40000ab0);\n\
-                 PROVIDE(esp_rom_spiflash_write_status = 0x40000ac8);\n\
-                 PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000a5c);\n\
-                 PROVIDE(ets_update_cpu_frequency_rom = 0x40001a4c);\n\
-                 PROVIDE(ets_efuse_get_spiconfig = 0x40001f74);\n\
-                 PROVIDE(rtc_get_reset_reason = 0x4000057c);\n"
-            }
-            Self::Esp32C3 => {
-                "PROVIDE(Cache_Disable_ICache = 0x4000051c);\n\
-                 PROVIDE(Cache_Enable_ICache = 0x40000520);\n\
-                 PROVIDE(Cache_Invalidate_ICache_All = 0x400004d8);\n\
-                 PROVIDE(uart_tx_flush = 0x40000080);\n\
-                 PROVIDE(ets_printf = 0x40000040);\n\
-                 PROVIDE(ets_delay_us = 0x40000050);\n\
-                 PROVIDE(esp_rom_spiflash_attach = 0x40000164);\n\
-                 PROVIDE(esp_rom_spiflash_read = 0x40000130);\n\
-                 PROVIDE(esp_rom_spiflash_write = 0x4000012c);\n\
-                 PROVIDE(esp_rom_spiflash_write_encrypted = 0x40000110);\n\
-                 PROVIDE(esp_rom_spiflash_erase_sector = 0x40000128);\n\
-                 PROVIDE(esp_rom_spiflash_wait_idle = 0x4000010c);\n\
-                 PROVIDE(esp_rom_spiflash_config_param = 0x40000134);\n\
-                 PROVIDE(esp_rom_spiflash_config_clk = 0x40000150);\n\
-                 PROVIDE(esp_rom_spiflash_config_readmode = 0x40000154);\n\
-                 PROVIDE(esp_rom_spiflash_read_status = 0x40000158);\n\
-                 PROVIDE(esp_rom_spiflash_write_status = 0x40000160);\n\
-                 PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000138);\n\
-                 PROVIDE(ets_update_cpu_frequency_rom = 0x40000588);\n\
-                 PROVIDE(ets_efuse_get_spiconfig = 0x4000071c);\n\
-                 PROVIDE(rtc_get_reset_reason = 0x40000018);\n"
-            }
-            Self::Esp32C6 => {
-                "PROVIDE(Cache_Disable_ICache = 0x40000690);\n\
-                 PROVIDE(Cache_Enable_ICache = 0x40000694);\n\
-                 PROVIDE(Cache_Invalidate_ICache_All = 0x4000064c);\n\
-                 PROVIDE(uart_tx_flush = 0x40000074);\n\
-                 PROVIDE(ets_printf = 0x40000028);\n\
-                 PROVIDE(ets_delay_us = 0x40000040);\n\
-                 PROVIDE(esp_rom_spiflash_read = 0x40000150);\n\
-                 PROVIDE(esp_rom_spiflash_write = 0x4000014c);\n\
-                 PROVIDE(esp_rom_spiflash_write_encrypted = 0x40000114);\n\
-                 PROVIDE(esp_rom_spiflash_erase_sector = 0x40000144);\n\
-                 PROVIDE(esp_rom_spiflash_wait_idle = 0x40000110);\n\
-                 PROVIDE(esp_rom_spiflash_config_param = 0x40000160);\n\
-                 PROVIDE(esp_rom_spiflash_config_clk = 0x40000178);\n\
-                 PROVIDE(esp_rom_spiflash_config_readmode = 0x4000017c);\n\
-                 PROVIDE(esp_rom_spiflash_read_status = 0x40000180);\n\
-                 PROVIDE(esp_rom_spiflash_write_status = 0x40000188);\n\
-                 PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000164);\n\
-                 PROVIDE(ets_update_cpu_frequency_rom = 0x40000048);\n\
-                 PROVIDE(rtc_get_reset_reason = 0x40000018);\n"
-            }
+            Self::Esp32S2 => ROM_PROVIDES_ESP32S2,
+            Self::Esp32S3 => ROM_PROVIDES_ESP32S3,
+            Self::Esp32C2 => ROM_PROVIDES_ESP32C2,
+            Self::Esp32C3 => ROM_PROVIDES_ESP32C3,
+            Self::Esp32C5 => ROM_PROVIDES_ESP32C5,
+            Self::Esp32C6 => ROM_PROVIDES_ESP32C6,
+            Self::Esp32H2 => ROM_PROVIDES_ESP32H2,
+            Self::Esp32P4 => ROM_PROVIDES_ESP32P4,
         }
     }
 }
@@ -281,6 +551,53 @@ impl SocTarget {
 enum TargetAction {
     SkipHost,
     EmitLinkerScript(SocTarget),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct BootFeatures(u8);
+
+impl BootFeatures {
+    const FLASH_ENC: u8 = 1 << 0;
+    const FACTORY_RESET: u8 = 1 << 1;
+    const FAST_DEEPSLEEP: u8 = 1 << 2;
+    const SECBOOT_V1: u8 = 1 << 3;
+
+    const fn flash_enc(self) -> bool {
+        (self.0 & Self::FLASH_ENC) != 0
+    }
+
+    const fn factory_reset(self) -> bool {
+        (self.0 & Self::FACTORY_RESET) != 0
+    }
+
+    const fn fast_deepsleep(self) -> bool {
+        (self.0 & Self::FAST_DEEPSLEEP) != 0
+    }
+
+    const fn secboot_v1(self) -> bool {
+        (self.0 & Self::SECBOOT_V1) != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedBootEnv {
+    part_offset: u32,
+    md5_policy: &'static str,
+    factory_gpio: Option<u8>,
+    factory_level: &'static str,
+    test_gpio: Option<u8>,
+    test_level: &'static str,
+    hold_time_sec: u8,
+    erase_ota: &'static str,
+    erase_labels: [[u8; 16]; 8],
+    erase_label_count: u8,
+    skip_validate: &'static str,
+    enc_release_mode: &'static str,
+    uart_num: u8,
+    uart_tx_gpio: Option<u8>,
+    uart_rx_gpio: Option<u8>,
+    uart_baud: u32,
+    sbv1_pubkey: Option<[u8; 64]>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -295,6 +612,8 @@ enum BuildError {
     MissingDramFloorAssert,
     MissingStackBoundAssert,
     MissingCommentSection,
+    InvalidRomSymbols,
+    InvalidBootEnv(String),
     WriteLinkerScript { path: PathBuf, detail: String },
 }
 
@@ -329,6 +648,11 @@ impl fmt::Display for BuildError {
                 write!(f, "linker script is missing bootloader stack bound asserts")
             }
             Self::MissingCommentSection => write!(f, "linker script is missing .comment mapping"),
+            Self::InvalidRomSymbols => write!(
+                f,
+                "linker script contains unverified Mask ROM aliases or missing ROM entrypoints"
+            ),
+            Self::InvalidBootEnv(msg) => write!(f, "invalid ESP_BOOT_* config: {msg}"),
             Self::WriteLinkerScript { path, detail } => {
                 write!(
                     f,
@@ -350,9 +674,18 @@ fn ensure(condition: bool, error: BuildError) -> Result<(), BuildError> {
     }
 }
 
+#[cfg(test)]
 fn resolve_target_action(
     target_arch: &str,
     target_triple: Option<&str>,
+) -> Result<TargetAction, BuildError> {
+    resolve_target_action_with_features(target_arch, target_triple, &|_| false)
+}
+
+fn resolve_target_action_with_features(
+    target_arch: &str,
+    target_triple: Option<&str>,
+    has_feature: &dyn Fn(&str) -> bool,
 ) -> Result<TargetAction, BuildError> {
     if target_arch != "xtensa" && target_arch != "riscv32" {
         return Ok(TargetAction::SkipHost);
@@ -361,6 +694,25 @@ fn resolve_target_action(
     let Some(triple) = target_triple else {
         return Err(BuildError::MissingTarget);
     };
+
+    if has_feature("CARGO_FEATURE_ESP32C2") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C2));
+    }
+    if has_feature("CARGO_FEATURE_ESP32C3") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C3));
+    }
+    if has_feature("CARGO_FEATURE_ESP32C5") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C5));
+    }
+    if has_feature("CARGO_FEATURE_ESP32C6") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C6));
+    }
+    if has_feature("CARGO_FEATURE_ESP32H2") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32H2));
+    }
+    if has_feature("CARGO_FEATURE_ESP32P4") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32P4));
+    }
 
     match triple {
         SUPPORTED_XTENSA_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32)),
@@ -383,11 +735,9 @@ fn render_linker_script(soc: SocTarget) -> String {
     let stack_top = soc.stack_top();
     let rom_provides = soc.rom_provides();
     let extra_arch = if soc.is_riscv() {
-        "  .riscv.attributes 0 : { *(.riscv.attributes) }\n"
+        RISCV_EXTRA_SECTIONS
     } else {
-        "  .xtensa.info 0 : { *(.xtensa.info) }\n\
-           .xt.lit 0 : { *(.xt.lit .xt.lit.* .gnu.linkonce.p.*) }\n\
-           .xt.prop 0 : { *(.xt.prop .xt.prop.* .gnu.linkonce.prop.*) }\n"
+        XTENSA_EXTRA_SECTIONS
     };
     let rodata_extra = if soc.is_riscv() {
         "*(.rodata .rodata.* .srodata .srodata.* .data .data.* .sdata .sdata.*)"
@@ -405,14 +755,7 @@ fn render_linker_script(soc: SocTarget) -> String {
          \x20 dram_seg (RW)  : ORIGIN = 0x{dram_orig:08X}, LENGTH = 0x{dram_len:X}\n\
          }}\n\
          ENTRY(_start)\n\
-         {rom_provides}\
-         SECTIONS\n{{\n\
-         \x20 .iram.text : ALIGN(4)\n  {{\n\
-         \x20   _iram_start = ABSOLUTE(.);\n\
-         \x20   *(.literal .text .literal.* .text.*)\n\
-         \x20   . = ALIGN(4);\n\
-         \x20   _iram_end = ABSOLUTE(.);\n\
-         \x20 }} > iram_seg\n\
+         {rom_provides}{NON_ESP32_IRAM_SECTION}\
          \x20 .dram.data : ALIGN(16)\n  {{\n\
          \x20   _data_start = ABSOLUTE(.);\n\
          \x20   {rodata_extra}\n\
@@ -429,20 +772,14 @@ fn render_linker_script(soc: SocTarget) -> String {
          \x20 _stack_size = 0x2000;\n\
          \x20 _stack_bottom = _stack_top - _stack_size;\n\
          \x20 ASSERT((_stack_top & 0xF) == 0, \"_stack_top must be 16-byte aligned\")\n\
-         \x20 ASSERT(_data_start >= 0x{dram_orig:08X}, \".dram.data starts below reserved DRAM floor\")\n\
+         \x20 ASSERT(_data_start >= 0x{dram_orig:08X}, \".dram.data below DRAM floor\")\n\
          \x20 ASSERT(_data_end <= _bss_start, \".dram.data overlaps .bss\")\n\
-         \x20 ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom, \"dram_seg overlaps the bootloader stack\")\n\
+         \x20 ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom, \"dram_seg stack\")\n\
          \x20 ASSERT(_bss_end <= _stack_bottom, \".bss collides with the bootloader stack\")\n\
-         \x20 ASSERT(_data_end <= _stack_bottom, \".dram.data collides with the bootloader stack\")\n\
+         \x20 ASSERT(_data_end <= _stack_bottom, \".dram.data collides with stack\")\n\
          \x20 .comment 0 : {{ KEEP(*(.comment)) }}\n\
-         {extra_arch}\
-         \x20 .debug_abbrev 0 : {{ *(.debug_abbrev) }}\n\
-         \x20 .debug_frame 0 : {{ *(.debug_frame) }}\n\
-         \x20 .debug_info 0 : {{ *(.debug_info .gnu.linkonce.wi.*) }}\n\
-         \x20 .debug_line 0 : {{ *(.debug_line .debug_line.* .debug_line_end) }}\n\
-         \x20 .debug_str 0 : {{ *(.debug_str) }}\n\
-         \x20 /DISCARD/ :\n  {{\n    *(.eh_frame*)\n    *(.note*)\n  }}\n\
-         }}\n"
+         \x20 .note.esp_boot_cfg 0 (INFO) : {{ KEEP(*(.note.esp_boot_cfg)) }}\n\
+         {extra_arch}{NON_ESP32_TAIL_SECTIONS}"
     )
 }
 
@@ -484,6 +821,52 @@ fn validate_linker_script(script: &str) -> Result<(), BuildError> {
     validate_soc_linker_script(SocTarget::Esp32, script)
 }
 
+fn validate_rom_symbols(soc: SocTarget, script: &str) -> Result<(), BuildError> {
+    ensure(
+        script.contains("PROVIDE(software_reset = 0x") && script.contains("PROVIDE(crc32_le = 0x"),
+        BuildError::InvalidRomSymbols,
+    )?;
+    ensure(
+        script.contains("PROVIDE(gpio_matrix_in = 0x")
+            && script.contains("PROVIDE(gpio_matrix_out = 0x"),
+        BuildError::InvalidRomSymbols,
+    )?;
+    if soc != SocTarget::Esp32 {
+        const FORBIDDEN_ALIASES: [&str; 13] = [
+            "Cache_Read_Disable_rom",
+            "Cache_Read_Enable_rom",
+            "Cache_Read_Init_rom",
+            "Cache_Flush_rom",
+            "mmu_init = Cache_MMU_Init",
+            "cache_flash_mmu_set_rom",
+            "calc_rtc_memory_crc = rtc_get_reset_reason",
+            "rom_i2c_writeReg = ets_update_cpu_frequency_rom",
+            "ets_efuse_get_spiconfig = rtc_get_reset_reason",
+            "g_rom_flashchip",
+            "g_rom_spiflash_dummy_len_plus",
+            "0x3ffae270",
+            "0x3ffae290",
+        ];
+        for forbidden in FORBIDDEN_ALIASES {
+            ensure(!script.contains(forbidden), BuildError::InvalidRomSymbols)?;
+        }
+    }
+    if soc == SocTarget::Esp32P4 {
+        ensure(
+            script.contains("PROVIDE(Cache_Disable_L1_CORE0_ICache = 0x4fc004d0);")
+                && script.contains("PROVIDE(Cache_Enable_L1_CORE0_ICache = 0x4fc004d4);")
+                && script.contains("PROVIDE(Cache_Invalidate_All = 0x4fc00404);"),
+            BuildError::InvalidRomSymbols,
+        )?;
+        ensure(
+            script.contains("PROVIDE(Cache_FLASH_MMU_Init = 0x4fc00510);")
+                && script.contains("PROVIDE(Cache_FLASH_MMU_Set = 0x4fc00518);"),
+            BuildError::InvalidRomSymbols,
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_soc_linker_script(soc: SocTarget, script: &str) -> Result<(), BuildError> {
     let iram_hdr = format!(
         "iram_seg (RX)  : ORIGIN = 0x{:08X}, LENGTH = 0x{:X}",
@@ -502,20 +885,15 @@ fn validate_soc_linker_script(soc: SocTarget, script: &str) -> Result<(), BuildE
         BuildError::WritableIramSeg,
     )?;
     ensure(
-        script.contains(&dram_hdr) && !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0000"),
-        BuildError::UnboundedDramSeg,
-    )?;
-    ensure(
-        !script.contains("LENGTH = 0x8000\n}\nENTRY")
+        script.contains(&dram_hdr)
+            && !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0000")
+            && !script.contains("LENGTH = 0x8000\n}\nENTRY")
             && !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x8000"),
         BuildError::UnboundedDramSeg,
     )?;
     let data_pos = script.find(".dram.data : ALIGN(16)");
     let bss_pos = script.find(".bss (NOLOAD) : ALIGN(8)");
-    let ordered = match (data_pos, bss_pos) {
-        (Some(d), Some(b)) => d < b,
-        _ => false,
-    };
+    let ordered = matches!((data_pos, bss_pos), (Some(d), Some(b)) if d < b);
     ensure(
         ordered && !script.contains(". = MAX(., 0x3FFF0030);"),
         BuildError::InvalidDramSectionOrder,
@@ -527,15 +905,9 @@ fn validate_soc_linker_script(soc: SocTarget, script: &str) -> Result<(), BuildE
     ensure(
         script.contains(&stack_top_line)
             && script.contains("_stack_size = 0x2000;")
-            && script.contains("_stack_bottom = _stack_top - _stack_size;"),
-        BuildError::MissingStackBoundAssert,
-    )?;
-    ensure(
-        script.contains("ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom"),
-        BuildError::MissingStackBoundAssert,
-    )?;
-    ensure(
-        script.contains("ASSERT(_bss_end <= _stack_bottom")
+            && script.contains("_stack_bottom = _stack_top - _stack_size;")
+            && script.contains("ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom")
+            && script.contains("ASSERT(_bss_end <= _stack_bottom")
             && script.contains("ASSERT(_data_end <= _stack_bottom"),
         BuildError::MissingStackBoundAssert,
     )?;
@@ -543,43 +915,589 @@ fn validate_soc_linker_script(soc: SocTarget, script: &str) -> Result<(), BuildE
         script.contains(".comment 0 : { KEEP(*(.comment)) }"),
         BuildError::MissingCommentSection,
     )?;
-    Ok(())
+    validate_rom_symbols(soc, script)
+}
+
+const BOOT_ENV_VARS: [&str; 14] = [
+    "ESP_BOOT_PART_OFFSET",
+    "ESP_BOOT_MD5_POLICY",
+    "ESP_BOOT_FACTORY_GPIO",
+    "ESP_BOOT_FACTORY_LEVEL",
+    "ESP_BOOT_TEST_GPIO",
+    "ESP_BOOT_TEST_LEVEL",
+    "ESP_BOOT_HOLD_TIME_SEC",
+    "ESP_BOOT_ERASE_OTA",
+    "ESP_BOOT_ERASE_LABELS",
+    "ESP_BOOT_SKIP_VALIDATE",
+    "ESP_BOOT_ENC_RELEASE_MODE",
+    "ESP_BOOT_UART_NUM",
+    "ESP_BOOT_UART_TX_GPIO",
+    "ESP_BOOT_SBV1_PUBKEY_PATH",
+];
+
+fn parse_u32_hex_or_dec(raw: &str, name: &str) -> Result<u32, BuildError> {
+    let trimmed = raw.trim();
+    ensure(
+        !trimmed.is_empty(),
+        BuildError::InvalidBootEnv(format!("{name} is empty")),
+    )?;
+    let val = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16)
+    } else {
+        trimmed.parse::<u32>()
+    };
+    val.map_err(|_| BuildError::InvalidBootEnv(format!("invalid {name}: '{trimmed}'")))
+}
+
+fn parse_opt_gpio(
+    get: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    factory_reset_enabled: bool,
+) -> Result<Option<u8>, BuildError> {
+    let Some(raw) = get(name) else {
+        return Ok(None);
+    };
+    ensure(
+        factory_reset_enabled,
+        BuildError::InvalidBootEnv(format!("{name} requires feature profile-factory-reset")),
+    )?;
+    let pin = parse_u32_hex_or_dec(&raw, name)?;
+    ensure(
+        pin <= 48,
+        BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")),
+    )?;
+    let pin_u8 = u8::try_from(pin)
+        .map_err(|_| BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")))?;
+    Ok(Some(pin_u8))
+}
+
+fn parse_opt_uart_gpio(
+    get: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+) -> Result<Option<u8>, BuildError> {
+    let Some(raw) = get(name) else {
+        return Ok(None);
+    };
+    let pin = parse_u32_hex_or_dec(&raw, name)?;
+    ensure(
+        pin <= 48,
+        BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")),
+    )?;
+    let pin_u8 = u8::try_from(pin)
+        .map_err(|_| BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")))?;
+    Ok(Some(pin_u8))
+}
+
+fn parse_trigger_level(
+    get: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+) -> Result<&'static str, BuildError> {
+    let Some(raw) = get(name) else {
+        return Ok("PinTriggerLevel::ActiveLow");
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "activelow" | "active_low" | "low" | "0" => Ok("PinTriggerLevel::ActiveLow"),
+        "activehigh" | "active_high" | "high" | "1" => Ok("PinTriggerLevel::ActiveHigh"),
+        other => Err(BuildError::InvalidBootEnv(format!(
+            "invalid {name}: '{other}'"
+        ))),
+    }
+}
+
+fn parse_erase_labels(
+    raw: Option<String>,
+    factory_reset_enabled: bool,
+) -> Result<([[u8; 16]; 8], u8), BuildError> {
+    let mut labels = [[0u8; 16]; 8];
+    let Some(text) = raw else {
+        return Ok((labels, 0));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok((labels, 0));
+    }
+    ensure(
+        factory_reset_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_ERASE_LABELS requires feature profile-factory-reset".to_owned(),
+        ),
+    )?;
+    let mut count = 0usize;
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        ensure(
+            !item.is_empty(),
+            BuildError::InvalidBootEnv("empty erase label".to_owned()),
+        )?;
+        ensure(
+            count < 8,
+            BuildError::InvalidBootEnv("more than 8 ESP_BOOT_ERASE_LABELS".to_owned()),
+        )?;
+        let bytes = item.as_bytes();
+        ensure(
+            bytes.len() <= 16,
+            BuildError::InvalidBootEnv(format!("erase label '{item}' > 16 bytes")),
+        )?;
+        if let Some(dst) = labels.get_mut(count).and_then(|r| r.get_mut(..bytes.len())) {
+            dst.copy_from_slice(bytes);
+        }
+        count += 1;
+    }
+    let count_u8 = u8::try_from(count)
+        .map_err(|_| BuildError::InvalidBootEnv("more than 8 ESP_BOOT_ERASE_LABELS".to_owned()))?;
+    Ok((labels, count_u8))
+}
+
+fn parse_boot_env(
+    boot_offset: u32,
+    feats: BootFeatures,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<ParsedBootEnv, BuildError> {
+    let part_offset = match get("ESP_BOOT_PART_OFFSET") {
+        Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_PART_OFFSET")?,
+        None => 0x8000,
+    };
+    let min_offset = boot_offset.saturating_add(0x2000);
+    ensure(
+        part_offset % 0x1000 == 0 && part_offset >= min_offset && part_offset <= 0x20000,
+        BuildError::InvalidBootEnv(format!(
+            "ESP_BOOT_PART_OFFSET=0x{part_offset:X} out of range"
+        )),
+    )?;
+    let md5_policy = match get("ESP_BOOT_MD5_POLICY").as_deref().map(str::trim) {
+        None => "Md5Policy::Mandatory",
+        Some(s) if s.eq_ignore_ascii_case("mandatory") => "Md5Policy::Mandatory",
+        Some(s) if s.eq_ignore_ascii_case("optional") => "Md5Policy::Optional",
+        Some(other) => {
+            return Err(BuildError::InvalidBootEnv(format!(
+                "invalid MD5 policy '{other}'"
+            )));
+        }
+    };
+    let factory_gpio = parse_opt_gpio(get, "ESP_BOOT_FACTORY_GPIO", feats.factory_reset())?;
+    let test_gpio = parse_opt_gpio(get, "ESP_BOOT_TEST_GPIO", feats.factory_reset())?;
+    let factory_level = parse_trigger_level(get, "ESP_BOOT_FACTORY_LEVEL")?;
+    let test_level = parse_trigger_level(get, "ESP_BOOT_TEST_LEVEL")?;
+    let hold_time_sec = parse_hold_time_sec(get)?;
+    let erase_ota = parse_erase_ota(get, feats.factory_reset())?;
+    let (erase_labels, erase_label_count) =
+        parse_erase_labels(get("ESP_BOOT_ERASE_LABELS"), feats.factory_reset())?;
+    let skip_validate = parse_skip_validate(get, feats.fast_deepsleep())?;
+    let enc_release_mode = parse_enc_release_mode(get, feats.flash_enc())?;
+    let (uart_num, uart_transmit_pin, uart_receive_pin, uart_baud) = parse_uart_env(get)?;
+    let sbv1_pubkey = parse_sbv1_pubkey_env(get, feats.secboot_v1())?;
+    Ok(ParsedBootEnv {
+        part_offset,
+        md5_policy,
+        factory_gpio,
+        factory_level,
+        test_gpio,
+        test_level,
+        hold_time_sec,
+        erase_ota,
+        erase_labels,
+        erase_label_count,
+        skip_validate,
+        enc_release_mode,
+        uart_num,
+        uart_tx_gpio: uart_transmit_pin,
+        uart_rx_gpio: uart_receive_pin,
+        uart_baud,
+        sbv1_pubkey,
+    })
+}
+
+fn parse_hold_time_sec(get: &dyn Fn(&str) -> Option<String>) -> Result<u8, BuildError> {
+    let Some(raw) = get("ESP_BOOT_HOLD_TIME_SEC") else {
+        return Ok(5);
+    };
+    let sec = parse_u32_hex_or_dec(&raw, "ESP_BOOT_HOLD_TIME_SEC")?;
+    ensure(
+        (1..=60).contains(&sec),
+        BuildError::InvalidBootEnv(format!("ESP_BOOT_HOLD_TIME_SEC={sec} not in 1..=60")),
+    )?;
+    let sec_u8 = u8::try_from(sec).map_err(|_| {
+        BuildError::InvalidBootEnv(format!("ESP_BOOT_HOLD_TIME_SEC={sec} not in 1..=60"))
+    })?;
+    Ok(sec_u8)
+}
+
+fn parse_erase_ota(
+    get: &dyn Fn(&str) -> Option<String>,
+    factory_reset_enabled: bool,
+) -> Result<&'static str, BuildError> {
+    let Some(raw) = get("ESP_BOOT_ERASE_OTA") else {
+        return Ok("EraseOtaPolicy::KeepOtadata");
+    };
+    ensure(
+        factory_reset_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_ERASE_OTA requires feature profile-factory-reset".to_owned(),
+        ),
+    )?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "keepotadata" | "keep" | "0" => Ok("EraseOtaPolicy::KeepOtadata"),
+        "eraseotadata" | "erase" | "1" => Ok("EraseOtaPolicy::EraseOtadata"),
+        other => Err(BuildError::InvalidBootEnv(format!(
+            "invalid ESP_BOOT_ERASE_OTA '{other}'"
+        ))),
+    }
+}
+
+fn parse_skip_validate(
+    get: &dyn Fn(&str) -> Option<String>,
+    fast_deepsleep_enabled: bool,
+) -> Result<&'static str, BuildError> {
+    let Some(raw) = get("ESP_BOOT_SKIP_VALIDATE") else {
+        return Ok("SkipValidatePolicy::Never");
+    };
+    let policy = match raw.trim().to_ascii_lowercase().as_str() {
+        "never" => "SkipValidatePolicy::Never",
+        "deepsleep" | "deep_sleep" => "SkipValidatePolicy::DeepSleep",
+        "poweron" | "power_on" => "SkipValidatePolicy::PowerOn",
+        "always" => "SkipValidatePolicy::Always",
+        other => {
+            return Err(BuildError::InvalidBootEnv(format!(
+                "invalid SKIP_VALIDATE '{other}'"
+            )));
+        }
+    };
+    ensure(
+        policy == "SkipValidatePolicy::Never" || fast_deepsleep_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_SKIP_VALIDATE requires feature profile-fast-deepsleep".to_owned(),
+        ),
+    )?;
+    Ok(policy)
+}
+
+fn parse_enc_release_mode(
+    get: &dyn Fn(&str) -> Option<String>,
+    flash_enc_enabled: bool,
+) -> Result<&'static str, BuildError> {
+    let Some(raw) = get("ESP_BOOT_ENC_RELEASE_MODE") else {
+        return Ok("FlashEncReleaseMode::Disabled");
+    };
+    let mode = match raw.trim().to_ascii_lowercase().as_str() {
+        "disabled" => "FlashEncReleaseMode::Disabled",
+        "development" | "dev" => "FlashEncReleaseMode::Development",
+        "release" => "FlashEncReleaseMode::Release",
+        other => {
+            return Err(BuildError::InvalidBootEnv(format!(
+                "invalid ENC_RELEASE_MODE '{other}'"
+            )));
+        }
+    };
+    ensure(
+        mode == "FlashEncReleaseMode::Disabled" || flash_enc_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_ENC_RELEASE_MODE requires feature profile-flash-enc".to_owned(),
+        ),
+    )?;
+    Ok(mode)
+}
+
+fn parse_uart_env(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<(u8, Option<u8>, Option<u8>, u32), BuildError> {
+    let uart_num = match get("ESP_BOOT_UART_NUM") {
+        Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_UART_NUM")?,
+        None => 0,
+    };
+    ensure(
+        uart_num <= 1,
+        BuildError::InvalidBootEnv(format!("UART num {uart_num} > 1")),
+    )?;
+    let tx = parse_opt_uart_gpio(get, "ESP_BOOT_UART_TX_GPIO")?;
+    let rx = parse_opt_uart_gpio(get, "ESP_BOOT_UART_RX_GPIO")?;
+    let baud = match get("ESP_BOOT_UART_BAUD") {
+        Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_UART_BAUD")?,
+        None => 115_200,
+    };
+    ensure(
+        (9_600..=5_000_000).contains(&baud),
+        BuildError::InvalidBootEnv(format!("UART baud {baud} out of range")),
+    )?;
+    let uart_u8 = u8::try_from(uart_num)
+        .map_err(|_| BuildError::InvalidBootEnv(format!("UART num {uart_num} > 1")))?;
+    Ok((uart_u8, tx, rx, baud))
+}
+
+const P256_SPKI_DER_PREFIX: [u8; 27] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A,
+    0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+];
+
+fn parse_sbv1_pubkey_bytes(bytes: &[u8]) -> Result<[u8; 64], BuildError> {
+    let raw = if bytes.len() == 64 {
+        bytes
+    } else if bytes.len() == 91 {
+        let prefix = bytes
+            .get(..27)
+            .ok_or_else(|| BuildError::InvalidBootEnv("malformed SPKI DER header".to_owned()))?;
+        ensure(
+            prefix == P256_SPKI_DER_PREFIX,
+            BuildError::InvalidBootEnv("invalid P-256 SPKI DER header".to_owned()),
+        )?;
+        bytes
+            .get(27..91)
+            .ok_or_else(|| BuildError::InvalidBootEnv("truncated P-256 SPKI DER key".to_owned()))?
+    } else {
+        return Err(BuildError::InvalidBootEnv(format!(
+            "ESP_BOOT_SBV1_PUBKEY_PATH length {} is not 64 or 91",
+            bytes.len()
+        )));
+    };
+    let mut out = [0u8; 64];
+    out.copy_from_slice(raw);
+    Ok(out)
+}
+
+fn parse_sbv1_pubkey_env(
+    get: &dyn Fn(&str) -> Option<String>,
+    secboot_v1_enabled: bool,
+) -> Result<Option<[u8; 64]>, BuildError> {
+    let Some(path_raw) = get("ESP_BOOT_SBV1_PUBKEY_PATH") else {
+        return Ok(None);
+    };
+    ensure(
+        secboot_v1_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_SBV1_PUBKEY_PATH requires feature profile-secboot-v1".to_owned(),
+        ),
+    )?;
+    let trimmed = path_raw.trim();
+    ensure(
+        !trimmed.is_empty(),
+        BuildError::InvalidBootEnv("ESP_BOOT_SBV1_PUBKEY_PATH is empty".to_owned()),
+    )?;
+    println!("cargo:rerun-if-changed={trimmed}");
+    let bytes = fs::read(trimmed)
+        .map_err(|err| BuildError::InvalidBootEnv(format!("failed to read '{trimmed}': {err}")))?;
+    Ok(Some(parse_sbv1_pubkey_bytes(&bytes)?))
+}
+
+fn format_erase_labels_rs(rows: &[[u8; 16]; 8]) -> String {
+    let mut out = String::from("[\n");
+    for row in rows {
+        out.push_str("        [");
+        for (idx, b) in row.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{b}");
+        }
+        out.push_str("],\n");
+    }
+    out.push_str("    ]");
+    out
+}
+
+fn format_opt_pubkey_rs(key_opt: Option<[u8; 64]>) -> String {
+    let Some(key) = key_opt else {
+        return String::from("None");
+    };
+    let mut out = String::from("Some([");
+    for (idx, b) in key.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{b}");
+    }
+    out.push_str("])");
+    out
+}
+
+fn format_u32_underscored(val: u32) -> String {
+    let digits = val.to_string();
+    let bytes = digits.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, &ch) in bytes.iter().enumerate().take(10) {
+        let remaining = len.saturating_sub(idx);
+        if idx > 0 && remaining.is_multiple_of(3) {
+            out.push('_');
+        }
+        out.push(char::from(ch));
+    }
+    out
+}
+
+fn render_boot_cfg_rs(cfg: &ParsedBootEnv) -> String {
+    let labels_src = format_erase_labels_rs(&cfg.erase_labels);
+    let sbv1_src = format_opt_pubkey_rs(cfg.sbv1_pubkey);
+    let baud_src = format_u32_underscored(cfg.uart_baud);
+    format!(
+        "BootCompileConfig {{\n\
+         \x20   part_offset: 0x{:X},\n\
+         \x20   md5_policy: {},\n\
+         \x20   factory_gpio: {:?},\n\
+         \x20   factory_level: {},\n\
+         \x20   test_gpio: {:?},\n\
+         \x20   test_level: {},\n\
+         \x20   hold_time_sec: {},\n\
+         \x20   erase_ota: {},\n\
+         \x20   erase_labels: {labels_src},\n\
+         \x20   erase_label_count: {},\n\
+         \x20   skip_validate: {},\n\
+         \x20   enc_release_mode: {},\n\
+         \x20   uart_num: {},\n\
+         \x20   uart_tx_gpio: {:?},\n\
+         \x20   uart_rx_gpio: {:?},\n\
+         \x20   uart_baud: {baud_src},\n\
+         \x20   sbv1_pubkey: {sbv1_src},\n\
+         }}\n",
+        cfg.part_offset,
+        cfg.md5_policy,
+        cfg.factory_gpio,
+        cfg.factory_level,
+        cfg.test_gpio,
+        cfg.test_level,
+        cfg.hold_time_sec,
+        cfg.erase_ota,
+        cfg.erase_label_count,
+        cfg.skip_validate,
+        cfg.enc_release_mode,
+        cfg.uart_num,
+        cfg.uart_tx_gpio,
+        cfg.uart_rx_gpio,
+    )
+}
+
+fn write_boot_cfg_rs(out_dir: &Path, cfg: &ParsedBootEnv) -> Result<(), BuildError> {
+    let cfg_path = out_dir.join("boot_cfg.rs");
+    let body = render_boot_cfg_rs(cfg);
+    fs::write(&cfg_path, body).map_err(|err| BuildError::WriteLinkerScript {
+        path: cfg_path,
+        detail: err.to_string(),
+    })
+}
+
+fn active_boot_features() -> BootFeatures {
+    let mut mask = 0u8;
+    if env::var_os("CARGO_FEATURE_PROFILE_FLASH_ENC").is_some() {
+        mask |= BootFeatures::FLASH_ENC;
+    }
+    if env::var_os("CARGO_FEATURE_PROFILE_FACTORY_RESET").is_some() {
+        mask |= BootFeatures::FACTORY_RESET;
+    }
+    if env::var_os("CARGO_FEATURE_PROFILE_FAST_DEEPSLEEP").is_some() {
+        mask |= BootFeatures::FAST_DEEPSLEEP;
+    }
+    if env::var_os("CARGO_FEATURE_PROFILE_SECBOOT_V1").is_some() {
+        mask |= BootFeatures::SECBOOT_V1;
+    }
+    BootFeatures(mask)
 }
 
 fn run() -> Result<(), BuildError> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rerun-if-env-changed=TARGET");
+    for key in BOOT_ENV_VARS {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    println!("cargo:rerun-if-env-changed=ESP_BOOT_UART_RX_GPIO");
+    println!("cargo:rerun-if-env-changed=ESP_BOOT_UART_BAUD");
 
+    let out_dir_raw = env::var("OUT_DIR").map_err(|_| BuildError::MissingOutDir)?;
+    let out_dir = validate_out_dir(&out_dir_raw)?;
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_triple = env::var("TARGET").ok();
-    match resolve_target_action(&target_arch, target_triple.as_deref())? {
-        TargetAction::SkipHost => {}
-        TargetAction::EmitLinkerScript(soc) => {
-            let out_dir_raw = env::var("OUT_DIR").map_err(|_| BuildError::MissingOutDir)?;
-            let out_dir = validate_out_dir(&out_dir_raw)?;
-            let script = render_linker_script(soc);
-            validate_soc_linker_script(soc, &script)?;
-
-            let _linkall_path = write_linker_script(&out_dir, &script)?;
-            let search_directive = format_link_search_directive(&out_dir)?;
-            println!("{search_directive}");
-            if soc.is_riscv() {
-                println!("cargo:rustc-link-arg-bin={BOOTLOADER_BIN_NAME}={LINKER_SCRIPT_LINK_ARG}");
-                println!("cargo:rustc-link-arg={RISCV_ORPHAN_HANDLING_LINK_ARG}");
-            } else {
-                // `.cargo/config.toml` already supplies `-nostartfiles` and
-                // `-Tlinkall.x` for `xtensa-esp32-none-elf`.
-                if !matches!(soc, SocTarget::Esp32) {
-                    for directive in bootloader_bin_link_arg_directives() {
-                        println!("{directive}");
-                    }
-                }
-                println!("cargo:rustc-link-arg={ORPHAN_HANDLING_LINK_ARG}");
-            }
-        }
+    let action =
+        resolve_target_action_with_features(&target_arch, target_triple.as_deref(), &|k| {
+            env::var_os(k).is_some()
+        })?;
+    let boot_offset = match action {
+        TargetAction::EmitLinkerScript(soc) => soc.bootloader_flash_offset(),
+        TargetAction::SkipHost => 0x1000,
+    };
+    let parsed_cfg = parse_boot_env(boot_offset, active_boot_features(), &|k| env::var(k).ok())?;
+    write_boot_cfg_rs(&out_dir, &parsed_cfg)?;
+    write_active_hal_rs(&out_dir, &action)?;
+    if let TargetAction::EmitLinkerScript(soc) = action {
+        let script = render_linker_script(soc);
+        validate_soc_linker_script(soc, &script)?;
+        let _linkall_path = write_linker_script(&out_dir, &script)?;
+        let search_directive = format_link_search_directive(&out_dir)?;
+        println!("{search_directive}");
+        emit_target_link_args(soc);
     }
     Ok(())
+}
+
+fn write_active_hal_rs(out_dir: &Path, action: &TargetAction) -> Result<(), BuildError> {
+    let (mod_name, prefix) = match action {
+        TargetAction::EmitLinkerScript(
+            SocTarget::Esp32S2 | SocTarget::Esp32S3 | SocTarget::Esp32C2 | SocTarget::Esp32C3,
+        ) => ("hal_gen2_extmem", "Gen2"),
+        TargetAction::EmitLinkerScript(
+            SocTarget::Esp32C5 | SocTarget::Esp32C6 | SocTarget::Esp32H2,
+        ) => ("hal_gen3_pmu_lp", "Gen3"),
+        TargetAction::EmitLinkerScript(SocTarget::Esp32P4) => ("hal_gen4_p4", "Gen4"),
+        TargetAction::EmitLinkerScript(SocTarget::Esp32) | TargetAction::SkipHost => {
+            ("hal_gen1_esp32", "Gen1")
+        }
+    };
+    let body = format!(
+        "// Generated by build.rs; do not edit.\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetWdtMmio = crate::{mod_name}::{prefix}WdtMmio;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetClockMmio = crate::{mod_name}::{prefix}ClockMmio;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetGpioMmio = crate::{mod_name}::{prefix}GpioMmio;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetCache = crate::rom_boundary::RomCache;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetCacheMask = crate::{mod_name}::{prefix}CacheMask;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetRamSink = crate::{mod_name}::{prefix}RamSink;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetEfuse = crate::rom_boundary::RomEfuse;\n"
+    );
+    let path = out_dir.join("active_hal.rs");
+    fs::write(&path, body).map_err(|err| BuildError::WriteLinkerScript {
+        path,
+        detail: err.to_string(),
+    })
+}
+
+fn emit_target_link_args(soc: SocTarget) {
+    if soc.is_riscv() {
+        println!("cargo:rustc-link-arg-bin={BOOTLOADER_BIN_NAME}={LINKER_SCRIPT_LINK_ARG}");
+        println!("cargo:rustc-link-arg={RISCV_ORPHAN_HANDLING_LINK_ARG}");
+        println!("cargo:rustc-link-arg=-n");
+    } else {
+        // `.cargo/config.toml` already supplies `-nostartfiles` and
+        // `-Tlinkall.x` for `xtensa-esp32-none-elf`.
+        if !matches!(soc, SocTarget::Esp32) {
+            for directive in bootloader_bin_link_arg_directives() {
+                println!("{directive}");
+            }
+        }
+        println!("cargo:rustc-link-arg={ORPHAN_HANDLING_LINK_ARG}");
+        if soc != SocTarget::Esp32 {
+            println!("cargo:rustc-link-arg=-Wl,-n");
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -725,12 +1643,68 @@ mod tests {
             SocTarget::Esp32,
             SocTarget::Esp32S2,
             SocTarget::Esp32S3,
+            SocTarget::Esp32C2,
             SocTarget::Esp32C3,
+            SocTarget::Esp32C5,
             SocTarget::Esp32C6,
+            SocTarget::Esp32H2,
+            SocTarget::Esp32P4,
         ] {
             let script = render_linker_script(soc);
             assert_eq!(validate_soc_linker_script(soc, &script), Ok(()));
         }
+    }
+
+    #[test]
+    fn non_esp32_linker_scripts_reject_fake_aliases_and_verify_p4_symbols() {
+        assert!(LINKER_SCRIPT.contains("PROVIDE(software_reset = 0x4000824c);"));
+        assert!(LINKER_SCRIPT.contains("PROVIDE(crc32_le = 0x4005cfec);"));
+
+        for soc in [
+            SocTarget::Esp32S2,
+            SocTarget::Esp32S3,
+            SocTarget::Esp32C2,
+            SocTarget::Esp32C3,
+            SocTarget::Esp32C5,
+            SocTarget::Esp32C6,
+            SocTarget::Esp32H2,
+            SocTarget::Esp32P4,
+        ] {
+            let script = render_linker_script(soc);
+            assert!(!script.contains("cache_flash_mmu_set_rom"));
+            assert!(!script.contains("mmu_init = Cache_MMU_Init"));
+            assert!(!script.contains("Cache_Read_Disable_rom"));
+            assert!(!script.contains("calc_rtc_memory_crc = rtc_get_reset_reason"));
+            assert!(!script.contains("rom_i2c_writeReg = ets_update_cpu_frequency_rom"));
+            assert!(!script.contains("ets_efuse_get_spiconfig = rtc_get_reset_reason"));
+            assert!(!script.contains("0x3ffae270"));
+            assert!(!script.contains("0x3ffae290"));
+        }
+
+        let p4 = render_linker_script(SocTarget::Esp32P4);
+        assert!(p4.contains("PROVIDE(Cache_Disable_L1_CORE0_ICache = 0x4fc004d0);"));
+        assert!(p4.contains("PROVIDE(Cache_Enable_L1_CORE0_ICache = 0x4fc004d4);"));
+        assert!(p4.contains("PROVIDE(Cache_Invalidate_All = 0x4fc00404);"));
+        assert!(p4.contains("PROVIDE(Cache_FLASH_MMU_Init = 0x4fc00510);"));
+        assert!(p4.contains("PROVIDE(Cache_FLASH_MMU_Set = 0x4fc00518);"));
+
+        let s3_fake_alias = format!(
+            "{}\nPROVIDE(cache_flash_mmu_set_rom = Cache_MMU_Init);\n",
+            render_linker_script(SocTarget::Esp32S3)
+        );
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32S3, &s3_fake_alias),
+            Err(BuildError::InvalidRomSymbols)
+        );
+
+        let c6_fake_flashchip = format!(
+            "{}\nPROVIDE(g_rom_flashchip = 0x3ffae270);\n",
+            render_linker_script(SocTarget::Esp32C6)
+        );
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32C6, &c6_fake_flashchip),
+            Err(BuildError::InvalidRomSymbols)
+        );
     }
 
     #[test]
@@ -791,5 +1765,82 @@ mod tests {
                 "cargo:rustc-link-arg-bin=esp32-cam-bootloader=-Tlinkall.x".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn config_parse_boot_env_defaults_and_rejects_invalid() {
+        let empty = |_k: &str| -> Option<String> { None };
+        let cfg = parse_boot_env(0x1000, BootFeatures::default(), &empty)
+            .expect("default boot env should parse");
+        assert_eq!(cfg.part_offset, 0x8000);
+        assert_eq!(cfg.hold_time_sec, 5);
+        assert_eq!(cfg.erase_label_count, 0);
+
+        let unaligned = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_PART_OFFSET").then(|| "0x8500".to_owned())
+        };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &unaligned).is_err());
+
+        let too_low = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_PART_OFFSET").then(|| "0x2000".to_owned())
+        };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &too_low).is_err());
+
+        let too_high = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_PART_OFFSET").then(|| "0x21000".to_owned())
+        };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &too_high).is_err());
+
+        let too_many_labels = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_ERASE_LABELS").then(|| "a,b,c,d,e,f,g,h,i".to_owned())
+        };
+        let reset_feats = BootFeatures(BootFeatures::FACTORY_RESET);
+        assert!(parse_boot_env(0x1000, reset_feats, &too_many_labels).is_err());
+
+        let inactive_factory =
+            |k: &str| -> Option<String> { (k == "ESP_BOOT_FACTORY_GPIO").then(|| "0".to_owned()) };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &inactive_factory).is_err());
+    }
+
+    #[test]
+    fn sbv1_pubkey_parser_accepts_raw_and_spki_der_and_rejects_malformed() {
+        let mut raw = [0u8; 64];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(1);
+        }
+        assert_eq!(parse_sbv1_pubkey_bytes(&raw).unwrap(), raw);
+
+        let mut spki = [0u8; 91];
+        spki[..27].copy_from_slice(&P256_SPKI_DER_PREFIX);
+        spki[27..91].copy_from_slice(&raw);
+        assert_eq!(parse_sbv1_pubkey_bytes(&spki).unwrap(), raw);
+
+        let mut bad_spki = spki;
+        bad_spki[0] = 0x31;
+        assert!(parse_sbv1_pubkey_bytes(&bad_spki).is_err());
+        assert!(parse_sbv1_pubkey_bytes(&[0u8; 63]).is_err());
+        assert!(parse_sbv1_pubkey_bytes(&[0u8; 92]).is_err());
+
+        let inactive_sbv1 = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_SBV1_PUBKEY_PATH").then(|| "k.der".to_owned())
+        };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &inactive_sbv1).is_err());
+    }
+
+    #[test]
+    fn format_u32_underscored_and_render_boot_cfg_avoid_unreadable_literals() {
+        assert_eq!(format_u32_underscored(0), "0");
+        assert_eq!(format_u32_underscored(999), "999");
+        assert_eq!(format_u32_underscored(9_600), "9_600");
+        assert_eq!(format_u32_underscored(115_200), "115_200");
+        assert_eq!(format_u32_underscored(921_600), "921_600");
+        assert_eq!(format_u32_underscored(5_000_000), "5_000_000");
+        assert_eq!(format_u32_underscored(u32::MAX), "4_294_967_295");
+
+        let empty = |_k: &str| -> Option<String> { None };
+        let cfg = parse_boot_env(0x1000, BootFeatures::default(), &empty).expect("default cfg");
+        let rendered = render_boot_cfg_rs(&cfg);
+        assert!(rendered.contains("uart_baud: 115_200,"));
+        assert!(!rendered.contains("uart_baud: 115200,"));
     }
 }

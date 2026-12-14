@@ -147,8 +147,28 @@ pub unsafe extern "C" fn _start() -> ! {
 // DEVIATION R8-8: Target arch gate enables embedded Rust continuation.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+// DEVIATION R8-8: Target-only ELF metadata note for xtask validation.
+// Approved by Jose Molina on 2026-12-13.
+// DEVIATION R8-8: Target-only ELF metadata note for xtask validation.
+// Approved by Jose Molina on 2026-12-13.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[link_section = ".note.esp_boot_cfg"]
+#[no_mangle]
+#[used]
+pub static ESP_BOOT_CFG_NOTE: [u8; 16] = esp32_cam_bootloader::config::encode_boot_cfg_note(
+    esp32_cam_bootloader::soc::ACTIVE_SOC.chip_id(),
+    esp32_cam_bootloader::soc::ACTIVE_SOC.bootloader_flash_offset(),
+    esp32_cam_bootloader::config::ACTIVE_BOOT_CONFIG.part_offset,
+    esp32_cam_bootloader::config::active_journal_sectors(),
+);
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[inline(never)]
 extern "C" fn start_rust() -> ! {
+    // DEVIATION R8-8: Retain .note.esp_boot_cfg metadata under fat LTO.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    let _ = core::hint::black_box(&ESP_BOOT_CFG_NOTE);
     esp32_cam_bootloader::run_bootloader()
 }
 

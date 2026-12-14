@@ -2,6 +2,7 @@
 //! `vsnprintf` / syslog line formatter for `esp32-cam-rf-clock`.
 // JUSTIFICATION: Bare-metal `#![no_std]` C ABI varargs and `vsnprintf` require
 // raw pointer reads/writes into caller buffers and ABI register/stack frames.
+#![allow(unexpected_cfgs)]
 
 const F_LEFT: u8 = 1;
 const F_PLUS: u8 = 2;
@@ -432,6 +433,13 @@ unsafe fn emit_int(out: &mut FmtBuf, s: &FmtSpec, conv: u8, va: &mut XtensaVaLis
     emit_pad(out, s, pfx, prec_pad, body, s.prec.is_none());
 }
 
+/// Formats an IEEE-754 `f64` argument using a bounded 48-byte fixed-point
+/// scratch buffer.
+///
+/// Intentional `#![no_std]` footprint simplification: `%e`/`%E`/`%g`/`%G`/
+/// `%a`/`%A` are formatted as fixed-point (`%f`/`%F`), magnitudes `>= 1.8e19`
+/// emit `ovf`, and precision outputs exceeding 48 bytes are bounds-checked and
+/// truncated without panicking.
 // SAFETY: `va` must hold a promoted IEEE-754 `f64` argument.
 unsafe fn emit_float_fixed(out: &mut FmtBuf, s: &FmtSpec, upper: bool, va: &mut XtensaVaList) {
     // SAFETY: Caller guarantees `va` holds an `f64` argument.
@@ -647,13 +655,16 @@ pub unsafe fn rust_vsnprintf(
 /// `fmt` must be NUL-terminated, `va` must be properly aligned for
 /// [`XtensaVaList`] and match `fmt` specifiers, and neither `fmt`, `va`, nor
 /// `%s` strings may overlap `out`.
+#[cfg_attr(not(feature = "sys-logs"), allow(dead_code))]
+#[allow(unexpected_cfgs)]
 pub unsafe fn format_syslog_line(
     out: &mut [u8; 80],
     fmt: *const u8,
     va: *mut XtensaVaList,
 ) -> usize {
-    // SAFETY: `out` is valid for 79 bytes; `fmt`/`va` per caller contract.
-    let _ = unsafe { rust_vsnprintf(out.as_mut_ptr(), 79, fmt, va) };
+    // SAFETY: `out` is valid for 80 bytes (`cap = 79` payload + NUL at `out[79]`);
+    // `fmt`/`va` per caller contract.
+    let _ = unsafe { rust_vsnprintf(out.as_mut_ptr(), out.len(), fmt, va) };
     out[79] = 0;
     let mut len = 0usize;
     while len < 79 && out[len] != 0 {
@@ -793,7 +804,7 @@ mod tests {
         let sf2 = c"%082d\r\n".as_ptr().cast();
         // SAFETY: `sys` is 80 bytes and `%082d` tests 79-byte cap.
         let slen2 = unsafe { format_syslog_line(&mut sys, sf2, &mut vas2) };
-        assert_eq!((slen2, sys[78], sys[79]), (78, 0, 0));
+        assert_eq!((slen2, sys[78], sys[79]), (79, b'0', 0));
     }
 
     #[test]

@@ -24,12 +24,21 @@ pub unsafe extern "C" fn hexstr2bin(
     len: usize,
 ) -> i32 {
     // JUSTIFICATION: Raw pointer dereferencing for hex decoding.
-    // SAFETY: Validates non-null pointers and validates all hex digits.
+    // SAFETY: Validates non-null pointers, checked byte length <= isize::MAX, and valid hex digits.
     unsafe {
         if hex.is_null() || buf.is_null() {
             return -1;
         }
-        let hex_slice = core::slice::from_raw_parts(hex.cast::<u8>(), len * 2);
+        if len == 0 {
+            return 0;
+        }
+        let Some(hex_len) = len.checked_mul(2) else {
+            return -1;
+        };
+        if hex_len > isize::MAX as usize {
+            return -1;
+        }
+        let hex_slice = core::slice::from_raw_parts(hex.cast::<u8>(), hex_len);
         for i in 0..len {
             let h = match hex_val(hex_slice[i * 2]) {
                 Some(v) => v,
@@ -120,3 +129,36 @@ pub(crate) unsafe extern "C" fn wpa_config_reload() {}
 // JUSTIFICATION: STA-only build stub clearing PMKSA cache.
 // SAFETY: No-op callback; mutates no state.
 pub(crate) unsafe extern "C" fn wpa_sta_clear_curr_pmksa() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hexstr2bin_bounds_and_overflow_guards() {
+        let hex = b"deadbeef";
+        let mut out = [0u8; 4];
+        // SAFETY: Valid pointers and matching lengths.
+        let r1 = unsafe { hexstr2bin(hex.as_ptr().cast(), out.as_mut_ptr(), 4) };
+        assert_eq!(r1, 0);
+        assert_eq!(out, [0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // SAFETY: Valid non-null pointers; len == 0 performs no reads or writes.
+        let r2 = unsafe { hexstr2bin(hex.as_ptr().cast(), out.as_mut_ptr(), 0) };
+        assert_eq!(r2, 0);
+
+        // SAFETY: Returned before forming slice due to checked_mul overflow guard.
+        let r3 = unsafe { hexstr2bin(hex.as_ptr().cast(), out.as_mut_ptr(), usize::MAX) };
+        assert_eq!(r3, -1);
+
+        // SAFETY: Returned before forming slice due to isize::MAX length guard.
+        let r4 = unsafe {
+            hexstr2bin(
+                hex.as_ptr().cast(),
+                out.as_mut_ptr(),
+                (isize::MAX as usize / 2) + 1,
+            )
+        };
+        assert_eq!(r4, -1);
+    }
+}

@@ -97,6 +97,12 @@ pub const SPI1_EXT2_REG: u32 = 0x3FF4_20F8;
 /// DPORT CPU clock configuration register (`soc/dport_reg.h`).
 pub const DPORT_CPU_PER_CONF_REG: u32 = 0x3FF0_003C;
 
+/// TIMG0 RTC slow-clock calibration config 0 (`soc/timer_group_reg.h`).
+pub const TIMG0_RTCCALICFG_REG: u32 = 0x3FF5_F068;
+
+/// TIMG0 RTC slow-clock calibration result 1 (`soc/timer_group_reg.h`).
+pub const TIMG0_RTCCALICFG1_REG: u32 = 0x3FF5_F06C;
+
 /// RTC controller options 0 register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_OPTIONS0_REG: u32 = 0x3FF4_8000;
 
@@ -157,8 +163,20 @@ pub const RTC_SOC_CLK_PLL: u32 = 1;
 /// Mask for CPU period selection in `DPORT_CPU_PER_CONF_REG`.
 pub const DPORT_CPUPERIOD_SEL_MASK: u32 = 0x3;
 
+/// CPU period selection value for 80 MHz PLL operation.
+pub const DPORT_CPUPERIOD_80M: u32 = 0;
+
+/// CPU period selection value for 160 MHz PLL operation.
+pub const DPORT_CPUPERIOD_160M: u32 = 1;
+
 /// CPU period selection value for 240 MHz PLL operation.
 pub const DPORT_CPUPERIOD_240M: u32 = 2;
+
+/// eFuse `CHIP_CPU_FREQ_LOW` bit in `EFUSE_BLK0_RDATA3_REG`.
+pub const EFUSE_RD_CHIP_CPU_FREQ_LOW: u32 = 1 << 12;
+
+/// eFuse `CHIP_CPU_FREQ_RATED` bit in `EFUSE_BLK0_RDATA3_REG`.
+pub const EFUSE_RD_CHIP_CPU_FREQ_RATED: u32 = 1 << 13;
 
 /// Shift offset for MCU pin function selection in IO MUX registers.
 pub const IO_MUX_MCU_SEL_SHIFT: u32 = 12;
@@ -183,12 +201,17 @@ pub const SPI_CMD_ACTIVE_MASK: u32 = 0xFFFC_0000;
 /// in `SPI1_EXT2_REG` (`soc/spi_reg.h`); `0` denotes idle.
 pub const SPI_EXT2_ST_MASK: u32 = 0x7;
 
-/// Minimum supported JEDEC flash capacity exponent (`0x16` -> 4 MiB).
-pub const JEDEC_MIN_CAP_EXP: u32 = 0x16;
+/// Minimum supported flash capacity in bytes (`1 MiB`).
+pub const MIN_FLASH_SIZE_BYTES: u32 = 1024 * 1024;
 
-/// Maximum supported JEDEC flash capacity exponent for ESP32 24-bit SPI NOR
-/// addressing (`0x18` -> 16 MiB).
-pub const JEDEC_MAX_CAP_EXP: u32 = 0x18;
+/// Maximum supported flash capacity in bytes (`128 MiB`).
+pub const MAX_FLASH_SIZE_BYTES: u32 = 128 * 1024 * 1024;
+
+/// Minimum supported JEDEC flash capacity exponent (`0x14` -> 1 MiB).
+pub const JEDEC_MIN_CAP_EXP: u32 = 0x14;
+
+/// Maximum supported JEDEC flash capacity exponent (`0x1B` -> 128 MiB).
+pub const JEDEC_MAX_CAP_EXP: u32 = 0x1B;
 
 /// Enable user command phase bit in `SPI1_USER_REG`.
 pub const SPI_USR_COMMAND_BIT: u32 = 1 << 31;
@@ -376,10 +399,267 @@ pub enum ClockSpiError {
     SpiBusyTimeout,
     /// Decoded 24-bit JEDEC RDID failed validation.
     InvalidRdid,
-    /// JEDEC capacity byte is outside ESP32's supported 4 MiB..=16 MiB range.
+    /// JEDEC capacity byte is outside the supported `1 MiB..=128 MiB` range.
     UnsupportedFlashSize,
     /// Mask ROM SPI flash helper returned a non-zero error status.
     RomSpiError,
+    /// XTAL calibration did not finish within the bounded poll count.
+    XtalCalibrationTimeout,
+    /// Measured XTAL cycle count fell outside all supported frequency buckets.
+    XtalOutOfRange,
+}
+
+/// Alias for clock subsystem errors.
+pub type ClockError = ClockSpiError;
+
+/// Supported external main crystal frequencies in MHz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XtalFreqMhz {
+    /// 24 MHz crystal (ESP32).
+    Mhz24 = 24,
+    /// 26 MHz crystal (ESP32 / ESP32-C2).
+    Mhz26 = 26,
+    /// 32 MHz crystal (ESP32-H2).
+    Mhz32 = 32,
+    /// 40 MHz crystal (standard across ESP32 family).
+    Mhz40 = 40,
+    /// 48 MHz crystal (ESP32-C5).
+    Mhz48 = 48,
+}
+
+/// Supported ESP32 BBPLL VCO frequencies in MHz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BbpllFreqMhz {
+    /// 320 MHz BBPLL (used for 80/160 MHz CPU).
+    Mhz320 = 320,
+    /// 480 MHz BBPLL (used for 240 MHz CPU).
+    Mhz480 = 480,
+}
+
+/// Encoded ESP32 `I2C_BBPLL` (`0x66`, host `4`) register values
+/// (`periph_regs_v55.md` §4A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Esp32BbpllConfig {
+    /// `I2C_BBPLL_OC_LREF` (reg `2`): `(lref << 7) | (div10_8 << 4) | div_ref`.
+    pub oc_lref: u8,
+    /// `I2C_BBPLL_OC_DIV_7_0` (reg `3`): divider low byte.
+    pub oc_div_7_0: u8,
+    /// `I2C_BBPLL_OC_DCUR` (reg `5`): `(bw << 6) | dcur`.
+    pub oc_dcur: u8,
+    /// `I2C_BBPLL_ENDIV5` (reg `11`): VCO divider enable.
+    pub endiv5: u8,
+    /// `I2C_BBPLL_BBADC_DSMP` (reg `9`): ADC sampling configuration.
+    pub bbadc_dsmp: u8,
+}
+
+/// Per-SoC CPU clock source and divider register encoding
+/// (`periph_regs_v55.md` §4B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocClockPlan {
+    /// Bitmask of `SOC_CLK_SEL` field in the clock source register.
+    pub clk_sel_mask: u32,
+    /// Value shifted into `SOC_CLK_SEL` to select the target PLL source.
+    pub clk_sel_val: u32,
+    /// Bitmask of the CPU frequency / divider field.
+    pub cpu_conf_mask: u32,
+    /// Encoded CPU frequency / divider field value.
+    pub cpu_conf_val: u32,
+    /// Resulting APB frequency in MHz once switched to PLL.
+    pub apb_mhz: u32,
+}
+
+/// Selects the target ESP32 BBPLL frequency (`320` or `480` MHz) for `cpu`.
+#[must_use]
+pub const fn bbpll_freq_for_cpu(cpu: CpuFreqMhz) -> BbpllFreqMhz {
+    match cpu {
+        CpuFreqMhz::Mhz240 => BbpllFreqMhz::Mhz480,
+        _ => BbpllFreqMhz::Mhz320,
+    }
+}
+
+/// Computes the verified ESP32 `I2C_BBPLL` (`0x66`) register encoding for
+/// `(pll, xtal)` (`40`/`26`/`24` MHz crystals), or `None` for non-ESP32 XTALs.
+#[must_use]
+pub const fn esp32_bbpll_config(pll: BbpllFreqMhz, xtal: XtalFreqMhz) -> Option<Esp32BbpllConfig> {
+    let (endiv5, bbadc_dsmp) = match pll {
+        BbpllFreqMhz::Mhz320 => (0x43, 0x84),
+        BbpllFreqMhz::Mhz480 => (0xC3, 0x74),
+    };
+    let (div_ref, div7_0, div10_8, lref, dcur, bw): (u8, u8, u8, u8, u8, u8) = match (pll, xtal) {
+        (BbpllFreqMhz::Mhz320, XtalFreqMhz::Mhz40) => (0, 32, 0, 0, 6, 3),
+        (BbpllFreqMhz::Mhz320, XtalFreqMhz::Mhz26) => (12, 224, 4, 1, 0, 1),
+        (BbpllFreqMhz::Mhz320, XtalFreqMhz::Mhz24) => (11, 224, 4, 1, 0, 1),
+        (BbpllFreqMhz::Mhz480, XtalFreqMhz::Mhz40) => (0, 28, 0, 0, 6, 3),
+        (BbpllFreqMhz::Mhz480, XtalFreqMhz::Mhz26) => (12, 144, 4, 1, 0, 1),
+        (BbpllFreqMhz::Mhz480, XtalFreqMhz::Mhz24) => (11, 144, 4, 1, 0, 1),
+        _ => return None,
+    };
+    Some(Esp32BbpllConfig {
+        oc_lref: (lref << 7) | (div10_8 << 4) | div_ref,
+        oc_div_7_0: div7_0,
+        oc_dcur: (bw << 6) | dcur,
+        endiv5,
+        bbadc_dsmp,
+    })
+}
+
+/// Returns the default maximum boot CPU frequency for `family`.
+#[must_use]
+pub const fn soc_max_cpu_freq(family: crate::soc::SocFamily) -> CpuFreqMhz {
+    match family {
+        crate::soc::SocFamily::Esp32
+        | crate::soc::SocFamily::Esp32S2
+        | crate::soc::SocFamily::Esp32S3
+        | crate::soc::SocFamily::Esp32C5 => CpuFreqMhz::Mhz240,
+        crate::soc::SocFamily::Esp32C3 | crate::soc::SocFamily::Esp32C6 => CpuFreqMhz::Mhz160,
+        crate::soc::SocFamily::Esp32C2 => CpuFreqMhz::Mhz120,
+        crate::soc::SocFamily::Esp32H2 => CpuFreqMhz::Mhz96,
+        crate::soc::SocFamily::Esp32P4 => CpuFreqMhz::Mhz360,
+    }
+}
+
+const fn gen12_cpu_clock_plan(family: crate::soc::SocFamily, cpu: CpuFreqMhz) -> SocClockPlan {
+    match family {
+        crate::soc::SocFamily::Esp32 => SocClockPlan {
+            clk_sel_mask: RTC_SOC_CLK_SEL_MASK,
+            clk_sel_val: RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT,
+            cpu_conf_mask: DPORT_CPUPERIOD_SEL_MASK,
+            cpu_conf_val: match cpu {
+                CpuFreqMhz::Mhz80 => DPORT_CPUPERIOD_80M,
+                CpuFreqMhz::Mhz160 => DPORT_CPUPERIOD_160M,
+                _ => DPORT_CPUPERIOD_240M,
+            },
+            apb_mhz: 80,
+        },
+        crate::soc::SocFamily::Esp32S2 | crate::soc::SocFamily::Esp32S3 => SocClockPlan {
+            clk_sel_mask: 0x3 << 10,
+            clk_sel_val: 1 << 10,
+            cpu_conf_mask: 0x7,
+            cpu_conf_val: match cpu {
+                CpuFreqMhz::Mhz80 => 0,
+                CpuFreqMhz::Mhz160 => 1,
+                _ => 2 | (1 << 2),
+            },
+            apb_mhz: 80,
+        },
+        crate::soc::SocFamily::Esp32C2 => SocClockPlan {
+            clk_sel_mask: 0x3 << 10,
+            clk_sel_val: 1 << 10,
+            cpu_conf_mask: 0x7,
+            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
+                0
+            } else {
+                5
+            },
+            apb_mhz: 40,
+        },
+        _ => SocClockPlan {
+            clk_sel_mask: 0x3 << 10,
+            clk_sel_val: 1 << 10,
+            cpu_conf_mask: 0x7,
+            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
+                4
+            } else {
+                5
+            },
+            apb_mhz: 80,
+        },
+    }
+}
+
+const fn gen34_cpu_clock_plan(family: crate::soc::SocFamily, cpu: CpuFreqMhz) -> SocClockPlan {
+    match family {
+        crate::soc::SocFamily::Esp32C5 => SocClockPlan {
+            clk_sel_mask: 0x3 << 16,
+            clk_sel_val: if matches!(cpu, CpuFreqMhz::Mhz240) {
+                3 << 16
+            } else {
+                2 << 16
+            },
+            cpu_conf_mask: 0xFF,
+            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
+                1
+            } else {
+                0
+            },
+            apb_mhz: 80,
+        },
+        crate::soc::SocFamily::Esp32C6 => SocClockPlan {
+            clk_sel_mask: 0x3 << 16,
+            clk_sel_val: 1 << 16,
+            cpu_conf_mask: 0xFF << 8,
+            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
+                1 << 8
+            } else {
+                0
+            },
+            apb_mhz: 80,
+        },
+        crate::soc::SocFamily::Esp32H2 => SocClockPlan {
+            clk_sel_mask: 0x3 << 16,
+            clk_sel_val: 1 << 16,
+            cpu_conf_mask: 0xFF,
+            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz48 | CpuFreqMhz::Mhz64) {
+                1
+            } else {
+                0
+            },
+            apb_mhz: 32,
+        },
+        _ => SocClockPlan {
+            clk_sel_mask: 0x3,
+            clk_sel_val: 1,
+            cpu_conf_mask: 0xFF << 5,
+            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz160) {
+                1 << 5
+            } else {
+                0
+            },
+            apb_mhz: 90,
+        },
+    }
+}
+
+/// Computes the verified per-SoC clock source and CPU divider encoding
+/// (`periph_regs_v55.md` §4B) for `family` and `cpu`.
+#[must_use]
+pub const fn soc_cpu_clock_plan(family: crate::soc::SocFamily, cpu: CpuFreqMhz) -> SocClockPlan {
+    match family {
+        crate::soc::SocFamily::Esp32
+        | crate::soc::SocFamily::Esp32S2
+        | crate::soc::SocFamily::Esp32S3
+        | crate::soc::SocFamily::Esp32C2
+        | crate::soc::SocFamily::Esp32C3 => gen12_cpu_clock_plan(family, cpu),
+        crate::soc::SocFamily::Esp32C5
+        | crate::soc::SocFamily::Esp32C6
+        | crate::soc::SocFamily::Esp32H2
+        | crate::soc::SocFamily::Esp32P4 => gen34_cpu_clock_plan(family, cpu),
+    }
+}
+
+/// Supported CPU target frequencies in MHz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuFreqMhz {
+    /// 48 MHz.
+    Mhz48 = 48,
+    /// 64 MHz.
+    Mhz64 = 64,
+    /// 80 MHz.
+    Mhz80 = 80,
+    /// 90 MHz.
+    Mhz90 = 90,
+    /// 96 MHz.
+    Mhz96 = 96,
+    /// 120 MHz.
+    Mhz120 = 120,
+    /// 160 MHz.
+    Mhz160 = 160,
+    /// 240 MHz.
+    Mhz240 = 240,
+    /// 360 MHz.
+    Mhz360 = 360,
+    /// 400 MHz.
+    Mhz400 = 400,
 }
 
 /// Result of checking and optionally switching the SOC clock from PLL to XTAL.
@@ -481,12 +761,16 @@ pub enum ClockReadReg {
     IoMuxGpio10 = verified_clock_mmio_addr(IO_MUX_GPIO10_REG),
     /// IO MUX configuration register for GPIO11 (`0x3FF4_905C`).
     IoMuxGpio11 = verified_clock_mmio_addr(IO_MUX_GPIO11_REG),
+    /// TIMG0 RTC calibration config 0 (`0x3FF5_F068`).
+    Timg0RtcCaliCfg = verified_clock_mmio_addr(TIMG0_RTCCALICFG_REG),
+    /// TIMG0 RTC calibration result 1 (`0x3FF5_F06C`, read-only).
+    Timg0RtcCaliCfg1 = verified_clock_mmio_addr(TIMG0_RTCCALICFG1_REG),
 }
 
 impl ClockReadReg {
     /// All readable Clock/SPI MMIO registers, verified exhaustively at compile
     /// time.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::EfuseBlk0Rdata3,
         Self::EfuseBlk0Rdata5,
         Self::RtcCntlClkConf,
@@ -515,6 +799,8 @@ impl ClockReadReg {
         Self::IoMuxGpio9,
         Self::IoMuxGpio10,
         Self::IoMuxGpio11,
+        Self::Timg0RtcCaliCfg,
+        Self::Timg0RtcCaliCfg1,
     ];
 
     /// Returns the verified 4-byte-aligned physical MMIO address for this
@@ -551,6 +837,8 @@ impl ClockReadReg {
             Self::IoMuxGpio9 => IO_MUX_GPIO9_REG,
             Self::IoMuxGpio10 => IO_MUX_GPIO10_REG,
             Self::IoMuxGpio11 => IO_MUX_GPIO11_REG,
+            Self::Timg0RtcCaliCfg => TIMG0_RTCCALICFG_REG,
+            Self::Timg0RtcCaliCfg1 => TIMG0_RTCCALICFG1_REG,
         }
     }
 }
@@ -619,12 +907,14 @@ pub enum ClockWriteReg {
     IoMuxGpio10 = verified_clock_mmio_addr(IO_MUX_GPIO10_REG),
     /// IO MUX configuration register for GPIO11 (`0x3FF4_905C`).
     IoMuxGpio11 = verified_clock_mmio_addr(IO_MUX_GPIO11_REG),
+    /// TIMG0 RTC calibration config 0 (`0x3FF5_F068`).
+    Timg0RtcCaliCfg = verified_clock_mmio_addr(TIMG0_RTCCALICFG_REG),
 }
 
 impl ClockWriteReg {
     /// All writable Clock/SPI MMIO registers, verified exhaustively at compile
     /// time.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::RtcCntlClkConf,
         Self::RtcCntl,
         Self::SysconXtalTickConf,
@@ -652,6 +942,7 @@ impl ClockWriteReg {
         Self::IoMuxGpio9,
         Self::IoMuxGpio10,
         Self::IoMuxGpio11,
+        Self::Timg0RtcCaliCfg,
     ];
 
     /// Returns the verified 4-byte-aligned physical MMIO address for this
@@ -687,6 +978,7 @@ impl ClockWriteReg {
             Self::IoMuxGpio9 => IO_MUX_GPIO9_REG,
             Self::IoMuxGpio10 => IO_MUX_GPIO10_REG,
             Self::IoMuxGpio11 => IO_MUX_GPIO11_REG,
+            Self::Timg0RtcCaliCfg => TIMG0_RTCCALICFG_REG,
         }
     }
 }
@@ -742,9 +1034,9 @@ pub const fn is_valid_rdid(rdid: u32) -> bool {
 /// Decodes flash chip size in bytes from a byte-swapped 24-bit JEDEC RDID
 /// (`0x00MM_TTCC`).
 ///
-/// Returns `Some(1u32 << cap_exp)` for supported ESP32 24-bit SPI NOR
-/// capacities in `4 MiB..=16 MiB` (`cap_exp` in `0x16..=0x18`), and `None`
-/// for invalid RDIDs, `< 4 MiB` chips, or `> 16 MiB` capacities.
+/// Returns `Some(1u32 << cap_exp)` for supported SPI NOR capacities in
+/// `1 MiB..=128 MiB` (`cap_exp` in `0x14..=0x1B`), and `None` for invalid
+/// RDIDs, `< 1 MiB` chips, or `> 128 MiB` capacities.
 #[must_use]
 pub const fn decode_jedec_flash_size(rdid: u32) -> Option<u32> {
     if !is_valid_rdid(rdid) {
@@ -754,7 +1046,11 @@ pub const fn decode_jedec_flash_size(rdid: u32) -> Option<u32> {
     if cap_exp < JEDEC_MIN_CAP_EXP || cap_exp > JEDEC_MAX_CAP_EXP {
         return None;
     }
-    Some(1u32 << cap_exp)
+    let bytes = 1u32 << cap_exp;
+    if bytes < MIN_FLASH_SIZE_BYTES || bytes > MAX_FLASH_SIZE_BYTES {
+        return None;
+    }
+    Some(bytes)
 }
 
 /// Extracts the 4-bit ESP32 chip package version from `EFUSE_BLK0_RDATA3_REG`.
@@ -1268,6 +1564,190 @@ pub fn switch_cpu_240m_pll_mmio<M: ClockMmio>(mmio: &mut M) -> bool {
     drained_pre && drained_ticks
 }
 
+/// Runs TIMG0 RTC calibration over 100 slow-clock cycles and returns raw XTAL
+/// cycles.
+fn measure_xtal_cycles_100<K: ClockMmio>(clk: &mut K) -> Result<u32, ClockError> {
+    const CAL_CYCLES: u32 = 100;
+    const RTC_CALI_START: u32 = 1 << 31;
+    const RTC_CALI_RDY: u32 = 1 << 15;
+    const MAX_POLLS: u32 = 100_000;
+
+    clk.write_u32(
+        ClockWriteReg::Timg0RtcCaliCfg,
+        (CAL_CYCLES << 16) | RTC_CALI_START,
+    );
+    let mut ready = false;
+    for _ in 0..MAX_POLLS {
+        if (clk.read_u32(ClockReadReg::Timg0RtcCaliCfg) & RTC_CALI_RDY) != 0 {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        return Err(ClockError::XtalCalibrationTimeout);
+    }
+    Ok(clk.read_u32(ClockReadReg::Timg0RtcCaliCfg1) >> 7)
+}
+
+/// Estimates external XTAL frequency (`24`, `26`, `32`, `40`, or `48` MHz)
+/// with `±8%` RC oscillator tolerance.
+///
+/// # Errors
+/// Returns `ClockError::XtalCalibrationTimeout` if TIMG0 calibration stalls, or
+/// `ClockError::XtalOutOfRange` if the measured count fits no supported bucket.
+pub fn estimate_xtal_mhz<K: ClockMmio>(clk: &mut K) -> Result<XtalFreqMhz, ClockError> {
+    const BUCKETS: [(u32, u32, XtalFreqMhz); 5] = [
+        (14_720, 15_945, XtalFreqMhz::Mhz24),
+        (15_946, 18_720, XtalFreqMhz::Mhz26),
+        (19_626, 23_040, XtalFreqMhz::Mhz32),
+        (24_533, 28_800, XtalFreqMhz::Mhz40),
+        (29_440, 34_560, XtalFreqMhz::Mhz48),
+    ];
+    let cycles = measure_xtal_cycles_100(clk)?;
+    for (lo, hi, freq) in BUCKETS {
+        if cycles >= lo && cycles <= hi {
+            return Ok(freq);
+        }
+    }
+    Err(ClockError::XtalOutOfRange)
+}
+
+/// Clamps `requested` CPU frequency to the `SoC` eFuse `CHIP_CPU_FREQ_RATED`
+/// ceiling.
+#[must_use]
+pub fn clamp_target_cpu_freq<K: ClockMmio>(clk: &K, requested: CpuFreqMhz) -> CpuFreqMhz {
+    let rdata3 = clk.read_u32(ClockReadReg::EfuseBlk0Rdata3);
+    let rated = (rdata3 & EFUSE_RD_CHIP_CPU_FREQ_RATED) != 0;
+    let low = (rdata3 & EFUSE_RD_CHIP_CPU_FREQ_LOW) != 0;
+    let max_freq = if rated && low {
+        CpuFreqMhz::Mhz160
+    } else {
+        CpuFreqMhz::Mhz240
+    };
+    if (requested as u32) <= (max_freq as u32) {
+        requested
+    } else {
+        max_freq
+    }
+}
+
+/// Calibrates the RTC slow clock frequency in Hz against `xtal`.
+#[must_use]
+pub fn calibrate_rtc_slow_clk_hz<K: ClockMmio>(clk: &mut K, xtal: XtalFreqMhz) -> u32 {
+    const DEFAULT_SLOW_CLK_HZ: u32 = 150_000;
+    let Ok(cycles) = measure_xtal_cycles_100(clk) else {
+        return DEFAULT_SLOW_CLK_HZ;
+    };
+    if cycles == 0 {
+        return DEFAULT_SLOW_CLK_HZ;
+    }
+    // 100 * xtal_mhz * 1_000_000 = 4 * (xtal_mhz * 25_000_000);
+    // max quarter_num is 1_200_000_000 and cycles <= 0x01FF_FFFF so all
+    // intermediates fit in u32 without pulling in u64_div_rem.
+    let quarter_num = (xtal as u32).saturating_mul(25_000_000);
+    let quot = quarter_num / cycles;
+    let rem_x4 = (quarter_num % cycles).saturating_mul(4);
+    quot.saturating_mul(4).saturating_add(rem_x4 / cycles)
+}
+
+fn rom_update_cpu_freq(mhz: u32) {
+    // DEVIATION R8-8: Target architecture cfg gate for Mask ROM CPU freq helper.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        // DEVIATION R9-1: Mask ROM FFI call ets_update_cpu_frequency_rom requires
+        // unsafe.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Update Mask ROM CPU tick tracking across all nine SoCs.
+        // SAFETY: `ets_update_cpu_frequency_rom` is provided on all 9 chips.
+        unsafe {
+            ets_update_cpu_frequency_rom(mhz);
+        }
+    }
+    // DEVIATION R8-8: Host stub for Mask ROM CPU frequency tracking.
+    // Approved by Jose Molina on 2026-12-13.
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        let _ = mhz;
+    }
+}
+
+fn apply_esp32_bbpll_i2c(cfg: Esp32BbpllConfig) {
+    for (reg, val) in [(0, 0x18), (1, 0x20), (4, 0x9A), (10, 0), (12, 0)] {
+        crate::rom_boundary::rom_i2c_write_reg(0x66, 4, reg, val);
+    }
+    crate::rom_boundary::rom_ets_delay_us(3);
+    for (reg, val) in [
+        (11, cfg.endiv5),
+        (9, cfg.bbadc_dsmp),
+        (2, cfg.oc_lref),
+        (3, cfg.oc_div_7_0),
+        (5, cfg.oc_dcur),
+    ] {
+        crate::rom_boundary::rom_i2c_write_reg(0x66, 4, reg, val);
+    }
+    crate::rom_boundary::rom_ets_delay_us(160);
+}
+
+/// Configures XTAL estimation, eFuse-clamped multi-XTAL BBPLL and per-SoC CPU
+/// clock registers (`periph_regs_v55.md` §4A/§4B), and RTC slow clock
+/// calibration for `soc`.
+///
+/// # Errors
+/// Returns `ClockError` if XTAL frequency estimation fails.
+pub fn configure_system_clocks_for_soc<K: ClockMmio, W: crate::wdt::WdtMmio>(
+    clk: &mut K,
+    wdt: &mut W,
+    soc: &crate::soc::SocProfile,
+) -> Result<(XtalFreqMhz, CpuFreqMhz, u32), ClockError> {
+    let xtal = estimate_xtal_mhz(clk)?;
+    let max_cpu = soc_max_cpu_freq(soc.family);
+    let cpu = if soc.family == crate::soc::SocFamily::Esp32 {
+        clamp_target_cpu_freq(clk, max_cpu)
+    } else {
+        max_cpu
+    };
+    let plan = soc_cpu_clock_plan(soc.family, cpu);
+    let xtal_switch = switch_cpu_to_xtal_if_pll_mmio(clk);
+    if xtal_switch.switched_from_pll {
+        rom_update_cpu_freq(xtal as u32);
+    }
+    if soc.family == crate::soc::SocFamily::Esp32 {
+        bbpll_clear_pd_mmio(wdt);
+        bbpll_set_dbias_240m_mmio(clk);
+        let bbpll_cfg =
+            esp32_bbpll_config(bbpll_freq_for_cpu(cpu), xtal).ok_or(ClockError::XtalOutOfRange)?;
+        apply_esp32_bbpll_i2c(bbpll_cfg);
+    }
+    let cpu_conf = clk.read_u32(ClockReadReg::DportCpuPerConf);
+    clk.write_u32(
+        ClockWriteReg::DportCpuPerConf,
+        (cpu_conf & !plan.cpu_conf_mask) | plan.cpu_conf_val,
+    );
+    let _ = configure_ticks_apb(clk, xtal as u32, plan.apb_mhz, plan.apb_mhz);
+    let clk_conf = clk.read_u32(ClockReadReg::RtcCntlClkConf);
+    clk.write_u32(
+        ClockWriteReg::RtcCntlClkConf,
+        (clk_conf & !plan.clk_sel_mask) | plan.clk_sel_val,
+    );
+    rom_update_cpu_freq(cpu as u32);
+    crate::rom_boundary::rom_ets_delay_us(30);
+    let slow_hz = calibrate_rtc_slow_clk_hz(clk, xtal);
+    Ok((xtal, cpu, slow_hz))
+}
+
+/// Configures XTAL estimation, eFuse-clamped CPU PLL clock, and RTC slow clock
+/// calibration for `ACTIVE_SOC`.
+///
+/// # Errors
+/// Returns `ClockError` if XTAL frequency estimation fails.
+pub fn configure_system_clocks<K: ClockMmio, W: crate::wdt::WdtMmio>(
+    clk: &mut K,
+    wdt: &mut W,
+) -> Result<(XtalFreqMhz, CpuFreqMhz, u32), ClockError> {
+    configure_system_clocks_for_soc(clk, wdt, &crate::soc::ACTIVE_SOC)
+}
+
 /// Configures IO MUX pin routing and drive strength for SPI flash interface.
 pub fn configure_flash_iomux_mmio<M: ClockMmio>(mmio: &mut M) {
     for (read_reg, write_reg) in [
@@ -1332,6 +1812,7 @@ fn wait_spi1_idle_mmio<M: ClockMmio>(mmio: &M, max_polls: u32) -> bool {
 /// - [`ClockSpiError::InvalidRdid`], after restoring saved registers, if the
 ///   decoded 24-bit JEDEC ID is invalid (`0`, `0x00FF_FFFF`, or upper bits
 ///   set).
+#[inline(never)]
 pub fn spi1_read_rdid_mmio<M: ClockMmio>(
     mmio: &mut M,
     max_polls: u32,
@@ -1377,7 +1858,8 @@ pub fn spi1_read_rdid_mmio<M: ClockMmio>(
 
 /// Executes a bounded 8-bit SPI1 user command with optional MOSI/MISO payload,
 /// saving and restoring `SPI1_CTRL`, `SPI1_USER*`, and `SPI1_*_DLEN`.
-fn spi1_user_cmd_mmio<M: ClockMmio>(
+#[inline(never)]
+pub(crate) fn spi1_user_cmd_mmio<M: ClockMmio>(
     mmio: &mut M,
     cmd: u8,
     mosi_bits: u32,
@@ -1529,20 +2011,11 @@ pub fn enable_quad_flash_mmio<M: ClockMmio>(
     Ok(true)
 }
 
-// DEVIATION R8-8: Target architecture cfg gate for bare-metal GPIO16 MMIO
-// import.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::gpio16::XtensaGpioMmio;
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal ROM boundary
 // imports.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::rom_boundary::{RomCache, RomFlash};
-// DEVIATION R8-8: Target architecture cfg gate for bare-metal WDT MMIO import.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::wdt::XtensaWdtMmio;
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal PhantomData
 // import.
 // Approved by Jose Molina on 2026-12-12.
@@ -1564,14 +2037,12 @@ static XTENSA_CLOCK_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 // declarations.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-// JUSTIFICATION: Mask ROM SPI flash and flash chip descriptor symbols for
-// Xtensa ESP32 require FFI linkage against fixed ROM addresses in `linkall.x`.
-// SAFETY: Symbol addresses are verified against `esp32.rom.ld` and
-// `esp32.rom.spiflash_legacy.ld`; signatures match `esp32/rom/spi_flash.h`.
+// JUSTIFICATION: Mask ROM SPI flash, GPIO matrix, and CPU frequency symbols
+// guaranteed across all nine ESP32-family targets require FFI linkage against
+// fixed ROM addresses in `linkall.x`.
+// SAFETY: Symbol addresses are emitted by `build.rs` for all nine chips;
+// signatures match ESP-IDF `esp_rom_spiflash.h` and `rom/gpio.h`.
 extern "C" {
-    static mut g_rom_flashchip: RomSpiflashChip;
-    static mut g_rom_spiflash_dummy_len_plus: [u8; 3];
-
     fn esp_rom_spiflash_config_param(
         device_id: u32,
         chip_size: u32,
@@ -1581,10 +2052,7 @@ extern "C" {
         status_mask: u32,
     ) -> i32;
     fn esp_rom_spiflash_wait_idle(spi: *mut RomSpiflashChip) -> i32;
-    fn rom_i2c_writeReg(block: u8, host_id: u8, reg_add: u8, data: u8);
-    fn ets_delay_us(us: u32);
     fn ets_update_cpu_frequency_rom(ticks_per_us: u32);
-    fn ets_efuse_get_spiconfig() -> u32;
     fn esp_rom_spiflash_read(src_addr: u32, dest: *mut u32, len: i32) -> i32;
     fn esp_rom_spiflash_config_readmode(mode: u32) -> i32;
     fn esp_rom_spiflash_config_clk(freqdiv: u8, spi: u8) -> i32;
@@ -1603,41 +2071,22 @@ extern "C" {
 /// reset or repeated call), switches `RTC_SOC_CLK_SEL` back to 40 MHz XTAL
 /// and updates Mask ROM frequency tracking before modifying BBPLL I2C
 /// registers.
-pub fn configure_bbpll_240m_apb_80m(mmio: &mut XtensaClockMmio, wdt: &mut XtensaWdtMmio) {
+pub fn configure_bbpll_240m_apb_80m<C: ClockMmio, W: crate::wdt::WdtMmio>(
+    mmio: &mut C,
+    wdt: &mut W,
+) {
     let xtal_switch = switch_cpu_to_xtal_if_pll_mmio(mmio);
     if xtal_switch.switched_from_pll {
-        // DEVIATION R9-1: Mask ROM FFI call ets_update_cpu_frequency_rom
-        // requires unsafe.
-        // Approved by Jose Molina on 2026-12-12.
-        // JUSTIFICATION: Update Mask ROM CPU frequency tracking to 40 MHz XTAL
-        // after switching SOC clock off PLL and before reconfiguring BBPLL.
-        // SAFETY: Fixed ESP32 Mask ROM symbol; CPU is clocked from 40 MHz XTAL.
-        unsafe {
-            ets_update_cpu_frequency_rom(40);
-        }
+        rom_update_cpu_freq(40);
     }
     bbpll_clear_pd_mmio(wdt);
-    // DEVIATION R9-1: Mask ROM I2C/delay/frequency FFI calls require unsafe.
-    // Approved by Jose Molina on 2026-12-12.
-    // JUSTIFICATION: Direct Mask ROM calls to configure BBPLL analog I2C
-    // registers and update ROM frequency state for 240 MHz operation.
-    // SAFETY: Fixed ROM addresses and register definitions match ESP32
-    // TRM and ESP-IDF bootloader clock initialization sequences, and caller
-    // holds exclusive `&mut XtensaClockMmio` and `&mut XtensaWdtMmio` handles.
-    unsafe {
-        for (reg, val) in [(0, 0x18), (1, 0x20), (4, 0x9A), (10, 0), (12, 0)] {
-            rom_i2c_writeReg(0x66, 4, reg, val);
-        }
-        bbpll_set_dbias_240m_mmio(mmio);
-        ets_delay_us(3);
-        for (reg, val) in [(11, 0xC3), (9, 0x74), (2, 0), (3, 0x1C), (5, 0xC6)] {
-            rom_i2c_writeReg(0x66, 4, reg, val);
-        }
-        ets_delay_us(160);
-        let _ = switch_cpu_240m_pll_mmio(mmio);
-        ets_update_cpu_frequency_rom(240);
-        ets_delay_us(30);
+    bbpll_set_dbias_240m_mmio(mmio);
+    if let Some(cfg) = esp32_bbpll_config(BbpllFreqMhz::Mhz480, XtalFreqMhz::Mhz40) {
+        apply_esp32_bbpll_i2c(cfg);
     }
+    let _ = switch_cpu_240m_pll_mmio(mmio);
+    rom_update_cpu_freq(240);
+    crate::rom_boundary::rom_ets_delay_us(30);
 }
 
 /// Attaches SPI flash GPIO matrix pins on external-flash packages when
@@ -1650,13 +2099,8 @@ pub fn configure_bbpll_240m_apb_80m(mmio: &mut XtensaClockMmio, wdt: &mut Xtensa
 // Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Mask ROM eFuse and GPIO matrix FFI requires unsafe calls.
 // SAFETY: Caller holds exclusive `XtensaClockMmio` and `RomCache` lock.
-unsafe fn attach_flash_gpio_routing(mmio: &mut XtensaClockMmio) -> bool {
-    // DEVIATION R9-1: Mask ROM ets_efuse_get_spiconfig FFI call requires
-    // unsafe.
-    // Approved by Jose Molina on 2026-12-12.
-    // JUSTIFICATION: Mask ROM eFuse SPI config query requires unsafe FFI.
-    // SAFETY: Caller holds exclusive `XtensaClockMmio` and `RomCache` lock.
-    let spiconfig = unsafe { ets_efuse_get_spiconfig() };
+unsafe fn attach_flash_gpio_routing<C: ClockMmio>(mmio: &mut C) -> bool {
+    let spiconfig = crate::rom_boundary::rom_efuse_get_spiconfig();
     let pkg_ver = decode_efuse_pkg_ver(mmio.read_u32(ClockReadReg::EfuseBlk0Rdata3));
     let uses_gpio_matrix = flash_uses_gpio_matrix(spiconfig, pkg_ver);
     if spiconfig == 0 && is_external_flash_pkg(pkg_ver) {
@@ -1688,8 +2132,8 @@ unsafe fn attach_flash_gpio_routing(mmio: &mut XtensaClockMmio) -> bool {
 // JUSTIFICATION: Mask ROM SPI1 clock and read FFI requires unsafe calls.
 // SAFETY: PRO cache is disabled and ROM SPI1 routines are exclusively
 // borrowed.
-unsafe fn probe_flash_id_and_header(
-    mmio: &mut XtensaClockMmio,
+unsafe fn probe_flash_id_and_header<C: ClockMmio>(
+    mmio: &mut C,
 ) -> Result<(u32, u32, SpiFlashHeaderConfig), ClockSpiError> {
     // DEVIATION R9-1: Mask ROM esp_rom_spiflash_config_clk FFI call requires
     // unsafe.
@@ -1735,8 +2179,8 @@ unsafe fn probe_flash_id_and_header(
 // JUSTIFICATION: Mask ROM SPI config and dummy global writes require unsafe.
 // SAFETY: PRO cache is disabled; ROM globals and SPI0/SPI1 are exclusively
 // borrowed.
-unsafe fn apply_flash_mode_and_params(
-    mmio: &mut XtensaClockMmio,
+unsafe fn apply_flash_mode_and_params<C: ClockMmio>(
+    mmio: &mut C,
     chip_ptr: *mut RomSpiflashChip,
     device_id: u32,
     chip_size: u32,
@@ -1761,9 +2205,8 @@ unsafe fn apply_flash_mode_and_params(
             ClockSpiError::RomSpiError,
         )?;
         let dummy_plus = hdr_cfg.speed.dummy_len_plus(uses_gpio_matrix);
-        let dummy_ptr = core::ptr::addr_of_mut!(g_rom_spiflash_dummy_len_plus).cast::<u8>();
-        core::ptr::write_volatile(dummy_ptr, dummy_plus);
-        core::ptr::write_volatile(dummy_ptr.add(1), dummy_plus);
+        crate::rom_boundary::rom_flashchip_set_dummy_len_plus(0, dummy_plus);
+        crate::rom_boundary::rom_flashchip_set_dummy_len_plus(1, dummy_plus);
         crate::soc::ensure(
             esp_rom_spiflash_config_readmode(hdr_cfg.mode.rom_read_mode()) == 0,
             ClockSpiError::RomSpiError,
@@ -1802,13 +2245,15 @@ unsafe fn apply_flash_mode_and_params(
 /// JEDEC capacity check, idle wait, or cache-lock acquisition fails. PRO cache
 /// is disabled via [`RomCache`] before touching SPI0/SPI1 and flushed before
 /// returning on every exit path.
-pub fn attach_flash_4mb_dio(
-    gpio: &mut XtensaGpioMmio,
-    mmio: &mut XtensaClockMmio,
+pub fn attach_flash_4mb_dio<G: crate::gpio16::GpioMmio, C: ClockMmio>(
+    gpio: &mut G,
+    mmio: &mut C,
     _flash: &mut RomFlash,
     cache: &mut RomCache,
 ) -> Result<(), ClockSpiError> {
-    crate::gpio16::init_gpio16_xtensa(gpio);
+    if matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+        crate::gpio16::init_gpio16_psram_cs(gpio);
+    }
     cache
         .with_pro_cache_disabled(|| {
             // DEVIATION R9-1: Mask ROM SPI flash attach sequence requires
@@ -1821,7 +2266,8 @@ pub fn attach_flash_4mb_dio(
             // enforce exclusive ownership of ROM flash state and disabled
             // cache.
             unsafe {
-                let chip_ptr = core::ptr::addr_of_mut!(g_rom_flashchip);
+                let chip_ptr = crate::rom_boundary::rom_flashchip_ptr();
+                crate::soc::ensure(!chip_ptr.is_null(), ClockSpiError::RomSpiError)?;
                 crate::soc::ensure(
                     esp_rom_spiflash_wait_idle(chip_ptr) == 0,
                     ClockSpiError::RomSpiError,
@@ -1860,13 +2306,6 @@ pub struct XtensaClockMmio {
     _private: (),
     _not_send_sync: PhantomData<*mut ()>,
 }
-
-/// Target hardware Clock/SPI MMIO type alias for Xtensa and RISC-V builds.
-// DEVIATION R8-8: Target architecture cfg gate for bare-metal TargetClockMmio
-// alias.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub type TargetClockMmio = XtensaClockMmio;
 
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaClockMmio
 // impl.
@@ -2085,12 +2524,20 @@ mod tests {
         assert!(is_valid_rdid(0x00EF_4016));
         assert!(is_valid_rdid(0x00FF_FFFE));
 
+        assert_eq!(decode_jedec_flash_size(0x00EF_4014), Some(1024 * 1024));
+        assert_eq!(decode_jedec_flash_size(0x00EF_4015), Some(2 * 1024 * 1024));
         assert_eq!(decode_jedec_flash_size(0x00EF_4016), Some(4 * 1024 * 1024));
         assert_eq!(decode_jedec_flash_size(0x00EF_4017), Some(8 * 1024 * 1024));
         assert_eq!(decode_jedec_flash_size(0x00EF_4018), Some(16 * 1024 * 1024));
-        // Reject < 4 MiB, > 16 MiB, and invalid RDIDs.
-        assert_eq!(decode_jedec_flash_size(0x00EF_4015), None);
-        assert_eq!(decode_jedec_flash_size(0x00EF_4019), None);
+        assert_eq!(decode_jedec_flash_size(0x00EF_4019), Some(32 * 1024 * 1024));
+        assert_eq!(decode_jedec_flash_size(0x00EF_401A), Some(64 * 1024 * 1024));
+        assert_eq!(
+            decode_jedec_flash_size(0x00EF_401B),
+            Some(128 * 1024 * 1024)
+        );
+        // Reject < 1 MiB, > 128 MiB, and invalid RDIDs.
+        assert_eq!(decode_jedec_flash_size(0x00EF_4013), None);
+        assert_eq!(decode_jedec_flash_size(0x00EF_401C), None);
         assert_eq!(decode_jedec_flash_size(0), None);
         assert_eq!(decode_jedec_flash_size(0x00FF_FFFF), None);
         assert_eq!(decode_jedec_flash_size(0x01EF_4016), None);
@@ -2905,5 +3352,200 @@ mod tests {
                 assert_ne!(addr, ro_reg);
             }
         }
+    }
+
+    struct RtcCaliMock {
+        inner: MockClockMmio,
+        cycles: u32,
+    }
+
+    impl RtcCaliMock {
+        fn new(cycles: u32) -> Self {
+            let mut inner = MockClockMmio::new();
+            inner.seed(ClockReadReg::Timg0RtcCaliCfg1.addr(), cycles << 7);
+            Self { inner, cycles }
+        }
+    }
+
+    impl ClockMmio for RtcCaliMock {
+        fn read_u32(&self, reg: ClockReadReg) -> u32 {
+            match reg {
+                ClockReadReg::Timg0RtcCaliCfg => 1 << 15,
+                ClockReadReg::Timg0RtcCaliCfg1 => self.cycles << 7,
+                _ => self.inner.read_u32(reg),
+            }
+        }
+
+        fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
+            self.inner.write_u32(reg, val);
+        }
+    }
+
+    #[test]
+    fn test_estimate_xtal_mhz_buckets_and_tolerance() {
+        // 150 kHz internal RC over 100 cycles:
+        // 26 MHz -> 17_333, 32 MHz -> 21_333, 40 MHz -> 26_666, 48 MHz -> 32_000.
+        let cases = [
+            (17_333u32, XtalFreqMhz::Mhz26),
+            (15_946, XtalFreqMhz::Mhz26), // -8%
+            (18_720, XtalFreqMhz::Mhz26), // +8%
+            (21_333, XtalFreqMhz::Mhz32),
+            (19_626, XtalFreqMhz::Mhz32), // -8%
+            (23_040, XtalFreqMhz::Mhz32), // +8%
+            (26_666, XtalFreqMhz::Mhz40),
+            (24_533, XtalFreqMhz::Mhz40), // -8%
+            (28_800, XtalFreqMhz::Mhz40), // +8%
+            (32_000, XtalFreqMhz::Mhz48),
+            (29_440, XtalFreqMhz::Mhz48), // -8%
+            (34_560, XtalFreqMhz::Mhz48), // +8%
+        ];
+        for (cycles, expected) in cases {
+            let mut mock = RtcCaliMock::new(cycles);
+            assert_eq!(estimate_xtal_mhz(&mut mock), Ok(expected));
+        }
+
+        // Out-of-range XTAL count fails closed.
+        let mut bad = RtcCaliMock::new(5_000);
+        assert_eq!(
+            estimate_xtal_mhz(&mut bad),
+            Err(ClockSpiError::XtalOutOfRange)
+        );
+    }
+
+    #[test]
+    fn test_clamp_target_cpu_freq_efuse_rating() {
+        let mut mock = MockClockMmio::new();
+        // Unrated (bit 13 = 0): keeps 240 MHz.
+        mock.seed(ClockReadReg::EfuseBlk0Rdata3.addr(), 0);
+        assert_eq!(
+            clamp_target_cpu_freq(&mock, CpuFreqMhz::Mhz240),
+            CpuFreqMhz::Mhz240
+        );
+        // Rated 160 MHz (bit 13 = 1, bit 12 = 1): clamps 240 -> 160 MHz.
+        mock.seed(ClockReadReg::EfuseBlk0Rdata3.addr(), (1 << 13) | (1 << 12));
+        assert_eq!(
+            clamp_target_cpu_freq(&mock, CpuFreqMhz::Mhz240),
+            CpuFreqMhz::Mhz160
+        );
+        assert_eq!(
+            clamp_target_cpu_freq(&mock, CpuFreqMhz::Mhz80),
+            CpuFreqMhz::Mhz80
+        );
+        // Rated 240 MHz (bit 13 = 1, bit 12 = 0): allows 240 MHz.
+        mock.seed(ClockReadReg::EfuseBlk0Rdata3.addr(), 1 << 13);
+        assert_eq!(
+            clamp_target_cpu_freq(&mock, CpuFreqMhz::Mhz240),
+            CpuFreqMhz::Mhz240
+        );
+    }
+
+    #[test]
+    fn test_uart0_clkdiv_and_calibrate_rtc_slow_clk() {
+        for xtal_mhz in [26u32, 32, 40, 48] {
+            let div = uart0_clkdiv_for_115200(xtal_mhz * 1_000_000);
+            assert_ne!(div, 0);
+        }
+        let mut mock = RtcCaliMock::new(26_666);
+        let slow_hz = calibrate_rtc_slow_clk_hz(&mut mock, XtalFreqMhz::Mhz40);
+        assert!((149_000..=151_000).contains(&slow_hz));
+    }
+
+    #[test]
+    fn test_esp32_bbpll_encoding_26mhz_40mhz_and_multi_soc_clocks() {
+        // ESP-IDF v5.5 §4A exact BBPLL encodings:
+        let pll480_40 =
+            esp32_bbpll_config(BbpllFreqMhz::Mhz480, XtalFreqMhz::Mhz40).expect("480/40");
+        assert_eq!(pll480_40.oc_lref, 0x00);
+        assert_eq!(pll480_40.oc_div_7_0, 0x1C);
+        assert_eq!(pll480_40.oc_dcur, 0xC6);
+        assert_eq!(pll480_40.endiv5, 0xC3);
+        assert_eq!(pll480_40.bbadc_dsmp, 0x74);
+
+        let pll480_26 =
+            esp32_bbpll_config(BbpllFreqMhz::Mhz480, XtalFreqMhz::Mhz26).expect("480/26");
+        assert_eq!(pll480_26.oc_lref, 0xCC);
+        assert_eq!(pll480_26.oc_div_7_0, 0x90);
+        assert_eq!(pll480_26.oc_dcur, 0x40);
+        assert_eq!(pll480_26.endiv5, 0xC3);
+        assert_eq!(pll480_26.bbadc_dsmp, 0x74);
+
+        let pll320_26 =
+            esp32_bbpll_config(BbpllFreqMhz::Mhz320, XtalFreqMhz::Mhz26).expect("320/26");
+        assert_eq!(pll320_26.oc_lref, 0xCC);
+        assert_eq!(pll320_26.oc_div_7_0, 0xE0);
+        assert_eq!(pll320_26.oc_dcur, 0x40);
+        assert_eq!(pll320_26.endiv5, 0x43);
+        assert_eq!(pll320_26.bbadc_dsmp, 0x84);
+
+        let pll320_40 =
+            esp32_bbpll_config(BbpllFreqMhz::Mhz320, XtalFreqMhz::Mhz40).expect("320/40");
+        assert_eq!(pll320_40.oc_lref, 0x00);
+        assert_eq!(pll320_40.oc_div_7_0, 0x20);
+        assert_eq!(pll320_40.oc_dcur, 0xC6);
+
+        let pll480_24 =
+            esp32_bbpll_config(BbpllFreqMhz::Mhz480, XtalFreqMhz::Mhz24).expect("480/24");
+        assert_eq!(pll480_24.oc_lref, 0xCB);
+        assert_eq!(pll480_24.oc_div_7_0, 0x90);
+        assert_eq!(
+            esp32_bbpll_config(BbpllFreqMhz::Mhz480, XtalFreqMhz::Mhz48),
+            None
+        );
+
+        // Multi-SoC §4B plans:
+        let s3 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32S3, CpuFreqMhz::Mhz240);
+        assert_eq!(s3.clk_sel_val, 1 << 10);
+        assert_eq!(s3.cpu_conf_val, 2 | (1 << 2));
+
+        let c5 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz240);
+        assert_eq!(c5.clk_sel_val, 3 << 16);
+        assert_eq!(c5.cpu_conf_val, 0);
+
+        let p4 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32P4, CpuFreqMhz::Mhz360);
+        assert_eq!(p4.clk_sel_val, 1);
+        assert_eq!(p4.cpu_conf_mask, 0xFF << 5);
+
+        // End-to-end configure_system_clocks_for_soc (26 MHz ESP32, 48 MHz C5):
+        let mut clk_esp32 = RtcCaliMock::new(17_333);
+        let mut wdt_mock = MockWdtOptions0 {
+            options0: RTC_OPTIONS0_BBPLL_PD_MASK,
+        };
+        let (xtal_32, cpu_32, _) = configure_system_clocks_for_soc(
+            &mut clk_esp32,
+            &mut wdt_mock,
+            &crate::soc::ESP32_PROFILE,
+        )
+        .expect("esp32 26mhz");
+        assert_eq!(xtal_32, XtalFreqMhz::Mhz26);
+        assert_eq!(cpu_32, CpuFreqMhz::Mhz240);
+        assert_eq!(wdt_mock.options0, 0);
+
+        let mut clk_c5 = RtcCaliMock::new(32_000);
+        let (xtal_c5, cpu_c5, _) = configure_system_clocks_for_soc(
+            &mut clk_c5,
+            &mut wdt_mock,
+            &crate::soc::ESP32C5_PROFILE,
+        )
+        .expect("c5 48mhz");
+        assert_eq!(xtal_c5, XtalFreqMhz::Mhz48);
+        assert_eq!(cpu_c5, CpuFreqMhz::Mhz240);
+        assert_eq!(
+            clk_c5.inner.read_u32(ClockReadReg::RtcCntlClkConf) & (0x3 << 16),
+            3 << 16
+        );
+    }
+
+    #[test]
+    fn test_relaxed_flash_capacity_1mib_32mib_128mib() {
+        assert_eq!(MIN_FLASH_SIZE_BYTES, 1024 * 1024);
+        assert_eq!(MAX_FLASH_SIZE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(decode_jedec_flash_size(0x00EF_4014), Some(1024 * 1024));
+        assert_eq!(decode_jedec_flash_size(0x00EF_4019), Some(32 * 1024 * 1024));
+        assert_eq!(
+            decode_jedec_flash_size(0x00EF_401B),
+            Some(128 * 1024 * 1024)
+        );
+        assert_eq!(decode_jedec_flash_size(0x00EF_4013), None);
+        assert_eq!(decode_jedec_flash_size(0x00EF_401C), None);
     }
 }

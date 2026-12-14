@@ -63,7 +63,9 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("DPORT_APP_CACHE_CTRL1_REG", 0x3FF0_005C),
     ("DPORT_HOST_INF_SEL_REG", 0x3FF0_00BC),
     ("DPORT_WIFI_CLK_EN_REG", 0x3FF0_00CC),
+    ("ESP32_WIFI_CLK_EN_REG", 0x3FF0_00CC),
     ("DPORT_CORE_RST_EN_REG", 0x3FF0_00D0),
+    ("DPORT_CPU_INTR_FROM_CPU_2_REG", 0x3FF0_00E4),
     ("DPORT_RSA_PD_CTRL_REG", 0x3FF0_0490),
     ("RSA_M_DASH_REG", 0x3FF0_2800),
     ("RSA_MODEXP_MODE_REG", 0x3FF0_2804),
@@ -121,6 +123,7 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("RTC_CNTL_WDTCONFIG1_REG", 0x3FF4_8090),
     ("RTC_CNTL_WDTFEED_REG", 0x3FF4_80A0),
     ("RTC_CNTL_WDTWPROTECT_REG", 0x3FF4_80A4),
+    ("RTC_CNTL_TEST_MUX_REG", 0x3FF4_80A8),
     ("RTC_CNTL_SW_CPU_STALL_REG", 0x3FF4_80AC),
     ("RTC_CNTL_STORE4_REG", 0x3FF4_80B0),
     ("RTC_CNTL_STORE5_REG", 0x3FF4_80B4),
@@ -130,7 +133,12 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("RTC_MEMORY_CRC_REG", 0x3FF4_80BC),
     ("RTC_CNTL_HOLD_FORCE_REG", 0x3FF4_80C8),
     ("RTC_CNTL_BROWN_OUT_REG", 0x3FF4_80D4),
+    ("RTC_CNTL_SWD_CONF_REG", 0x3FF4_80D8),
+    ("RTC_CNTL_SWD_WPROTECT_REG", 0x3FF4_80DC),
+    ("RTC_CNTL_FIB_SEL_REG", 0x3FF4_80EC),
     ("RTC_IO_DIG_PAD_HOLD_REG", 0x3FF4_8474),
+    ("SENS_SAR_READ_CTRL_REG", 0x3FF4_8800),
+    ("SENS_SAR_START_FORCE_REG", 0x3FF4_882C),
     ("SENS_SAR_SLAVE_ADDR3_REG", 0x3FF4_8844),
     ("SENS_SAR_TSENS_CTRL_REG", 0x3FF4_884C),
     ("IO_MUX_GPIO16_REG", 0x3FF4_904C),
@@ -151,17 +159,38 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("EFUSE_BLK0_RDATA6_REG", 0x3FF5_A018),
     ("EFUSE_BLK0_WDATA0_REG", 0x3FF5_A01C),
     ("EFUSE_BLK0_WDATA5_REG", 0x3FF5_A030),
+    ("EFUSE_BLK1_RDATA0_REG", 0x3FF5_A038),
     ("EFUSE_BLK2_RDATA0_REG", 0x3FF5_A058),
     ("EFUSE_BLK3_RDATA4_REG", 0x3FF5_A088),
+    ("EFUSE_BLK2_WDATA0_REG", 0x3FF5_A0B8),
     ("EFUSE_BLK3_WDATA0_REG", 0x3FF5_A0D8),
     ("EFUSE_CONF_REG", 0x3FF5_A0FC),
     ("EFUSE_CMD_REG", 0x3FF5_A104),
     ("TIMG0_WDTCONFIG0_REG", 0x3FF5_F048),
     ("TIMG0_WDTWPROTECT_REG", 0x3FF5_F064),
+    ("TIMG0_RTCCALICFG_REG", 0x3FF5_F068),
+    ("TIMG0_RTCCALICFG1_REG", 0x3FF5_F06C),
+    ("TIMG1_WDTCONFIG0_REG", 0x3FF6_0048),
+    ("TIMG1_WDTWPROTECT_REG", 0x3FF6_0064),
     ("SYSCON_XTAL_TICK_CONF_REG", 0x3FF6_6004),
     ("SYSCON_PLL_TICK_CONF_REG", 0x3FF6_6008),
+    ("APB_SARADC_SAR2_PATT_TAB1_REG", 0x3FF6_602C),
+    ("APB_SARADC_SAR2_PATT_TAB2_REG", 0x3FF6_6030),
+    ("APB_SARADC_SAR2_PATT_TAB3_REG", 0x3FF6_6034),
+    ("APB_SARADC_SAR2_PATT_TAB4_REG", 0x3FF6_6038),
     ("APB_CTRL_DATE_REG", 0x3FF6_607C),
     ("RNG_DATA_REG", 0x3FF7_5144),
+    // Multi-SoC bootloader HAL control registers (`a8316b9`, absolute MMIO >= 0x3FF0_0000)
+    ("P4_HP_CORE1_RESET_REG", 0x500E_6024),
+    ("P4_HP_CORE1_CLKGATE_REG", 0x500E_6028),
+    ("P4_LP_CLKRST_HP_CLK_CTRL_REG", 0x5011_1040),
+    ("S3_SYSTEM_CORE1_CTRL_0_REG", 0x600C_00A8),
+    ("S3_SYSTEM_CORE1_CTRL_1_REG", 0x600C_00AC),
+    ("S3_DCACHE_CTRL_REG", 0x600C_4000),
+    ("C2C3_ICACHE_CTRL_REG", 0x600C_4000),
+    ("S3_ICACHE_CTRL_REG", 0x600C_4018),
+    ("S2_DCACHE_CTRL_REG", 0x6180_0000),
+    ("S2_ICACHE_CTRL_REG", 0x6180_0040),
     // ESP32-S3 LCD_CAM Registers (soc/esp32s3/register/soc/lcd_cam_reg.h)
     ("LCD_CAM_LCD_CLOCK_REG", 0x6004_1000),
     ("LCD_CAM_CAM_CTRL_REG", 0x6004_1004),
@@ -271,7 +300,9 @@ pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32: &[(&str, u32)] = &[
     ("DPORT_APP_CACHE_CTRL1_REG", 0x3FF0_005C),
     ("DPORT_HOST_INF_SEL_REG", 0x3FF0_00BC),
     ("DPORT_WIFI_CLK_EN_REG", 0x3FF0_00CC),
+    ("ESP32_WIFI_CLK_EN_REG", 0x3FF0_00CC),
     ("DPORT_CORE_RST_EN_REG", 0x3FF0_00D0),
+    ("DPORT_CPU_INTR_FROM_CPU_2_REG", 0x3FF0_00E4),
     ("DPORT_RSA_PD_CTRL_REG", 0x3FF0_0490),
     ("RSA_M_DASH_REG", 0x3FF0_2800),
     ("RSA_MODEXP_MODE_REG", 0x3FF0_2804),
@@ -329,6 +360,7 @@ pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32: &[(&str, u32)] = &[
     ("RTC_CNTL_WDTCONFIG1_REG", 0x3FF4_8090),
     ("RTC_CNTL_WDTFEED_REG", 0x3FF4_80A0),
     ("RTC_CNTL_WDTWPROTECT_REG", 0x3FF4_80A4),
+    ("RTC_CNTL_TEST_MUX_REG", 0x3FF4_80A8),
     ("RTC_CNTL_SW_CPU_STALL_REG", 0x3FF4_80AC),
     ("RTC_CNTL_STORE4_REG", 0x3FF4_80B0),
     ("RTC_CNTL_STORE5_REG", 0x3FF4_80B4),
@@ -338,7 +370,12 @@ pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32: &[(&str, u32)] = &[
     ("RTC_MEMORY_CRC_REG", 0x3FF4_80BC),
     ("RTC_CNTL_HOLD_FORCE_REG", 0x3FF4_80C8),
     ("RTC_CNTL_BROWN_OUT_REG", 0x3FF4_80D4),
+    ("RTC_CNTL_SWD_CONF_REG", 0x3FF4_80D8),
+    ("RTC_CNTL_SWD_WPROTECT_REG", 0x3FF4_80DC),
+    ("RTC_CNTL_FIB_SEL_REG", 0x3FF4_80EC),
     ("RTC_IO_DIG_PAD_HOLD_REG", 0x3FF4_8474),
+    ("SENS_SAR_READ_CTRL_REG", 0x3FF4_8800),
+    ("SENS_SAR_START_FORCE_REG", 0x3FF4_882C),
     ("SENS_SAR_SLAVE_ADDR3_REG", 0x3FF4_8844),
     ("SENS_SAR_TSENS_CTRL_REG", 0x3FF4_884C),
     ("IO_MUX_GPIO16_REG", 0x3FF4_904C),
@@ -359,17 +396,43 @@ pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32: &[(&str, u32)] = &[
     ("EFUSE_BLK0_RDATA6_REG", 0x3FF5_A018),
     ("EFUSE_BLK0_WDATA0_REG", 0x3FF5_A01C),
     ("EFUSE_BLK0_WDATA5_REG", 0x3FF5_A030),
+    ("EFUSE_BLK1_RDATA0_REG", 0x3FF5_A038),
     ("EFUSE_BLK2_RDATA0_REG", 0x3FF5_A058),
     ("EFUSE_BLK3_RDATA4_REG", 0x3FF5_A088),
+    ("EFUSE_BLK2_WDATA0_REG", 0x3FF5_A0B8),
     ("EFUSE_BLK3_WDATA0_REG", 0x3FF5_A0D8),
     ("EFUSE_CONF_REG", 0x3FF5_A0FC),
     ("EFUSE_CMD_REG", 0x3FF5_A104),
     ("TIMG0_WDTCONFIG0_REG", 0x3FF5_F048),
     ("TIMG0_WDTWPROTECT_REG", 0x3FF5_F064),
+    ("TIMG0_RTCCALICFG_REG", 0x3FF5_F068),
+    ("TIMG0_RTCCALICFG1_REG", 0x3FF5_F06C),
+    ("TIMG1_WDTCONFIG0_REG", 0x3FF6_0048),
+    ("TIMG1_WDTWPROTECT_REG", 0x3FF6_0064),
     ("SYSCON_XTAL_TICK_CONF_REG", 0x3FF6_6004),
     ("SYSCON_PLL_TICK_CONF_REG", 0x3FF6_6008),
+    ("APB_SARADC_SAR2_PATT_TAB1_REG", 0x3FF6_602C),
+    ("APB_SARADC_SAR2_PATT_TAB2_REG", 0x3FF6_6030),
+    ("APB_SARADC_SAR2_PATT_TAB3_REG", 0x3FF6_6034),
+    ("APB_SARADC_SAR2_PATT_TAB4_REG", 0x3FF6_6038),
     ("APB_CTRL_DATE_REG", 0x3FF6_607C),
     ("RNG_DATA_REG", 0x3FF7_5144),
+];
+
+/// Verified relative SHA/ECC peripheral register offsets (`< 0x1000`) used in
+/// `crates/esp32-cam-bootloader/src/hw_crypto.rs` (`a8316b9`).
+const AUTHORITATIVE_BOOTLOADER_REG_OFFSETS: &[(&str, u32)] = &[
+    ("GEN1_SHA_START_REG", 0x90),
+    ("GEN1_SHA_CONTINUE_REG", 0x94),
+    ("GEN1_SHA_LOAD_REG", 0x98),
+    ("GEN1_SHA_BUSY_REG", 0x9C),
+    ("GEN2_SHA_MODE_REG", 0x00),
+    ("GEN2_SHA_START_REG", 0x10),
+    ("GEN2_SHA_CONTINUE_REG", 0x14),
+    ("GEN2_SHA_BUSY_REG", 0x18),
+    ("GEN2_SHA_H_MEM_REG", 0x40),
+    ("GEN2_SHA_M_MEM_REG", 0x80),
+    ("ECC_MULT_CONF_REG", 0x1C),
 ];
 
 /// Authoritative ESP32-S2 MMIO Register Address Map (`esp-idf @ 2ef4b3a`,
@@ -439,6 +502,9 @@ pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32S2: &[(&str, u32)] = &[
     ("DPORT_PERIP_RST_EN1_REG", 0x3F4C_004C),
     ("SYSTEM_PERIP_CLK_EN0_REG", 0x3F4C_0040),
     ("SYSTEM_PERIP_RST_EN0_REG", 0x3F4C_0048),
+    // SYSCON / APB_CTRL (esp32s2 PAC syscon, DR_REG_SYSCON_BASE = 0x3F42_6000)
+    ("APB_CTRL_WIFI_CLK_EN_REG", 0x3F42_6090),
+    ("APB_CTRL_WIFI_RST_EN_REG", 0x3F42_6094),
 ];
 
 /// Authoritative ESP32-S3 MMIO Register Address Map (`esp-idf @ 2ef4b3a`,
@@ -527,6 +593,30 @@ pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32S3: &[(&str, u32)] = &[
     ("SYSTEM_PERIP_CLK_EN1_REG", 0x600C_001C),
     ("SYSTEM_PERIP_RST_EN0_REG", 0x600C_0020),
     ("SYSTEM_PERIP_RST_EN1_REG", 0x600C_0024),
+    // APB_CTRL (esp32s3 PAC apb_ctrl, DR_REG_APB_CTRL_BASE = 0x6002_6000)
+    ("APB_CTRL_WIFI_CLK_EN_REG", 0x6002_6014),
+    ("APB_CTRL_WIFI_RST_EN_REG", 0x6002_6018),
+];
+
+/// Authoritative ESP32-C2 Wi-Fi Clock/Reset MMIO Register Address Map
+/// (`esp32c2` PAC `APB_CTRL`, `DR_REG_APB_CTRL_BASE = 0x6002_6000`).
+pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32C2: &[(&str, u32)] = &[
+    ("APB_CTRL_WIFI_CLK_EN_REG", 0x6002_6014),
+    ("APB_CTRL_WIFI_RST_EN_REG", 0x6002_6018),
+];
+
+/// Authoritative ESP32-C3 Wi-Fi Clock/Reset MMIO Register Address Map
+/// (`esp32c3` PAC `APB_CTRL`, `DR_REG_APB_CTRL_BASE = 0x6002_6000`).
+pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32C3: &[(&str, u32)] = &[
+    ("APB_CTRL_WIFI_CLK_EN_REG", 0x6002_6014),
+    ("APB_CTRL_WIFI_RST_EN_REG", 0x6002_6018),
+];
+
+/// Authoritative ESP32-C6 Modem Syscon MMIO Register Address Map
+/// (`esp32c6` PAC `MODEM_SYSCON`, `DR_REG_MODEM_SYSCON_BASE = 0x600A_9800`).
+pub const AUTHORITATIVE_MMIO_REGISTERS_ESP32C6: &[(&str, u32)] = &[
+    ("MODEM_SYSCON_CLK_CONF_REG", 0x600A_9804),
+    ("MODEM_SYSCON_MODEM_RST_CONF_REG", 0x600A_9810),
 ];
 
 /// Authoritative ESP32-S31 MMIO Register Address Map (`esp-idf @ 2ef4b3a`,
@@ -658,6 +748,7 @@ pub const REA_PROVEN_WIFI_MAC_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("MAC_RX_REG_309C", 0x3FF7_309C),
     ("MAC_RX_REG_30A4", 0x3FF7_30A4),
     ("RX_POLICY_BASE_REG", 0x3FF7_30D8),
+    ("MAC_RX_SNIFFER_CTRL_REG", 0x3FF7_30E4),
     ("MAC_RX_REG_30F8", 0x3FF7_30F8),
     ("MAC_RX_REG_30FC", 0x3FF7_30FC),
     ("MAC_RX_REG_3100", 0x3FF7_3100),
@@ -672,8 +763,15 @@ pub const REA_PROVEN_WIFI_MAC_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("MAC_RX_REG_314C", 0x3FF7_314C),
     ("MAC_RX_REG_3158", 0x3FF7_3158),
     ("MAC_RX_REG_3164", 0x3FF7_3164),
+    ("MAC_RX_BA_CTRL_BASE_REG", 0x3FF7_3250),
+    ("MAC_RX_BA_TA_HI_VIF_BASE_REG", 0x3FF7_3254),
+    ("MAC_RX_BA_TA_LO_BASE_REG", 0x3FF7_3258),
+    ("MAC_RX_BA_WIN_SSN_BASE_REG", 0x3FF7_325C),
+    ("MAC_RX_BA_BITMAP_LO_BASE_REG", 0x3FF7_3260),
+    ("MAC_RX_BA_BITMAP_HI_BASE_REG", 0x3FF7_3264),
     ("MAC_RX_REG_3284", 0x3FF7_3284),
     ("MAC_RX_REG_3288", 0x3FF7_3288),
+    ("MAC_TIMER_US_REG", 0x3FF7_3C00),
     ("MAC_CTRL_REG_3C04", 0x3FF7_3C04),
     ("MAC_INIT_REG_3C1C", 0x3FF7_3C1C),
     ("MAC_INIT_REG_3C20", 0x3FF7_3C20),
@@ -706,7 +804,20 @@ pub const REA_PROVEN_WIFI_MAC_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("TX_DURATION_REG", 0x3FF7_4268),
     ("TX_PMD_REG", 0x3FF7_4270),
     ("KEY_TABLE_BASE_REG", 0x3FF7_4400),
+    ("TSF_CTRL_REG", 0x3FF7_5010),
+    ("TSF_LO_REG", 0x3FF7_5014),
+    ("TSF_HI_REG", 0x3FF7_5018),
+    ("TSF0_CONF_REG", 0x3FF7_5020),
+    ("TSF0_LOAD_LO_REG", 0x3FF7_5024),
+    ("TSF0_LOAD_HI_REG", 0x3FF7_5028),
+    ("TSF1_LO_REG", 0x3FF7_5054),
+    ("TSF1_HI_REG", 0x3FF7_5058),
     ("WDEV_RND_REG", 0x3FF7_5144),
+    ("COEX_BT_PTA_REG", 0x3FF5_10A0),
+    ("COEX_WIFI_CTRL_REG", 0x3FF7_1250),
+    ("COEX_WIFI_STATUS_REG", 0x3FF7_1254),
+    ("COEX_PTA_PRIO_REG", 0x3FF7_1300),
+    ("COEX_PTA_SLOT_REG", 0x3FF7_3D40),
     ("MAC_LOW_RATE_DISABLE_REG_6860", 0x6001_C860),
     ("MAC_LOW_RATE_DISABLE_REG_687C", 0x6001_C87C),
 ];
@@ -2641,7 +2752,31 @@ pub fn verify_bootloader_sources(repo_root: &Path) -> Vec<String> {
 
         let decls = parse_mmio_declarations(&src);
         total_mmio_decls += decls.len();
-        errors.extend(verify_mmio_declarations_from_matches(&file_label, &decls));
+        let mut abs_decls = Vec::new();
+        for (name, addr, raw) in decls {
+            if addr < 0x1000 {
+                match AUTHORITATIVE_BOOTLOADER_REG_OFFSETS
+                    .iter()
+                    .find(|&&(k, _)| k == name)
+                {
+                    None => errors.push(format!(
+                        "{file_label}: unverified relative register offset `{name}` ({raw}) \
+                         missing from AUTHORITATIVE_BOOTLOADER_REG_OFFSETS"
+                    )),
+                    Some(&(_, expected)) if expected != addr => errors.push(format!(
+                        "{file_label}: relative register offset mismatch for `{name}` \
+                         (expected {expected:#X}, found {raw})"
+                    )),
+                    Some(_) => {}
+                }
+            } else {
+                abs_decls.push((name, addr, raw));
+            }
+        }
+        errors.extend(verify_mmio_declarations_from_matches(
+            &file_label,
+            &abs_decls,
+        ));
         errors.extend(check_raw_mmio_pointer_casts(&file_label, &src, None));
 
         let hex_vals = collect_all_mmio_u32_values(&src);
@@ -2880,12 +3015,53 @@ pub fn verify_rf_clock_sources(repo_root: &Path) -> Vec<String> {
     errors
 }
 
+struct WifiMacHalSocSpec {
+    table: &'static [(&'static str, u32)],
+    table_name: &'static str,
+    provenance: &'static str,
+}
+
+/// Returns the dedicated per-SoC authoritative register table for non-ESP32
+/// Wi-Fi MAC HAL modules so overlapping register names (e.g.,
+/// `APB_CTRL_WIFI_CLK_EN_REG` on ESP32-S2 vs ESP32-C2/C3/S3) remain isolated.
+fn wifi_mac_hal_soc_table(rel_label: &str) -> Option<WifiMacHalSocSpec> {
+    match rel_label.replace('\\', "/").as_str() {
+        "hal/esp32s2.rs" => Some(WifiMacHalSocSpec {
+            table: AUTHORITATIVE_MMIO_REGISTERS_ESP32S2,
+            table_name: "AUTHORITATIVE_MMIO_REGISTERS_ESP32S2",
+            provenance: "esp32s2 PAC SYSCON",
+        }),
+        "hal/esp32s3.rs" => Some(WifiMacHalSocSpec {
+            table: AUTHORITATIVE_MMIO_REGISTERS_ESP32S3,
+            table_name: "AUTHORITATIVE_MMIO_REGISTERS_ESP32S3",
+            provenance: "esp32s3 PAC APB_CTRL",
+        }),
+        "hal/esp32c2.rs" => Some(WifiMacHalSocSpec {
+            table: AUTHORITATIVE_MMIO_REGISTERS_ESP32C2,
+            table_name: "AUTHORITATIVE_MMIO_REGISTERS_ESP32C2",
+            provenance: "esp32c2 PAC APB_CTRL",
+        }),
+        "hal/esp32c3.rs" => Some(WifiMacHalSocSpec {
+            table: AUTHORITATIVE_MMIO_REGISTERS_ESP32C3,
+            table_name: "AUTHORITATIVE_MMIO_REGISTERS_ESP32C3",
+            provenance: "esp32c3 PAC APB_CTRL",
+        }),
+        "hal/esp32c6.rs" => Some(WifiMacHalSocSpec {
+            table: AUTHORITATIVE_MMIO_REGISTERS_ESP32C6,
+            table_name: "AUTHORITATIVE_MMIO_REGISTERS_ESP32C6",
+            provenance: "esp32c6 PAC MODEM_SYSCON",
+        }),
+        _ => None,
+    }
+}
+
 /// Verifies all Rust sources in `crates/esp32-cam-wifi-mac/src/**/*.rs`.
 ///
 /// Enforces Invariants 70, 71, and 72 across all Wi-Fi MAC modules,
 /// validating MMIO declarations against [`AUTHORITATIVE_MMIO_REGISTERS`]
-/// or [`REA_PROVEN_WIFI_MAC_MMIO_REGISTERS`] and ensuring zero SD0..SD3
-/// bit-banging and zero GPIO 4 output contention.
+/// or [`REA_PROVEN_WIFI_MAC_MMIO_REGISTERS`] (and per-SoC HAL tables for
+/// non-ESP32 chips) and ensuring zero SD0..SD3 bit-banging and zero GPIO 4
+/// output contention.
 #[must_use]
 pub fn verify_wifi_mac_sources(repo_root: &Path) -> Vec<String> {
     let wifi_mac_src = repo_root
@@ -2945,16 +3121,43 @@ pub fn verify_wifi_mac_sources(repo_root: &Path) -> Vec<String> {
                 "{file_label}: failed to parse any MMIO `const *_REG` declarations"
             ));
         }
-        errors.extend(verify_mmio_declarations_with_named_extra(
-            &file_label,
-            &decls,
-            extra,
-        ));
-        errors.extend(check_raw_mmio_pointer_casts(
-            &file_label,
-            &src,
-            Some(&wifi_map),
-        ));
+        if let Some(WifiMacHalSocSpec {
+            table: soc_table,
+            table_name,
+            provenance,
+        }) = wifi_mac_hal_soc_table(&rel_label)
+        {
+            let soc_map: BTreeMap<&'static str, u32> = soc_table.iter().copied().collect();
+            for (reg_name, actual_addr, hex_literal) in &decls {
+                match soc_map.get(reg_name) {
+                    None => errors.push(format!(
+                        "{file_label}: unverified MMIO register `{reg_name}` ({hex_literal}) \
+                         missing from {table_name}"
+                    )),
+                    Some(&expected_addr) if *actual_addr != expected_addr => errors.push(format!(
+                        "{file_label}: MMIO address mismatch for `{reg_name}`: \
+                         found 0x{actual_addr:08X}, expected 0x{expected_addr:08X} per {provenance}"
+                    )),
+                    Some(_) => {}
+                }
+            }
+            errors.extend(check_raw_mmio_pointer_casts(
+                &file_label,
+                &src,
+                Some(&soc_map),
+            ));
+        } else {
+            errors.extend(verify_mmio_declarations_with_named_extra(
+                &file_label,
+                &decls,
+                extra,
+            ));
+            errors.extend(check_raw_mmio_pointer_casts(
+                &file_label,
+                &src,
+                Some(&wifi_map),
+            ));
+        }
     }
 
     if !saw_regs_rs {
@@ -3384,8 +3587,8 @@ mod tests {
     fn test_authoritative_register_count() {
         assert_eq!(
             AUTHORITATIVE_MMIO_REGISTERS.len(),
-            128,
-            "expected 128 authoritative MMIO registers"
+            156,
+            "expected 156 authoritative MMIO registers"
         );
     }
 
@@ -3393,8 +3596,8 @@ mod tests {
     fn test_rea_proven_wifi_mac_register_count() {
         assert_eq!(
             REA_PROVEN_WIFI_MAC_MMIO_REGISTERS.len(),
-            59,
-            "expected 59 REA-proven Wi-Fi MAC MMIO registers"
+            80,
+            "expected 80 REA-proven Wi-Fi MAC MMIO registers"
         );
     }
 
