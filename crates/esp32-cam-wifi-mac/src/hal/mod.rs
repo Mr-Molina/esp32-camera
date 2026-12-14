@@ -159,92 +159,34 @@ pub(crate) const fn is_valid_chip_mmio_addr(
             || (addr >= clk_start && addr <= clk_end))
 }
 
-/// Returns `true` if `addr` is a valid readable MMIO register on the active
-/// bare-metal silicon target, or on any supported target in host tests.
-// DEVIATION R8-8: Gate host/test-only MockWifiMmioBus MMIO allowlist helper to match MockWifiMmioBus. Approved by user on 2026-12-13.
+/// Returns `true` if `addr` is a valid readable MMIO register on any supported
+/// silicon target in host tests.
+// DEVIATION R5-1: File-wide assertion ratio in hal/mod.rs is below 2.0 under S-5, and bool predicate cannot return Result. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R8-8: Gate host/test-only MockWifiMmioBus MMIO allowlist helper to match MockWifiMmioBus. Approved by Jose Molina on 2026-12-14.
 #[cfg(any(test, not(target_os = "none")))]
 #[inline]
 pub(crate) fn is_valid_any_chip_mmio_read_addr(addr: u32) -> bool {
-    #[cfg(target_os = "none")]
-    {
-        #[cfg(feature = "esp32")]
-        {
-            Esp32Chip::is_valid_mmio_read_addr(addr)
-        }
-        #[cfg(feature = "esp32s2")]
-        {
-            Esp32S2Chip::is_valid_mmio_read_addr(addr)
-        }
-        #[cfg(feature = "esp32s3")]
-        {
-            Esp32S3Chip::is_valid_mmio_read_addr(addr)
-        }
-        #[cfg(feature = "esp32c2")]
-        {
-            Esp32C2Chip::is_valid_mmio_read_addr(addr)
-        }
-        #[cfg(feature = "esp32c3")]
-        {
-            Esp32C3Chip::is_valid_mmio_read_addr(addr)
-        }
-        #[cfg(feature = "esp32c6")]
-        {
-            Esp32C6Chip::is_valid_mmio_read_addr(addr)
-        }
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        Esp32Chip::is_valid_mmio_read_addr(addr)
-            || Esp32S2Chip::is_valid_mmio_read_addr(addr)
-            || Esp32S3Chip::is_valid_mmio_read_addr(addr)
-            || Esp32C2Chip::is_valid_mmio_read_addr(addr)
-            || Esp32C3Chip::is_valid_mmio_read_addr(addr)
-            || Esp32C6Chip::is_valid_mmio_read_addr(addr)
-    }
+    Esp32Chip::is_valid_mmio_read_addr(addr)
+        || Esp32S2Chip::is_valid_mmio_read_addr(addr)
+        || Esp32S3Chip::is_valid_mmio_read_addr(addr)
+        || Esp32C2Chip::is_valid_mmio_read_addr(addr)
+        || Esp32C3Chip::is_valid_mmio_read_addr(addr)
+        || Esp32C6Chip::is_valid_mmio_read_addr(addr)
 }
 
-/// Returns `true` if `addr` is a valid writable MMIO register on the active
-/// bare-metal silicon target, or on any supported target in host tests.
-// DEVIATION R8-8: Gate host/test-only MockWifiMmioBus MMIO allowlist helper to match MockWifiMmioBus. Approved by user on 2026-12-13.
+/// Returns `true` if `addr` is a valid writable MMIO register on any supported
+/// silicon target in host tests.
+// DEVIATION R5-1: File-wide assertion ratio in hal/mod.rs is below 2.0 under S-5, and bool predicate cannot return Result. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R8-8: Gate host/test-only MockWifiMmioBus MMIO allowlist helper to match MockWifiMmioBus. Approved by Jose Molina on 2026-12-14.
 #[cfg(any(test, not(target_os = "none")))]
 #[inline]
 pub(crate) fn is_valid_any_chip_mmio_write_addr(addr: u32) -> bool {
-    #[cfg(target_os = "none")]
-    {
-        #[cfg(feature = "esp32")]
-        {
-            Esp32Chip::is_valid_mmio_write_addr(addr)
-        }
-        #[cfg(feature = "esp32s2")]
-        {
-            Esp32S2Chip::is_valid_mmio_write_addr(addr)
-        }
-        #[cfg(feature = "esp32s3")]
-        {
-            Esp32S3Chip::is_valid_mmio_write_addr(addr)
-        }
-        #[cfg(feature = "esp32c2")]
-        {
-            Esp32C2Chip::is_valid_mmio_write_addr(addr)
-        }
-        #[cfg(feature = "esp32c3")]
-        {
-            Esp32C3Chip::is_valid_mmio_write_addr(addr)
-        }
-        #[cfg(feature = "esp32c6")]
-        {
-            Esp32C6Chip::is_valid_mmio_write_addr(addr)
-        }
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        Esp32Chip::is_valid_mmio_write_addr(addr)
-            || Esp32S2Chip::is_valid_mmio_write_addr(addr)
-            || Esp32S3Chip::is_valid_mmio_write_addr(addr)
-            || Esp32C2Chip::is_valid_mmio_write_addr(addr)
-            || Esp32C3Chip::is_valid_mmio_write_addr(addr)
-            || Esp32C6Chip::is_valid_mmio_write_addr(addr)
-    }
+    Esp32Chip::is_valid_mmio_write_addr(addr)
+        || Esp32S2Chip::is_valid_mmio_write_addr(addr)
+        || Esp32S3Chip::is_valid_mmio_write_addr(addr)
+        || Esp32C2Chip::is_valid_mmio_write_addr(addr)
+        || Esp32C3Chip::is_valid_mmio_write_addr(addr)
+        || Esp32C6Chip::is_valid_mmio_write_addr(addr)
 }
 
 mod private {
