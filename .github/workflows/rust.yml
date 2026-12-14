@@ -111,10 +111,12 @@ jobs:
 
       - name: Install Xtensa toolchain
         uses: esp-rs/xtensa-toolchain@67649b28a0139171102259d9982f93106aa2b54a # v1.6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           default: true
           buildtargets: esp32
-          version: "1.97.0.0"
+          version: "1.100.0.0"
           ldproxy: false
 
       - name: Install espflash
