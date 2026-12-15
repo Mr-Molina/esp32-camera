@@ -150,6 +150,7 @@ pub struct X509Cert<'a> {
     pub san_dns_names: Vec<&'a str>,
     pub common_name: Option<&'a str>,
     pub is_ca: bool,
+    pub path_len_constraint: Option<u32>,
     pub signature_bytes: &'a [u8],
 }
 
@@ -204,6 +205,7 @@ pub fn parse_x509_der(der: &[u8]) -> Result<X509Cert<'_>, EapError> {
 
     let mut san_dns_names = Vec::new();
     let mut is_ca = false;
+    let mut path_len_constraint = None;
 
     while !tbs.is_empty() {
         let field = tbs.read_tlv()?;
@@ -233,7 +235,9 @@ pub fn parse_x509_der(der: &[u8]) -> Result<X509Cert<'_>, EapError> {
                 }
 
                 if oid == OID_BASIC_CONSTRAINTS {
-                    is_ca = parse_basic_constraints_is_ca(octets)?;
+                    let (ca, path_len) = parse_basic_constraints(octets)?;
+                    is_ca = ca;
+                    path_len_constraint = path_len;
                 } else if oid == OID_SUBJECT_ALT_NAME {
                     parse_san_dns(octets, &mut san_dns_names)?;
                 } else if is_critical {
@@ -271,6 +275,7 @@ pub fn parse_x509_der(der: &[u8]) -> Result<X509Cert<'_>, EapError> {
         san_dns_names,
         common_name,
         is_ca,
+        path_len_constraint,
         signature_bytes,
     })
 }
@@ -354,24 +359,63 @@ fn extract_cn_from_name(name_seq: &[u8]) -> Option<&str> {
     None
 }
 
-fn parse_basic_constraints_is_ca(octets: &[u8]) -> Result<bool, EapError> {
+fn parse_der_non_negative_u32(bytes: &[u8]) -> Result<u32, EapError> {
+    if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
+        return Err(EapError::InvalidCertificate);
+    }
+    if bytes.len() > 1 && bytes[0] == 0x00 && (bytes[1] & 0x80) == 0 {
+        return Err(EapError::InvalidCertificate);
+    }
+    let stripped = if bytes.len() > 1 && bytes[0] == 0x00 {
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    if stripped.len() > 4 {
+        return Err(EapError::InvalidCertificate);
+    }
+    let mut val = 0u32;
+    for &b in stripped {
+        val = (val << 8) | u32::from(b);
+    }
+    Ok(val)
+}
+
+fn parse_basic_constraints(octets: &[u8]) -> Result<(bool, Option<u32>), EapError> {
     let mut outer = DerReader::new(octets);
     let mut seq = outer.read_sequence()?;
     if !outer.is_empty() {
         return Err(EapError::InvalidCertificate);
     }
     if seq.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let first = seq.read_tlv()?;
-    if first.tag == TAG_BOOLEAN {
-        parse_der_boolean(first.value)
+    let (is_ca, path_len) = if first.tag == TAG_BOOLEAN {
+        let ca = parse_der_boolean(first.value)?;
+        let path_len = if !seq.is_empty() {
+            let second = seq.read_tag(TAG_INTEGER)?;
+            let parsed = parse_der_non_negative_u32(second.value)?;
+            if ca {
+                Some(parsed)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (ca, path_len)
     } else if first.tag == TAG_INTEGER {
         // Optional pathLenConstraint without cA means cA defaults to FALSE.
-        Ok(false)
+        let _ = parse_der_non_negative_u32(first.value)?;
+        (false, None)
     } else {
-        Err(EapError::InvalidCertificate)
+        return Err(EapError::InvalidCertificate);
+    };
+    if !seq.is_empty() {
+        return Err(EapError::InvalidCertificate);
     }
+    Ok((is_ca, path_len))
 }
 
 fn parse_san_dns<'a>(octets: &'a [u8], out: &mut Vec<&'a str>) -> Result<(), EapError> {
@@ -599,16 +643,36 @@ pub fn verify_cert_chain_with_intermediates<'a>(
     }
 
     // Verify each certificate against the next certificate in the chain, or against the root CA.
+    let mut non_self_issued_intermediates: u32 = 0;
     for idx in 0..parsed_chain.len() {
         let child = &parsed_chain[idx];
+        if idx > 0 && child.subject_raw != child.issuer_raw {
+            non_self_issued_intermediates = non_self_issued_intermediates.saturating_add(1);
+        }
         if idx + 1 < parsed_chain.len() {
             // Stop early if the certificate is directly issued by the configured trust anchor.
             if child.issuer_raw == ca.subject_raw && verify_issued_by(child, &ca).is_ok() {
+                if let Some(max_len) = ca.path_len_constraint {
+                    if non_self_issued_intermediates > max_len {
+                        return Err(EapError::InvalidCertificate);
+                    }
+                }
                 break;
             }
-            verify_issued_by(child, &parsed_chain[idx + 1])?;
+            let issuer = &parsed_chain[idx + 1];
+            verify_issued_by(child, issuer)?;
+            if let Some(max_len) = issuer.path_len_constraint {
+                if non_self_issued_intermediates > max_len {
+                    return Err(EapError::InvalidCertificate);
+                }
+            }
         } else {
             verify_issued_by(child, &ca)?;
+            if let Some(max_len) = ca.path_len_constraint {
+                if non_self_issued_intermediates > max_len {
+                    return Err(EapError::InvalidCertificate);
+                }
+            }
         }
     }
 

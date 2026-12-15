@@ -24,6 +24,9 @@ pub const DEFAULT_SCAN_CHANNELS: [u8; 13] = [1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 
 /// Default dwell interval per channel before hopping (milliseconds).
 pub const DEFAULT_HOP_INTERVAL_MS: u64 = 100;
 
+/// Default maximum time to remain locked on a channel/MAC after preamble detection (milliseconds).
+pub const DEFAULT_LOCK_TIMEOUT_MS: u64 = 10_000;
+
 /// UDP destination port for `EspTouch` completion ACK.
 pub const ESPTOUCH_ACK_UDP_PORT: u16 = 18266;
 
@@ -748,6 +751,9 @@ pub struct SmartConfigDecoder {
     locked_src_mac: Option<[u8; 6]>,
     hop_interval_ms: u64,
     last_hop_ms: u64,
+    lock_timeout_ms: u64,
+    locked_since_ms: Option<u64>,
+    last_now_ms: u64,
     preamble_lens: [u16; 4],
     preamble_count: usize,
     preamble_src: [u8; 6],
@@ -795,6 +801,9 @@ impl SmartConfigDecoder {
             locked_src_mac: None,
             hop_interval_ms: DEFAULT_HOP_INTERVAL_MS,
             last_hop_ms: 0,
+            lock_timeout_ms: DEFAULT_LOCK_TIMEOUT_MS,
+            locked_since_ms: None,
+            last_now_ms: 0,
             preamble_lens: [0; 4],
             preamble_count: 0,
             preamble_src: [0; 6],
@@ -825,6 +834,29 @@ impl SmartConfigDecoder {
         self.hop_interval_ms = interval_ms.max(1);
     }
 
+    /// Sets the maximum lock duration in milliseconds before returning to `Scanning`.
+    pub fn set_lock_timeout_ms(&mut self, timeout_ms: u64) {
+        self.lock_timeout_ms = timeout_ms.max(1);
+    }
+
+    /// Resets the decoder to [`DecoderState::Scanning`] and clears any channel/MAC lock.
+    pub fn reset(&mut self) {
+        self.reset_lock();
+        self.channel_idx = 0;
+        self.last_hop_ms = 0;
+        self.last_now_ms = 0;
+        self.preamble_lens = [0; 4];
+        self.preamble_src = [0; 6];
+    }
+
+    fn reset_lock(&mut self) {
+        self.state = DecoderState::Scanning;
+        self.locked_channel = None;
+        self.locked_src_mac = None;
+        self.locked_since_ms = None;
+        self.preamble_count = 0;
+    }
+
     /// Returns the currently active 2.4 GHz channel.
     pub fn current_channel(&self) -> u8 {
         self.locked_channel
@@ -838,7 +870,19 @@ impl SmartConfigDecoder {
 
     /// Advances the channel hopper at `now_ms`, returning `Some(new_channel)` if a hop occurred.
     pub fn advance_hop(&mut self, now_ms: u64) -> Option<u8> {
-        if self.locked_channel.is_some() || self.state == DecoderState::Done {
+        self.last_now_ms = now_ms;
+        if self.state == DecoderState::Done {
+            return None;
+        }
+        if let Some(locked_at) = self.locked_since_ms {
+            if now_ms.saturating_sub(locked_at) >= self.lock_timeout_ms {
+                self.reset_lock();
+                self.last_hop_ms = now_ms;
+                self.channel_idx = (self.channel_idx + 1) % self.channels.len();
+                return Some(self.channels[self.channel_idx]);
+            }
+        }
+        if self.locked_channel.is_some() {
             return None;
         }
         if now_ms.saturating_sub(self.last_hop_ms) >= self.hop_interval_ms {
@@ -924,13 +968,21 @@ impl SmartConfigDecoder {
                 {
                     return Ok(None);
                 }
-                let res = self
+                match self
                     .esptouch
-                    .feed(frame.frame_len, frame.bssid, self.v2_key.as_ref())?;
-                if res.is_some() {
-                    self.state = DecoderState::Done;
+                    .feed(frame.frame_len, frame.bssid, self.v2_key.as_ref())
+                {
+                    Ok(res) => {
+                        if res.is_some() {
+                            self.state = DecoderState::Done;
+                        }
+                        Ok(res)
+                    }
+                    Err(err) => {
+                        self.reset_lock();
+                        Err(err)
+                    }
                 }
-                Ok(res)
             }
             DecoderState::AirKissLocked => {
                 if self.locked_channel != Some(frame.channel)
@@ -938,11 +990,18 @@ impl SmartConfigDecoder {
                 {
                     return Ok(None);
                 }
-                let res = self.airkiss.feed(frame.frame_len, frame.bssid)?;
-                if res.is_some() {
-                    self.state = DecoderState::Done;
+                match self.airkiss.feed(frame.frame_len, frame.bssid) {
+                    Ok(res) => {
+                        if res.is_some() {
+                            self.state = DecoderState::Done;
+                        }
+                        Ok(res)
+                    }
+                    Err(err) => {
+                        self.reset_lock();
+                        Err(err)
+                    }
                 }
-                Ok(res)
             }
             DecoderState::Done => Ok(None),
         }
@@ -974,6 +1033,7 @@ impl SmartConfigDecoder {
             {
                 self.locked_channel = Some(frame.channel);
                 self.locked_src_mac = Some(frame.src_mac);
+                self.locked_since_ms = Some(self.last_now_ms);
                 self.esptouch.reset(l3 - 512);
                 self.state = DecoderState::EspTouchLocked;
                 return;
@@ -986,6 +1046,7 @@ impl SmartConfigDecoder {
             {
                 self.locked_channel = Some(frame.channel);
                 self.locked_src_mac = Some(frame.src_mac);
+                self.locked_since_ms = Some(self.last_now_ms);
                 self.airkiss.reset(l0 - 1);
                 self.state = DecoderState::AirKissLocked;
             }
@@ -1429,5 +1490,43 @@ mod tests {
         );
         // Incoming header 0x42 must be preserved as the new seq_crc7.
         assert_eq!(ak.seq_crc7, Some(0x42));
+    }
+
+    #[test]
+    fn smartconfig_decoder_unlocks_on_feed_error_and_timeout() {
+        let bssid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let mut dec = SmartConfigDecoder::new();
+        dec.set_lock_timeout_ms(500);
+
+        // Lock onto AirKiss preamble: [base + 1, base + 2, base + 3, base + 4] with base = 0.
+        for len in [1u16, 2, 3, 4] {
+            assert!(dec.feed_frame(&make_frame(6, len, bssid)).is_ok());
+        }
+        assert!(dec.is_channel_locked());
+
+        // Trigger a CRC mismatch error inside AirKissLocked; decoder must unlock back to Scanning.
+        assert!(dec.feed_frame(&make_frame(6, 0x80 | 0x01, bssid)).is_ok());
+        assert!(dec.feed_frame(&make_frame(6, 0x80, bssid)).is_ok());
+        assert!(dec.feed_frame(&make_frame(6, 0x100 | 0x55, bssid)).is_ok());
+        assert_eq!(
+            dec.feed_frame(&make_frame(6, 0x80 | 0x42, bssid)),
+            Err(SmartConfigError::CrcMismatch)
+        );
+        assert!(!dec.is_channel_locked());
+        assert_eq!(dec.state, DecoderState::Scanning);
+
+        // Lock onto EspTouch preamble: [base + 515, base + 514, base + 513, base + 512].
+        assert_eq!(dec.advance_hop(1000), Some(6));
+        for len in [515u16, 514, 513, 512] {
+            assert!(dec.feed_frame(&make_frame(6, len, bssid)).is_ok());
+        }
+        assert!(dec.is_channel_locked());
+        // Before timeout, advance_hop does not hop.
+        assert_eq!(dec.advance_hop(1499), None);
+        assert!(dec.is_channel_locked());
+        // At timeout, advance_hop unlocks and resumes channel hopping.
+        assert!(dec.advance_hop(1500).is_some());
+        assert!(!dec.is_channel_locked());
+        assert_eq!(dec.state, DecoderState::Scanning);
     }
 }

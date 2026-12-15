@@ -16,8 +16,10 @@ smoltcp = { version = "0.13", default-features = false, features = ["medium-ethe
 default = ["esp32"]
 compact = []
 esp32 = ["esp-phy/esp32", "dep:esp-wifi-sys-esp32"]
+# Preserved per Invariant 69; currently pulls upstream `esp-wifi-sys-esp32s2` (no seam crate yet).
 esp32s2 = ["esp-phy/esp32s2"]
 esp32s3 = ["esp-phy/esp32s3", "dep:esp-wifi-sys-esp32s3"]
+# Preserved per Invariant 69; currently pull upstream `esp-wifi-sys-*` (no seam crates yet).
 esp32c2 = ["esp-phy/esp32c2"]
 esp32c3 = ["esp-phy/esp32c3"]
 esp32c6 = ["esp-phy/esp32c6"]

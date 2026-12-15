@@ -242,6 +242,9 @@ impl MeshRouter {
             if frame.header.ttl <= 1 {
                 return Ok(RouteAction::Drop(DropReason::TtlExpired));
             }
+            if frame.header.src_mac == child_hop {
+                return Ok(RouteAction::Drop(DropReason::NoRoute));
+            }
             frame.header.ttl -= 1;
             frame.header.src_mac = self_mac;
             frame.header.dst_mac = child_hop;
@@ -253,6 +256,9 @@ impl MeshRouter {
         if let Some(parent_hop) = topology.parent_mac() {
             if frame.header.ttl <= 1 {
                 return Ok(RouteAction::Drop(DropReason::TtlExpired));
+            }
+            if frame.header.src_mac == parent_hop {
+                return Ok(RouteAction::Drop(DropReason::NoRoute));
             }
             frame.header.ttl -= 1;
             frame.header.src_mac = self_mac;

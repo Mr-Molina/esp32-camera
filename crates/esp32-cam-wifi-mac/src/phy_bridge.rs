@@ -819,7 +819,8 @@ impl XtensaPhySession {
         {
             let _ = core::hint::black_box(esp_wifi_sys_esp32::force_rf_clock_link());
             Self::enable_dport_wifi_clocks();
-            let clock_guard = esp_phy::enable_phy_clock();
+            sanitize_esp32_analog_test_mux();
+            let clock_guard = with_mmio_rmw_lock(esp_phy::enable_phy_clock);
 
             let mut cal_buf = [0u8; PHY_CAL_DATA_LEN];
             let loaded_len = if force_full {

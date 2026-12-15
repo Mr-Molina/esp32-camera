@@ -189,6 +189,12 @@ impl<'a> Default for EapClientConfig<'a> {
     }
 }
 
+impl Drop for EapClientConfig<'_> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.seed_entropy);
+    }
+}
+
 #[derive(Debug)]
 enum ActiveMethod {
     None,
@@ -322,6 +328,9 @@ impl EapClient {
                 if self.failed {
                     return Err(EapError::AuthenticationFailed);
                 }
+                if let ActiveMethod::Ttls(ref mut s) = self.active {
+                    s.on_eap_success();
+                }
                 self.sync_msk();
                 let method_authenticated = match &self.active {
                     ActiveMethod::None => false,
@@ -373,6 +382,7 @@ impl EapClient {
                             let tls_cfg = self.make_tls_config(tls_seed);
                             let sess = EapTlsSession::new(TlsRole::Client, &tls_cfg);
                             zeroize_bytes(&mut tls_seed);
+                            drop(tls_cfg);
                             self.active = ActiveMethod::Tls(sess);
                         }
                         let ActiveMethod::Tls(ref mut sess) = self.active else {
@@ -407,6 +417,7 @@ impl EapClient {
                             zeroize_bytes(&mut tls_seed);
                             zeroize_bytes(&mut peer_ch);
                             zeroize_bytes(&mut ch16);
+                            drop(tls_cfg);
                             self.active = ActiveMethod::Peap(sess);
                         }
                         let ActiveMethod::Peap(ref mut sess) = self.active else {
@@ -446,6 +457,7 @@ impl EapClient {
                             zeroize_bytes(&mut tls_seed);
                             zeroize_bytes(&mut peer_ch);
                             zeroize_bytes(&mut ch16);
+                            drop(tls_cfg);
                             self.active = ActiveMethod::Ttls(sess);
                         }
                         let ActiveMethod::Ttls(ref mut sess) = self.active else {

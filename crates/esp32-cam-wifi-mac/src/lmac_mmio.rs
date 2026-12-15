@@ -400,7 +400,51 @@ impl<C: crate::hal::ChipLmacHal> HardwareWifiMmioBus<C> {
     pub fn is_valid_write_addr(addr: u32) -> bool {
         C::is_valid_mmio_write_addr(addr)
     }
+
+    /// Returns the count of out-of-allowlist MMIO read attempts dropped by [`HardwareWifiMmioBus`].
+    #[inline]
+    #[must_use]
+    pub fn rejected_read_count() -> u32 {
+        REJECTED_MMIO_READS.load(Ordering::Relaxed)
+    }
+
+    /// Returns the count of out-of-allowlist MMIO write attempts dropped by [`HardwareWifiMmioBus`].
+    #[inline]
+    #[must_use]
+    pub fn rejected_write_count() -> u32 {
+        REJECTED_MMIO_WRITES.load(Ordering::Relaxed)
+    }
+
+    /// Returns the most recent out-of-allowlist MMIO read address dropped, or `0`.
+    #[inline]
+    #[must_use]
+    pub fn last_rejected_read_addr() -> u32 {
+        LAST_REJECTED_MMIO_READ_ADDR.load(Ordering::Relaxed)
+    }
+
+    /// Returns the most recent out-of-allowlist MMIO write address dropped, or `0`.
+    #[inline]
+    #[must_use]
+    pub fn last_rejected_write_addr() -> u32 {
+        LAST_REJECTED_MMIO_WRITE_ADDR.load(Ordering::Relaxed)
+    }
+
+    /// Resets the recorded out-of-allowlist MMIO diagnostic counters.
+    #[inline]
+    pub fn reset_rejected_mmio_stats() {
+        REJECTED_MMIO_READS.store(0, Ordering::Relaxed);
+        REJECTED_MMIO_WRITES.store(0, Ordering::Relaxed);
+        LAST_REJECTED_MMIO_READ_ADDR.store(0, Ordering::Relaxed);
+        LAST_REJECTED_MMIO_WRITE_ADDR.store(0, Ordering::Relaxed);
+    }
 }
+
+static REJECTED_MMIO_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static REJECTED_MMIO_WRITES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LAST_REJECTED_MMIO_READ_ADDR: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static LAST_REJECTED_MMIO_WRITE_ADDR: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 
 #[cfg(target_arch = "xtensa")]
 #[inline]
@@ -441,6 +485,8 @@ impl<C: crate::hal::ChipLmacHal> WifiMmioBus for HardwareWifiMmioBus<C> {
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn read_reg(&self, addr: u32) -> u32 {
         if !C::is_valid_mmio_read_addr(addr) {
+            REJECTED_MMIO_READS.fetch_add(1, Ordering::Relaxed);
+            LAST_REJECTED_MMIO_READ_ADDR.store(addr, Ordering::Relaxed);
             return 0;
         }
         #[cfg(target_os = "none")]
@@ -470,6 +516,8 @@ impl<C: crate::hal::ChipLmacHal> WifiMmioBus for HardwareWifiMmioBus<C> {
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn write_reg(&mut self, addr: u32, val: u32) {
         if !C::is_valid_mmio_write_addr(addr) {
+            REJECTED_MMIO_WRITES.fetch_add(1, Ordering::Relaxed);
+            LAST_REJECTED_MMIO_WRITE_ADDR.store(addr, Ordering::Relaxed);
             return;
         }
         #[cfg(target_os = "none")]
@@ -1196,10 +1244,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         };
         [
             self.bus.read_reg(regs::TX_ERR_STATUS_REG),
-            self.bus.read_reg(regs::tx_pmd_reg(slot)),
-            self.bus.read_reg(regs::tx_plcp0_trig_reg(slot)),
-            self.bus.read_reg(regs::tx_plcp1_reg(slot)),
-            self.bus.read_reg(regs::INT_STATUS_REG),
+            self.bus.read_reg(C::REG_MAP.tx_pmd_slots[slot.index()]),
+            self.bus
+                .read_reg(C::REG_MAP.tx_plcp0_trig_slots[slot.index()]),
+            self.bus.read_reg(C::REG_MAP.tx_plcp1_slots[slot.index()]),
+            self.bus.read_reg(C::REG_MAP.int_status),
             coex_prio,
             coex_slot,
             coex_bt,
@@ -1380,9 +1429,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         ensure_lmac(ready, LmacError::MacResetTimeout)?;
 
         // Mask primary and secondary interrupt enable registers before setup.
-        self.bus.write_reg(regs::INT_ENABLE_REG, 0);
-        self.bus.write_reg(regs::INT_ENABLE_SEC_REG, 0);
-        self.bus.write_reg(regs::INT_CLEAR_REG, 0xFFFF_FFFF);
+        self.bus.write_reg(C::REG_MAP.int_enable, 0);
+        self.bus.write_reg(C::REG_MAP.int_enable_sec, 0);
+        self.bus.write_reg(C::REG_MAP.int_clear, 0xFFFF_FFFF);
         self.bus.mem_barrier();
 
         // 3. mac_txrx_init
@@ -1543,7 +1592,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
 
         // 7. Clear BSSID filter slots 0..=2
         for bssid_idx in 0..regs::BSSID_FILTER_SLOT_COUNT {
-            let ctrl = regs::bssid_mask_high_ctrl_reg(bssid_idx);
+            let ctrl = C::REG_MAP.bssid_mask_high_ctrl_reg(bssid_idx);
             let val = self.bus.read_reg(ctrl);
             self.bus.write_reg(ctrl, val & !regs::BSSID_BIT_ENABLE);
         }
@@ -1551,12 +1600,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         // 8. Program STA MAC address in hardware slot 0
         let mac_low = u32::from_le_bytes([sta_mac[0], sta_mac[1], sta_mac[2], sta_mac[3]]);
         let mac_high = u32::from(sta_mac[4]) | (u32::from(sta_mac[5]) << 8);
-        self.bus.write_reg(regs::sta_mac_low_reg(0), mac_low);
-        self.bus.write_reg(regs::sta_mac_high_reg(0), mac_high);
+        self.bus.write_reg(C::REG_MAP.sta_mac_low_reg(0), mac_low);
+        self.bus.write_reg(C::REG_MAP.sta_mac_high_reg(0), mac_high);
         self.bus
-            .write_reg(regs::sta_mac_mask_low_reg(0), 0xFFFF_FFFF);
+            .write_reg(C::REG_MAP.sta_mac_mask_low_reg(0), 0xFFFF_FFFF);
         self.bus
-            .write_reg(regs::sta_mac_mask_high_ctrl_reg(0), 0x0001_FFFF);
+            .write_reg(C::REG_MAP.sta_mac_mask_high_ctrl_reg(0), 0x0001_FFFF);
 
         // 9. Arm RX DMA BEFORE enabling operational interrupts (M-165).
         let r3c04 = self.bus.read_reg(regs::MAC_CTRL_REG_3C04);
@@ -1571,19 +1620,19 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             .write_reg(regs::MAC_RX_REG_309C, (r309c_arm & !0xFF) | 2);
 
         crate::phy_bridge::with_mmio_rmw_lock(|| {
-            let rx_ctrl_arm = self.bus.read_reg(regs::RX_CTRL_REG);
+            let rx_ctrl_arm = self.bus.read_reg(C::REG_MAP.rx_ctrl);
             self.bus
-                .write_reg(regs::RX_CTRL_REG, rx_ctrl_arm | regs::RX_CTRL_BIT_ENABLE);
+                .write_reg(C::REG_MAP.rx_ctrl, rx_ctrl_arm | regs::RX_CTRL_BIT_ENABLE);
             self.bus.mem_barrier();
         });
 
         // Clear stale interrupts after RX DMA arming, then enable IRQs last.
-        self.bus.write_reg(regs::INT_CLEAR_REG, 0xFFFF_FFFF);
+        self.bus.write_reg(C::REG_MAP.int_clear, 0xFFFF_FFFF);
         self.bus.mem_barrier();
         // Dummy APB read commits INT_CLEAR_REG write before enabling interrupts; status value is unused.
-        let _ = self.bus.read_reg(regs::INT_STATUS_REG);
+        let _ = self.bus.read_reg(C::REG_MAP.int_status);
         self.bus
-            .write_reg(regs::INT_ENABLE_REG, regs::INT_ENABLE_OPERATIONAL);
+            .write_reg(C::REG_MAP.int_enable, regs::INT_ENABLE_OPERATIONAL);
         self.bus.mem_barrier();
 
         self.mac_initialized = true;
@@ -1595,22 +1644,22 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// remain active, disables the transceiver, and gates MAC clocks last.
     pub fn deinit_mac(&mut self) {
         // 1. Mask primary/secondary interrupts and clear pending latches.
-        self.bus.write_reg(regs::INT_ENABLE_REG, 0);
-        self.bus.write_reg(regs::INT_ENABLE_SEC_REG, 0);
-        self.bus.write_reg(regs::INT_CLEAR_REG, 0xFFFF_FFFF);
+        self.bus.write_reg(C::REG_MAP.int_enable, 0);
+        self.bus.write_reg(C::REG_MAP.int_enable_sec, 0);
+        self.bus.write_reg(C::REG_MAP.int_clear, 0xFFFF_FFFF);
         self.bus.mem_barrier();
-        let _ = self.bus.read_reg(regs::INT_STATUS_REG);
+        let _ = self.bus.read_reg(C::REG_MAP.int_status);
 
         // 2. Halt RX DMA and abort armed TX trigger while clocks stay active.
         crate::phy_bridge::with_mmio_rmw_lock(|| {
-            let r_rx = self.bus.read_reg(regs::RX_CTRL_REG);
+            let r_rx = self.bus.read_reg(C::REG_MAP.rx_ctrl);
             self.bus
-                .write_reg(regs::RX_CTRL_REG, r_rx & !regs::RX_CTRL_BIT_ENABLE);
+                .write_reg(C::REG_MAP.rx_ctrl, r_rx & !regs::RX_CTRL_BIT_ENABLE);
             self.bus.mem_barrier();
         });
 
         for slot in regs::HwTxSlot::ALL {
-            let trig_reg = regs::tx_plcp0_trig_reg(slot);
+            let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
             let r_trig = self.bus.read_reg(trig_reg);
             self.bus
                 .write_reg(trig_reg, r_trig & !regs::TX_PLCP0_TRIGGER_BITS);
@@ -1687,7 +1736,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     pub fn set_scan_rx_policy(&mut self) {
         self.set_vif_bssid(VifId::Sta, None);
 
-        let pol_reg = regs::RX_POLICY_BASE_REG;
+        let pol_reg = C::REG_MAP.rx_policy_base;
         let pol = self.bus.read_reg(pol_reg);
         self.bus
             .write_reg(pol_reg, pol | regs::RX_POLICY_PROMISC_BYPASS);
@@ -1696,7 +1745,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// Clears `RX_POLICY_PROMISC_BYPASS` after scanning when not operating in
     /// promiscuous sniffer or unassociated AP mode.
     pub(crate) fn clear_scan_rx_policy(&mut self) {
-        let pol_reg = regs::RX_POLICY_BASE_REG;
+        let pol_reg = C::REG_MAP.rx_policy_base;
         let pol = self.bus.read_reg(pol_reg);
         self.bus
             .write_reg(pol_reg, pol & !regs::RX_POLICY_PROMISC_BYPASS);
@@ -1711,28 +1760,28 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         let slot = vif as usize;
         ensure_lmac(vif == VifId::Ap, LmacError::InvalidParam)?;
         ensure_lmac(slot < regs::STA_MAC_SLOT_COUNT, LmacError::InvalidParam)?;
-        let ctrl_reg = regs::sta_mac_mask_high_ctrl_reg(slot);
+        let ctrl_reg = C::REG_MAP.sta_mac_mask_high_ctrl_reg(slot);
         let ctrl = self.bus.read_reg(ctrl_reg);
         self.bus
             .write_reg(ctrl_reg, ctrl & !regs::STA_MAC_BIT_ENABLE);
         match bssid {
             Some(addr) => {
                 let low = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
-                let high_cur = self.bus.read_reg(regs::sta_mac_high_reg(slot));
+                let high_cur = self.bus.read_reg(C::REG_MAP.sta_mac_high_reg(slot));
                 let high =
                     (high_cur & 0xFFFF_0000) | u32::from(addr[4]) | (u32::from(addr[5]) << 8);
-                self.bus.write_reg(regs::sta_mac_low_reg(slot), low);
-                self.bus.write_reg(regs::sta_mac_high_reg(slot), high);
+                self.bus.write_reg(C::REG_MAP.sta_mac_low_reg(slot), low);
+                self.bus.write_reg(C::REG_MAP.sta_mac_high_reg(slot), high);
                 self.bus
-                    .write_reg(regs::sta_mac_mask_low_reg(slot), 0xFFFF_FFFF);
+                    .write_reg(C::REG_MAP.sta_mac_mask_low_reg(slot), 0xFFFF_FFFF);
                 self.bus.write_reg(ctrl_reg, 0x0001_FFFF);
             }
             None => {
-                self.bus.write_reg(regs::sta_mac_low_reg(slot), 0);
-                let high_cur = self.bus.read_reg(regs::sta_mac_high_reg(slot));
+                self.bus.write_reg(C::REG_MAP.sta_mac_low_reg(slot), 0);
+                let high_cur = self.bus.read_reg(C::REG_MAP.sta_mac_high_reg(slot));
                 self.bus
-                    .write_reg(regs::sta_mac_high_reg(slot), high_cur & 0xFFFF_0000);
-                self.bus.write_reg(regs::sta_mac_mask_low_reg(slot), 0);
+                    .write_reg(C::REG_MAP.sta_mac_high_reg(slot), high_cur & 0xFFFF_0000);
+                self.bus.write_reg(C::REG_MAP.sta_mac_mask_low_reg(slot), 0);
                 self.bus.write_reg(ctrl_reg, 0);
             }
         }
@@ -1755,41 +1804,42 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     pub fn set_vif_bssid(&mut self, vif: VifId, bssid: Option<[u8; 6]>) {
         crate::phy_bridge::with_mmio_rmw_lock(|| {
             let slot = vif as usize;
-            let ctrl_reg = regs::bssid_mask_high_ctrl_reg(slot);
+            let ctrl_reg = C::REG_MAP.bssid_mask_high_ctrl_reg(slot);
             let ctrl = self.bus.read_reg(ctrl_reg);
             self.bus.write_reg(ctrl_reg, ctrl & !regs::BSSID_BIT_ENABLE);
 
             match bssid {
                 Some(addr) => {
                     let low = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
-                    self.bus.write_reg(regs::bssid_filter_low_reg(slot), low);
+                    self.bus
+                        .write_reg(C::REG_MAP.bssid_filter_low_reg(slot), low);
 
-                    let high_set_cur = self.bus.read_reg(regs::bssid_filter_high_reg(slot));
+                    let high_set_cur = self.bus.read_reg(C::REG_MAP.bssid_filter_high_reg(slot));
                     let high_val = (high_set_cur & 0xFFFF_0000)
                         | u32::from(addr[4])
                         | (u32::from(addr[5]) << 8);
                     self.bus
-                        .write_reg(regs::bssid_filter_high_reg(slot), high_val);
+                        .write_reg(C::REG_MAP.bssid_filter_high_reg(slot), high_val);
 
                     self.bus
-                        .write_reg(regs::bssid_mask_low_reg(slot), 0xFFFF_FFFF);
+                        .write_reg(C::REG_MAP.bssid_mask_low_reg(slot), 0xFFFF_FFFF);
                     self.bus.write_reg(ctrl_reg, 0x0001_FFFF);
 
                     if vif == VifId::Sta {
-                        let pol_reg = regs::RX_POLICY_BASE_REG;
+                        let pol_reg = C::REG_MAP.rx_policy_base;
                         let pol = self.bus.read_reg(pol_reg);
                         self.bus
                             .write_reg(pol_reg, pol & !regs::RX_POLICY_PROMISC_BYPASS);
                     }
                 }
                 None => {
-                    self.bus.write_reg(regs::bssid_filter_low_reg(slot), 0);
-                    let high_clr_cur = self.bus.read_reg(regs::bssid_filter_high_reg(slot));
+                    self.bus.write_reg(C::REG_MAP.bssid_filter_low_reg(slot), 0);
+                    let high_clr_cur = self.bus.read_reg(C::REG_MAP.bssid_filter_high_reg(slot));
                     self.bus.write_reg(
-                        regs::bssid_filter_high_reg(slot),
+                        C::REG_MAP.bssid_filter_high_reg(slot),
                         high_clr_cur & 0xFFFF_0000,
                     );
-                    self.bus.write_reg(regs::bssid_mask_low_reg(slot), 0);
+                    self.bus.write_reg(C::REG_MAP.bssid_mask_low_reg(slot), 0);
                     self.bus.write_reg(ctrl_reg, 0);
                 }
             }
@@ -1884,7 +1934,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         let mut idx = 0usize;
         while idx < max_slots {
             let slot = idx + 1;
-            let ctrl_reg = regs::sta_mac_mask_high_ctrl_reg(slot);
+            let ctrl_reg = C::REG_MAP.sta_mac_mask_high_ctrl_reg(slot);
             let ctrl = self.bus.read_reg(ctrl_reg);
             self.bus
                 .write_reg(ctrl_reg, ctrl & !regs::STA_MAC_BIT_ENABLE);
@@ -1893,15 +1943,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 let mac = addrs[idx];
                 let low = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
                 let high = u32::from(mac[4]) | (u32::from(mac[5]) << 8);
-                self.bus.write_reg(regs::sta_mac_low_reg(slot), low);
-                self.bus.write_reg(regs::sta_mac_high_reg(slot), high);
+                self.bus.write_reg(C::REG_MAP.sta_mac_low_reg(slot), low);
+                self.bus.write_reg(C::REG_MAP.sta_mac_high_reg(slot), high);
                 self.bus
-                    .write_reg(regs::sta_mac_mask_low_reg(slot), 0xFFFF_FFFF);
+                    .write_reg(C::REG_MAP.sta_mac_mask_low_reg(slot), 0xFFFF_FFFF);
                 self.bus.write_reg(ctrl_reg, 0x0001_FFFF);
             } else {
-                self.bus.write_reg(regs::sta_mac_low_reg(slot), 0);
-                self.bus.write_reg(regs::sta_mac_high_reg(slot), 0);
-                self.bus.write_reg(regs::sta_mac_mask_low_reg(slot), 0);
+                self.bus.write_reg(C::REG_MAP.sta_mac_low_reg(slot), 0);
+                self.bus.write_reg(C::REG_MAP.sta_mac_high_reg(slot), 0);
+                self.bus.write_reg(C::REG_MAP.sta_mac_mask_low_reg(slot), 0);
                 self.bus.write_reg(ctrl_reg, 0);
             }
             idx += 1;
@@ -1932,21 +1982,22 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
 
         // Program slot 1 with I/G multicast bit match (01:00:00:00:00:00 / mask 0x01)
         // and disable slot 2 so all multicast frames reach the software filter.
-        let ctrl1 = regs::sta_mac_mask_high_ctrl_reg(1);
+        let ctrl1 = C::REG_MAP.sta_mac_mask_high_ctrl_reg(1);
         let cur1 = self.bus.read_reg(ctrl1);
         self.bus.write_reg(ctrl1, cur1 & !regs::STA_MAC_BIT_ENABLE);
-        self.bus.write_reg(regs::sta_mac_low_reg(1), 0x0000_0001);
-        self.bus.write_reg(regs::sta_mac_high_reg(1), 0);
         self.bus
-            .write_reg(regs::sta_mac_mask_low_reg(1), 0x0000_0001);
+            .write_reg(C::REG_MAP.sta_mac_low_reg(1), 0x0000_0001);
+        self.bus.write_reg(C::REG_MAP.sta_mac_high_reg(1), 0);
+        self.bus
+            .write_reg(C::REG_MAP.sta_mac_mask_low_reg(1), 0x0000_0001);
         self.bus.write_reg(ctrl1, regs::STA_MAC_BIT_ENABLE);
 
-        let ctrl2 = regs::sta_mac_mask_high_ctrl_reg(2);
+        let ctrl2 = C::REG_MAP.sta_mac_mask_high_ctrl_reg(2);
         let cur2 = self.bus.read_reg(ctrl2);
         self.bus.write_reg(ctrl2, cur2 & !regs::STA_MAC_BIT_ENABLE);
-        self.bus.write_reg(regs::sta_mac_low_reg(2), 0);
-        self.bus.write_reg(regs::sta_mac_high_reg(2), 0);
-        self.bus.write_reg(regs::sta_mac_mask_low_reg(2), 0);
+        self.bus.write_reg(C::REG_MAP.sta_mac_low_reg(2), 0);
+        self.bus.write_reg(C::REG_MAP.sta_mac_high_reg(2), 0);
+        self.bus.write_reg(C::REG_MAP.sta_mac_mask_low_reg(2), 0);
         self.bus.write_reg(ctrl2, 0);
         self.bus.mem_barrier();
 
@@ -2296,15 +2347,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// returns decoded [`LmacIrqEvents`] including any unhandled raw bits.
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn poll_and_clear_irqs(&mut self) -> LmacIrqEvents {
-        let status = self.bus.read_reg(regs::INT_STATUS_REG);
+        let status = self.bus.read_reg(C::REG_MAP.int_status);
         let handled = status & regs::INT_HANDLED_MASK;
         let unhandled = status & !regs::INT_HANDLED_MASK;
 
         if handled != 0 {
-            self.bus.write_reg(regs::INT_CLEAR_REG, handled);
+            self.bus.write_reg(C::REG_MAP.int_clear, handled);
             self.bus.mem_barrier();
             // Dummy APB read-back ensures the W1C write commits before return.
-            let _ = self.bus.read_reg(regs::INT_STATUS_REG);
+            let _ = self.bus.read_reg(C::REG_MAP.int_status);
         }
 
         LmacIrqEvents {
@@ -2322,14 +2373,14 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// hardware auto-clears `RX_CTRL_BIT_RELOAD`.
     pub fn reload_rx_dma(&mut self) {
         crate::phy_bridge::with_mmio_rmw_lock(|| {
-            let r = self.bus.read_reg(regs::RX_CTRL_REG);
+            let r = self.bus.read_reg(C::REG_MAP.rx_ctrl);
             self.bus
-                .write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+                .write_reg(C::REG_MAP.rx_ctrl, r | regs::RX_CTRL_BIT_RELOAD);
             self.bus.mem_barrier();
         });
         let mut poll = 0;
         while poll < MAX_RX_RELOAD_POLLS {
-            if (self.bus.read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+            if (self.bus.read_reg(C::REG_MAP.rx_ctrl) & regs::RX_CTRL_BIT_RELOAD) == 0 {
                 break;
             }
             core::hint::spin_loop();
@@ -2623,14 +2674,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             self.configure_edca_slot(slot, edca, 512);
 
             // 2. Program PLCP1 parameters.
-            self.bus.write_reg(regs::tx_plcp1_reg(slot), plcp1);
+            self.bus
+                .write_reg(C::REG_MAP.tx_plcp1_slots[slot.index()], plcp1);
 
             // 3. Program PLCP2 antenna word directly matching `libpp.a::mac_tx_set_plcp2`.
             self.bus.write_reg(regs::tx_plcp2_reg(slot), 0x20);
 
             // 4. Program transmission duration.
             self.bus.write_reg(
-                regs::tx_duration_reg(slot),
+                C::REG_MAP.tx_duration_slots[slot.index()],
                 (u32::from(dur_us) << 16) | u32::from(dur_us),
             );
 
@@ -2672,7 +2724,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             self.bus
                 .write_reg(regs::TX_DONE_CLEAR_REG, regs::tx_done_slot_mask(slot));
             self.bus
-                .write_reg(regs::INT_CLEAR_REG, regs::INT_TX_TIMEOUT);
+                .write_reg(C::REG_MAP.int_clear, regs::INT_TX_TIMEOUT);
             self.bus.mem_barrier();
 
             // 7. Build PLCP0 base command word.
@@ -2689,7 +2741,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             let base = (desc_addr & 0x000F_FFFF) | mode | ack;
 
             // Write descriptor base address, barrier, then assert trigger bits.
-            let trig_reg = regs::tx_plcp0_trig_reg(slot);
+            let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
             self.bus.write_reg(trig_reg, base);
             self.bus.mem_barrier();
             self.bus
@@ -2730,14 +2782,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             let done_mask = regs::tx_done_slot_mask(slot);
             let done_status = self.bus.read_reg(regs::TX_DONE_STATUS_REG);
             if (done_status & done_mask) != 0 {
-                let pmd = self.bus.read_reg(regs::tx_pmd_reg(slot));
+                let pmd = self.bus.read_reg(C::REG_MAP.tx_pmd_slots[slot.index()]);
                 let status = (pmd >> 12) & 0x0F;
                 if status != 0 {
                     self.last_tx_err_diag = Some(self.snap_tx_diag_regs(slot));
                 }
                 // Write only this slot's W1C bit (avoid clobbering other slots).
                 self.bus.write_reg(regs::TX_DONE_CLEAR_REG, done_mask);
-                self.bus.write_reg(regs::tx_plcp0_trig_reg(slot), 0);
+                self.bus
+                    .write_reg(C::REG_MAP.tx_plcp0_trig_slots[slot.index()], 0);
                 self.bus.mem_barrier();
                 if status == 0 {
                     return (TxPollStatus::Completed, false);
@@ -2745,10 +2798,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 return (TxPollStatus::Error(LmacError::TxAckFailed(status)), false);
             }
 
-            if (self.bus.read_reg(regs::INT_STATUS_REG) & regs::INT_TX_TIMEOUT) != 0 {
+            if (self.bus.read_reg(C::REG_MAP.int_status) & regs::INT_TX_TIMEOUT) != 0 {
                 self.last_tx_err_diag = Some(self.snap_tx_diag_regs(slot));
                 self.bus
-                    .write_reg(regs::INT_CLEAR_REG, regs::INT_TX_TIMEOUT);
+                    .write_reg(C::REG_MAP.int_clear, regs::INT_TX_TIMEOUT);
                 return (TxPollStatus::Timeout, true);
             }
 

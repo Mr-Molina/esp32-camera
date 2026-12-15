@@ -18,6 +18,7 @@ default = []
 bt = []
 wifi = []
 sys-logs = ["esp32-cam-rf-clock/sys-logs"]
+# Standalone `libcoexist` supplies a `btdm_rf_bb_reg_init` shim when `btdm` is disabled.
 libcoexist = []
 btdm = ["libcoexist", "esp32-cam-rf-clock/external-rtc"]
 defmt = ["dep:defmt"]

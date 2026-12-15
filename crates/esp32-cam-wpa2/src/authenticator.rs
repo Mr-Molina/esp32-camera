@@ -175,6 +175,11 @@ impl CsprngSource for HardwareTrng {
             out[idx..idx + take].copy_from_slice(&block.0[..take]);
             idx += take;
         }
+        assert_eq!(
+            idx,
+            out.len(),
+            "HardwareTrng::fill_bytes exceeds 4096-byte maximum"
+        );
     }
 }
 
@@ -218,6 +223,11 @@ impl CsprngSource for DeterministicCsprng {
             out[idx..idx + take].copy_from_slice(&block.0[..take]);
             idx += take;
         }
+        assert_eq!(
+            idx,
+            out.len(),
+            "HardwareTrng::fill_bytes exceeds 4096-byte maximum"
+        );
     }
 }
 

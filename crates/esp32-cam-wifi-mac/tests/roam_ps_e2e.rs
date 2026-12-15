@@ -297,7 +297,9 @@ fn associate_wpa2_sta(
 
 #[test]
 fn modem_sleep_minimum_null_data_pm1_tbtt_wake_dtim_bcast_and_ps_poll() {
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("lock host phy");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 
@@ -514,7 +516,9 @@ fn modem_sleep_minimum_null_data_pm1_tbtt_wake_dtim_bcast_and_ps_poll() {
 
 #[test]
 fn modem_sleep_maximum_listen_interval_and_uapsd_trigger() {
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("lock host phy");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 
@@ -981,7 +985,9 @@ fn softap_client_power_save_dtim_beacon_and_arp_sequence() {
 
 #[test]
 fn roam_80211d_country_ie_jp_adopts_ch_1_to_14() {
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 
@@ -1030,7 +1036,9 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     use esp32_cam_wpa2::ft::{derive_pmk_r0, derive_pmk_r1, derive_ptk_ft};
     use esp32_cam_wpa2::ie::{WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE};
 
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 
@@ -1440,7 +1448,9 @@ fn roam_80211r_ft_rejects_unauthenticated_reassoc_resp() {
     use esp32_cam_wpa2::crypto::aes::omac1_aes_128;
     use esp32_cam_wpa2::ie::WPA_KEY_MGMT_FT_PSK;
 
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 

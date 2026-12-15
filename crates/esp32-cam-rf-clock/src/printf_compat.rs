@@ -204,6 +204,7 @@ global_asm!(
     "mov.n a12, a1",
     "l32r a8, .Lsyslog_fn",
     "callx8 a8",
+    "mov.n a2, a10",
     "retw.n",
     ".size syslog, .-syslog",
     ".popsection",

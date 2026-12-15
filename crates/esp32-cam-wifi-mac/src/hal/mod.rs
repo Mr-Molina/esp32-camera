@@ -292,6 +292,64 @@ pub struct ChipRegOffsets {
     pub hw_crypto_disable_end: u32,
 }
 
+impl ChipRegOffsets {
+    /// Returns the STA MAC address low register for filter `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn sta_mac_low_reg(&self, slot: usize) -> u32 {
+        self.sta_mac_base_low + (slot as u32) * self.sta_mac_stride
+    }
+
+    /// Returns the STA MAC address high register for filter `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn sta_mac_high_reg(&self, slot: usize) -> u32 {
+        self.sta_mac_base_high + (slot as u32) * self.sta_mac_stride
+    }
+
+    /// Returns the STA MAC mask low register for filter `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn sta_mac_mask_low_reg(&self, slot: usize) -> u32 {
+        self.sta_mac_mask_base_low + (slot as u32) * self.sta_mac_stride
+    }
+
+    /// Returns the STA MAC mask high / control register for filter `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn sta_mac_mask_high_ctrl_reg(&self, slot: usize) -> u32 {
+        self.sta_mac_mask_base_high_ctrl + (slot as u32) * self.sta_mac_stride
+    }
+
+    /// Returns the BSSID filter address low register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn bssid_filter_low_reg(&self, slot: usize) -> u32 {
+        self.bssid_filter_base_low + (slot as u32) * self.bssid_filter_stride
+    }
+
+    /// Returns the BSSID filter address high register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn bssid_filter_high_reg(&self, slot: usize) -> u32 {
+        self.bssid_filter_base_high + (slot as u32) * self.bssid_filter_stride
+    }
+
+    /// Returns the BSSID filter mask low register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn bssid_mask_low_reg(&self, slot: usize) -> u32 {
+        self.bssid_mask_base_low + (slot as u32) * self.bssid_filter_stride
+    }
+
+    /// Returns the BSSID filter mask high / control register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn bssid_mask_high_ctrl_reg(&self, slot: usize) -> u32 {
+        self.bssid_mask_base_high_ctrl + (slot as u32) * self.bssid_filter_stride
+    }
+}
+
 /// Sealed silicon-specific LMAC hardware abstraction trait.
 pub trait ChipLmacHal: private::Sealed + Copy + Send + Sync + 'static {
     /// Human-readable silicon target name.
@@ -328,6 +386,12 @@ pub trait ChipLmacHal: private::Sealed + Copy + Send + Sync + 'static {
     #[inline]
     fn is_valid_dma_addr(addr: u32) -> bool {
         (addr & 0x3) == 0 && Self::DMA_DRAM_RANGE.contains(&(addr as usize))
+    }
+
+    /// Returns `true` if this silicon target uses the ESP32 classic LMAC register layout.
+    #[inline]
+    fn is_esp32_classic() -> bool {
+        Self::CHIP_NAME.as_bytes() == b"esp32"
     }
 }
 

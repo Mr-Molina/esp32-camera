@@ -312,14 +312,18 @@ impl<const WIN: usize> RxBaSession<WIN> {
 
         let win = u16::from(self.win_size.max(1));
         if diff < win {
+            if let Some(target) = self.flush_until {
+                let flush_diff = target.wrapping_sub(self.win_start) & 0x0FFF;
+                if flush_diff < 2048 && diff < flush_diff {
+                    return BaInsertResult::DropDuplicate;
+                }
+            }
             if eth_frame.len() > BA_MAX_ETH_FRAME {
                 return BaInsertResult::DeliverNow;
             }
             let idx = usize::from(seq) % WIN;
-            if let Some(existing) = &self.slots[idx] {
-                if existing.seq == seq {
-                    return BaInsertResult::DropDuplicate;
-                }
+            if self.slots[idx].is_some() {
+                return BaInsertResult::DropDuplicate;
             }
             if let Some(pending) = &self.pending_beyond {
                 if pending.seq == seq {
@@ -610,5 +614,44 @@ mod tests {
         assert_eq!(ba.pop_ready(&mut out), Some(32));
         assert_eq!(out[0], 0xCC);
         assert_eq!(ba.win_start(), 104);
+    }
+
+    #[test]
+    fn test_ba_in_window_insert_does_not_overwrite_future_frame_during_pending_flush() {
+        let mut ba: RxBaSession<8> = RxBaSession::new();
+        ba.start(0, 100, 8);
+
+        // Seq 110 arrives beyond window (diff = 10 >= 8). new_start = 103, flush_until = Some(103).
+        // Slot 110 % 8 == 6 is empty, so 110 is buffered at slot 6.
+        let f110 = [0xDDu8; 32];
+        assert_eq!(
+            ba.insert_or_deliver(0, 110, &f110, 10),
+            BaInsertResult::Buffered
+        );
+
+        // Late frame seq 102 (also maps to slot 102 % 8 == 6) is behind flush_until=103
+        // and must be dropped rather than overwriting future buffered seq 110.
+        let f102 = [0xEEu8; 32];
+        assert_eq!(
+            ba.insert_or_deliver(0, 102, &f102, 11),
+            BaInsertResult::DropDuplicate
+        );
+
+        // Drain pending flush to advance win_start to 103.
+        let mut out = [0u8; 64];
+        assert_eq!(ba.pop_ready(&mut out), None);
+        assert_eq!(ba.win_start(), 103);
+
+        // Fill 103..=109; seq 110 must still be intact and pop in order.
+        for s in 103u16..=109 {
+            let f = [s as u8; 32];
+            assert_eq!(
+                ba.insert_or_deliver(0, s, &f, 20),
+                BaInsertResult::DeliverNow
+            );
+        }
+        assert_eq!(ba.pop_ready(&mut out), Some(32));
+        assert_eq!(out[0], 0xDD);
+        assert_eq!(ba.win_start(), 111);
     }
 }

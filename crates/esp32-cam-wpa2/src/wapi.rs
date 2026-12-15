@@ -639,6 +639,12 @@ impl WapiStaStateMachine {
         let (hdr, body) = parse_wai_packet(wai_bytes)?;
         match hdr.subtype {
             WaiSubtype::AuthActive => {
+                if self.mode != WapiAuthMode::Cert || self.state != WapiState::Init {
+                    return Err(WapiError::InvalidState);
+                }
+                if body.is_empty() {
+                    return Err(WapiError::InvalidLength);
+                }
                 // Cert mode AuthActive -> send AccessAuthReq with STA nonce & BKID.
                 let mut req = [0u8; 54];
                 req[0] = 0x00; // flags
@@ -651,6 +657,18 @@ impl WapiStaStateMachine {
                 Ok(WaiAction::SendWai(n))
             }
             WaiSubtype::AccessAuthResp => {
+                if self.mode != WapiAuthMode::Cert
+                    || !matches!(self.state, WapiState::Init | WapiState::WaitUnicastReq)
+                {
+                    return Err(WapiError::InvalidState);
+                }
+                // Body: flags(1) + bkid(16) + auth_result(1) [+ optional attributes]
+                if body.len() < 18 {
+                    return Err(WapiError::InvalidLength);
+                }
+                if !ct_eq(&body[1..17], &self.bkaid) || body[17] != 0 {
+                    return Err(WapiError::InvalidFrame);
+                }
                 self.state = WapiState::WaitUnicastReq;
                 Ok(WaiAction::Ignore)
             }

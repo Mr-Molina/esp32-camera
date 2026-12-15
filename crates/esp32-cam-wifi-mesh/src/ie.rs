@@ -68,6 +68,7 @@ impl MeshIe {
             self.layer >= 1 && self.layer <= self.max_layer,
             MeshError::InvalidLayer,
         )?;
+        ensure(self.is_root == (self.layer == 1), MeshError::InvalidLayer)?;
         ensure(
             self.assoc_ap_count <= self.capacity,
             MeshError::InvalidCapacity,
@@ -144,5 +145,37 @@ impl MeshIe {
         };
         ie.validate()?;
         Ok(ie)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_ie_validate_enforces_is_root_layer_consistency() {
+        let base = MeshIe {
+            version: MESH_IE_VERSION,
+            is_root: true,
+            router_connected: true,
+            layer: 1,
+            max_layer: 6,
+            assoc_ap_count: 0,
+            capacity: 4,
+            mesh_id: [1; 6],
+            root_addr: [2; 6],
+            root_rssi: -50,
+        };
+        assert!(base.validate().is_ok());
+
+        let root_wrong_layer = MeshIe { layer: 2, ..base };
+        assert_eq!(root_wrong_layer.validate(), Err(MeshError::InvalidLayer));
+
+        let non_root_layer_one = MeshIe {
+            is_root: false,
+            layer: 1,
+            ..base
+        };
+        assert_eq!(non_root_layer_one.validate(), Err(MeshError::InvalidLayer));
     }
 }

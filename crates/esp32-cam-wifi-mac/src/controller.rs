@@ -1184,6 +1184,137 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         self.poll_inner(now_ms, Some(spill))
     }
 
+    /// Polls RX descriptors and drains any raw MPDUs queued by [`crate::irq::wifi_mac_hard_isr`]
+    /// through [`StaMacCore::handle_rx_mpdu_into`] and [`ApMacCore::handle_rx_mpdu`],
+    /// spilling overflow decapsulated Ethernet frames into `spill`.
+    pub fn poll_with_isr_rx(
+        &mut self,
+        now_ms: u64,
+        isr_rx: &crate::irq::IsrRawRxQueue,
+        mut spill: Option<&mut dyn ExternalRxSpillQueue>,
+    ) -> Result<(), DriverError> {
+        let mut mpdu_buf = [0u8; crate::irq::ISR_RAW_MPDU_MAX];
+        while let Some((ctrl, len)) = isr_rx.pop(&mut mpdu_buf) {
+            self.process_rx_frame(&ctrl, &mpdu_buf[..len], now_ms, &mut spill);
+        }
+        self.poll_inner(now_ms, spill)
+    }
+
+    fn process_rx_frame(
+        &mut self,
+        ctrl: &WifiRxCtrl,
+        mpdu: &[u8],
+        now_ms: u64,
+        spill: &mut Option<&mut dyn ExternalRxSpillQueue>,
+    ) -> bool {
+        let tx = self.tx.get_mut();
+        let sig_len = usize::from(ctrl.sig_len);
+        let mpdu_len = mpdu.len();
+        if mpdu_len >= 2 && (mpdu[1] & 0x40) != 0 {
+            self.diag.rx_protected_total = self.diag.rx_protected_total.saturating_add(1);
+            self.diag.last_protected_rx_info = Some((ctrl.rx_state, mpdu[0]));
+        }
+        if tx.sta.is_connected() && mpdu_len >= 10 && mpdu[0] != 0x80 {
+            self.diag.last_non_beacon_rx = Some((ctrl.rx_state, mpdu[0], mpdu[4], ctrl.sig_len));
+        }
+        if tx.sta.is_connected()
+            && mpdu_len >= 10
+            && (mpdu[4..10] == tx.sta.sta_mac()
+                || ((mpdu[4] & 1) != 0 && ((mpdu[0] >> 2) & 0x03) == 2))
+        {
+            self.diag.last_connected_rx_info = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
+        }
+        let mut from_bssid_data = false;
+        if let Some(bssid) = tx.sta.bssid() {
+            if tx.sta.is_connected()
+                && mpdu_len >= 16
+                && ((mpdu[0] >> 2) & 0x03) == 2
+                && mpdu[10..16] == bssid
+            {
+                from_bssid_data = true;
+                self.diag.rx_bssid_data_total = self.diag.rx_bssid_data_total.saturating_add(1);
+                self.diag.last_bssid_data_rx = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
+            }
+        }
+        let sta_addr_match = if !tx.ap_active {
+            true
+        } else if tx.sta_active && mpdu_len >= 10 {
+            let addr1 = &mpdu[4..10];
+            let is_bcast_mcast = (addr1[0] & 1) != 0;
+            addr1 == tx.sta.sta_mac()
+                || (is_bcast_mcast
+                    && mpdu_len >= 16
+                    && tx.sta.bssid().is_some_and(|b| mpdu[10..16] == b))
+        } else {
+            false
+        };
+        let is_sta_hw_decap = sta_addr_match
+            && ctrl.rx_state == 0
+            && tx.lmac.is_sta_hw_crypto_enabled()
+            && mpdu_len >= 2
+            && (mpdu[1] & 0x40) != 0;
+        let payload_no_fcs_len = if is_sta_hw_decap {
+            sig_len.saturating_sub(12)
+        } else {
+            sig_len.saturating_sub(4)
+        };
+        let mut rx_accepted = false;
+        Self::notify_sniffer_and_vendor_ie(
+            self.promiscuous_enabled,
+            self.promiscuous_filter,
+            self.promiscuous_ctrl_filter,
+            self.promiscuous_cb,
+            self.vendor_ie_cb,
+            ctrl,
+            mpdu,
+            payload_no_fcs_len,
+        );
+        if is_valid_rx_mpdu(ctrl, mpdu, payload_no_fcs_len) {
+            let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
+            #[cfg(feature = "esp-now")]
+            let handled_espnow = if self.espnow.is_wake_window_active(now_ms) {
+                match self.espnow.on_rx_frame(mpdu_no_fcs, ctrl.rssi) {
+                    Ok(true) => {
+                        rx_accepted = true;
+                        true
+                    }
+                    Ok(false) => false,
+                    Err(_) => true,
+                }
+            } else {
+                false
+            };
+            #[cfg(not(feature = "esp-now"))]
+            let handled_espnow = false;
+
+            if !handled_espnow {
+                if from_bssid_data
+                    && mpdu_no_fcs.len() >= 10
+                    && !(mpdu_no_fcs[4..10] == tx.sta.sta_mac() || (mpdu_no_fcs[4] & 1) != 0)
+                {
+                    self.diag.rx_bssid_invalid_frame =
+                        self.diag.rx_bssid_invalid_frame.saturating_add(0);
+                    self.diag.rx_bssid_not_for_us = self.diag.rx_bssid_not_for_us.saturating_add(1);
+                }
+                rx_accepted = Self::dispatch_rx_mpdu(
+                    tx,
+                    &mut self.sta_rx_queue,
+                    &mut self.ap_rx_queue,
+                    &mut self.diag,
+                    mpdu_no_fcs,
+                    ctrl,
+                    now_ms,
+                    spill,
+                    &mut self.sta_spill_staging,
+                );
+            }
+        } else if from_bssid_data {
+            self.diag.rx_bssid_invalid_frame = self.diag.rx_bssid_invalid_frame.saturating_add(1);
+            self.diag.last_invalid_lens = Some((ctrl.sig_len, mpdu_len as u16));
+        }
+        rx_accepted
+    }
+
     // DEVIATION R4-2: Unified IRQ/TX/RX/AP/STA poll loop exceeds 60 lines to preserve borrow-split order across DMA and FSM queues. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R5-1: File-wide assertion ratio in controller.rs is below 2.0 because untouched non-Result methods cannot be altered under S-5. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R8-8: Optional `esp-now` Cargo feature branches remain inside `poll_inner` TX/RX dispatch. Approved by Jose Molina on 2026-12-14.
@@ -3148,6 +3279,7 @@ mod tests {
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
 
+        let raw_queue = Box::new(crate::irq::IsrRawRxQueue::new());
         let mut spill = Spill64Queue::new_boxed();
 
         for seq in 0u8..64 {
@@ -3161,8 +3293,8 @@ mod tests {
             unsafe {
                 (*bus_ptr).write_reg(regs::INT_STATUS_REG, regs::INT_RX_MASK);
             }
-            // SAFETY: `rx_ring`, `spill`, and `bus_ptr` remain valid for the ISR call.
-            let mut isr_ctx = unsafe { WifiIsrContext::new(rx_ring, Some(&mut *spill), bus_ptr) };
+            // SAFETY: `rx_ring`, `raw_queue`, and `bus_ptr` remain valid for the ISR call.
+            let mut isr_ctx = unsafe { WifiIsrContext::new(rx_ring, Some(&*raw_queue), bus_ptr) };
             // SAFETY: `isr_ctx` pointers remain valid for the duration of the ISR call.
             unsafe {
                 wifi_mac_hard_isr(&mut isr_ctx);
@@ -3174,24 +3306,29 @@ mod tests {
             );
         }
 
-        assert_eq!(spill.len(), 64, "all 64 frames must spill with 0 drops");
+        assert_eq!(
+            raw_queue.len(),
+            64,
+            "all 64 raw MPDUs must queue in IsrRawRxQueue with 0 drops"
+        );
+        assert_eq!(
+            spill.len(),
+            0,
+            "ISR must not decapsulate raw MPDUs directly into smoltcp spill queue"
+        );
+
+        // Unconnected STA must reject unauthenticated data frames when routed through StaMacCore.
+        ctrl.poll_with_isr_rx(200, &raw_queue, Some(&mut *spill))
+            .expect("poll_with_isr_rx");
+        assert!(raw_queue.is_empty());
+        assert_eq!(
+            spill.len(),
+            0,
+            "StaMacCore::handle_rx_mpdu must reject unassociated data frames"
+        );
 
         let (mut sta_dev, _ap_dev) = ctrl.split_devices();
         sta_dev.attach_rx_spill(Some(&mut *spill));
-
-        for expected_seq in 0u8..64 {
-            let (rx_tok, _tx_tok) = sta_dev
-                .receive(Instant::from_millis(200))
-                .expect("expected spilled Ethernet frame");
-            rx_tok.consume(|eth| {
-                assert_eq!(&eth[0..6], &sta_mac);
-                assert_eq!(&eth[6..12], &src_mac);
-                assert_eq!(&eth[12..14], &[0x08, 0x00]);
-                assert_eq!(eth[14], expected_seq);
-                assert_eq!(eth[15], 0xA5);
-            });
-        }
-
         assert!(sta_dev.receive(Instant::from_millis(200)).is_none());
     }
 

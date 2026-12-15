@@ -6,21 +6,18 @@
 //! section.
 
 use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 #[cfg(target_has_atomic = "32")]
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize};
 use core::task::Waker;
 #[cfg(not(target_has_atomic = "32"))]
-use portable_atomic::{AtomicBool, AtomicU32, AtomicU8};
+use portable_atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize};
 
-use crate::dma_ring::RxPop;
-use crate::dma_ring::WifiRxRing;
+use crate::dma_ring::{RxPop, WifiRxCtrl, WifiRxRing};
 use crate::lmac_mmio::VifId;
 use crate::lmac_mmio::WifiMmioBus;
 use crate::regs;
-use crate::smoltcp_phy::ExternalRxSpillQueue;
 
 /// Interrupt status bit indicating scan completion (`1 << 12`).
 pub const INT_SCAN_DONE: u32 = 1 << 12;
@@ -548,114 +545,197 @@ const ISR_MAX_RX_DRAIN: usize = 16;
 /// monopolize the hard ISR or trigger the Interrupt Watchdog Timer (IWDT).
 const ISR_MAX_RX_RELOAD_POLLS: u32 = 256;
 
-/// Maximum Ethernet-II frame size staged by [`wifi_mac_hard_isr`] when
-/// decapsulating 802.11 Data frames into an attached [`ExternalRxSpillQueue`].
-const ISR_ETH_STAGING_MAX: usize = 1536;
+/// Slot capacity of the default ISR-to-controller raw MPDU SPSC queue
+/// (`65` backing slots yield `64` usable queued MPDUs).
+pub const ISR_RAW_RX_CAP: usize = 65;
+
+/// Maximum raw 802.11 MPDU length (including hardware-retained bytes) stored
+/// per slot in [`IsrRawRxQueue`].
+pub const ISR_RAW_MPDU_MAX: usize = 1600;
+
+/// Single-slot storage for a raw received 802.11 MPDU and its hardware [`WifiRxCtrl`] metadata.
+#[repr(C)]
+struct RawRxSlot {
+    ctrl: WifiRxCtrl,
+    len: u16,
+    mpdu: [u8; ISR_RAW_MPDU_MAX],
+}
+
+impl RawRxSlot {
+    const fn zeroed() -> Self {
+        Self {
+            ctrl: WifiRxCtrl::zeroed(),
+            len: 0,
+            mpdu: [0u8; ISR_RAW_MPDU_MAX],
+        }
+    }
+}
+
+/// Lock-free single-producer / single-consumer (SPSC) ring buffer routing raw
+/// 802.11 MPDUs and [`WifiRxCtrl`] metadata from [`wifi_mac_hard_isr`] to
+/// `WifiController` (`StaMacCore::handle_rx_mpdu` / `ApMacCore::handle_rx_mpdu`).
+///
+/// The ISR producer only writes `slots[tail]` and advances `tail` with
+/// `Ordering::Release`, while the controller consumer only reads `slots[head]`
+/// and advances `head` with `Ordering::Release`.
+pub struct IsrRawRxQueue<const N: usize = ISR_RAW_RX_CAP> {
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    slots: UnsafeCell<[RawRxSlot; N]>,
+}
+
+// SAFETY: `IsrRawRxQueue` enforces single-producer (ISR) / single-consumer
+// (controller) disjoint slot ownership via Acquire/Release `head`/`tail` indices.
+unsafe impl<const N: usize> Sync for IsrRawRxQueue<N> {}
+
+impl<const N: usize> IsrRawRxQueue<N> {
+    /// Creates an empty [`IsrRawRxQueue`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            slots: UnsafeCell::new([const { RawRxSlot::zeroed() }; N]),
+        }
+    }
+
+    /// Returns the number of queued raw MPDUs currently in the ring.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        if N == 0 {
+            return 0;
+        }
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        if tail >= head {
+            tail - head
+        } else {
+            N - head + tail
+        }
+    }
+
+    /// Returns `true` when the queue contains no raw MPDUs.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+    }
+
+    /// Pushes a raw MPDU and its [`WifiRxCtrl`] metadata from the hard ISR.
+    ///
+    /// Returns `false` if the queue is full or `mpdu.len() > ISR_RAW_MPDU_MAX`.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn push(&self, ctrl: WifiRxCtrl, mpdu: &[u8]) -> bool {
+        if N <= 1 || mpdu.len() > ISR_RAW_MPDU_MAX {
+            return false;
+        }
+        let tail = self.tail.load(Ordering::Relaxed);
+        let next = if tail + 1 >= N { 0 } else { tail + 1 };
+        if next == self.head.load(Ordering::Acquire) {
+            return false;
+        }
+        // JUSTIFICATION: `tail != head` after the full check above guarantees
+        // exclusive producer ownership of `slots[tail]` until `tail` is published.
+        // SAFETY: `tail < N` and the consumer cannot read `slots[tail]` before `tail.store(next, Release)`.
+        let slot = unsafe { &mut (*self.slots.get())[tail] };
+        slot.ctrl = ctrl;
+        slot.len = mpdu.len() as u16;
+        // JUSTIFICATION: `mpdu.len() <= ISR_RAW_MPDU_MAX` was verified above.
+        // SAFETY: `slot.mpdu` and `mpdu` are non-overlapping and valid for `mpdu.len()` bytes.
+        unsafe {
+            copy_bytes_iram(slot.mpdu.as_mut_ptr(), mpdu.as_ptr(), mpdu.len());
+        }
+        self.tail.store(next, Ordering::Release);
+        true
+    }
+
+    /// Pops the next queued raw MPDU into `out_mpdu`, returning `(ctrl, len)`.
+    pub fn pop(&self, out_mpdu: &mut [u8]) -> Option<(WifiRxCtrl, usize)> {
+        if N <= 1 {
+            return None;
+        }
+        let head = self.head.load(Ordering::Relaxed);
+        if head == self.tail.load(Ordering::Acquire) {
+            return None;
+        }
+        // JUSTIFICATION: `head != tail` with Acquire ordering guarantees the
+        // producer finished writing `slots[head]`.
+        // SAFETY: `head < N` and the producer cannot overwrite `slots[head]` until `head.store(next, Release)`.
+        let slot = unsafe { &(*self.slots.get())[head] };
+        let ctrl = slot.ctrl;
+        let len = usize::from(slot.len).min(ISR_RAW_MPDU_MAX);
+        let copy_len = len.min(out_mpdu.len());
+        out_mpdu[..copy_len].copy_from_slice(&slot.mpdu[..copy_len]);
+        let next = if head + 1 >= N { 0 } else { head + 1 };
+        self.head.store(next, Ordering::Release);
+        Some((ctrl, copy_len))
+    }
+}
+
+impl<const N: usize> Default for IsrRawRxQueue<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Context passed to [`wifi_mac_hard_isr`] for IRAM-only RX DMA draining,
 /// TX slot completion acknowledgement, and interrupt clearing.
 pub struct WifiIsrContext {
     rx_ring: *mut WifiRxRing<8, 1600>,
-    rx_spill_ready: AtomicBool,
-    rx_spill: Option<NonNull<dyn ExternalRxSpillQueue>>,
-    expected_bssid: Option<[u8; 6]>,
-    require_protected: bool,
+    raw_rx_ready: AtomicBool,
+    raw_rx_queue: Option<NonNull<IsrRawRxQueue<ISR_RAW_RX_CAP>>>,
     bus: *mut dyn WifiMmioBus,
 }
 
 impl WifiIsrContext {
-    /// Creates a new [`WifiIsrContext`] bound to `rx_ring`, optional `rx_spill`,
-    /// and MMIO `bus`.
+    /// Creates a new [`WifiIsrContext`] bound to `rx_ring`, optional
+    /// `raw_rx_queue`, and MMIO `bus`.
     ///
     /// # Safety
     ///
-    /// - All non-null pointers (`rx_ring`, `rx_spill`, `bus`) must remain valid
-    ///   and unaliased for the entire lifetime of this [`WifiIsrContext`] and
-    ///   any [`wifi_mac_hard_isr`] invocations using it.
-    /// - On Xtensa hardware, `rx_spill` (if `Some`) must have an IRAM-safe
-    ///   `push` implementation if the Wi-Fi MAC interrupt can fire while SPI
-    ///   flash cache is disabled.
+    /// - All non-null pointers (`rx_ring`, `raw_rx_queue`, `bus`) must remain
+    ///   valid and unaliased for the entire lifetime of this [`WifiIsrContext`]
+    ///   and any [`wifi_mac_hard_isr`] invocations using it.
     #[must_use]
     pub unsafe fn new<'a>(
         rx_ring: *mut WifiRxRing<8, 1600>,
-        rx_spill: Option<&'a mut (dyn ExternalRxSpillQueue + 'a)>,
+        raw_rx_queue: Option<&'a IsrRawRxQueue<ISR_RAW_RX_CAP>>,
         bus: *mut (dyn WifiMmioBus + 'a),
     ) -> Self {
-        let rx_spill = rx_spill.map(|q| {
-            let ptr: *mut (dyn ExternalRxSpillQueue + 'a) = q;
-            // JUSTIFICATION: `WifiIsrContext` is passed as `*mut WifiIsrContext` to
-            // an `extern "C"` ISR and cannot carry a lifetime parameter.
-            // SAFETY: Caller guarantees `rx_spill` outlives `WifiIsrContext`.
-            let erased: *mut (dyn ExternalRxSpillQueue + 'static) =
-                unsafe { core::mem::transmute(ptr) };
-            // JUSTIFICATION: `erased` was derived from `&mut dyn ExternalRxSpillQueue`.
-            // SAFETY: Mutable reference is guaranteed non-null.
-            unsafe { NonNull::new_unchecked(erased) }
-        });
-        let has_spill = rx_spill.is_some();
+        let raw_rx_queue = raw_rx_queue.map(NonNull::from);
+        let has_queue = raw_rx_queue.is_some();
         // JUSTIFICATION: Erase lifetime on `bus` trait-object pointer for C ABI context.
         // SAFETY: Caller guarantees `bus` outlives `WifiIsrContext`.
         let erased_bus: *mut (dyn WifiMmioBus + 'static) = unsafe { core::mem::transmute(bus) };
         Self {
             rx_ring,
-            rx_spill_ready: AtomicBool::new(has_spill),
-            rx_spill,
-            expected_bssid: None,
-            require_protected: false,
+            raw_rx_ready: AtomicBool::new(has_queue),
+            raw_rx_queue,
             bus: erased_bus,
         }
     }
 
-    /// Attaches or detaches an [`ExternalRxSpillQueue`] for ISR RX draining.
+    /// Attaches or detaches an [`IsrRawRxQueue`] for raw ISR RX draining.
     ///
     /// Masks local interrupts via `with_mmio_rmw_lock` and toggles
-    /// `rx_spill_ready` around the fat-pointer update so the ISR cannot observe
-    /// a torn two-word pointer.
+    /// `raw_rx_ready` around the pointer update.
     ///
     /// # Safety
     ///
     /// - The Wi-Fi MAC hardware interrupt MUST be disabled (and any in-flight
     ///   [`wifi_mac_hard_isr`] invocation on any core MUST have completed)
     ///   before calling this method.
-    /// - If `Some`, `rx_spill` must remain valid and unaliased for the entire
-    ///   duration it stays attached to this [`WifiIsrContext`].
-    pub unsafe fn set_rx_spill<'a>(
+    /// - If `Some`, `raw_rx_queue` must remain valid for the entire duration it
+    ///   stays attached to this [`WifiIsrContext`].
+    pub unsafe fn set_raw_rx_queue(
         &mut self,
-        rx_spill: Option<&'a mut (dyn ExternalRxSpillQueue + 'a)>,
+        raw_rx_queue: Option<&IsrRawRxQueue<ISR_RAW_RX_CAP>>,
     ) {
-        let next = rx_spill.map(|q| {
-            let ptr: *mut (dyn ExternalRxSpillQueue + 'a) = q;
-            // JUSTIFICATION: Erase lifetime on `rx_spill` for C ABI context.
-            // SAFETY: Caller guarantees `rx_spill` outlives attachment duration.
-            let erased: *mut (dyn ExternalRxSpillQueue + 'static) =
-                unsafe { core::mem::transmute(ptr) };
-            // JUSTIFICATION: `erased` was derived from `&mut dyn ExternalRxSpillQueue`.
-            // SAFETY: Mutable reference is guaranteed non-null.
-            unsafe { NonNull::new_unchecked(erased) }
-        });
-        let has_spill = next.is_some();
+        let next = raw_rx_queue.map(NonNull::from);
+        let has_queue = next.is_some();
         crate::phy_bridge::with_mmio_rmw_lock(|| {
-            self.rx_spill_ready.store(false, Ordering::Release);
-            self.rx_spill = next;
-            self.rx_spill_ready.store(has_spill, Ordering::Release);
-        });
-    }
-
-    /// Configures BSSID and link-encryption filtering applied by
-    /// [`wifi_mac_hard_isr`] before pushing decapsulated frames into `rx_spill`.
-    ///
-    /// # Safety
-    ///
-    /// The Wi-Fi MAC hardware interrupt MUST be disabled (and any in-flight
-    /// [`wifi_mac_hard_isr`] completed) before calling this method.
-    pub unsafe fn set_rx_policy(
-        &mut self,
-        expected_bssid: Option<[u8; 6]>,
-        require_protected: bool,
-    ) {
-        crate::phy_bridge::with_mmio_rmw_lock(|| {
-            self.expected_bssid = expected_bssid;
-            self.require_protected = require_protected;
+            self.raw_rx_ready.store(false, Ordering::Release);
+            self.raw_rx_queue = next;
+            self.raw_rx_ready.store(has_queue, Ordering::Release);
         });
     }
 }
@@ -783,127 +863,15 @@ unsafe fn copy_bytes_iram(dst: *mut u8, src: *const u8, len: usize) {
     }
 }
 
-/// Decapsulates an unprotected or hardware-decrypted 802.11 Data MPDU
-/// (without FCS) into an Ethernet-II frame inside `out` using only IRAM-safe
-/// operations and without forming `&mut [u8]` over uninitialized memory.
-///
-/// When `Protected=1` (`fc & 0x4000 != 0`), requires `is_hw_decap == true` and
-/// advances past the 8-byte CCMP IV retained by ESP32 hardware after decryption.
-#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-fn decapsulate_data_mpdu_iram(
-    mpdu_no_fcs: &[u8],
-    is_hw_decap: bool,
-    expected_bssid: Option<[u8; 6]>,
-    require_protected: bool,
-    out: &mut [MaybeUninit<u8>],
-) -> Option<usize> {
-    if mpdu_no_fcs.len() < 24 + 8 {
-        return None;
-    }
-    let b0 = *mpdu_no_fcs.first()?;
-    let b1 = *mpdu_no_fcs.get(1)?;
-    let fc = u16::from_le_bytes([b0, b1]);
-    // Protocol version 0, Data type (2), Data (0x0) or QoS Data (0x8).
-    if (fc & 0x0003) != 0 {
-        return None;
-    }
-    let type_val = (fc >> 2) & 0x03;
-    let subtype = (fc >> 4) & 0x0F;
-    if type_val != 2 || (subtype != 0x00 && subtype != 0x08) {
-        return None;
-    }
-    // Reject fragmented frames.
-    let seq0 = *mpdu_no_fcs.get(22)?;
-    if (fc & 0x0400) != 0 || (seq0 & 0x0F) != 0 {
-        return None;
-    }
-
-    let is_protected = (fc & 0x4000) != 0;
-    if require_protected && !is_protected {
-        return None;
-    }
-    if is_protected && !is_hw_decap {
-        return None;
-    }
-
-    let is_qos = subtype == 0x08;
-    let has_htc = is_qos && (fc & 0x8000) != 0;
-    let hdr_len = 24 + if is_qos { 2 } else { 0 } + if has_htc { 4 } else { 0 };
-    // ESP32 hardware CCMP decryption strips the 8-byte MIC + 4-byte FCS while
-    // retaining the 8-byte CCMP IV immediately after the 802.11 header.
-    let body_start = hdr_len + if is_protected { 8 } else { 0 };
-    if mpdu_no_fcs.len() < body_start + 8 {
-        return None;
-    }
-    if is_qos {
-        let qos_ctrl = *mpdu_no_fcs.get(24)?;
-        if (qos_ctrl & 0x80) != 0 {
-            return None;
-        }
-    }
-
-    // Determine DA/SA/BSSID offsets from ToDS/FromDS bits.
-    let ds = fc & 0x0300;
-    let (da_off, sa_off, bssid_off) = if ds == 0x0200 {
-        // FromDS=1, ToDS=0 (AP -> STA): DA=Addr1(4..10), BSSID=Addr2(10..16), SA=Addr3(16..22)
-        (4usize, 16usize, 10usize)
-    } else if ds == 0x0100 {
-        // FromDS=0, ToDS=1 (STA -> AP): BSSID=Addr1(4..10), SA=Addr2(10..16), DA=Addr3(16..22)
-        (16usize, 10usize, 4usize)
-    } else {
-        return None;
-    };
-
-    if let Some(exp_bssid) = expected_bssid {
-        let frame_bssid = mpdu_no_fcs.get(bssid_off..bssid_off + 6)?;
-        let mut idx = 0usize;
-        while idx < 6 {
-            if frame_bssid[idx] != exp_bssid[idx] {
-                return None;
-            }
-            idx += 1;
-        }
-    }
-
-    // Check LLC/SNAP header [AA, AA, 03, 00, 00, 00].
-    let snap = mpdu_no_fcs.get(body_start..body_start + 6)?;
-    if snap[0] != 0xAA
-        || snap[1] != 0xAA
-        || snap[2] != 0x03
-        || snap[3] != 0x00
-        || snap[4] != 0x00
-        || snap[5] != 0x00
-    {
-        return None;
-    }
-    let ethertype = mpdu_no_fcs.get(body_start + 6..body_start + 8)?;
-    let payload = mpdu_no_fcs.get(body_start + 8..)?;
-    let eth_len = 14usize.checked_add(payload.len())?;
-    if eth_len > out.len() {
-        return None;
-    }
-
-    let da = mpdu_no_fcs.get(da_off..da_off + 6)?;
-    let sa = mpdu_no_fcs.get(sa_off..sa_off + 6)?;
-    let out_ptr = out.as_mut_ptr().cast::<u8>();
-    // JUSTIFICATION: All offsets and lengths were bounds-checked via `.get(...)` and `eth_len <= out.len()`.
-    // SAFETY: `out_ptr` points to `out.len()` bytes of `MaybeUninit<u8>` storage
-    // (never turned into `&mut [u8]`) and does not overlap `mpdu_no_fcs`.
-    unsafe {
-        copy_bytes_iram(out_ptr, da.as_ptr(), 6);
-        copy_bytes_iram(out_ptr.add(6), sa.as_ptr(), 6);
-        copy_bytes_iram(out_ptr.add(12), ethertype.as_ptr(), 2);
-        copy_bytes_iram(out_ptr.add(14), payload.as_ptr(), payload.len());
-    }
-    Some(eth_len)
-}
-
 /// Hardware Wi-Fi MAC interrupt service routine placed in `.iram1.text` on Xtensa.
 ///
 /// Clears handled interrupt bits in `INT_STATUS_REG`/`INT_CLEAR_REG`,
 /// acknowledges completed TX slots, drains the 8-slot RX DMA ring into an
-/// attached [`ExternalRxSpillQueue`] (reloading `RX_DMA`), and notifies
-/// [`WIFI_IRQ_NOTIFY`].
+/// attached [`IsrRawRxQueue`] (reloading `RX_DMA`), and notifies
+/// [`WIFI_IRQ_NOTIFY`]. Raw MPDUs and [`WifiRxCtrl`] metadata are routed to
+/// `StaMacCore::handle_rx_mpdu` / `ApMacCore::handle_rx_mpdu` on the controller
+/// thread so hardware-decryption checks, CCMP PN replay windows, and 802.1X
+/// controlled-port enforcement are never bypassed.
 ///
 /// # Safety
 ///
@@ -972,17 +940,15 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
         st
     };
 
-    if ctx_ref.rx_spill_ready.load(Ordering::Acquire) {
-        if let Some(mut spill_ptr) = ctx_ref.rx_spill {
+    if ctx_ref.raw_rx_ready.load(Ordering::Acquire) {
+        if let Some(queue_ptr) = ctx_ref.raw_rx_queue {
             if !ctx_ref.rx_ring.is_null() {
                 // JUSTIFICATION: `rx_ring` is non-null and exclusively accessed by ISR.
                 // SAFETY: Caller guarantees `rx_ring` is valid for the ISR duration.
                 let rx_ring = unsafe { &mut *ctx_ref.rx_ring };
-                // JUSTIFICATION: `spill_ptr` came from `NonNull::from` on `&mut dyn ExternalRxSpillQueue`.
-                // SAFETY: Caller guarantees the spill queue outlives the ISR invocation.
-                let spill = unsafe { spill_ptr.as_mut() };
-                let mut eth_buf_uninit =
-                    [const { MaybeUninit::<u8>::uninit() }; ISR_ETH_STAGING_MAX];
+                // JUSTIFICATION: `queue_ptr` came from `NonNull::from` on `&IsrRawRxQueue`.
+                // SAFETY: Caller guarantees the SPSC queue outlives the ISR invocation.
+                let raw_queue = unsafe { queue_ptr.as_ref() };
                 let mut recycled = 0usize;
 
                 for _ in 0..ISR_MAX_RX_DRAIN {
@@ -992,37 +958,8 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                         RxPop::Frame(ctrl, mpdu) => {
                             // Drop frames with failed FCS/CRC or failed hardware decryption.
                             if ctrl.rx_state == 0 {
-                                let sig_len = usize::from(ctrl.sig_len);
-                                let is_hw_decap = mpdu.get(1).is_some_and(|b| (b & 0x40) != 0);
-                                let payload_no_fcs_len = if is_hw_decap {
-                                    sig_len.saturating_sub(12)
-                                } else {
-                                    sig_len.saturating_sub(4)
-                                };
-                                if let Some(mpdu_no_fcs) = mpdu.get(..payload_no_fcs_len) {
-                                    if let Some(eth_len) = decapsulate_data_mpdu_iram(
-                                        mpdu_no_fcs,
-                                        is_hw_decap,
-                                        ctx_ref.expected_bssid,
-                                        ctx_ref.require_protected,
-                                        &mut eth_buf_uninit,
-                                    ) {
-                                        if eth_len <= ISR_ETH_STAGING_MAX {
-                                            // JUSTIFICATION: `decapsulate_data_mpdu_iram` initialized
-                                            // bytes `0..eth_len` inside `eth_buf_uninit`.
-                                            // SAFETY: `eth_len <= ISR_ETH_STAGING_MAX` and the prefix
-                                            // `0..eth_len` was fully written before creating `&[u8]`.
-                                            let eth_slice = unsafe {
-                                                core::slice::from_raw_parts(
-                                                    eth_buf_uninit.as_ptr().cast::<u8>(),
-                                                    eth_len,
-                                                )
-                                            };
-                                            // Spill queue overflow drops the frame in ISR while still recycling the RX DMA descriptor.
-                                            let _ = spill.push(eth_slice);
-                                        }
-                                    }
-                                }
+                                // Queue overflow drops the raw MPDU while still recycling the RX DMA descriptor.
+                                let _ = raw_queue.push(ctrl, mpdu);
                             }
                             true
                         }
@@ -1244,61 +1181,37 @@ mod tests {
     }
 
     #[test]
-    fn test_decapsulate_ccmp_iv_and_reject_forged_protected_and_rx_state_err() {
-        let da = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
-        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
-        let sa = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+    fn test_isr_raw_rx_queue_preserves_ctrl_and_bounds_capacity() {
+        let queue = IsrRawRxQueue::<3>::new();
+        assert!(queue.is_empty());
 
-        // 1. Hardware-decrypted CCMP Protected Data frame: 24-byte hdr + 8-byte CCMP IV + LLC/SNAP + payload.
-        let mut ccmp_mpdu = [0u8; 44];
-        ccmp_mpdu[0] = 0x08;
-        ccmp_mpdu[1] = 0x42; // FromDS=1, Protected=1
-        ccmp_mpdu[4..10].copy_from_slice(&da);
-        ccmp_mpdu[10..16].copy_from_slice(&bssid);
-        ccmp_mpdu[16..22].copy_from_slice(&sa);
-        ccmp_mpdu[24..32].copy_from_slice(&[0x01, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00]); // 8B CCMP IV
-        ccmp_mpdu[32..38].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
-        ccmp_mpdu[38..40].copy_from_slice(&[0x08, 0x00]);
-        ccmp_mpdu[40..44].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut ctrl1 = WifiRxCtrl::zeroed();
+        ctrl1.rssi = -42;
+        ctrl1.sig_len = 44;
+        ctrl1.rx_state = 0;
 
-        let mut out = [const { MaybeUninit::<u8>::uninit() }; 128];
-        let len = decapsulate_data_mpdu_iram(&ccmp_mpdu, true, Some(bssid), true, &mut out)
-            .expect("valid hw-decrypted CCMP frame");
-        assert_eq!(len, 18);
-        // SAFETY: `0..len` was initialized by `decapsulate_data_mpdu_iram`.
-        let eth = unsafe { core::slice::from_raw_parts(out.as_ptr().cast::<u8>(), len) };
-        assert_eq!(&eth[0..6], &da);
-        assert_eq!(&eth[6..12], &sa);
-        assert_eq!(&eth[12..14], &[0x08, 0x00]);
-        assert_eq!(&eth[14..18], &[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut ctrl2 = WifiRxCtrl::zeroed();
+        ctrl2.rssi = -55;
+        ctrl2.sig_len = 36;
+        ctrl2.rx_state = 0;
 
-        // 2. Forged frame with Protected=1 and is_hw_decap=false must be rejected.
+        assert!(queue.push(ctrl1, &[0x08, 0x42, 0xAA, 0xBB]));
+        assert!(queue.push(ctrl2, &[0x80, 0x00, 0xCC]));
         assert!(
-            decapsulate_data_mpdu_iram(&ccmp_mpdu, false, Some(bssid), true, &mut out).is_none()
+            !queue.push(ctrl1, &[0x00]),
+            "capacity-2 SPSC ring must reject third push without overwrite"
         );
+        assert_eq!(queue.len(), 2);
 
-        // 3. Forged frame with Protected=1 and plaintext SNAP directly at hdr_len must be rejected.
-        let mut forged = [0u8; 36];
-        forged[0] = 0x08;
-        forged[1] = 0x42; // Protected=1
-        forged[4..10].copy_from_slice(&da);
-        forged[10..16].copy_from_slice(&bssid);
-        forged[16..22].copy_from_slice(&sa);
-        forged[24..30].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
-        forged[30..32].copy_from_slice(&[0x08, 0x00]);
-        forged[32..36].copy_from_slice(&[1, 2, 3, 4]);
-        assert!(decapsulate_data_mpdu_iram(&forged, true, Some(bssid), false, &mut out).is_none());
+        let mut out = [0u8; 64];
+        let (got_ctrl1, len1) = queue.pop(&mut out).expect("first frame");
+        assert_eq!(got_ctrl1, ctrl1);
+        assert_eq!(&out[..len1], &[0x08, 0x42, 0xAA, 0xBB]);
 
-        // 4. Wrong BSSID or plaintext when require_protected=true must be rejected.
-        let wrong_bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
-        assert!(
-            decapsulate_data_mpdu_iram(&ccmp_mpdu, true, Some(wrong_bssid), true, &mut out)
-                .is_none()
-        );
-        let mut plain = forged;
-        plain[1] = 0x02; // Protected=0
-        assert!(decapsulate_data_mpdu_iram(&plain, false, Some(bssid), true, &mut out).is_none());
-        assert!(decapsulate_data_mpdu_iram(&plain, false, Some(bssid), false, &mut out).is_some());
+        let (got_ctrl2, len2) = queue.pop(&mut out).expect("second frame");
+        assert_eq!(got_ctrl2, ctrl2);
+        assert_eq!(&out[..len2], &[0x80, 0x00, 0xCC]);
+        assert!(queue.is_empty());
     }
 
     struct StuckReloadBus {
@@ -1328,23 +1241,6 @@ mod tests {
         fn mem_barrier(&mut self) {}
     }
 
-    struct VecSpill {
-        pushed: usize,
-    }
-
-    impl ExternalRxSpillQueue for VecSpill {
-        fn push(&mut self, _frame: &[u8]) -> bool {
-            self.pushed += 1;
-            true
-        }
-        fn pop(&mut self, _out: &mut [u8]) -> Option<usize> {
-            None
-        }
-        fn len(&self) -> usize {
-            self.pushed
-        }
-    }
-
     #[test]
     fn test_hard_isr_drops_nonzero_rx_state_and_bounds_reload_timeout() {
         WIFI_IRQ_NOTIFY.reset();
@@ -1364,20 +1260,20 @@ mod tests {
             buf[27] = 0x05;
         }
 
-        let mut spill = VecSpill { pushed: 0 };
+        let raw_queue = IsrRawRxQueue::<ISR_RAW_RX_CAP>::new();
         let mut bus = StuckReloadBus {
             regs_status: regs::INT_RX_MASK,
             reload_reads: core::cell::Cell::new(0),
         };
         let bus_ptr: *mut dyn WifiMmioBus = &mut bus;
         // SAFETY: All pointers live for the ISR call.
-        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&mut spill), bus_ptr) };
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), bus_ptr) };
         // SAFETY: `ctx` pointers are valid.
         unsafe {
             wifi_mac_hard_isr(&mut ctx);
         }
 
-        assert_eq!(spill.pushed, 0, "nonzero rx_state frame must not spill");
+        assert_eq!(raw_queue.len(), 0, "nonzero rx_state frame must not queue");
         assert_eq!(WIFI_IRQ_NOTIFY.rx_reload_timeouts(), 1);
         assert!(bus.reload_reads.get() <= ISR_MAX_RX_RELOAD_POLLS + 2);
         WIFI_IRQ_NOTIFY.reset();

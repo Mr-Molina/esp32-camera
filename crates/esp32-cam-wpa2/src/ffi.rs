@@ -1769,25 +1769,30 @@ pub mod driver {
                 return -1;
             }
             let len_usize = len as usize;
+            if ie.is_null() {
+                return -1;
+            }
             if ie_type == 3 {
+                if len_usize > m.appie_3_buf.len() {
+                    return -1;
+                }
                 m.appie_3_len = len_usize;
                 m.appie_3_flag = flag;
-                if !ie.is_null() && len_usize <= m.appie_3_buf.len() {
-                    // JUSTIFICATION: Copying appie_3 payload for mock verification.
-                    // SAFETY: ie is non-null and len_usize bounded by buffer size.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(ie, m.appie_3_buf.as_mut_ptr(), len_usize);
-                    }
+                // JUSTIFICATION: Copying appie_3 payload for mock verification.
+                // SAFETY: ie is non-null and len_usize bounded by buffer size.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ie, m.appie_3_buf.as_mut_ptr(), len_usize);
                 }
             } else if ie_type == 4 {
+                if len_usize > m.appie_4_buf.len() {
+                    return -1;
+                }
                 m.appie_4_len = len_usize;
                 m.appie_4_flag = flag;
-                if !ie.is_null() && len_usize <= m.appie_4_buf.len() {
-                    // JUSTIFICATION: Copying appie_4 payload for mock verification.
-                    // SAFETY: ie is non-null and len_usize bounded by buffer size.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(ie, m.appie_4_buf.as_mut_ptr(), len_usize);
-                    }
+                // JUSTIFICATION: Copying appie_4 payload for mock verification.
+                // SAFETY: ie is non-null and len_usize bounded by buffer size.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ie, m.appie_4_buf.as_mut_ptr(), len_usize);
                 }
             }
             0

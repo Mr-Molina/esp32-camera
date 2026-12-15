@@ -520,6 +520,12 @@ impl<'a> TlsConfig<'a> {
     }
 }
 
+impl Drop for TlsConfig<'_> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.seed_entropy);
+    }
+}
+
 impl fmt::Debug for TlsConfig<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsConfig")

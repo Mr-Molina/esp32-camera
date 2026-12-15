@@ -207,10 +207,6 @@ impl EapTtlsClient {
             send_res?;
             self.tunnel.queue_outgoing_tls();
             self.phase2_sent = true;
-            if self.phase2 != TtlsPhase2::MschapV2 {
-                // PAP and CHAP have no server-to-client mutual auth AVP in RFC 5281.
-                self.phase2_authenticated = true;
-            }
         }
 
         let mut app_rx = self.tunnel.tls.take_app_data();
@@ -339,12 +335,26 @@ impl EapTtlsClient {
         Ok(out)
     }
 
+    /// Record receipt of the outer `EapCode::Success` packet.
+    ///
+    /// For PAP and CHAP (which have no server-to-client mutual auth AVP in RFC 5281),
+    /// authentication is only completed once Phase-2 credentials have been sent and
+    /// `EapCode::Success` is received.
+    pub fn on_eap_success(&mut self) {
+        if self.tunnel.tls.is_established()
+            && self.phase2_sent
+            && self.phase2 != TtlsPhase2::MschapV2
+        {
+            self.phase2_authenticated = true;
+        }
+    }
+
     pub fn is_established(&self) -> bool {
         self.tunnel.tls.is_established()
     }
 
     /// Returns `true` only after TLS establishment and Phase-2 authentication (including
-    /// MS-CHAP2-Success verification when using `TtlsPhase2::MschapV2`).
+    /// `on_eap_success()` for PAP/CHAP or MS-CHAP2-Success verification for `TtlsPhase2::MschapV2`).
     pub fn is_authenticated(&self) -> bool {
         self.tunnel.tls.is_established() && self.phase2_authenticated
     }

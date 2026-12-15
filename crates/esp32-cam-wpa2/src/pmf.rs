@@ -10,8 +10,8 @@ pub const MMIE_ELEMENT_ID: u8 = 76;
 /// Maximum valid 48-bit IGTK Packet Number (`2^48 - 1`).
 const MAX_IPN: u64 = 0x0000_FFFF_FFFF_FFFF;
 
-/// Maximum BIP AAD size supported on the stack (`20` bytes header + mgmt body).
-const MAX_BIP_AAD_LEN: usize = 512;
+/// Maximum BIP AAD size supported on the stack (`20` bytes header + max 802.11 mgmt body + MMIE).
+const MAX_BIP_AAD_LEN: usize = 2400;
 
 /// IEEE 802.11w PMF policy configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

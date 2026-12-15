@@ -158,7 +158,7 @@ impl PeapClient {
         if inner.len() >= 7 && inner[0] == 0x21 {
             return self.handle_tlv_payload(0, &inner[1..]);
         }
-        if !inner.is_empty() && inner[0] == u8::from(EapType::Identity) {
+        if inner.len() == 1 && inner[0] == u8::from(EapType::Identity) {
             if self.phase != PeapPhase::InnerAuth {
                 return Err(EapError::AuthenticationFailed);
             }

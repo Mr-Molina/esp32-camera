@@ -21,42 +21,32 @@ pub use self::upstream_bindings::include;
 /// `libcoexist` feature enabled.
 #[cfg(all(target_arch = "xtensa", feature = "libcoexist"))]
 pub mod coexist_ffi {
-    use crate::include::esp_coex_prefer_t;
+    pub use crate::include::{
+        coex_bt_request, coex_init, coex_pre_init, coex_preference_set, coex_wifi_request,
+        esp_coex_adapter_register,
+    };
 
     extern "C" {
         /// Initializes the binary coexistence core.
         ///
         /// # Safety
-        /// Must be called once during single-threaded radio initialization
-        /// before any `coex_preference_set`, `coex_wifi_request`, or
-        /// `coex_bt_request` call. Not re-entrant.
+        /// - `esp_coex_adapter_register()` must have been called with a valid,
+        ///   static `coex_adapter_funcs_t` table (otherwise `g_coa_funcs_p` is
+        ///   null and dereferenced inside `libcoexist.a`).
+        /// - `coex_pre_init()` must have succeeded prior to calling this
+        ///   function.
+        /// - Must be called once during single-threaded radio initialization
+        ///   before any `coex_preference_set`, `coex_wifi_request`, or
+        ///   `coex_bt_request` call. Not re-entrant.
         pub fn coex_core_init() -> i32;
-
-        /// Sets the runtime coexistence preference (`0` = Wi-Fi, `1` = BT, `2` = Balance).
-        ///
-        /// # Safety
-        /// `coex_core_init` must have succeeded before calling this function,
-        /// `prefer` must be a valid `esp_coex_prefer_t` discriminant (`0..=2`),
-        /// and calls must be externally serialized (not re-entrant).
-        pub fn coex_preference_set(prefer: esp_coex_prefer_t) -> i32;
-
-        /// Requests a coexistence RF slot for Wi-Fi.
-        ///
-        /// # Safety
-        /// `coex_core_init` must have succeeded before calling this function,
-        /// `event` must be a valid ESP-IDF coexistence event ID, and calls must
-        /// respect the binary coexistence core's non-reentrant state machine.
-        pub fn coex_wifi_request(event: u32, latency: u32, duration: u32) -> i32;
-
-        /// Requests a coexistence RF slot for Bluetooth.
-        ///
-        /// # Safety
-        /// `coex_core_init` must have succeeded before calling this function,
-        /// `event` must be a valid ESP-IDF coexistence event ID, and calls must
-        /// respect the binary coexistence core's non-reentrant state machine.
-        pub fn coex_bt_request(event: u32, latency: u32, duration: u32) -> i32;
     }
 }
+
+/// No-op `btdm_rf_bb_reg_init` shim when `libcoexist` is enabled without `btdm`
+/// so standalone `libcoexist.a` links cleanly without pulling in BTDM archives.
+#[cfg(all(target_arch = "xtensa", feature = "libcoexist", not(feature = "btdm")))]
+#[no_mangle]
+pub extern "C" fn btdm_rf_bb_reg_init() {}
 
 /// Non-`Copy` wrapper around [`include::esp_now_peer_info_t`] that zeroizes the
 /// 16-byte ESP-NOW Local Master Key (`lmk`) on drop via volatile writes.
@@ -75,11 +65,28 @@ impl ZeroizingEspNowPeerInfo {
         Self(unsafe { core::mem::zeroed() })
     }
 
-    /// Wraps an existing [`include::esp_now_peer_info_t`] so its `lmk` key
-    /// material is scrubbed when dropped.
-    #[must_use]
-    pub const fn new(inner: include::esp_now_peer_info_t) -> Self {
-        Self(inner)
+    /// Initializes a [`ZeroizingEspNowPeerInfo`] in place inside `slot` without
+    /// copying an intermediate `esp_now_peer_info_t` (and its `lmk` key) on
+    /// the caller's stack.
+    pub fn init_in_place(
+        slot: &mut core::mem::MaybeUninit<Self>,
+        init: impl FnOnce(&mut include::esp_now_peer_info_t),
+    ) -> &mut Self {
+        let ptr = slot.as_mut_ptr();
+        // JUSTIFICATION: Zero-initializes `ZeroizingEspNowPeerInfo` in place
+        // before passing `&mut esp_now_peer_info_t` to `init` to avoid `Copy` stack leaks.
+        // SAFETY: `ptr` is valid for writes of `Self`, and all-zero bits are
+        // valid for `esp_now_peer_info_t`.
+        unsafe {
+            core::ptr::write_bytes(ptr, 0, 1);
+            init(&mut (*ptr).0);
+            slot.assume_init_mut()
+        }
+    }
+
+    /// Writes the 16-byte ESP-NOW Local Master Key (`lmk`) in place.
+    pub fn set_lmk(&mut self, lmk: &[u8; 16]) {
+        self.0.lmk.copy_from_slice(lmk);
     }
 
     /// Returns a const C FFI pointer to the underlying peer info struct.
@@ -169,11 +176,10 @@ mod tests {
 
     #[test]
     fn zeroizing_esp_now_peer_info_scrubs_lmk_on_drop() {
-        let mut slot = core::mem::MaybeUninit::new(ZeroizingEspNowPeerInfo::zeroed());
-        // JUSTIFICATION: Initializes test wrapper in place so post-drop bytes can be inspected.
-        // SAFETY: `slot` was initialized with `ZeroizingEspNowPeerInfo::zeroed()`.
-        let peer_ref = unsafe { slot.assume_init_mut() };
-        peer_ref.as_mut().lmk = [0xA5; 16];
+        let mut slot = core::mem::MaybeUninit::uninit();
+        let peer_ref = ZeroizingEspNowPeerInfo::init_in_place(&mut slot, |peer| {
+            peer.lmk = [0xA5; 16];
+        });
         assert_eq!(peer_ref.as_ref().lmk, [0xA5; 16]);
         // JUSTIFICATION: Invokes `Drop` deterministically before inspecting storage bytes.
         // SAFETY: `slot` is initialized and will not be dropped again.

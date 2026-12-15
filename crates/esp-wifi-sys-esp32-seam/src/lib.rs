@@ -21,41 +21,61 @@ pub use self::upstream_bindings::include;
 /// `libcoexist` feature enabled.
 #[cfg(all(target_arch = "xtensa", feature = "libcoexist"))]
 pub mod coexist_ffi {
-    use crate::include::esp_coex_prefer_t;
+    pub use crate::include::{
+        coex_bt_request, coex_init, coex_pre_init, coex_preference_set, coex_wifi_request,
+        esp_coex_adapter_register,
+    };
 
     extern "C" {
         /// Initializes the binary coexistence core.
         ///
         /// # Safety
         /// Must be called once during single-threaded radio initialization
-        /// before any `coex_preference_set`, `coex_wifi_request`, or
-        /// `coex_bt_request` call. Not re-entrant.
+        /// after `esp_coex_adapter_register()` has registered a valid
+        /// `coex_adapter_funcs_t` table (so `g_coa_funcs_p` is non-null) and
+        /// `coex_pre_init()` has succeeded, before any `coex_preference_set`,
+        /// `coex_wifi_request`, or `coex_bt_request` call. Not re-entrant.
         pub fn coex_core_init() -> i32;
-
-        /// Sets the runtime coexistence preference (`0` = Wi-Fi, `1` = BT, `2` = Balance).
-        ///
-        /// # Safety
-        /// `coex_core_init` must have succeeded before calling this function,
-        /// `prefer` must be a valid `esp_coex_prefer_t` discriminant (`0..=2`),
-        /// and calls must be externally serialized (not re-entrant).
-        pub fn coex_preference_set(prefer: esp_coex_prefer_t) -> i32;
-
-        /// Requests a coexistence RF slot for Wi-Fi.
-        ///
-        /// # Safety
-        /// `coex_core_init` must have succeeded before calling this function,
-        /// `event` must be a valid ESP-IDF coexistence event ID, and calls must
-        /// respect the binary coexistence core's non-reentrant state machine.
-        pub fn coex_wifi_request(event: u32, latency: u32, duration: u32) -> i32;
-
-        /// Requests a coexistence RF slot for Bluetooth.
-        ///
-        /// # Safety
-        /// `coex_core_init` must have succeeded before calling this function,
-        /// `event` must be a valid ESP-IDF coexistence event ID, and calls must
-        /// respect the binary coexistence core's non-reentrant state machine.
-        pub fn coex_bt_request(event: u32, latency: u32, duration: u32) -> i32;
     }
+
+    /// Registers the coexistence adapter function table and initializes
+    /// `libcoexist` via `coex_pre_init()` and `coex_init()`.
+    ///
+    /// # Safety
+    /// `funcs` must be a valid, non-null pointer to an initialized
+    /// `coex_adapter_funcs_t` struct that remains valid for the lifetime of
+    /// coexistence operation. Must be called once during single-threaded
+    /// radio initialization.
+    pub unsafe fn coex_init_checked(
+        funcs: *mut crate::include::coex_adapter_funcs_t,
+    ) -> Result<(), crate::include::esp_err_t> {
+        if funcs.is_null() {
+            return Err(-1);
+        }
+        // SAFETY: Caller guarantees `funcs` points to a valid, initialized
+        // `coex_adapter_funcs_t` table with static/radio lifetime.
+        let reg_err = unsafe { esp_coex_adapter_register(funcs) };
+        if reg_err != 0 {
+            return Err(reg_err);
+        }
+        // SAFETY: `esp_coex_adapter_register` succeeded; single-threaded init.
+        let pre_err = unsafe { coex_pre_init() };
+        if pre_err != 0 {
+            return Err(pre_err);
+        }
+        // SAFETY: `esp_coex_adapter_register` and `coex_pre_init` succeeded.
+        let init_err = unsafe { coex_init() };
+        if init_err != 0 {
+            return Err(init_err);
+        }
+        Ok(())
+    }
+
+    /// No-op shim for `btdm_rf_bb_reg_init` when `libcoexist` is enabled
+    /// without `btdm` (which otherwise provides it via `libbtdm_app.a`).
+    #[cfg(not(feature = "btdm"))]
+    #[no_mangle]
+    pub extern "C" fn btdm_rf_bb_reg_init() {}
 }
 
 /// Non-`Copy` wrapper around [`include::esp_now_peer_info_t`] that zeroizes the

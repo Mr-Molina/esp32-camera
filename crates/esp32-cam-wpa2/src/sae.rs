@@ -456,41 +456,53 @@ fn scalar_mul(k: U256, p: EcPoint) -> Option<EcPoint> {
 }
 
 /// RFC 5869 `HKDF-Expand` with HMAC-SHA256 (`1`-byte counter, no NUL suffix).
-fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8], out: &mut [u8]) {
+fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8], out: &mut [u8]) -> Result<(), SaeError> {
+    if out.len() > 255 * 32 {
+        return Err(SaeError::PweDerivationFailed);
+    }
     let mut prev = [0u8; 32];
     let mut prev_len = 0usize;
     let mut written = 0usize;
-    let mut ctr = 1u8;
-    while written < out.len() && ctr < 255 {
+    for ctr in 1u8..=255 {
+        if written >= out.len() {
+            break;
+        }
         let ctr_buf = [ctr];
-        let block = hmac_sha256_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
+        let mut block = hmac_sha256_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
         let take = (out.len() - written).min(32);
         out[written..written + take].copy_from_slice(&block[..take]);
         prev = block;
+        zeroize_bytes(&mut block);
         prev_len = 32;
         written += take;
-        ctr += 1;
     }
     zeroize_bytes(&mut prev);
+    Ok(())
 }
 
 /// RFC 5869 `HKDF-Expand` with HMAC-SHA384 (`1`-byte counter, no NUL suffix).
-fn hkdf_expand_sha384(prk: &[u8; 48], info: &[u8], out: &mut [u8]) {
+fn hkdf_expand_sha384(prk: &[u8; 48], info: &[u8], out: &mut [u8]) -> Result<(), SaeError> {
+    if out.len() > 255 * 48 {
+        return Err(SaeError::PweDerivationFailed);
+    }
     let mut prev = [0u8; 48];
     let mut prev_len = 0usize;
     let mut written = 0usize;
-    let mut ctr = 1u8;
-    while written < out.len() && ctr < 255 {
+    for ctr in 1u8..=255 {
+        if written >= out.len() {
+            break;
+        }
         let ctr_buf = [ctr];
-        let block = hmac_sha384_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
+        let mut block = hmac_sha384_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
         let take = (out.len() - written).min(48);
         out[written..written + take].copy_from_slice(&block[..take]);
         prev = block;
+        zeroize_bytes(&mut block);
         prev_len = 48;
         written += take;
-        ctr += 1;
     }
     zeroize_bytes(&mut prev);
+    Ok(())
 }
 
 /// Derives the P-256 Password Element Token (`PT`) via WPA3-SAE H2E
@@ -504,8 +516,8 @@ pub fn derive_pt_h2e(
     let mut pwd_seed = hmac_sha256_vector(ssid, &[password, id_slice]);
     let mut val1 = [0u8; 48];
     let mut val2 = [0u8; 48];
-    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1);
-    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2);
+    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1)?;
+    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2)?;
     zeroize_bytes(&mut pwd_seed);
 
     let u1 = reduce_48_mod_p256(&val1);
@@ -565,8 +577,8 @@ pub fn derive_pt_h2e_p384(
     let mut pwd_seed = hmac_sha384_vector(ssid, &[password, id_slice]);
     let mut val1 = [0u8; 72];
     let mut val2 = [0u8; 72];
-    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1);
-    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2);
+    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1)?;
+    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2)?;
     zeroize_bytes(&mut pwd_seed);
 
     let u1 = reduce_72_mod_p384(&val1);

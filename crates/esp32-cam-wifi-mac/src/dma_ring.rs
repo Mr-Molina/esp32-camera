@@ -179,6 +179,28 @@ pub struct WifiRxCtrl {
 }
 
 impl WifiRxCtrl {
+    /// Returns a zeroed [`WifiRxCtrl`] for static ring-buffer initialization.
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            rssi: 0,
+            rate: 0,
+            sig_mode: 0,
+            mcs: 0,
+            cwb: false,
+            aggregation: false,
+            sgi: false,
+            noise_floor: 0,
+            ampdu_cnt: 0,
+            channel: 0,
+            secondary_channel: 0,
+            timestamp_us: 0,
+            ant: 0,
+            sig_len: 0,
+            rx_state: 0,
+        }
+    }
+
     /// Parses a `WifiRxCtrl` header from an array of seven 32-bit words (28 bytes).
     ///
     /// The bitfield layout corresponds to the reverse-engineered ESP32 `libpp.a`

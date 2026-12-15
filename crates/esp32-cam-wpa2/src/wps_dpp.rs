@@ -489,6 +489,7 @@ pub struct WpsEnrollee {
     r_hash2: [u8; 32],
     last_tx: [u8; 512],
     last_tx_len: usize,
+    iv_counter: u32,
     state: EnrolleeState,
 }
 
@@ -557,8 +558,22 @@ impl WpsEnrollee {
             r_hash2: [0u8; 32],
             last_tx: [0u8; 512],
             last_tx_len: 0,
+            iv_counter: 0,
             state: EnrolleeState::Init,
         })
+    }
+
+    fn next_cbc_iv(&mut self, label: &[u8]) -> [u8; 16] {
+        self.iv_counter = self.iv_counter.wrapping_add(1);
+        let ctr = self.iv_counter.to_be_bytes();
+        let mut h = hmac_sha256_vector(
+            &self.priv_key,
+            &[label, &ctr, &self.e_nonce, &self.r_nonce, &self.auth_key],
+        );
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&h[..16]);
+        zeroize_bytes(&mut h);
+        iv
     }
 
     /// Builds WPS M1 message.
@@ -617,7 +632,7 @@ impl WpsEnrollee {
     fn on_m2(&mut self, msg: &[u8], out: &mut [u8]) -> Result<WpsStep, WpsError> {
         let r_nonce = find_tlv(msg, ATTR_REGISTRAR_NONCE).ok_or(WpsError::MissingAttribute)?;
         let r_pub = find_tlv(msg, ATTR_PUBLIC_KEY).ok_or(WpsError::MissingAttribute)?;
-        if r_nonce.len() != 16 || r_pub.len() != 192 {
+        if r_nonce.len() != 16 || r_pub.len() != 192 || ct_eq(r_nonce, &self.e_nonce) {
             return Err(WpsError::InvalidMessage);
         }
         let mut r_nonce_arr = [0u8; 16];
@@ -711,12 +726,14 @@ impl WpsEnrollee {
         let mut inner = [0u8; 64];
         let mut ioff = 0;
         let mut enc_out = [0u8; 128];
+        let mut iv = self.next_cbc_iv(b"wps_m5_iv");
         let enc_res = (|| -> Result<usize, WpsError> {
             put_tlv(&mut inner, &mut ioff, ATTR_E_SNONCE1, &self.e_s1)?;
             let kwa = compute_wps_auth(&self.auth_key, &[], &inner[..ioff]);
             put_tlv(&mut inner, &mut ioff, ATTR_KEY_WRAP_AUTH, &kwa)?;
-            aes_cbc_encrypt_pkcs7(&self.kwk, &self.e_nonce, &inner[..ioff], &mut enc_out)
+            aes_cbc_encrypt_pkcs7(&self.kwk, &iv, &inner[..ioff], &mut enc_out)
         })();
+        zeroize_bytes(&mut iv);
         zeroize_bytes(&mut inner);
         let elen = enc_res?;
 
@@ -756,12 +773,14 @@ impl WpsEnrollee {
         let mut inner = [0u8; 64];
         let mut ioff = 0;
         let mut enc_out = [0u8; 128];
+        let mut iv = self.next_cbc_iv(b"wps_m7_iv");
         let enc_res = (|| -> Result<usize, WpsError> {
             put_tlv(&mut inner, &mut ioff, ATTR_E_SNONCE2, &self.e_s2)?;
             let kwa = compute_wps_auth(&self.auth_key, &[], &inner[..ioff]);
             put_tlv(&mut inner, &mut ioff, ATTR_KEY_WRAP_AUTH, &kwa)?;
-            aes_cbc_encrypt_pkcs7(&self.kwk, &self.r_nonce, &inner[..ioff], &mut enc_out)
+            aes_cbc_encrypt_pkcs7(&self.kwk, &iv, &inner[..ioff], &mut enc_out)
         })();
+        zeroize_bytes(&mut iv);
         zeroize_bytes(&mut inner);
         let elen = enc_res?;
 
