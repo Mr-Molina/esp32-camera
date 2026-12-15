@@ -356,7 +356,7 @@ mod tests {
             capacity: 4,
         })
         .expect("neighbor");
-        topo.elect_root_or_attach().expect("attach");
+        let _ = topo.elect_root_or_attach().expect("attach");
         topo.add_descendant(child_mac, child_mac)
             .expect("descendant");
 

@@ -520,13 +520,19 @@ pub fn derive_pt_h2e(
     hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2)?;
     zeroize_bytes(&mut pwd_seed);
 
-    let u1 = reduce_48_mod_p256(&val1);
-    let u2 = reduce_48_mod_p256(&val2);
+    let mut u1 = reduce_48_mod_p256(&val1);
+    let mut u2 = reduce_48_mod_p256(&val2);
     zeroize_bytes(&mut val1);
     zeroize_bytes(&mut val2);
 
-    let p1 = map_to_curve_simple_swu_p256(&u1.to_be_bytes());
-    let p2 = map_to_curve_simple_swu_p256(&u2.to_be_bytes());
+    let mut u1_bytes = u1.to_be_bytes();
+    let mut u2_bytes = u2.to_be_bytes();
+    u1.zeroize();
+    u2.zeroize();
+    let p1 = map_to_curve_simple_swu_p256(&u1_bytes);
+    let p2 = map_to_curve_simple_swu_p256(&u2_bytes);
+    zeroize_bytes(&mut u1_bytes);
+    zeroize_bytes(&mut u2_bytes);
     let sum = JacobianPoint::from_affine(p1).add(JacobianPoint::from_affine(p2));
     sum.to_affine().ok_or(SaeError::PweDerivationFailed)
 }
@@ -581,13 +587,19 @@ pub fn derive_pt_h2e_p384(
     hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2)?;
     zeroize_bytes(&mut pwd_seed);
 
-    let u1 = reduce_72_mod_p384(&val1);
-    let u2 = reduce_72_mod_p384(&val2);
+    let mut u1 = reduce_72_mod_p384(&val1);
+    let mut u2 = reduce_72_mod_p384(&val2);
     zeroize_bytes(&mut val1);
     zeroize_bytes(&mut val2);
 
-    let p1 = map_to_curve_simple_swu_p384(&u1.to_be_bytes());
-    let p2 = map_to_curve_simple_swu_p384(&u2.to_be_bytes());
+    let mut u1_bytes = u1.to_be_bytes();
+    let mut u2_bytes = u2.to_be_bytes();
+    u1.zeroize();
+    u2.zeroize();
+    let p1 = map_to_curve_simple_swu_p384(&u1_bytes);
+    let p2 = map_to_curve_simple_swu_p384(&u2_bytes);
+    zeroize_bytes(&mut u1_bytes);
+    zeroize_bytes(&mut u2_bytes);
     let sum = JacobianPoint384::from_affine(p1).add(JacobianPoint384::from_affine(p2));
     sum.to_affine().ok_or(SaeError::PweDerivationFailed)
 }
@@ -915,6 +927,10 @@ const P384_N: U384 = U384([
 impl U384 {
     const ZERO: Self = Self([0; 6]);
     const ONE: Self = Self([1, 0, 0, 0, 0, 0]);
+
+    fn zeroize(&mut self) {
+        zeroize_u64s(&mut self.0);
+    }
 
     fn from_be_bytes(bytes: &[u8; 48]) -> Self {
         let mut limbs = [0u64; 6];
@@ -1435,21 +1451,38 @@ impl SaeState {
         if self.phase != SaePhase::Init {
             return Err(SaeError::InvalidState);
         }
-        let rand = parse_nonzero_scalar(rand_bytes)?;
-        let mask = parse_nonzero_scalar(mask_bytes)?;
+        let mut rand = parse_nonzero_scalar(rand_bytes)?;
+        let mut mask = match parse_nonzero_scalar(mask_bytes) {
+            Ok(m) => m,
+            Err(err) => {
+                rand.zeroize();
+                return Err(err);
+            }
+        };
         let scalar = rand.add_mod(mask, P256_Q);
         if scalar.ct_is_zero() == 1 || scalar.ct_eq(U256::ONE) == 1 {
+            rand.zeroize();
+            mask.zeroize();
             return Err(SaeError::InvalidScalar);
         }
 
         // element = -(mask * PWE) = (q - mask) * PWE
-        let neg_mask = P256_Q.sub_mod(mask, P256_Q);
-        let element = scalar_mul(neg_mask, self.pwe).ok_or(SaeError::InvalidScalar)?;
+        let mut neg_mask = P256_Q.sub_mod(mask, P256_Q);
+        let Some(element) = scalar_mul(neg_mask, self.pwe) else {
+            rand.zeroize();
+            mask.zeroize();
+            neg_mask.zeroize();
+            return Err(SaeError::InvalidScalar);
+        };
 
         self.rand = rand;
         self.own_scalar = scalar;
         self.own_element = element;
         self.phase = SaePhase::Committed;
+
+        rand.zeroize();
+        mask.zeroize();
+        neg_mask.zeroize();
 
         Ok(SaeCommit {
             scalar: scalar.to_be_bytes(),

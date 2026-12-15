@@ -786,14 +786,24 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
 
     /// Arms a pinned circular descriptor ring in-place, linking descriptor
     /// addresses and assigning buffer pointers.
-    pub fn arm_ring_pinned(self: Pin<&mut Self>) -> Result<(), DmaRingError> {
+    ///
+    /// # Safety
+    ///
+    /// Pinning guarantees address stability until `self` is dropped, but
+    /// `WifiRxRing` does not own the MAC MMIO peripheral and cannot halt RX DMA
+    /// on drop. The caller MUST guarantee that hardware RX DMA is halted and
+    /// quiescent before `self` is dropped, or that `self` has `'static`
+    /// lifetime.
+    // JUSTIFICATION: Hardware RX DMA requires self-referential physical ring
+    // addresses that remain live until hardware RX DMA is explicitly halted.
+    pub unsafe fn arm_ring_pinned(self: Pin<&mut Self>) -> Result<(), DmaRingError> {
         // JUSTIFICATION: `arm_ring` initializes internal self-referential DMA
         // pointers in-place; `self: Pin<&mut Self>` enforces address stability.
         // SAFETY: `arm_ring` never moves `self` out of its pinned location.
         let this = unsafe { self.get_unchecked_mut() };
-        // JUSTIFICATION: Pinning guarantees `this` will not be relocated while
-        // hardware DMA holds pointers to its descriptors and buffers.
-        // SAFETY: Caller pinned `self` via `Pin<&mut Self>`.
+        // JUSTIFICATION: Caller guarantees both pinned address stability and
+        // that hardware RX DMA will be halted before `self` is dropped.
+        // SAFETY: Caller upheld `arm_ring_pinned` safety contract.
         unsafe { this.arm_ring() }
     }
 
@@ -906,6 +916,37 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
         self.tail = N - 1;
         self.armed = true;
         Ok(())
+    }
+
+    /// Disarms the RX DMA ring after hardware RX DMA has been halted/clock-gated.
+    ///
+    /// Clears `OWNER_HW`, `EOF_BIT`, and `next_desc` on all descriptors and marks
+    /// the ring as unarmed so a subsequent [`Self::arm_ring`] call can re-arm it.
+    ///
+    /// # Safety
+    ///
+    /// Caller MUST guarantee that hardware RX DMA is halted or clock-gated
+    /// before calling this method so no DMA engine concurrently reads or writes
+    /// the descriptors.
+    pub(crate) unsafe fn disarm(&mut self) {
+        let clear_mask = !(WifiRxDmaDesc::OWNER_HW | WifiRxDmaDesc::EOF_BIT);
+        for i in 0..N {
+            let dptr = self.desc_ptr(i);
+            let word0 = self.read_desc_word0(i) & clear_mask;
+            // JUSTIFICATION: Hardware RX DMA is halted; volatile writes clear
+            // descriptor ownership, EOF flag, and next-descriptor link before
+            // re-arming or shutdown completes.
+            // SAFETY: `i < N`; `dptr` points to valid, 4-byte aligned descriptor `i`,
+            // and caller guarantees hardware RX DMA is halted.
+            unsafe {
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), word0);
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).next_desc), 0);
+            }
+        }
+        dma_release_barrier();
+        self.head = 0;
+        self.tail = 0;
+        self.armed = false;
     }
 
     /// Returns `true` if the ring has been armed.
@@ -1290,10 +1331,13 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     /// null-terminated tail when hardware RX DMA (`hw_rx_next_addr`) is no
     /// longer parked at `self.head` and a downstream slot holds `EOF_BIT == 1`.
     // DEVIATION R5-1: File-wide assertion ratio in dma_ring.rs is below 2.0 because S-5 forbids modifying untouched functions. Approved by Jose Molina on 2026-12-14.
-    pub(crate) fn recycle_skipped_non_eof_head(
+    pub(crate) fn recycle_skipped_non_eof_head<F>(
         &mut self,
-        hw_rx_next_addr: u32,
-    ) -> Result<bool, DmaRingError> {
+        mut read_rx_next_dscr: F,
+    ) -> Result<bool, DmaRingError>
+    where
+        F: FnMut() -> u32,
+    {
         ensure_dma(
             self.armed && N > 1 && self.head < N && self.tail < N,
             DmaRingError::NotArmed,
@@ -1302,8 +1346,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             (RX_CTRL_LEN..=MAX_DMA_BUF_LEN).contains(&BUF_LEN) && (BUF_LEN & 0x3) == 0,
             DmaRingError::InvalidAlignment,
         )?;
-        if hw_rx_next_addr == self.head_desc_addr() || !self.has_downstream_eof_behind_empty_head()
-        {
+        if !self.has_downstream_eof_behind_empty_head() {
             return Ok(false);
         }
 
@@ -1313,18 +1356,50 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
         // DEVIATION R9-2: UnsafeCell DMA descriptor slot lookup returns a 4-byte-aligned raw pointer. Approved by Jose Molina on 2026-12-14.
         let dptr = self.desc_ptr(curr);
         let curr_addr = dptr as usize as u32;
-        // JUSTIFICATION: Null-terminate `curr` and preserve clean `OWNER_HW`
-        // capacity word before linking `curr` onto the former null tail.
-        // SAFETY: `curr < N`, `hw_rx_next_addr != curr_addr`, and `dptr` is 4-byte aligned.
-        // DEVIATION R9-1: Volatile DMA descriptor writes require unsafe. Approved by Jose Molina on 2026-12-14.
-        unsafe {
-            ptr::write_volatile(ptr::addr_of_mut!((*dptr).next_desc), 0);
-            dma_release_barrier();
-            ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), armed_word0);
+        if read_rx_next_dscr() == self.head_desc_addr() {
+            return Ok(false);
         }
-        dma_release_barrier();
 
-        crate::phy_bridge::with_mmio_rmw_lock(|| {
+        let recycled = crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let live_rx_next = read_rx_next_dscr();
+            let live_word0 = self.read_desc_word0(curr);
+            if live_rx_next == curr_addr || (live_word0 & WifiRxDmaDesc::EOF_BIT) != 0 {
+                return false;
+            }
+
+            // Scrub `RX_CTRL_LEN` bytes of `buffers[curr]` so stale `rx_ctrl`
+            // metadata cannot leak into a recycled descriptor.
+            const CTRL_WORDS: usize = RX_CTRL_LEN / 4;
+            // JUSTIFICATION: Volatile 32-bit word scrubbing prevents dead-store
+            // elimination of `rx_ctrl` sanitization before re-arming `curr`.
+            // SAFETY: `curr < N`, `DmaBuffer<BUF_LEN>` is `#[repr(C, align(4))]`,
+            // `RX_CTRL_LEN <= BUF_LEN` is verified above, and `live_rx_next != curr_addr`
+            // with `EOF_BIT == 0` was just re-verified under `with_mmio_rmw_lock`.
+            // DEVIATION R9-1: Volatile DMA buffer writes require unsafe. Approved by Jose Molina on 2026-12-14.
+            unsafe {
+                let wptr = self
+                    .buffers
+                    .get()
+                    .cast::<DmaBuffer<BUF_LEN>>()
+                    .add(curr)
+                    .cast::<u32>();
+                for w in 0..CTRL_WORDS {
+                    ptr::write_volatile(wptr.add(w), 0u32);
+                }
+            }
+            dma_release_barrier();
+
+            // JUSTIFICATION: Null-terminate `curr` and preserve clean `OWNER_HW`
+            // capacity word before linking `curr` onto the former null tail.
+            // SAFETY: `curr < N`, `live_rx_next != curr_addr`, and `dptr` is 4-byte aligned.
+            // DEVIATION R9-1: Volatile DMA descriptor writes require unsafe. Approved by Jose Molina on 2026-12-14.
+            unsafe {
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).next_desc), 0);
+                dma_release_barrier();
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), armed_word0);
+            }
+            dma_release_barrier();
+
             if self.tail != curr {
                 // DEVIATION R9-2: UnsafeCell tail DMA descriptor lookup returns a 4-byte-aligned raw pointer. Approved by Jose Molina on 2026-12-14.
                 let tail_ptr = self.desc_ptr(self.tail);
@@ -1338,8 +1413,9 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
                 self.tail = curr;
             }
             self.head = (curr + 1) % N;
+            true
         });
-        Ok(true)
+        Ok(recycled)
     }
 
     /// Simulates hardware DMA writing a completed RX frame into descriptor `idx`.
@@ -1439,14 +1515,27 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
     }
 
     /// Prepares a pinned TX slot for transmission.
-    pub fn tx_prepare_pinned(self: Pin<&mut Self>, mpdu: &[u8]) -> Result<u32, DmaRingError> {
+    ///
+    /// # Safety
+    ///
+    /// Pinning guarantees address stability until `self` is dropped, but
+    /// `WifiTxSlot` does not own the MAC MMIO peripheral and cannot halt TX DMA
+    /// on drop. The caller MUST guarantee that `self` is not dropped while
+    /// hardware TX DMA is in flight (e.g. by halting/draining TX DMA first or
+    /// keeping `self` `'static`).
+    // JUSTIFICATION: Hardware TX DMA requires stable physical descriptor and
+    // buffer addresses until hardware TX DMA completes or is halted.
+    pub unsafe fn tx_prepare_pinned(
+        self: Pin<&mut Self>,
+        mpdu: &[u8],
+    ) -> Result<u32, DmaRingError> {
         // JUSTIFICATION: `tx_prepare` writes payload and arms descriptor
         // in-place; `self: Pin<&mut Self>` enforces address stability.
         // SAFETY: `tx_prepare` never relocates `self`.
         let this = unsafe { self.get_unchecked_mut() };
-        // JUSTIFICATION: Pinning guarantees `this` stays at a stable physical
-        // address while the armed TX descriptor is owned by DMA.
-        // SAFETY: Caller pinned `self` via `Pin<&mut Self>`.
+        // JUSTIFICATION: Caller guarantees pinned address stability and that
+        // `self` will not be dropped while TX DMA is in flight.
+        // SAFETY: Caller upheld `tx_prepare_pinned` safety contract.
         unsafe { this.tx_prepare(mpdu) }
     }
 
@@ -1650,12 +1739,18 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
     /// Returns an immutable slice of the packet buffer after an Acquire barrier.
     ///
     /// Prefer [`Self::try_buffer_slice`] whenever DMA ownership must be checked.
-    /// Callers using this method must only invoke it while hardware TX DMA is
-    /// quiescent (for example, staged before writing `TX_PLCP0_TRIG_REG` or
-    /// after TX completion/drain).
+    ///
+    /// # Safety
+    ///
+    /// The caller MUST guarantee that hardware TX DMA is quiescent and will not
+    /// concurrently write to `self.buffer` while the returned slice is alive
+    /// (for example, staged before writing `TX_PLCP0_TRIG_REG` or after TX
+    /// completion/drain).
+    // JUSTIFICATION: Shared read of staged TX buffer contents when hardware TX
+    // DMA has not been triggered yet or has already drained.
     #[inline]
     #[must_use]
-    pub fn buffer_slice(&self) -> &[u8] {
+    pub unsafe fn buffer_slice(&self) -> &[u8] {
         dma_acquire_barrier();
         // JUSTIFICATION: Shared read of TX buffer contents ordered by Acquire barrier.
         // SAFETY: `self.buffer` is valid and initialized.
@@ -1881,6 +1976,10 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> WifiTxRing<SLOTS, DESC_PER_
     pub fn slot_descs(&self, slot: crate::regs::HwTxSlot) -> (WifiTxDmaDesc, WifiTxDmaDesc) {
         const {
             assert!(
+                SLOTS >= crate::regs::HwTxSlot::COUNT,
+                "WifiTxRing::slot_descs requires SLOTS >= HwTxSlot::COUNT"
+            );
+            assert!(
                 DESC_PER_SLOT >= 2,
                 "WifiTxRing::slot_descs requires DESC_PER_SLOT >= 2"
             );
@@ -1908,9 +2007,15 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> WifiTxRing<SLOTS, DESC_PER_
     }
 
     /// Returns the physical 32-bit addresses `(desc0, desc1)` of `slot`.
+    ///
+    /// Returns `0` for any descriptor address that fails [`validate_dma_ptr`].
     #[must_use]
     pub fn slot_desc_addrs(&self, slot: crate::regs::HwTxSlot) -> (u32, u32) {
         const {
+            assert!(
+                SLOTS >= crate::regs::HwTxSlot::COUNT,
+                "WifiTxRing::slot_desc_addrs requires SLOTS >= HwTxSlot::COUNT"
+            );
             assert!(
                 DESC_PER_SLOT >= 2,
                 "WifiTxRing::slot_desc_addrs requires DESC_PER_SLOT >= 2"
@@ -1921,7 +2026,9 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> WifiTxRing<SLOTS, DESC_PER_
         // JUSTIFICATION: Pointer arithmetic within `[WifiTxDmaDesc; DESC_PER_SLOT]`.
         // SAFETY: Guaranteed in-bounds by `const { assert!(DESC_PER_SLOT >= 2) }`.
         let d1 = unsafe { base.add(1) };
-        (base as usize as u32, d1 as usize as u32)
+        let addr0 = validate_dma_ptr(base as usize).unwrap_or(0);
+        let addr1 = validate_dma_ptr(d1 as usize).unwrap_or(0);
+        (addr0, addr1)
     }
 }
 
@@ -2014,6 +2121,9 @@ impl Default for WifiDmaBuffers {
 /// [`crate::controller::WifiController`] or borrowed from external
 /// internal-SRAM [`WifiDmaBuffers`].
 pub trait RxRingStorage {
+    /// Returns a raw mutable pointer to the underlying RX DMA ring without
+    /// asserting `&mut` aliasing over the ring storage.
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600>;
     /// Returns a shared reference to the underlying RX DMA ring.
     fn as_rx_ring(&self) -> &WifiRxRing<8, 1600>;
     /// Returns an exclusive reference to the underlying RX DMA ring.
@@ -2021,6 +2131,11 @@ pub trait RxRingStorage {
 }
 
 impl RxRingStorage for WifiRxRing<8, 1600> {
+    #[inline]
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        core::ptr::from_ref(self).cast_mut()
+    }
+
     #[inline]
     fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
         self
@@ -2034,6 +2149,11 @@ impl RxRingStorage for WifiRxRing<8, 1600> {
 
 impl RxRingStorage for &mut WifiRxRing<8, 1600> {
     #[inline]
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        core::ptr::from_ref::<WifiRxRing<8, 1600>>(*self).cast_mut()
+    }
+
+    #[inline]
     fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
         self
     }
@@ -2041,6 +2161,70 @@ impl RxRingStorage for &mut WifiRxRing<8, 1600> {
     #[inline]
     fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
         self
+    }
+}
+
+impl RxRingStorage for UnsafeCell<WifiRxRing<8, 1600>> {
+    #[inline]
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        self.get()
+    }
+
+    #[inline]
+    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
+        // JUSTIFICATION: Caller guarantees `WifiRxRing` is not concurrently
+        // mutated by `wifi_mac_hard_isr` (i.e. `!isr_rx_owned`).
+        // SAFETY: `self.get()` points to valid initialized `WifiRxRing`.
+        unsafe { &*self.get() }
+    }
+
+    #[inline]
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+        self.get_mut()
+    }
+}
+
+/// Raw-pointer handle to an externally allocated [`WifiRxRing<8, 1600>`]
+/// that avoids holding an active `&'a mut` reference across [`WifiController`](crate::controller::WifiController)
+/// while [`wifi_mac_hard_isr`](crate::irq::wifi_mac_hard_isr) owns the ring.
+#[derive(Debug)]
+pub struct ExternalRxRingPtr<'a> {
+    ptr: *mut WifiRxRing<8, 1600>,
+    _marker: core::marker::PhantomData<&'a UnsafeCell<WifiRxRing<8, 1600>>>,
+}
+
+impl<'a> ExternalRxRingPtr<'a> {
+    /// Wraps an externally allocated [`WifiRxRing<8, 1600>`] as a raw pointer.
+    #[inline]
+    #[must_use]
+    pub fn from_mut(ring: &'a mut WifiRxRing<8, 1600>) -> Self {
+        Self {
+            ptr: core::ptr::from_mut(ring),
+            _marker: core::marker::PhantomData,
+        }
+    }
+}
+
+impl RxRingStorage for ExternalRxRingPtr<'_> {
+    #[inline]
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        self.ptr
+    }
+
+    #[inline]
+    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
+        // JUSTIFICATION: Caller guarantees `WifiRxRing` is not concurrently
+        // mutated by `wifi_mac_hard_isr` (i.e. `!isr_rx_owned`).
+        // SAFETY: `self.ptr` was constructed from a valid `'a` `WifiRxRing`.
+        unsafe { &*self.ptr }
+    }
+
+    #[inline]
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+        // JUSTIFICATION: Caller guarantees `WifiRxRing` is not concurrently
+        // mutated by `wifi_mac_hard_isr` (i.e. `!isr_rx_owned`).
+        // SAFETY: `self.ptr` was constructed from a valid `'a` `WifiRxRing`.
+        unsafe { &mut *self.ptr }
     }
 }
 
@@ -2093,7 +2277,7 @@ pub trait WifiDmaStorage {
 pub struct InlineWifiDma;
 
 impl WifiDmaStorage for InlineWifiDma {
-    type RxRing = WifiRxRing<8, 1600>;
+    type RxRing = UnsafeCell<WifiRxRing<8, 1600>>;
     type TxSlot = WifiTxSlot<1600>;
 }
 
@@ -2104,7 +2288,7 @@ impl WifiDmaStorage for InlineWifiDma {
 pub struct ExternalWifiDma<'a>(core::marker::PhantomData<&'a mut WifiDmaBuffers>);
 
 impl<'a> WifiDmaStorage for ExternalWifiDma<'a> {
-    type RxRing = &'a mut WifiRxRing<8, 1600>;
+    type RxRing = ExternalRxRingPtr<'a>;
     type TxSlot = &'a mut WifiTxSlot<1600>;
 }
 
@@ -2211,6 +2395,11 @@ impl<T: 'static> core::ops::DerefMut for DmaBacking<T> {
 }
 
 impl RxRingStorage for DmaBacking<WifiRxRing<8, 1600>> {
+    #[inline]
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        core::ptr::from_ref(&**self).cast_mut()
+    }
+
     #[inline]
     fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
         self
@@ -2475,8 +2664,12 @@ mod tests {
         assert_eq!(d.payload_len(), 9);
         assert_eq!(d.buffer_cap(), 9);
         assert_eq!(d.ctrl, 0xC000_0000 | (9 << 12) | 9);
-        assert_eq!(&slot.buffer_slice()[..5], &payload);
-        assert_eq!(&slot.buffer_slice()[5..9], &[0u8; 4]);
+        // JUSTIFICATION: Simulated host unit test before DMA trigger.
+        // SAFETY: No hardware DMA runs in unit tests.
+        unsafe {
+            assert_eq!(&slot.buffer_slice()[..5], &payload);
+            assert_eq!(&slot.buffer_slice()[5..9], &[0u8; 4]);
+        }
 
         // JUSTIFICATION: Verifying TxBusy guard on in-flight slot.
         // SAFETY: `slot` stays pinned in place.
@@ -2767,6 +2960,9 @@ mod tests {
         // SAFETY: `slot` stays pinned on stack and no real DMA runs.
         assert!(unsafe { slot.tx_prepare(&payload) }.is_ok());
         assert!(slot.try_buffer_slice().is_none());
+        // JUSTIFICATION: Verifying unsafe buffer_slice remains readable while DMA is quiescent in host test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(&unsafe { slot.buffer_slice() }[..4], &payload);
 
         // JUSTIFICATION: Simulated TX completion in host unit test.
         // SAFETY: No hardware DMA is active in unit tests.
@@ -2818,13 +3014,15 @@ mod tests {
         // JUSTIFICATION: Stack-pinned local test value never moved after Pin.
         // SAFETY: `ring` is shadowed and never moved before drop.
         let pinned_ring = unsafe { Pin::new_unchecked(&mut ring) };
-        assert_eq!(pinned_ring.arm_ring_pinned(), Ok(()));
+        // SAFETY: Test-only pinned ring; no hardware DMA is active before drop.
+        assert_eq!(unsafe { pinned_ring.arm_ring_pinned() }, Ok(()));
 
         let mut slot = WifiTxSlot::<256>::new();
         // JUSTIFICATION: Stack-pinned local test value never moved after Pin.
         // SAFETY: `slot` is shadowed and never moved before drop.
         let pinned_slot = unsafe { Pin::new_unchecked(&mut slot) };
-        assert!(pinned_slot.tx_prepare_pinned(&[1, 2, 3, 4]).is_ok());
+        // SAFETY: Test-only pinned slot; no hardware DMA is active before drop.
+        assert!(unsafe { pinned_slot.tx_prepare_pinned(&[1, 2, 3, 4]) }.is_ok());
     }
 
     #[test]
@@ -3119,6 +3317,33 @@ mod tests {
     }
 
     #[test]
+    fn test_tx_ring_slot_descs_and_addrs_all_hw_slots() {
+        let mut ring = WifiTxRing::<6, 3>::new();
+        for slot in crate::regs::HwTxSlot::ALL {
+            assert!(ring.is_slot_ready(slot));
+            // JUSTIFICATION: Stack-pinned local ring for unit test.
+            // SAFETY: `ring` is not moved while prepared.
+            let head_addr = unsafe { ring.prepare_chained(slot, &[0x08; 24], &[0x5A; 16]) }
+                .expect("prepare_chained");
+            let (addr0, addr1) = ring.slot_desc_addrs(slot);
+            assert_ne!(addr0, 0);
+            assert_ne!(addr1, 0);
+            assert_eq!(addr0 & 0x3, 0);
+            assert_eq!(addr1 & 0x3, 0);
+            assert_eq!(head_addr, addr0);
+            let (d0, d1) = ring.slot_descs(slot);
+            assert_eq!(d0.next_desc, addr1);
+            assert_eq!(d1.next_desc, 0);
+            // JUSTIFICATION: Simulated TX completion in host unit test.
+            // SAFETY: No hardware DMA is active.
+            unsafe {
+                ring.mark_slot_completed(slot);
+            }
+            assert!(ring.is_slot_ready(slot));
+        }
+    }
+
+    #[test]
     fn test_wifi_dma_buffers_size_and_init_in_place() {
         assert!(
             core::mem::size_of::<WifiDmaBuffers>() <= 16_384,
@@ -3162,6 +3387,99 @@ mod tests {
         assert_eq!(
             ring.desc(7).expect("desc 7").next_desc,
             ring.base_desc_addr()
+        );
+    }
+
+    #[test]
+    fn test_rx_ring_disarm_clears_descriptors_and_allows_rearm() {
+        let mut ring: WifiRxRing<8, 1600> = WifiRxRing::new();
+        // JUSTIFICATION: Fixed local test ring remains at a stable stack address.
+        // SAFETY: `ring` is not moved or dropped while armed in this host unit test.
+        unsafe {
+            ring.arm_ring().expect("arm_ring");
+        }
+        simulate_hw_rx(
+            &ring,
+            0,
+            WifiRxDmaDesc::EOF_BIT,
+            4,
+            32,
+            0xC4,
+            &[0x08, 0x00, 0x12, 0x34],
+        );
+        assert!(ring.is_armed());
+        assert!(ring.desc(0).expect("desc 0").is_eof());
+        assert_ne!(ring.desc(0).expect("desc 0").next_desc, 0);
+
+        // JUSTIFICATION: No hardware DMA is active in this host unit test.
+        // SAFETY: Test owns `ring` exclusively with no concurrent DMA access.
+        unsafe {
+            ring.disarm();
+        }
+        assert!(!ring.is_armed());
+        for i in 0..8 {
+            let d = ring.desc(i).expect("desc");
+            assert!(!d.is_owner_hw(), "desc {i} OWNER_HW must be cleared");
+            assert!(!d.is_eof(), "desc {i} EOF_BIT must be cleared");
+            assert_eq!(d.next_desc, 0, "desc {i} next_desc must be cleared");
+        }
+
+        // JUSTIFICATION: Fixed local test ring remains at a stable stack address.
+        // SAFETY: `ring` is not moved or dropped while armed in this host unit test.
+        unsafe {
+            ring.arm_ring().expect("re-arm after disarm");
+        }
+        assert!(ring.is_armed());
+        assert!(ring.desc(0).expect("desc 0").is_owner_hw());
+    }
+
+    #[test]
+    fn test_recycle_skipped_non_eof_head_scrubs_ctrl_and_rechecks_toctou() {
+        let mut ring = WifiRxRing::<8, 1600>::new();
+        if let Some(buf0) = ring.raw_buffer_mut(0) {
+            buf0[..RX_CTRL_LEN].fill(0xA5);
+        }
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+
+        // Leave slot 0 empty (`EOF_BIT == 0`) with dirty `rx_ctrl` bytes while slot 1 has `EOF_BIT == 1`.
+        ring.test_inject_hw_rx_frame(1, 32, &[0x08u8; 32]);
+
+        let head_addr = ring.head_desc_addr();
+        let mut calls = 0usize;
+        // Simulate TOCTOU race: first read is downstream, second read (under lock) catches up to `head_addr`.
+        let raced = ring
+            .recycle_skipped_non_eof_head(|| {
+                calls += 1;
+                if calls == 1 {
+                    0x3FF0_0000
+                } else {
+                    head_addr
+                }
+            })
+            .expect("recheck should succeed");
+        assert!(
+            !raced,
+            "Recycling must abort when rx_next_dscr equals curr_addr on lock re-check"
+        );
+        assert_eq!(ring.head_index(), 0);
+        assert_ne!(ring.desc(0).expect("desc 0").next_desc, 0);
+
+        // Now allow recycling to proceed with `rx_next_dscr != curr_addr` and verify `RX_CTRL_LEN` scrub.
+        let recycled = ring
+            .recycle_skipped_non_eof_head(|| 0x3FF0_0000)
+            .expect("recycle should succeed");
+        assert!(recycled);
+        assert_eq!(ring.head_index(), 1);
+        assert_eq!(ring.desc(0).expect("desc 0").next_desc, 0);
+        // SAFETY: Test owns `ring` exclusively with no concurrent DMA access.
+        unsafe {
+            ring.disarm();
+        }
+        let buf0 = ring.raw_buffer_mut(0).expect("buf0");
+        assert!(
+            buf0[..RX_CTRL_LEN].iter().all(|&b| b == 0),
+            "RX_CTRL_LEN bytes of recycled skipped head must be scrubbed to zero"
         );
     }
 }

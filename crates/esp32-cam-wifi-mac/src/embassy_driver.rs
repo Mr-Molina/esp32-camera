@@ -85,7 +85,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for StaNetDevice<'_, C, 
                 return None;
             }
         }
-        let frame = if let Some(spill) = self.rx_spill.as_deref_mut() {
+        let frame = if let Some(spill) = self.rx_spill {
             if let Some(len) = spill.pop(self.spill_staging) {
                 let bounded = len.min(self.spill_staging.len());
                 &mut self.spill_staging[..bounded]
@@ -205,7 +205,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for ApNetDevice<'_, C, B
                 return None;
             }
         }
-        let frame = if let Some(spill) = self.rx_spill.as_deref_mut() {
+        let frame = if let Some(spill) = self.rx_spill {
             if let Some(len) = spill.pop(self.spill_staging) {
                 let bounded = len.min(self.spill_staging.len());
                 &mut self.spill_staging[..bounded]
@@ -507,32 +507,43 @@ mod tests {
         use embassy_net_driver::TxToken as _;
 
         struct SingleSpill {
-            frame: [u8; 64],
-            len: usize,
+            frame: core::cell::UnsafeCell<[u8; 64]>,
+            len: core::sync::atomic::AtomicUsize,
         }
 
+        // SAFETY: SingleSpill is a single-slot SPSC queue synchronized via `len` Acquire/Release.
+        unsafe impl Sync for SingleSpill {}
+
         impl crate::smoltcp_phy::ExternalRxSpillQueue for SingleSpill {
-            fn push(&mut self, frame: &[u8]) -> bool {
-                if self.len != 0 || frame.len() > self.frame.len() {
+            fn push(&self, frame: &[u8]) -> bool {
+                if self.len.load(core::sync::atomic::Ordering::Acquire) != 0 || frame.len() > 64 {
                     return false;
                 }
-                self.frame[..frame.len()].copy_from_slice(frame);
-                self.len = frame.len();
+                // SAFETY: SPSC producer owns `frame` while `len == 0`.
+                unsafe {
+                    (*self.frame.get())[..frame.len()].copy_from_slice(frame);
+                }
+                self.len
+                    .store(frame.len(), core::sync::atomic::Ordering::Release);
                 true
             }
 
-            fn pop(&mut self, out: &mut [u8]) -> Option<usize> {
-                if self.len == 0 {
+            fn pop(&self, out: &mut [u8]) -> Option<usize> {
+                let len = self.len.load(core::sync::atomic::Ordering::Acquire);
+                if len == 0 {
                     return None;
                 }
-                let n = self.len.min(out.len());
-                out[..n].copy_from_slice(&self.frame[..n]);
-                self.len = 0;
+                let n = len.min(out.len());
+                // SAFETY: SPSC consumer owns `frame` while `len != 0`.
+                unsafe {
+                    out[..n].copy_from_slice(&(*self.frame.get())[..n]);
+                }
+                self.len.store(0, core::sync::atomic::Ordering::Release);
                 Some(n)
             }
 
             fn len(&self) -> usize {
-                usize::from(self.len != 0)
+                usize::from(self.len.load(core::sync::atomic::Ordering::Acquire) != 0)
             }
         }
 
@@ -559,17 +570,17 @@ mod tests {
         let waker = make_test_waker(&wakes);
         let mut cx = Context::from_waker(&waker);
 
-        let mut spill = SingleSpill {
-            frame: [0u8; 64],
-            len: 0,
+        let spill = SingleSpill {
+            frame: core::cell::UnsafeCell::new([0u8; 64]),
+            len: core::sync::atomic::AtomicUsize::new(0),
         };
         assert!(crate::smoltcp_phy::ExternalRxSpillQueue::push(
-            &mut spill,
+            &spill,
             &[0xAA, 0xBB, 0xCC, 0xDD]
         ));
 
         let (mut sta_dev, mut ap_dev) = ctrl.split_devices();
-        sta_dev.attach_rx_spill(Some(&mut spill));
+        sta_dev.attach_rx_spill(Some(&spill));
 
         // Re-entering sibling split device methods inside `VifTxToken::consume`
         // must never alias `&mut DriverTxState` or panic.

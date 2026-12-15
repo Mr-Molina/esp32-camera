@@ -876,6 +876,7 @@ pub struct WpsRegistrar {
     e_hash2: [u8; 32],
     last_tx: [u8; 512],
     last_tx_len: usize,
+    iv_counter: u64,
     state: RegistrarState,
 }
 
@@ -945,8 +946,22 @@ impl WpsRegistrar {
             e_hash2: [0u8; 32],
             last_tx: [0u8; 512],
             last_tx_len: 0,
+            iv_counter: 0,
             state: RegistrarState::Init,
         })
+    }
+
+    fn next_cbc_iv(&mut self, label: &[u8]) -> [u8; 16] {
+        self.iv_counter = self.iv_counter.wrapping_add(1);
+        let ctr = self.iv_counter.to_be_bytes();
+        let mut h = hmac_sha256_vector(
+            &self.priv_key,
+            &[label, &ctr, &self.e_nonce, &self.r_nonce, &self.auth_key],
+        );
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&h[..16]);
+        zeroize_bytes(&mut h);
+        iv
     }
 
     pub fn handle_message(&mut self, msg: &[u8], out: &mut [u8]) -> Result<usize, WpsError> {
@@ -1050,12 +1065,14 @@ impl WpsRegistrar {
         let mut inner = [0u8; 64];
         let mut ioff = 0;
         let mut enc_out = [0u8; 128];
+        let mut iv = self.next_cbc_iv(b"wps_m4_iv");
         let enc_res = (|| -> Result<usize, WpsError> {
             put_tlv(&mut inner, &mut ioff, ATTR_R_SNONCE1, &self.r_s1)?;
             let kwa = compute_wps_auth(&self.auth_key, &[], &inner[..ioff]);
             put_tlv(&mut inner, &mut ioff, ATTR_KEY_WRAP_AUTH, &kwa)?;
-            aes_cbc_encrypt_pkcs7(&self.kwk, &self.r_nonce, &inner[..ioff], &mut enc_out)
+            aes_cbc_encrypt_pkcs7(&self.kwk, &iv, &inner[..ioff], &mut enc_out)
         })();
+        zeroize_bytes(&mut iv);
         zeroize_bytes(&mut inner);
         let elen = enc_res?;
 
@@ -1097,12 +1114,14 @@ impl WpsRegistrar {
         let mut inner = [0u8; 64];
         let mut ioff = 0;
         let mut enc_out = [0u8; 128];
+        let mut iv = self.next_cbc_iv(b"wps_m6_iv");
         let enc_res = (|| -> Result<usize, WpsError> {
             put_tlv(&mut inner, &mut ioff, ATTR_R_SNONCE2, &self.r_s2)?;
             let kwa = compute_wps_auth(&self.auth_key, &[], &inner[..ioff]);
             put_tlv(&mut inner, &mut ioff, ATTR_KEY_WRAP_AUTH, &kwa)?;
-            aes_cbc_encrypt_pkcs7(&self.kwk, &self.e_nonce, &inner[..ioff], &mut enc_out)
+            aes_cbc_encrypt_pkcs7(&self.kwk, &iv, &inner[..ioff], &mut enc_out)
         })();
+        zeroize_bytes(&mut iv);
         zeroize_bytes(&mut inner);
         let elen = enc_res?;
 
@@ -1144,6 +1163,7 @@ impl WpsRegistrar {
         let mut inner = [0u8; 200];
         let mut ioff = 0;
         let mut enc_out = [0u8; 256];
+        let mut iv = self.next_cbc_iv(b"wps_m8_iv");
         let enc_res = (|| -> Result<usize, WpsError> {
             put_tlv(
                 &mut cred_inner,
@@ -1172,8 +1192,9 @@ impl WpsRegistrar {
             put_tlv(&mut inner, &mut ioff, ATTR_CREDENTIAL, &cred_inner[..coff])?;
             let kwa = compute_wps_auth(&self.auth_key, &[], &inner[..ioff]);
             put_tlv(&mut inner, &mut ioff, ATTR_KEY_WRAP_AUTH, &kwa)?;
-            aes_cbc_encrypt_pkcs7(&self.kwk, &self.r_nonce, &inner[..ioff], &mut enc_out)
+            aes_cbc_encrypt_pkcs7(&self.kwk, &iv, &inner[..ioff], &mut enc_out)
         })();
+        zeroize_bytes(&mut iv);
         zeroize_bytes(&mut cred_inner);
         zeroize_bytes(&mut inner);
         let elen = enc_res?;
@@ -1259,8 +1280,17 @@ fn b64_decode(src: &[u8], out: &mut [u8]) -> Result<usize, DppError> {
     if !src.len().is_multiple_of(4) {
         return Err(DppError::InvalidUri);
     }
+    let chunks = src.as_chunks::<4>().0;
+    let num_chunks = chunks.len();
     let mut oi = 0;
-    for chunk in src.as_chunks::<4>().0 {
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let is_last = ci + 1 == num_chunks;
+        if (chunk[2] == b'=' || chunk[3] == b'=') && !is_last {
+            return Err(DppError::InvalidUri);
+        }
+        if chunk[2] == b'=' && chunk[3] != b'=' {
+            return Err(DppError::InvalidUri);
+        }
         let v0 = b64_val(chunk[0]).ok_or(DppError::InvalidUri)?;
         let v1 = b64_val(chunk[1]).ok_or(DppError::InvalidUri)?;
         if oi >= out.len() {
@@ -1511,6 +1541,7 @@ pub fn parse_dpp_action_frame(body: &[u8]) -> Result<(DppFrameType, &[u8]), DppE
         || body[1] != 9
         || body[2..5] != DPP_OUI
         || body[5] != DPP_OUI_TYPE
+        || body[6] != 1
     {
         return Err(DppError::InvalidFrame);
     }
@@ -1730,6 +1761,7 @@ pub struct DppConfigurator {
     ke: [u8; 32],
     peer_boot_pub: [u8; 33],
     authenticated: bool,
+    config_ctr: u64,
 }
 
 impl Drop for DppConfigurator {
@@ -1757,6 +1789,7 @@ impl DppConfigurator {
             ke: [0u8; 32],
             peer_boot_pub: peer.pub_key_compressed,
             authenticated: false,
+            config_ctr: 0,
         })
     }
 
@@ -1773,6 +1806,7 @@ impl DppConfigurator {
     /// Processes DPP Auth Response and builds DPP Auth Confirm (`[i_auth(32)]`).
     pub fn handle_auth_resp(&mut self, resp: &[u8], out: &mut [u8]) -> Result<usize, DppError> {
         self.authenticated = false;
+        self.config_ctr = 0;
         zeroize_bytes(&mut self.ke);
         if resp.len() < 81 || out.len() < 32 {
             return Err(DppError::InvalidFrame);
@@ -1812,13 +1846,20 @@ impl DppConfigurator {
     /// Processes DPP Config Request and returns encrypted and authenticated
     /// Config Response (`[iv(16) || aes_128_cbc_ct || hmac_sha256(32)]`) with `cfg`.
     pub fn handle_config_req(
-        &self,
-        _req: &[u8],
+        &mut self,
+        req: &[u8],
         cfg: &DppConfigObject,
         out: &mut [u8],
     ) -> Result<usize, DppError> {
         if !self.authenticated {
             return Err(DppError::InvalidState);
+        }
+        let next_ctr = self
+            .config_ctr
+            .checked_add(1)
+            .ok_or(DppError::InvalidState)?;
+        if req.len() < 16 || !ct_eq(&req[..16], &self.r_nonce) {
+            return Err(DppError::InvalidFrame);
         }
         if cfg.ssid_len == 0 || cfg.ssid_len > 32 || cfg.passphrase_len > 64 {
             return Err(DppError::InvalidFrame);
@@ -1831,7 +1872,8 @@ impl DppConfigurator {
         plain[2 + cfg.ssid_len..plain_len].copy_from_slice(cfg.passphrase_bytes());
 
         let (mut enc_key, mut mac_key) = dpp_derive_cfg_keys(&self.ke);
-        let mut iv_full = sha256_vector(&[&self.ke, &self.r_nonce, b"dpp_cfg_iv"]);
+        let ctr_bytes = self.config_ctr.to_le_bytes();
+        let mut iv_full = sha256_vector(&[&self.ke, &self.r_nonce, &ctr_bytes, b"dpp_cfg_iv"]);
         let mut iv = [0u8; 16];
         iv.copy_from_slice(&iv_full[..16]);
         zeroize_bytes(&mut iv_full);
@@ -1858,6 +1900,7 @@ impl DppConfigurator {
         zeroize_bytes(&mut mac_key);
         out[elen..total].copy_from_slice(&tag);
         zeroize_bytes(&mut tag);
+        self.config_ctr = next_ctr;
         Ok(total)
     }
 }
@@ -1977,6 +2020,19 @@ mod tests {
         assert_eq!(
             enr.handle_config_resp(&f2[..cresp_len]),
             Err(DppError::AuthTagMismatch)
+        );
+
+        // Config Request with truncated or mismatched r_nonce must be rejected.
+        assert_eq!(
+            conf.handle_config_req(&f1[..15], &cfg_src, &mut f2),
+            Err(DppError::InvalidFrame)
+        );
+        let mut bad_creq = [0u8; 16];
+        bad_creq.copy_from_slice(&f1[..16]);
+        bad_creq[0] ^= 0xFF;
+        assert_eq!(
+            conf.handle_config_req(&bad_creq, &cfg_src, &mut f2),
+            Err(DppError::InvalidFrame)
         );
     }
 
@@ -2127,5 +2183,87 @@ mod tests {
         };
         assert_eq!(bad_cfg.ssid_bytes().len(), 32);
         assert_eq!(bad_cfg.passphrase_bytes().len(), 64);
+    }
+
+    #[test]
+    fn test_b64_decode_rejects_non_canonical_padding() {
+        let mut out = [0u8; 16];
+        assert_eq!(b64_decode(b"AB=C", &mut out), Err(DppError::InvalidUri));
+        assert_eq!(b64_decode(b"AA==AAAA", &mut out), Err(DppError::InvalidUri));
+        assert_eq!(b64_decode(b"AAA=AAAA", &mut out), Err(DppError::InvalidUri));
+        assert_eq!(b64_decode(b"AAAAQQ==", &mut out), Ok(4));
+    }
+
+    #[test]
+    fn test_parse_dpp_action_frame_rejects_invalid_crypto_suite() {
+        let mut buf = [0u8; 16];
+        let len =
+            build_dpp_action_frame(DppFrameType::AuthRequest, b"hi", &mut buf).expect("build");
+        assert!(parse_dpp_action_frame(&buf[..len]).is_ok());
+
+        buf[6] = 0;
+        assert_eq!(
+            parse_dpp_action_frame(&buf[..len]),
+            Err(DppError::InvalidFrame)
+        );
+        buf[6] = 2;
+        assert_eq!(
+            parse_dpp_action_frame(&buf[..len]),
+            Err(DppError::InvalidFrame)
+        );
+    }
+
+    #[test]
+    fn test_dpp_config_req_unique_iv_per_response() {
+        let mut enr = DppEnrollee::new(&[0x11; 32], &[0x22; 32]).expect("dpp enr");
+        let boot = enr.bootstrap_info(Some([0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x03]), 6);
+        let mut conf = DppConfigurator::new(&[0x55; 32], &boot).expect("conf");
+        let mut f1 = [0u8; 256];
+        let mut f2 = [0u8; 256];
+        let req_len = conf.build_auth_req(&mut f1).expect("auth req");
+        let resp_len = enr
+            .handle_auth_req(&f1[..req_len], &mut f2)
+            .expect("auth resp");
+        let conf_len = conf
+            .handle_auth_resp(&f2[..resp_len], &mut f1)
+            .expect("auth conf");
+        enr.handle_auth_confirm(&f1[..conf_len])
+            .expect("verify conf");
+
+        let creq_len = enr.build_config_req(&mut f1).expect("cfg req");
+        let cfg_src = DppConfigObject {
+            ssid: {
+                let mut s = [0u8; 32];
+                s[..9].copy_from_slice(b"EasyConAP");
+                s
+            },
+            ssid_len: 9,
+            passphrase: {
+                let mut p = [0u8; 64];
+                p[..10].copy_from_slice(b"dpppass123");
+                p
+            },
+            passphrase_len: 10,
+        };
+
+        let mut r1 = [0u8; 256];
+        let mut r2 = [0u8; 256];
+        let l1 = conf
+            .handle_config_req(&f1[..creq_len], &cfg_src, &mut r1)
+            .expect("cfg resp 1");
+        let l2 = conf
+            .handle_config_req(&f1[..creq_len], &cfg_src, &mut r2)
+            .expect("cfg resp 2");
+
+        // Repeated Config Responses must use distinct IVs and ciphertexts.
+        assert_ne!(r1[..16], r2[..16]);
+        assert_ne!(r1[16..l1 - 32], r2[16..l2 - 32]);
+
+        let got1 = enr.handle_config_resp(&r1[..l1]).expect("parse cfg 1");
+        let got2 = enr.handle_config_resp(&r2[..l2]).expect("parse cfg 2");
+        assert_eq!(got1.ssid_bytes(), b"EasyConAP");
+        assert_eq!(got2.ssid_bytes(), b"EasyConAP");
+        assert_eq!(got1.passphrase_bytes(), b"dpppass123");
+        assert_eq!(got2.passphrase_bytes(), b"dpppass123");
     }
 }

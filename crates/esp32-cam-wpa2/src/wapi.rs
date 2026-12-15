@@ -199,10 +199,19 @@ impl Drop for Sms4Key {
     }
 }
 
-/// Computes a 16-byte SMS4 CBC-MAC over `aad` (padded to 16B) followed by `data` (padded to 16B).
+/// Computes a 16-byte SMS4 CBC-MAC over a 16-byte `(aad.len(), data.len())` header block,
+/// `aad` (padded to 16B), and `data` (padded to 16B).
 pub fn sms4_cbc_mac(mic_key: &[u8; 16], aad: &[u8], data: &[u8]) -> [u8; 16] {
     let key = Sms4Key::new(mic_key);
     let mut mac = [0u8; 16];
+
+    let mut len_blk = [0u8; 16];
+    len_blk[..8].copy_from_slice(&(aad.len() as u64).to_be_bytes());
+    len_blk[8..].copy_from_slice(&(data.len() as u64).to_be_bytes());
+    for i in 0..16 {
+        mac[i] ^= len_blk[i];
+    }
+    mac = key.encrypt_block(&mac);
 
     let mut feed_padded = |bytes: &[u8]| {
         let mut offset = 0;
@@ -469,6 +478,7 @@ pub enum WaiAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WapiState {
     Init,
+    WaitAccessAuthResp,
     WaitUnicastReq,
     WaitUnicastConfirm,
     WaitMulticastNotif,
@@ -477,11 +487,15 @@ enum WapiState {
 
 /// KD-HMAC-SHA256 key derivation per GB 15629.11.
 pub fn wapi_kd_hmac_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+    if out.len() > 255 * 32 {
+        zeroize_bytes(out);
+        return;
+    }
     let mut counter = 1u8;
     let mut offset = 0;
     let mut prev = [0u8; 32];
     while offset < out.len() {
-        let block = if counter == 1 {
+        let mut block = if counter == 1 {
             hmac_sha256_vector(key, &[label, context, &[counter]])
         } else {
             hmac_sha256_vector(key, &[&prev, label, context, &[counter]])
@@ -489,8 +503,12 @@ pub fn wapi_kd_hmac_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [
         prev = block;
         let take = (out.len() - offset).min(32);
         out[offset..offset + take].copy_from_slice(&block[..take]);
+        zeroize_bytes(&mut block);
         offset += take;
-        counter = counter.wrapping_add(1);
+        let Some(next) = counter.checked_add(1) else {
+            break;
+        };
+        counter = next;
     }
     zeroize_bytes(&mut prev);
 }
@@ -507,13 +525,18 @@ pub fn wapi_derive_bk_psk(psk: &[u8]) -> [u8; 16] {
     bk
 }
 
-#[derive(Clone, Copy)]
 struct PendingWapiUnicast {
     sta_challenge: [u8; 32],
     ap_challenge: [u8; 32],
     usk: WapiKeyPair,
     mak: [u8; 16],
     mck: [u8; 16],
+}
+
+impl Drop for PendingWapiUnicast {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl PendingWapiUnicast {
@@ -542,6 +565,7 @@ pub struct WapiStaStateMachine {
     /// Key Encryption Key (KEK, derived[48..64]) for decrypting multicast NMK.
     mck: [u8; 16],
     pending_unicast: Option<PendingWapiUnicast>,
+    last_key_ann_id: [u8; 16],
     pkt_seq: u16,
     state: WapiState,
 }
@@ -554,6 +578,7 @@ impl Drop for WapiStaStateMachine {
         zeroize_bytes(&mut self.ap_challenge);
         zeroize_bytes(&mut self.mak);
         zeroize_bytes(&mut self.mck);
+        zeroize_bytes(&mut self.last_key_ann_id);
         if let Some(ref mut u) = self.usk {
             u.zeroize();
         }
@@ -586,6 +611,7 @@ impl WapiStaStateMachine {
             mak: [0u8; 16],
             mck: [0u8; 16],
             pending_unicast: None,
+            last_key_ann_id: [0u8; 16],
             pkt_seq: 1,
             state: WapiState::WaitUnicastReq,
         }
@@ -609,6 +635,7 @@ impl WapiStaStateMachine {
             mak: [0u8; 16],
             mck: [0u8; 16],
             pending_unicast: None,
+            last_key_ann_id: [0u8; 16],
             pkt_seq: 1,
             state: WapiState::Init,
         }
@@ -642,7 +669,8 @@ impl WapiStaStateMachine {
                 if self.mode != WapiAuthMode::Cert || self.state != WapiState::Init {
                     return Err(WapiError::InvalidState);
                 }
-                if body.is_empty() {
+                // Body: flags(1) + auth_id(32) [+ optional AE identity/ECDH parameters]
+                if body.len() < 33 {
                     return Err(WapiError::InvalidLength);
                 }
                 // Cert mode AuthActive -> send AccessAuthReq with STA nonce & BKID.
@@ -653,21 +681,26 @@ impl WapiStaStateMachine {
                 req[49..54].copy_from_slice(&[0x00, 0x14, 0x72, 0x01, 0x00]); // WAI suite
                 self.sta_challenge = *sta_nonce;
                 let n = build_wai_packet(WaiSubtype::AccessAuthReq, self.next_seq(), &req, out)?;
-                self.state = WapiState::WaitUnicastReq;
+                self.state = WapiState::WaitAccessAuthResp;
                 Ok(WaiAction::SendWai(n))
             }
             WaiSubtype::AccessAuthResp => {
-                if self.mode != WapiAuthMode::Cert
-                    || !matches!(self.state, WapiState::Init | WapiState::WaitUnicastReq)
-                {
+                if self.mode != WapiAuthMode::Cert || self.state != WapiState::WaitAccessAuthResp {
                     return Err(WapiError::InvalidState);
                 }
-                // Body: flags(1) + bkid(16) + auth_result(1) [+ optional attributes]
-                if body.len() < 18 {
+                // Body: flags(1) + bkid(16) + sta_challenge(32) + auth_result(1) + mic(20)
+                if body.len() < 70 {
                     return Err(WapiError::InvalidLength);
                 }
-                if !ct_eq(&body[1..17], &self.bkaid) || body[17] != 0 {
+                if !ct_eq(&body[1..17], &self.bkaid)
+                    || !ct_eq(&body[17..49], &self.sta_challenge)
+                    || body[49] != 0
+                {
                     return Err(WapiError::InvalidFrame);
+                }
+                let expected_mic = hmac_sha256_vector(&self.bk, &[&body[..50]]);
+                if !ct_eq(&body[50..70], &expected_mic[..20]) {
+                    return Err(WapiError::MicMismatch);
                 }
                 self.state = WapiState::WaitUnicastReq;
                 Ok(WaiAction::Ignore)
@@ -743,7 +776,7 @@ impl WapiStaStateMachine {
                         return Err(e);
                     }
                 };
-                self.next_seq();
+                let _ = self.next_seq();
                 if let Some(ref mut prev) = self.pending_unicast {
                     prev.zeroize();
                 }
@@ -774,7 +807,10 @@ impl WapiStaStateMachine {
                 ) {
                     return Err(WapiError::InvalidState);
                 }
-                let pending = self.pending_unicast.ok_or(WapiError::InvalidState)?;
+                let pending = self
+                    .pending_unicast
+                    .as_ref()
+                    .ok_or(WapiError::InvalidState)?;
                 // Body: flags(1)+bkid(16)+usk_id(1)+addid(12)+sta_nonce(32)+[wie]+mic(20)
                 if body.len() < 82 {
                     return Err(WapiError::InvalidLength);
@@ -807,6 +843,7 @@ impl WapiStaStateMachine {
                     p.zeroize();
                 }
                 self.pending_unicast = None;
+                self.last_key_ann_id = [0u8; 16];
                 if self.state != WapiState::Connected {
                     self.state = WapiState::WaitMulticastNotif;
                 }
@@ -834,11 +871,14 @@ impl WapiStaStateMachine {
                     return Err(WapiError::MicMismatch);
                 }
 
+                let mut iv = [0u8; 16];
+                iv.copy_from_slice(&body[15..31]);
+                if iv <= self.last_key_ann_id {
+                    return Err(WapiError::InvalidFrame);
+                }
                 let msk_id = body[1] & 0x01;
                 let mut nmk = [0u8; 32];
                 nmk.copy_from_slice(&body[32..64]);
-                let mut iv = [0u8; 16];
-                iv.copy_from_slice(&body[15..31]);
                 sms4_ofb_crypt(&self.mck, &iv, &mut nmk);
                 let mut mek = [0u8; 16];
                 let mut mck_key = [0u8; 16];
@@ -868,7 +908,11 @@ impl WapiStaStateMachine {
                         return Err(e);
                     }
                 };
-                self.next_seq();
+                let _ = self.next_seq();
+                self.last_key_ann_id = iv;
+                if let Some(ref mut old_msk) = self.msk {
+                    old_msk.zeroize();
+                }
                 self.msk = Some(WapiKeyPair {
                     enc_key: mek,
                     mic_key: mck_key,
@@ -1054,6 +1098,12 @@ mod tests {
         assert_eq!(msk.mic_key, [0x77u8; 16]);
         assert_eq!(msk.key_idx, 1);
 
+        // Replaying the same MulticastKeyNotif (equal key_ann_id) is rejected.
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..mlen], &sta_nonce, &mut out),
+            Err(WapiError::InvalidFrame)
+        );
+
         // Cert-mode Init state rejects UnicastKeyNegReq and MulticastKeyNotif.
         let mut cert_sta = WapiStaStateMachine::from_cert_bk(bk, sta_mac, ap_mac);
         assert_eq!(
@@ -1168,7 +1218,14 @@ mod tests {
         );
         assert_eq!(sta.unicast_key(), Some(orig_usk));
 
-        // MulticastKeyNotif signed with original live MAK1/KEK1 must still succeed!
+        // MulticastKeyNotif signed with original live MAK1/KEK1 and a fresh key_ann_id must still succeed!
+        let key_ann2 = [0x34u8; 16];
+        mnotif[15..31].copy_from_slice(&key_ann2);
+        let mut enc_nmk2 = [0x44u8; 32];
+        sms4_ofb_crypt(&kek1, &key_ann2, &mut enc_nmk2);
+        mnotif[32..64].copy_from_slice(&enc_nmk2);
+        let mmic2 = hmac_sha256_vector(&mak1, &[&mnotif[..64]]);
+        mnotif[64..84].copy_from_slice(&mmic2[..20]);
         let mlen2 =
             build_wai_packet(WaiSubtype::MulticastKeyNotif, 6, &mnotif, &mut pkt).expect("mnotif2");
         assert!(sta.on_rx_wai(&pkt[..mlen2], &nonce2, &mut out).is_ok());
@@ -1230,5 +1287,97 @@ mod tests {
             let got = tau(word).to_be_bytes();
             assert_eq!(got, REF_SBOX[base..base + 4]);
         }
+    }
+
+    #[test]
+    fn test_wapi_cert_auth_active_and_access_auth_resp_validation() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let bk = [0x77u8; 16];
+        let bkid_hash = sha256_vector(&[&bk, &ap_mac, &sta_mac]);
+        let sta_nonce = [0x11u8; 32];
+        let mut pkt = [0u8; 256];
+        let mut out = [0u8; 256];
+
+        // PSK mode must reject AuthActive and AccessAuthResp.
+        let mut psk_sta = WapiStaStateMachine::from_psk(b"passphrase", sta_mac, ap_mac);
+        let aa_len = build_wai_packet(WaiSubtype::AuthActive, 1, &[0u8; 33], &mut pkt).expect("aa");
+        assert_eq!(
+            psk_sta.on_rx_wai(&pkt[..aa_len], &sta_nonce, &mut out),
+            Err(WapiError::InvalidState)
+        );
+        let aar_len =
+            build_wai_packet(WaiSubtype::AccessAuthResp, 2, &[0u8; 70], &mut pkt).expect("aar");
+        assert_eq!(
+            psk_sta.on_rx_wai(&pkt[..aar_len], &sta_nonce, &mut out),
+            Err(WapiError::InvalidState)
+        );
+
+        // Cert mode must reject AccessAuthResp in Init before AuthActive.
+        let mut sta = WapiStaStateMachine::from_cert_bk(bk, sta_mac, ap_mac);
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..aar_len], &sta_nonce, &mut out),
+            Err(WapiError::InvalidState)
+        );
+
+        // Valid AuthActive transitions to WaitAccessAuthResp, not WaitUnicastReq.
+        let aa_len = build_wai_packet(WaiSubtype::AuthActive, 1, &[0u8; 33], &mut pkt).expect("aa");
+        let action = sta
+            .on_rx_wai(&pkt[..aa_len], &sta_nonce, &mut out)
+            .expect("auth active");
+        assert!(matches!(action, WaiAction::SendWai(_)));
+
+        // UnicastKeyNegReq must be rejected before AccessAuthResp succeeds.
+        let mut ureq = [0u8; 62];
+        ureq[1..17].copy_from_slice(&bkid_hash[..16]);
+        ureq[18..24].copy_from_slice(&ap_mac);
+        ureq[24..30].copy_from_slice(&sta_mac);
+        let ulen =
+            build_wai_packet(WaiSubtype::UnicastKeyNegReq, 3, &ureq, &mut pkt).expect("ureq");
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..ulen], &sta_nonce, &mut out),
+            Err(WapiError::InvalidState)
+        );
+
+        // Build valid AccessAuthResp body and verify tamper/mismatch rejections.
+        let mut resp = [0u8; 70];
+        resp[1..17].copy_from_slice(&bkid_hash[..16]);
+        resp[17..49].copy_from_slice(&sta_nonce);
+        resp[49] = 0;
+        let mic = hmac_sha256_vector(&bk, &[&resp[..50]]);
+        resp[50..70].copy_from_slice(&mic[..20]);
+
+        let mut bad_mic = resp;
+        bad_mic[50] ^= 0xFF;
+        let blen =
+            build_wai_packet(WaiSubtype::AccessAuthResp, 4, &bad_mic, &mut pkt).expect("bad mic");
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..blen], &sta_nonce, &mut out),
+            Err(WapiError::MicMismatch)
+        );
+
+        let mut bad_nonce = resp;
+        bad_nonce[17] ^= 0x01;
+        let bnlen = build_wai_packet(WaiSubtype::AccessAuthResp, 5, &bad_nonce, &mut pkt)
+            .expect("bad nonce");
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..bnlen], &sta_nonce, &mut out),
+            Err(WapiError::InvalidFrame)
+        );
+
+        let vlen =
+            build_wai_packet(WaiSubtype::AccessAuthResp, 6, &resp, &mut pkt).expect("valid resp");
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..vlen], &sta_nonce, &mut out),
+            Ok(WaiAction::Ignore)
+        );
+
+        // Now UnicastKeyNegReq is accepted.
+        let ulen2 =
+            build_wai_packet(WaiSubtype::UnicastKeyNegReq, 7, &ureq, &mut pkt).expect("ureq2");
+        assert!(matches!(
+            sta.on_rx_wai(&pkt[..ulen2], &sta_nonce, &mut out),
+            Ok(WaiAction::SendWai(_))
+        ));
     }
 }

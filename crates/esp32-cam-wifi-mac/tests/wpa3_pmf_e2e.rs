@@ -81,12 +81,12 @@ fn pump_sta_ap(
     for _ in 0..12 {
         let mut progressed = false;
         while let Some(frame) = sta_tx.frames.first().cloned() {
-            sta_tx.frames.remove(0);
-            ap.handle_rx_mpdu(&frame, now_ms, ap_tx, &mut eth_buf);
+            let _ = sta_tx.frames.remove(0);
+            let _ = ap.handle_rx_mpdu(&frame, now_ms, ap_tx, &mut eth_buf);
             progressed = true;
         }
         while let Some(frame) = ap_tx.frames.first().cloned() {
-            ap_tx.frames.remove(0);
+            let _ = ap_tx.frames.remove(0);
             let _ = sta.handle_rx_mpdu(&frame, -40, now_ms, sta_tx, |_| {});
             progressed = true;
         }
@@ -101,17 +101,35 @@ fn run_sta_ap_connect(
     sta_pass: &[u8],
     anticlog: bool,
 ) -> (StaMacCore, ApMacCore) {
-    let mut ap = ApMacCore::new(ap_cfg).expect("ap init");
+    let mut ap = match ApMacCore::new(ap_cfg) {
+        Ok(ap) => ap,
+        Err(e) => {
+            let msg = format!("ap init: {e:?}");
+            assert!(msg.is_empty(), "{msg}");
+            loop {
+                std::thread::yield_now();
+            }
+        }
+    };
     ap.set_sae_anticlog_enabled(anticlog);
 
-    let sta_cfg = StaConnectConfig::from_slices(TEST_SSID, sta_pass, None, -100).expect("sta cfg");
+    let sta_cfg = match StaConnectConfig::from_slices(TEST_SSID, sta_pass, None, -100) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let msg = format!("sta cfg: {e:?}");
+            assert!(msg.is_empty(), "{msg}");
+            loop {
+                std::thread::yield_now();
+            }
+        }
+    };
     let mut sta = StaMacCore::new(STA_MAC);
 
     let mut sta_tx = FrameQueue::new();
     let mut ap_tx = FrameQueue::new();
 
-    sta.start_connect(sta_cfg, 0, &mut sta_tx)
-        .expect("sta start");
+    let start_res = sta.start_connect(sta_cfg, 0, &mut sta_tx);
+    assert!(start_res.is_ok(), "sta start: {start_res:?}");
 
     // Step through scan dwell windows so STA receives AP Beacon and completes scan.
     let mut t = 150u64;
@@ -301,7 +319,7 @@ fn test_pmf_ccmp_unicast_disassoc_and_spoofed_assocreq_sa_query() {
     let assoc_len = build_assoc_req(&mut spoof_assoc, AP_MAC, STA_MAC, TEST_SSID, &[], 99, 10)
         .expect("build assoc");
     let mut eth_buf = [0u8; 1600];
-    ap.handle_rx_mpdu(&spoof_assoc[..assoc_len], t + 10, &mut ap_tx, &mut eth_buf);
+    let _ = ap.handle_rx_mpdu(&spoof_assoc[..assoc_len], t + 10, &mut ap_tx, &mut eth_buf);
     assert_eq!(ap.associated_client_count(), 1);
     assert!(
         !ap_tx.frames.is_empty(),

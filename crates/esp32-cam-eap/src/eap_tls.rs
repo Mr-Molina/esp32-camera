@@ -165,6 +165,10 @@ impl TlsEapTunnel {
                 return Err(e);
             }
         };
+        if (hdr.flags & FLAG_MORE_FRAGMENTS) != 0 && hdr.payload.is_empty() {
+            self.clear_rx_reasm();
+            return Err(EapError::MalformedPacket);
+        }
         if (hdr.flags & FLAG_START) != 0 && hdr.payload.is_empty() {
             self.clear_rx_reasm();
             return Ok(true);

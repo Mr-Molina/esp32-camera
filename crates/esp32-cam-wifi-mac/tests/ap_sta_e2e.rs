@@ -110,7 +110,8 @@ fn build_eapol_m3(
     kde_off += 24;
     plain[kde_off] = 0xDD;
     let mut wrapped = [0u8; 56];
-    aes_wrap(&ptk.kek, &plain, &mut wrapped).expect("AES key wrap should succeed");
+    let res = aes_wrap(&ptk.kek, &plain, &mut wrapped);
+    assert!(res.is_ok(), "AES key wrap should succeed: {res:?}");
 
     let total = 99 + wrapped.len();
     let mut eapol = [0u8; 160];
@@ -153,8 +154,12 @@ fn wrap_fromds_ccmp(
     llc[8..pt_len].copy_from_slice(eth_payload);
 
     let mut out = [0u8; 256];
-    let len = ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out)
-        .expect("AP CCMP encrypt should succeed");
+    let len_res = ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out);
+    assert!(
+        len_res.is_ok(),
+        "AP CCMP encrypt should succeed: {len_res:?}"
+    );
+    let len = len_res.unwrap_or(0);
     (out, len)
 }
 
@@ -256,7 +261,9 @@ fn read_tx_mpdu(ctrl: &WifiController<Esp32Chip, MockWifiMmioBus>) -> &[u8] {
     let frame_len = ctrl.tx_slot().desc().payload_len() as usize;
     assert!(frame_len >= 4, "TX DMA frame must include 4-byte FCS");
     let mpdu_len = frame_len - 4;
-    &ctrl.tx_slot().buffer_slice()[..mpdu_len]
+    let buf = ctrl.tx_slot().try_buffer_slice();
+    assert!(buf.is_some(), "tx slot reclaimed");
+    &buf.unwrap_or(&[])[..mpdu_len]
 }
 
 #[test]
@@ -273,7 +280,7 @@ fn ap_sta_dual_smoltcp_devices_route_independently_after_sta_assoc() {
     bus.auto_tx_status = 0;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl = unsafe { boxed.assume_init() };
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
@@ -529,12 +536,12 @@ fn ap_sta_80211h_csa_moves_sta_and_softap_with_two_csa_beacons() {
     bus.auto_tx_status = 0;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
     let ctrl = &mut *ctrl_box;
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
     ctrl.enter_ap_sta_mode(ApConfig::new(AP_BSSID, AP_SSID, 1), 10)
@@ -636,12 +643,12 @@ fn softap_setup_mode_grants_wifi_pta_coex_across_entry_scan_and_exit() {
     bus.auto_tx_done = true;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
     let ctrl = &mut *ctrl_box;
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
 
@@ -661,17 +668,18 @@ fn softap_setup_mode_grants_wifi_pta_coex_across_entry_scan_and_exit() {
     let mut discovered = [esp32_cam_wifi_mac::DiscoveredNetwork::empty();
         esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS];
     let mut clock_ms = 1_000u64;
-    ctrl.scan_nearby_networks(
-        5,
-        || {
-            clock_ms += 6;
-            clock_ms
-        },
-        || {},
-        b"KlipperCam-Setup-D4EC",
-        &mut discovered,
-    )
-    .expect("scan while SoftAP active");
+    let _ = ctrl
+        .scan_nearby_networks(
+            5,
+            || {
+                clock_ms += 6;
+                clock_ms
+            },
+            || {},
+            b"KlipperCam-Setup-D4EC",
+            &mut discovered,
+        )
+        .expect("scan while SoftAP active");
 
     assert_eq!(
         ctrl.coex().state(),
@@ -704,12 +712,12 @@ fn softap_programs_and_clears_vif1_sta_mac_alongside_bssid_filter() {
     bus.auto_tx_done = true;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
     let ctrl = &mut *ctrl_box;
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
 
@@ -768,12 +776,12 @@ fn softap_defaults_to_ht20_in_beacon_and_probe_response_on_20mhz_phy() {
     bus.auto_tx_done = true;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
     let ctrl = &mut *ctrl_box;
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
 

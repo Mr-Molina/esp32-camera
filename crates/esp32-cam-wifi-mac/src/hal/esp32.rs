@@ -109,19 +109,24 @@ impl ChipLmacHal for Esp32Chip {
 
     #[inline]
     fn enable_wifi_clocks_and_reset<B: WifiMmioBus>(bus: &mut B) {
-        let clk = bus.read_reg(regs::DPORT_WIFI_CLK_EN_REG);
-        bus.write_reg(
-            regs::DPORT_WIFI_CLK_EN_REG,
-            clk | (regs::DPORT_WIFI_CLK_WIFI_EN_M | regs::DPORT_WIFI_CLK_WIFI_BT_COMMON_M),
-        );
-        Self::memory_fence();
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let clk = bus.read_reg(regs::DPORT_WIFI_CLK_EN_REG);
+            bus.write_reg(
+                regs::DPORT_WIFI_CLK_EN_REG,
+                clk | (regs::DPORT_WIFI_CLK_WIFI_EN_M | regs::DPORT_WIFI_CLK_WIFI_BT_COMMON_M),
+            );
+            Self::memory_fence();
 
-        let rst = bus.read_reg(regs::DPORT_CORE_RST_EN_REG);
-        bus.write_reg(regs::DPORT_CORE_RST_EN_REG, rst | regs::DPORT_WIFIMAC_RST);
-        Self::memory_fence();
+            let rst = bus.read_reg(regs::DPORT_CORE_RST_EN_REG);
+            bus.write_reg(regs::DPORT_CORE_RST_EN_REG, rst | regs::DPORT_WIFIMAC_RST);
+            Self::memory_fence();
+        });
         bus.delay_us(10);
-        bus.write_reg(regs::DPORT_CORE_RST_EN_REG, rst & !regs::DPORT_WIFIMAC_RST);
-        Self::memory_fence();
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let rst = bus.read_reg(regs::DPORT_CORE_RST_EN_REG);
+            bus.write_reg(regs::DPORT_CORE_RST_EN_REG, rst & !regs::DPORT_WIFIMAC_RST);
+            Self::memory_fence();
+        });
     }
 
     #[inline]

@@ -173,7 +173,18 @@ impl ChipLmacHal for Esp32S2Chip {
 
     #[inline]
     fn is_valid_mmio_write_addr(addr: u32) -> bool {
-        Self::is_valid_mmio_read_addr(addr)
+        let is_ro = addr == Self::REG_MAP.mac_timer_us
+            || addr == Self::REG_MAP.tsf_lo
+            || addr == Self::REG_MAP.tsf_hi
+            || addr == Self::REG_MAP.int_status
+            || addr == Self::REG_MAP.coex_wifi_status;
+        let is_wifi_clk_or_rst =
+            addr == APB_CTRL_WIFI_CLK_EN_REG || addr == APB_CTRL_WIFI_RST_EN_REG;
+        (addr & 0x3) == 0
+            && !is_ro
+            && ((0x6003_3000..=0x6003_4FFF).contains(&addr)
+                || (0x6003_5000..=0x6003_5FFF).contains(&addr)
+                || is_wifi_clk_or_rst)
     }
 }
 

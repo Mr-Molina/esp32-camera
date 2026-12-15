@@ -269,7 +269,7 @@ impl Aes128Key {
     /// Expands a 128-bit key into round keys.
     pub fn new(key: &[u8; 16]) -> Self {
         #[cfg(debug_assertions)]
-        AES128_KEY_EXPANSIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let _ = AES128_KEY_EXPANSIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut w = [0u32; 44];
         for i in 0..4 {
             w[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);

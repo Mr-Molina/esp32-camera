@@ -27,7 +27,7 @@ fn main() {
     let mut block_out = [0u8; 16];
 
     run_bench("aes128_key_expand", 10_000, || {
-        black_box(Aes128Key::new(black_box(&key)));
+        let _ = black_box(Aes128Key::new(black_box(&key)));
     });
 
     run_bench("aes128_encrypt_block", 100_000, || {

@@ -217,7 +217,7 @@ pub enum ApBandwidth {
 }
 
 /// Configuration parameters for a SoftAP instance.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApConfig {
     /// MAC address / BSSID of the SoftAP interface.
     pub ap_mac: [u8; 6],
@@ -339,6 +339,12 @@ impl ApConfig {
         zeroize_bytes(&mut self.passphrase);
         self.passphrase[..copy_len].copy_from_slice(&passphrase[..copy_len]);
         self.passphrase_len = passphrase.len();
+    }
+}
+
+impl Drop for ApConfig {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.passphrase);
     }
 }
 
@@ -494,9 +500,22 @@ impl PsClientQueue {
             return None;
         }
         out[..n].copy_from_slice(&self.frames[self.head][..n]);
+        zeroize_bytes(&mut self.frames[self.head][..n]);
+        self.lens[self.head] = 0;
         self.head = Self::wrap_idx(self.head + 1);
         self.len -= 1;
         Some((n, self.len > 0))
+    }
+}
+
+impl Drop for PsClientQueue {
+    fn drop(&mut self) {
+        for frame in &mut self.frames {
+            zeroize_bytes(frame);
+        }
+        self.lens = [0u16; AP_PS_QUEUE_CAP];
+        self.head = 0;
+        self.len = 0;
     }
 }
 
@@ -664,7 +683,7 @@ impl Drop for ApMacCore {
         zeroize_bytes(&mut self.sae_anticlog_secret);
         zeroize_bytes(&mut self.config.passphrase);
         self.gtk_cipher = InstalledCipherKey::new(&[0u8; 16]);
-        zeroize_bytes(&mut self.igtk.key);
+        self.igtk.zeroize();
         for slot in &mut self.clients {
             *slot = None;
         }
@@ -694,24 +713,28 @@ impl ApMacCore {
         Ok(())
     }
 
-    fn derive_pmk_and_gtk(cfg: &ApConfig, rng: &mut HardwareTrng) -> ([u8; 32], [u8; 16]) {
+    fn derive_pmk_and_gtk(
+        cfg: &ApConfig,
+        rng: &mut HardwareTrng,
+    ) -> Result<([u8; 32], [u8; 16]), ApError> {
         if cfg.security == ApSecurity::Open {
-            return ([0u8; 32], [0u8; 16]);
+            return Ok(([0u8; 32], [0u8; 16]));
         }
         let mut pmk = [0u8; 32];
         if matches!(
             cfg.security,
             ApSecurity::Wpa2Psk | ApSecurity::Wpa2Wpa3Transition
         ) {
-            let _ = pbkdf2_hmac_sha1(
+            pbkdf2_hmac_sha1(
                 cfg.passphrase_bytes(),
                 cfg.ssid_bytes(),
                 WPA2_PBKDF2_ITERS,
                 &mut pmk,
-            );
+            )
+            .map_err(|_| ApError::InvalidConfig)?;
         }
         let gtk = generate_gtk(rng);
-        (pmk, gtk)
+        Ok((pmk, gtk))
     }
 
     /// Initializes an [`ApMacCore`] directly inside `slot`, avoiding an
@@ -726,7 +749,7 @@ impl ApMacCore {
     ) -> Result<&mut Self, ApError> {
         Self::validate_config(&cfg)?;
         let mut rng = HardwareTrng::new(&cfg.ap_mac);
-        let (pmk, gtk) = Self::derive_pmk_and_gtk(&cfg, &mut rng);
+        let (pmk, gtk) = Self::derive_pmk_and_gtk(&cfg, &mut rng)?;
         let sae_anticlog_secret = generate_nonce(&mut rng);
         let mut igtk_key = generate_igtk(&mut rng);
         let igtk_res = IgtkState::new(4, &igtk_key, BipCipher::Cmac128, 1);
@@ -836,7 +859,7 @@ impl ApMacCore {
     pub fn new(cfg: ApConfig) -> Result<Self, ApError> {
         Self::validate_config(&cfg)?;
         let mut rng = HardwareTrng::new(&cfg.ap_mac);
-        let (pmk, gtk) = Self::derive_pmk_and_gtk(&cfg, &mut rng);
+        let (pmk, gtk) = Self::derive_pmk_and_gtk(&cfg, &mut rng)?;
         let sae_anticlog_secret = generate_nonce(&mut rng);
         let mut igtk_key = generate_igtk(&mut rng);
         let igtk_res = IgtkState::new(4, &igtk_key, BipCipher::Cmac128, 1);
@@ -947,7 +970,7 @@ impl ApMacCore {
         tk: [u8; 16],
         sink: &mut impl ApTxSink,
     ) -> Option<u8> {
-        self.upsert_authenticated_client(mac, 0);
+        let _ = self.upsert_authenticated_client(mac, 0);
         let slot_idx = self.find_client_slot(&mac)?;
         let mut client = ApClient::new_authenticated(mac, 0);
         client.state = ApClientState::Authorized;
@@ -1059,30 +1082,32 @@ impl ApMacCore {
                     return None;
                 }
                 let pn = client.next_tx_pn()?;
-                client.replay_counter = client.replay_counter.saturating_add(1);
-                client.state = ApClientState::GroupRekeySent;
+                let next_replay = client.replay_counter.saturating_add(1);
                 Some((
                     client.mac,
-                    client.replay_counter,
+                    next_replay,
                     client.key_mgmt,
                     client.ptk.kck,
                     client.ptk.kek,
                     pn,
                 ))
             });
-            if let Some((sta_mac, replay, key_mgmt, mut kck, mut kek, pn)) = req {
+            if let Some((sta_mac, next_replay, key_mgmt, mut kck, mut kek, pn)) = req {
                 let kver = self.eapol_kver(key_mgmt);
                 let mut eapol = [0u8; 160];
                 if let Ok(len) = build_group_m1_for_akm(
                     kver,
                     key_mgmt,
-                    replay,
+                    next_replay,
                     self.gtk_key_id,
                     &self.gtk,
-                    &kck,
-                    &kek,
+                    (&kck, &kek),
                     &mut eapol,
                 ) {
+                    if let Some(client) = self.clients[idx].as_mut() {
+                        client.replay_counter = next_replay;
+                        client.state = ApClientState::GroupRekeySent;
+                    }
                     self.send_encrypted_eapol_frame(idx, &sta_mac, pn, &eapol[..len], sink);
                 }
                 zeroize_bytes(&mut kck);
@@ -1182,7 +1207,7 @@ impl ApMacCore {
     // DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5, and void public API cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R6-4: Public visibility retained to preserve esp32-cam-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
     pub fn poll_tick(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
-        self.expire_idle_clients(now_ms);
+        self.expire_idle_clients(now_ms, sink);
         self.poll_sa_queries(now_ms, sink);
         self.rx_ba.flush_aged(now_ms, BA_STALL_TIMEOUT_MS);
         if self.config.gtk_rekey_interval_s > 0
@@ -1307,28 +1332,6 @@ impl ApMacCore {
             return None;
         }
 
-        if (parsed.addr1[0] & 0x01) == 0
-            && matches!(parsed.frame_type, FrameType::Mgmt | FrameType::Data)
-        {
-            let is_retry = (raw_mpdu[1] & 0x08) != 0;
-            let tid_or_nonqos = if parsed.frame_type == FrameType::Data
-                && parsed.subtype == 0x08
-                && raw_mpdu.len() >= 26
-            {
-                raw_mpdu[24] & 0x0F
-            } else {
-                0xFF
-            };
-            if self.dup_cache.check_and_insert(
-                parsed.addr2,
-                tid_or_nonqos,
-                parsed.seq_ctrl,
-                is_retry,
-            ) {
-                return None;
-            }
-        }
-
         match parsed.frame_type {
             FrameType::Mgmt => {
                 // Reject management frames with DS bits, fragments, or Protected bit
@@ -1350,29 +1353,33 @@ impl ApMacCore {
             }
             FrameType::Data => self.handle_data_frame(raw_mpdu, &parsed, now_ms, sink, eth_out),
             FrameType::Control if parsed.subtype == 0x08 => {
-                if let Ok((tid, ssn)) = parse_bar(raw_mpdu) {
-                    if self.rx_ba_peer == Some(parsed.addr2) {
-                        self.rx_ba.on_bar(tid, ssn);
-                        return self.rx_ba.pop_ready(eth_out);
+                if parsed.addr1 == self.config.ap_mac {
+                    if let Ok((tid, ssn)) = parse_bar(raw_mpdu) {
+                        if self.rx_ba_peer == Some(parsed.addr2) {
+                            self.rx_ba.on_bar(tid, ssn);
+                            return self.rx_ba.pop_ready(eth_out);
+                        }
                     }
                 }
                 None
             }
             FrameType::Control if parsed.subtype == 0x09 => {
-                if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
-                    if self.tx_ba_peer == Some(parsed.addr2) && tid == self.tx_ba.tid() {
-                        self.tx_ba.process_block_ack(start_seq, bitmap);
-                        let mut retry_idx = 0usize;
-                        while let Some((_seq, len)) = self
-                            .tx_ba
-                            .next_retry_frame(retry_idx, &mut self.ps_mpdu_scratch)
-                        {
-                            let _ = sink.send_mpdu(
-                                &self.ps_mpdu_scratch[..len],
-                                WifiPhyRate::Mcs0Lgi,
-                                true,
-                            );
-                            retry_idx += 1;
+                if parsed.addr1 == self.config.ap_mac {
+                    if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
+                        if self.tx_ba_peer == Some(parsed.addr2) && tid == self.tx_ba.tid() {
+                            let _ = self.tx_ba.process_block_ack(start_seq, bitmap);
+                            let mut retry_idx = 0usize;
+                            while let Some((_seq, len)) = self
+                                .tx_ba
+                                .next_retry_frame(retry_idx, &mut self.ps_mpdu_scratch)
+                            {
+                                let _ = sink.send_mpdu(
+                                    &self.ps_mpdu_scratch[..len],
+                                    WifiPhyRate::Mcs0Lgi,
+                                    true,
+                                );
+                                retry_idx += 1;
+                            }
                         }
                     }
                 }
@@ -1415,6 +1422,7 @@ impl ApMacCore {
         tid: u8,
         sink: &mut impl ApTxSink,
     ) -> Result<(), ApError> {
+        let tid = tid & 0x07;
         let authorized = self
             .clients
             .iter()
@@ -1425,9 +1433,7 @@ impl ApMacCore {
         }
         let seq = self.next_seq();
         let dialog_token = (seq as u8) | 1;
-        let start_seq = self.tid_seq_num[usize::from(tid & 0x07)];
-        self.tx_ba.start_negotiation(tid, dialog_token, start_seq);
-        self.tx_ba_peer = Some(peer_mac);
+        let start_seq = self.tid_seq_num[usize::from(tid)];
         let mut buf = [0u8; 64];
         let len = build_addba_req(
             &mut buf,
@@ -1441,7 +1447,10 @@ impl ApMacCore {
             seq,
         )
         .map_err(|_| ApError::BufferTooSmall)?;
-        sink.send_mpdu(&buf[..len], WifiPhyRate::Rate6m, true)
+        sink.send_mpdu(&buf[..len], WifiPhyRate::Rate6m, true)?;
+        self.tx_ba.start_negotiation(tid, dialog_token, start_seq);
+        self.tx_ba_peer = Some(peer_mac);
+        Ok(())
     }
 
     /// Returns a shared reference to the SoftAP TX BlockAck session.
@@ -1666,34 +1675,46 @@ impl ApMacCore {
     }
 
     /// Buffers `eth_frame` if it is a group frame while any client is sleeping
-    /// or a unicast frame targeting a sleeping client. Returns `true` if buffered.
-    pub(crate) fn buffer_eth_if_ps(&mut self, eth_frame: &[u8]) -> bool {
+    /// or a unicast frame targeting a sleeping client.
+    ///
+    /// Returns `Ok(true)` if buffered, `Ok(false)` if immediate transmission is
+    /// required, or `Err(ApError::BufferTooSmall)` when the power-save queue
+    /// is full or the frame exceeds `AP_PS_FRAME_MAX`.
+    pub(crate) fn try_buffer_eth_if_ps(&mut self, eth_frame: &[u8]) -> Result<bool, ApError> {
         if eth_frame.len() < 14 {
-            return false;
+            return Ok(false);
         }
         let is_group = (eth_frame[0] & 0x01) != 0;
         if is_group {
             if self.any_client_sleeping() {
-                let _ = self.dtim_bcast_queue.push(eth_frame);
-                return true;
+                if self.dtim_bcast_queue.push(eth_frame) {
+                    return Ok(true);
+                }
+                return Err(ApError::BufferTooSmall);
             }
-            return false;
+            return Ok(false);
         }
         let mut da = [0u8; 6];
         da.copy_from_slice(&eth_frame[0..6]);
         let Some(slot_idx) = self.find_client_slot(&da) else {
-            return false;
+            return Ok(false);
         };
-        if self.clients[slot_idx]
-            .as_ref()
-            .is_some_and(|c| c.state.is_authorized() && c.pm_sleeping)
-        {
-            if let Some(client) = self.clients[slot_idx].as_mut() {
-                let _ = client.ps_queue.push(eth_frame);
+        if let Some(client) = self.clients[slot_idx].as_mut() {
+            if client.state.is_authorized() && client.pm_sleeping {
+                if client.ps_queue.push(eth_frame) {
+                    return Ok(true);
+                }
+                return Err(ApError::BufferTooSmall);
             }
-            return true;
         }
-        false
+        Ok(false)
+    }
+
+    /// Buffers `eth_frame` if it is a group frame while any client is sleeping
+    /// or a unicast frame targeting a sleeping client. Returns `true` only when
+    /// the frame is successfully buffered.
+    pub(crate) fn buffer_eth_if_ps(&mut self, eth_frame: &[u8]) -> bool {
+        matches!(self.try_buffer_eth_if_ps(eth_frame), Ok(true))
     }
 
     /// Encapsulates and transmits an outbound Ethernet-II frame from the SoftAP
@@ -1711,7 +1732,7 @@ impl ApMacCore {
         if eth_frame.len() < 14 {
             return Err(ApError::Frame(FrameError::InvalidPayload));
         }
-        if self.buffer_eth_if_ps(eth_frame) {
+        if self.try_buffer_eth_if_ps(eth_frame)? {
             return Ok(());
         }
 
@@ -1872,7 +1893,7 @@ impl ApMacCore {
         if eth_frame.len() < 14 {
             return Err(ApError::Frame(FrameError::InvalidPayload));
         }
-        if self.buffer_eth_if_ps(eth_frame) {
+        if self.try_buffer_eth_if_ps(eth_frame)? {
             return Ok(());
         }
         let mut da = [0u8; 6];
@@ -1937,6 +1958,31 @@ impl ApMacCore {
         }
     }
 
+    /// Checks and updates the per-AP duplicate-detection cache for unicast frames.
+    ///
+    /// Callers must invoke this only after frame header validation and (for
+    /// protected frames) cryptographic authenticity/MIC verification succeed.
+    fn check_and_insert_dup(
+        &mut self,
+        raw_mpdu: &[u8],
+        parsed: &crate::frames_80211::ParsedFrame<'_>,
+    ) -> bool {
+        if (parsed.addr1[0] & 0x01) != 0 {
+            return false;
+        }
+        let is_retry = (raw_mpdu[1] & 0x08) != 0;
+        let tid_or_nonqos = match parsed.frame_type {
+            FrameType::Data if parsed.subtype == 0x08 && raw_mpdu.len() >= 26 => {
+                raw_mpdu[24] & 0x0F
+            }
+            FrameType::Data => 0xFE,
+            FrameType::Mgmt => 0x80 | (parsed.subtype & 0x0F),
+            _ => 0xFF,
+        };
+        self.dup_cache
+            .check_and_insert(parsed.addr2, tid_or_nonqos, parsed.seq_ctrl, is_retry)
+    }
+
     fn handle_mgmt_frame(
         &mut self,
         raw_mpdu: &[u8],
@@ -1946,9 +1992,9 @@ impl ApMacCore {
     ) {
         match parsed.subtype {
             0x04 => self.handle_probe_req(parsed, now_ms, sink),
-            0x0B => self.handle_auth_req(parsed, now_ms, sink),
-            0x00 => self.handle_assoc_req(parsed, now_ms, sink, false),
-            0x02 => self.handle_assoc_req(parsed, now_ms, sink, true),
+            0x0B => self.handle_auth_req(raw_mpdu, parsed, now_ms, sink),
+            0x00 => self.handle_assoc_req(raw_mpdu, parsed, now_ms, sink, false),
+            0x02 => self.handle_assoc_req(raw_mpdu, parsed, now_ms, sink, true),
             0x0A | 0x0C => self.handle_deauth_or_disassoc(raw_mpdu, parsed, now_ms, sink),
             0x0D => self.handle_action_frame(raw_mpdu, parsed, now_ms, sink),
             _ => {}
@@ -2065,11 +2111,18 @@ impl ApMacCore {
 
     fn handle_auth_req(
         &mut self,
+        raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
         now_ms: u64,
         sink: &mut impl ApTxSink,
     ) {
         if parsed.addr1 != self.config.ap_mac || parsed.addr3 != self.config.ap_mac {
+            return;
+        }
+        if (parsed.addr2[0] & 0x01) != 0
+            || parsed.addr2 == [0u8; 6]
+            || parsed.addr2 == self.config.ap_mac
+        {
             return;
         }
         if parsed.payload.len() < 6 {
@@ -2080,7 +2133,7 @@ impl ApMacCore {
         let status_code = u16::from_le_bytes([parsed.payload[4], parsed.payload[5]]);
         let body = &parsed.payload[6..];
 
-        self.expire_idle_clients(now_ms);
+        self.expire_idle_clients(now_ms, sink);
 
         let mut buf = [0u8; 200];
         if auth_alg == 3
@@ -2090,6 +2143,9 @@ impl ApMacCore {
             )
         {
             if auth_seq == 1 {
+                if status_code != STATUS_SUCCESS && status_code != 126 {
+                    return;
+                }
                 if self.trigger_pmf_sa_query_if_protected(&parsed.addr2, now_ms, sink) {
                     return;
                 }
@@ -2144,6 +2200,9 @@ impl ApMacCore {
                     }
                     2
                 };
+                if self.check_and_insert_dup(raw_mpdu, parsed) {
+                    return;
+                }
 
                 let mut peer_commit = SaeCommit {
                     scalar: [0u8; 32],
@@ -2196,7 +2255,8 @@ impl ApMacCore {
                     .is_some_and(|c| {
                         matches!(
                             c.state,
-                            ApClientState::Authorized
+                            ApClientState::SaeCommitSent
+                                | ApClientState::Authorized
                                 | ApClientState::GroupRekeySent
                                 | ApClientState::FourWayM1Sent
                                 | ApClientState::FourWayM3Sent
@@ -2265,6 +2325,9 @@ impl ApMacCore {
                 let Some(slot_idx) = self.find_client_slot(&parsed.addr2) else {
                     return;
                 };
+                if self.check_and_insert_dup(raw_mpdu, parsed) {
+                    return;
+                }
                 enum ConfirmOutcome {
                     Normal(SaeConfirm),
                     ReplaceFromPending {
@@ -2272,23 +2335,29 @@ impl ApMacCore {
                         own_confirm: SaeConfirm,
                     },
                 }
+                let try_sae_confirm = |sae: &mut SaeState| -> Option<([u8; 32], SaeConfirm)> {
+                    let mut pmk = sae.process_confirm(&peer_confirm).ok()?;
+                    if ct_eq(&pmk, &[0u8; 32]) {
+                        zeroize_bytes(&mut pmk);
+                        return None;
+                    }
+                    match sae.build_confirm() {
+                        Ok(own_confirm) => Some((pmk, own_confirm)),
+                        Err(_) => {
+                            zeroize_bytes(&mut pmk);
+                            None
+                        }
+                    }
+                };
                 let outcome = self.clients[slot_idx].as_mut().and_then(|client| {
                     if client.state == ApClientState::SaeCommitSent {
-                        let sae = client.sae.as_mut()?;
-                        let mut pmk = sae.process_confirm(&peer_confirm).ok()?;
-                        if ct_eq(&pmk, &[0u8; 32]) {
-                            zeroize_bytes(&mut pmk);
-                            return None;
-                        }
-                        let own_confirm = match sae.build_confirm() {
-                            Ok(c) => c,
-                            Err(_) => {
-                                zeroize_bytes(&mut pmk);
-                                return None;
-                            }
-                        };
+                        let (mut pmk, own_confirm) =
+                            client.sae.as_mut().and_then(try_sae_confirm).or_else(|| {
+                                client.pending_sae.as_mut().and_then(try_sae_confirm)
+                            })?;
                         client.pmk = pmk;
                         zeroize_bytes(&mut pmk);
+                        client.sae = None;
                         client.pending_sae = None;
                         client.state = ApClientState::Authenticated;
                         client.key_mgmt = WPA_KEY_MGMT_SAE;
@@ -2298,18 +2367,7 @@ impl ApMacCore {
                         && !(client.state.is_authorized() && client.pmf_active)
                     {
                         let sae = client.pending_sae.as_mut()?;
-                        let mut pmk = sae.process_confirm(&peer_confirm).ok()?;
-                        if ct_eq(&pmk, &[0u8; 32]) {
-                            zeroize_bytes(&mut pmk);
-                            return None;
-                        }
-                        let own_confirm = match sae.build_confirm() {
-                            Ok(c) => c,
-                            Err(_) => {
-                                zeroize_bytes(&mut pmk);
-                                return None;
-                            }
-                        };
+                        let (pmk, own_confirm) = try_sae_confirm(sae)?;
                         Some(ConfirmOutcome::ReplaceFromPending { pmk, own_confirm })
                     } else {
                         None
@@ -2377,35 +2435,36 @@ impl ApMacCore {
         if self.trigger_pmf_sa_query_if_protected(&parsed.addr2, now_ms, sink) {
             return;
         }
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
+            return;
+        }
 
-        if self.config.security != ApSecurity::Open {
-            if let Some(idx) = self.find_client_slot(&parsed.addr2) {
-                if let Some(existing) = self.clients[idx].as_ref() {
-                    if existing.key_mgmt == WPA_KEY_MGMT_SAE
-                        && existing.state != ApClientState::SaeCommitSent
-                    {
-                        return;
-                    }
-                    if matches!(
-                        existing.state,
-                        ApClientState::Authorized
-                            | ApClientState::GroupRekeySent
-                            | ApClientState::FourWayM1Sent
-                            | ApClientState::FourWayM3Sent
+        if let Some(idx) = self.find_client_slot(&parsed.addr2) {
+            if let Some(existing) = self.clients[idx].as_ref() {
+                if existing.key_mgmt == WPA_KEY_MGMT_SAE
+                    && existing.state != ApClientState::SaeCommitSent
+                {
+                    return;
+                }
+                if matches!(
+                    existing.state,
+                    ApClientState::Authorized
+                        | ApClientState::GroupRekeySent
+                        | ApClientState::FourWayM1Sent
+                        | ApClientState::FourWayM3Sent
+                ) {
+                    let seq = self.next_seq();
+                    if let Ok(len) = build_open_auth_resp(
+                        &parsed.addr2,
+                        &self.config.ap_mac,
+                        2,
+                        STATUS_SUCCESS,
+                        seq,
+                        &mut buf,
                     ) {
-                        let seq = self.next_seq();
-                        if let Ok(len) = build_open_auth_resp(
-                            &parsed.addr2,
-                            &self.config.ap_mac,
-                            2,
-                            STATUS_SUCCESS,
-                            seq,
-                            &mut buf,
-                        ) {
-                            let _ = sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, true);
-                        }
-                        return;
+                        let _ = sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, true);
                     }
+                    return;
                 }
             }
         }
@@ -2447,12 +2506,19 @@ impl ApMacCore {
 
     fn handle_assoc_req(
         &mut self,
+        raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
         now_ms: u64,
         sink: &mut impl ApTxSink,
         is_reassoc: bool,
     ) {
         if parsed.addr1 != self.config.ap_mac || parsed.addr3 != self.config.ap_mac {
+            return;
+        }
+        if (parsed.addr2[0] & 0x01) != 0
+            || parsed.addr2 == [0u8; 6]
+            || parsed.addr2 == self.config.ap_mac
+        {
             return;
         }
 
@@ -2469,12 +2535,15 @@ impl ApMacCore {
             return;
         }
 
-        self.expire_idle_clients(now_ms);
+        self.expire_idle_clients(now_ms, sink);
 
         let Some(slot_idx) = self.find_client_slot(&parsed.addr2) else {
             return;
         };
         if self.trigger_pmf_sa_query_if_protected(&parsed.addr2, now_ms, sink) {
+            return;
+        }
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
             return;
         }
 
@@ -2502,7 +2571,7 @@ impl ApMacCore {
             || prev_key_mgmt == WPA_KEY_MGMT_SAE;
         let pmf_capable = matches!(self.config.pmf, PmfConfig::Capable)
             || self.config.security == ApSecurity::Wpa2Wpa3Transition;
-        if pmf_required && req_rsn_ie.is_some() && !sta_mfpc {
+        if pmf_required && (req_rsn_ie.is_none() || !sta_mfpc) {
             zeroize_bytes(&mut prev_pmk);
             return;
         }
@@ -2524,8 +2593,6 @@ impl ApMacCore {
                 } else {
                     selected_key_mgmt = WPA_KEY_MGMT_PSK;
                 }
-            } else if req_rsn_ie.is_none() && matches!(self.config.pmf, PmfConfig::Required) {
-                selected_key_mgmt = WPA_KEY_MGMT_PSK_SHA256;
             }
         }
 
@@ -2652,9 +2719,16 @@ impl ApMacCore {
         if parsed.addr1 != self.config.ap_mac || parsed.addr3 != self.config.ap_mac {
             return;
         }
+        if (parsed.addr2[0] & 0x01) != 0
+            || parsed.addr2 == [0u8; 6]
+            || parsed.addr2 == self.config.ap_mac
+        {
+            return;
+        }
         if let Some(idx) = self.find_client_slot(&parsed.addr2) {
             let mut was_authorized = false;
-            if let Some(client) = self.clients[idx].as_mut() {
+            let mut new_mgmt_rx_pn: Option<u64> = None;
+            if let Some(client) = self.clients[idx].as_ref() {
                 if client.state.is_authorized() && client.pmf_active {
                     let mut plain = [0u8; 64];
                     let dec_res = decrypt_protected_mgmt_ccmp(&client.ptk.tk, raw_mpdu, &mut plain);
@@ -2665,11 +2739,19 @@ impl ApMacCore {
                     if plen < 2 || pn <= client.mgmt_rx_pn {
                         return;
                     }
-                    client.mgmt_rx_pn = pn;
+                    new_mgmt_rx_pn = Some(pn);
                 } else if parse_deauth_or_disassoc(raw_mpdu).is_err() {
                     return;
                 }
                 was_authorized = client.state.is_authorized();
+            }
+            if self.check_and_insert_dup(raw_mpdu, parsed) {
+                return;
+            }
+            if let Some(pn) = new_mgmt_rx_pn {
+                if let Some(client) = self.clients[idx].as_mut() {
+                    client.mgmt_rx_pn = pn;
+                }
             }
             self.clients[idx] = None;
             if let Some(slot) = self.release_hw_key_slot(&parsed.addr2) {
@@ -2678,6 +2760,28 @@ impl ApMacCore {
             if was_authorized && self.config.security != ApSecurity::Open {
                 self.rotate_gtk(now_ms, sink);
             }
+        }
+    }
+
+    fn update_client_pm_state(
+        &mut self,
+        slot_idx: usize,
+        raw_mpdu: &[u8],
+        sink: &mut impl ApTxSink,
+    ) {
+        let pm_bit = (raw_mpdu[1] & 0x10) != 0;
+        let was_sleeping = self.clients[slot_idx]
+            .as_ref()
+            .is_some_and(|c| c.pm_sleeping);
+        if pm_bit {
+            if let Some(entry) = &mut self.clients[slot_idx] {
+                entry.pm_sleeping = true;
+            }
+        } else if was_sleeping {
+            if let Some(entry) = &mut self.clients[slot_idx] {
+                entry.pm_sleeping = false;
+            }
+            self.drain_client_ps_queue(slot_idx, sink);
         }
     }
 
@@ -2701,7 +2805,7 @@ impl ApMacCore {
             return None;
         }
 
-        self.expire_idle_clients(now_ms);
+        self.expire_idle_clients(now_ms, sink);
 
         let slot_idx = self.find_client_slot(&parsed.addr2)?;
         let client_state = self.clients[slot_idx].as_ref()?.state;
@@ -2709,26 +2813,16 @@ impl ApMacCore {
             return None;
         }
 
-        if client_state.is_authorized() {
-            let pm_bit = (raw_mpdu[1] & 0x10) != 0;
-            let was_sleeping = self.clients[slot_idx]
-                .as_ref()
-                .is_some_and(|c| c.pm_sleeping);
-            if pm_bit {
-                if let Some(entry) = &mut self.clients[slot_idx] {
-                    entry.pm_sleeping = true;
-                }
-            } else if was_sleeping {
-                if let Some(entry) = &mut self.clients[slot_idx] {
-                    entry.pm_sleeping = false;
-                }
-                self.drain_client_ps_queue(slot_idx, sink);
-            }
+        if self.config.security == ApSecurity::Open && client_state.is_authorized() {
+            self.update_client_pm_state(slot_idx, raw_mpdu, sink);
         }
 
         // Null Data / QoS Null keepalive refreshes authorized station activity.
         if (parsed.subtype == 0x04 || parsed.subtype == 0x0C) && !parsed.is_protected {
             if client_state.is_authorized() {
+                if self.check_and_insert_dup(raw_mpdu, parsed) {
+                    return None;
+                }
                 if let Some(entry) = &mut self.clients[slot_idx] {
                     entry.last_seen_ms = now_ms;
                 }
@@ -2744,6 +2838,9 @@ impl ApMacCore {
             let eth_len =
                 ap_rx_80211_data_to_eth(raw_mpdu, &self.config.ap_mac, &parsed.addr2, eth_out)
                     .ok()?;
+            if self.check_and_insert_dup(raw_mpdu, parsed) {
+                return None;
+            }
             if let Some(entry) = &mut self.clients[slot_idx] {
                 entry.last_seen_ms = now_ms;
             }
@@ -2759,6 +2856,9 @@ impl ApMacCore {
                 && parsed.payload[0..6] == LLC_SNAP_HDR
                 && parsed.payload[6..8] == ETHERTYPE_EAPOL
             {
+                if self.check_and_insert_dup(raw_mpdu, parsed) {
+                    return None;
+                }
                 self.handle_eapol_rx(slot_idx, &parsed.payload[8..], now_ms, sink);
             }
             return None;
@@ -2791,9 +2891,19 @@ impl ApMacCore {
                     fallback.expanded()
                 }
             };
-            ccmp_decrypt_mpdu_with_key(aes_key, raw_mpdu, &mut pt_buf).ok()?
+            match ccmp_decrypt_mpdu_with_key(aes_key, raw_mpdu, &mut pt_buf) {
+                Ok(v) => v,
+                Err(_) => {
+                    zeroize_bytes(&mut pt_buf);
+                    return None;
+                }
+            }
         };
         if key_id != 0 {
+            zeroize_bytes(&mut pt_buf[..pt_len]);
+            return None;
+        }
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
             zeroize_bytes(&mut pt_buf[..pt_len]);
             return None;
         }
@@ -2820,6 +2930,8 @@ impl ApMacCore {
                 }
             }
         }
+
+        self.update_client_pm_state(slot_idx, raw_mpdu, sink);
 
         if pt_len < 8 || pt_buf[0..6] != LLC_SNAP_HDR {
             zeroize_bytes(&mut pt_buf[..pt_len]);
@@ -2924,39 +3036,37 @@ impl ApMacCore {
         if parsed.is_protected {
             let mut plain = [0u8; 128];
             let mut plen = 0usize;
-            let decrypted = if let Some(idx) = self.find_client_slot(&parsed.addr2) {
-                if let Some(client) = self.clients[idx].as_mut() {
+            let mut verified_slot: Option<(usize, u64)> = None;
+            if let Some(idx) = self.find_client_slot(&parsed.addr2) {
+                if let Some(client) = self.clients[idx].as_ref() {
                     if client.state.is_authorized() && client.ptk_cipher.is_some() {
                         if let Ok((len, pn)) =
                             decrypt_protected_mgmt_ccmp(&client.ptk.tk, raw_mpdu, &mut plain)
                         {
                             if pn > client.mgmt_rx_pn {
-                                client.mgmt_rx_pn = pn;
                                 plen = len;
-                                if let Some((SA_QUERY_ACTION_RESP, rx_tx_id)) =
-                                    parse_sa_query(&plain[..len])
-                                {
-                                    if client.sa_query_tx_id == Some(rx_tx_id) {
-                                        client.sa_query_tx_id = None;
-                                        client.last_seen_ms = now_ms;
-                                    }
-                                }
-                                true
-                            } else {
-                                false
+                                verified_slot = Some((idx, pn));
                             }
-                        } else {
-                            false
                         }
-                    } else {
-                        false
                     }
-                } else {
-                    false
                 }
-            } else {
-                false
-            };
+            }
+            let decrypted = verified_slot.is_some();
+            if decrypted && self.check_and_insert_dup(raw_mpdu, parsed) {
+                zeroize_bytes(&mut plain);
+                return;
+            }
+            if let Some((idx, pn)) = verified_slot {
+                if let Some(client) = self.clients[idx].as_mut() {
+                    client.mgmt_rx_pn = pn;
+                    if let Some((SA_QUERY_ACTION_RESP, rx_tx_id)) = parse_sa_query(&plain[..plen]) {
+                        if client.sa_query_tx_id == Some(rx_tx_id) {
+                            client.sa_query_tx_id = None;
+                            client.last_seen_ms = now_ms;
+                        }
+                    }
+                }
+            }
             if decrypted && plen >= 6 && plain[0] == 3 {
                 match plain[1] {
                     0 if plen >= 9 => {
@@ -2976,7 +3086,7 @@ impl ApMacCore {
                         let status = u16::from_le_bytes([plain[3], plain[4]]);
                         let ba_param_set = u16::from_le_bytes([plain[5], plain[6]]);
                         if self.tx_ba_peer == Some(parsed.addr2) {
-                            self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
+                            let _ = self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
                         }
                     }
                     2 => {
@@ -2999,6 +3109,9 @@ impl ApMacCore {
         if !unprotected_ba_allowed {
             return;
         }
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
+            return;
+        }
 
         if let Ok((dialog_token, tid_param_set, _, start_seq)) = parse_addba_req(raw_mpdu) {
             self.handle_ba_addba_req(parsed.addr2, dialog_token, tid_param_set, start_seq, sink);
@@ -3006,7 +3119,7 @@ impl ApMacCore {
             parse_addba_resp(raw_mpdu)
         {
             if self.tx_ba_peer == Some(parsed.addr2) {
-                self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
+                let _ = self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
             }
         } else if let Ok((tid, initiator, _reason)) = parse_delba(raw_mpdu) {
             self.handle_ba_delba(parsed.addr2, tid, initiator);
@@ -3264,19 +3377,9 @@ impl ApMacCore {
                 zeroize_bytes(&mut kek);
                 return;
             }
-            kd_plain[kd_len] = 0xDD;
-            kd_plain[kd_len + 1] = 28;
-            kd_plain[kd_len + 2..kd_len + 6].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x09]);
-            kd_plain[kd_len + 6..kd_len + 8].copy_from_slice(&self.igtk.key_id.to_le_bytes());
-            let ipn = self.igtk.last_ipn;
-            kd_plain[kd_len + 8] = (ipn & 0xFF) as u8;
-            kd_plain[kd_len + 9] = ((ipn >> 8) & 0xFF) as u8;
-            kd_plain[kd_len + 10] = ((ipn >> 16) & 0xFF) as u8;
-            kd_plain[kd_len + 11] = ((ipn >> 24) & 0xFF) as u8;
-            kd_plain[kd_len + 12] = ((ipn >> 32) & 0xFF) as u8;
-            kd_plain[kd_len + 13] = ((ipn >> 40) & 0xFF) as u8;
-            kd_plain[kd_len + 14..kd_len + 30].copy_from_slice(&self.igtk.key[..16]);
-            kd_len += 30;
+            if let Ok(kde_len) = self.igtk.write_kde(&mut kd_plain[kd_len..]) {
+                kd_len += kde_len;
+            }
         }
         if !kd_len.is_multiple_of(8) {
             kd_plain[kd_len] = 0xDD;
@@ -3409,31 +3512,38 @@ impl ApMacCore {
     }
 
     fn poll_sa_queries(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
+        enum SaQueryAction {
+            Expire,
+            Retransmit([u8; 2]),
+        }
+
         for idx in 0..MAX_AP_CLIENTS {
             let action = self.clients[idx].as_ref().and_then(|c| {
-                c.sa_query_tx_id.map(|tx_id| {
+                c.sa_query_tx_id.and_then(|tx_id| {
                     if now_ms.saturating_sub(c.sa_query_started_ms) >= 1_000 {
-                        (true, tx_id)
+                        Some(SaQueryAction::Expire)
                     } else if now_ms.saturating_sub(c.sa_query_last_tx_ms) >= 200 {
-                        (false, tx_id)
+                        Some(SaQueryAction::Retransmit(tx_id))
                     } else {
-                        (false, [0; 2])
+                        None
                     }
                 })
             });
-            if let Some((expired, tx_id)) = action {
-                if expired {
+            match action {
+                Some(SaQueryAction::Expire) => {
                     if let Some(c) = self.clients[idx].take() {
                         if let Some(slot) = self.release_hw_key_slot(&c.mac) {
                             let _ = sink.on_clear_ccmp_slot(slot);
                         }
                     }
-                } else if tx_id != [0; 2] {
+                }
+                Some(SaQueryAction::Retransmit(tx_id)) => {
                     if let Some(c) = self.clients[idx].as_mut() {
                         c.sa_query_last_tx_ms = now_ms;
                     }
                     self.send_sa_query_req(idx, tx_id, sink);
                 }
+                None => {}
             }
         }
     }
@@ -3485,16 +3595,13 @@ impl ApMacCore {
             seq,
         )?;
         let fc = [out[0], out[1]];
-        let mut temp_igtk = self.igtk.clone();
-        temp_igtk.last_ipn = ipn;
-        let new_body_len = temp_igtk
-            .append_mmie(
-                fc,
-                BROADCAST_MAC,
-                self.config.ap_mac,
-                self.config.ap_mac,
+        let new_body_len = self
+            .igtk
+            .append_mmie_with_ipn(
+                (fc, BROADCAST_MAC, self.config.ap_mac, self.config.ap_mac),
                 &mut out[24..],
                 len - 24,
+                ipn,
             )
             .map_err(|_| FrameError::BufferTooSmall)?;
         Ok(24 + new_body_len)
@@ -3683,7 +3790,7 @@ impl ApMacCore {
                                     client.hw_key_slot = Some(slot);
                                 }
                             } else {
-                                self.release_hw_key_slot(&mac);
+                                let _ = self.release_hw_key_slot(&mac);
                                 if let Some(client) = self.clients[slot_idx].as_mut() {
                                     client.hw_key_slot = None;
                                 }
@@ -3728,7 +3835,7 @@ impl ApMacCore {
         }
     }
 
-    fn expire_idle_clients(&mut self, now_ms: u64) {
+    fn expire_idle_clients(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
         let mut idx = 0usize;
         while idx < MAX_AP_CLIENTS {
             let expired_mac = self.clients[idx].as_ref().and_then(|client| {
@@ -3740,7 +3847,9 @@ impl ApMacCore {
             });
             if let Some(mac) = expired_mac {
                 self.clients[idx] = None;
-                self.release_hw_key_slot(&mac);
+                if let Some(hw_slot) = self.release_hw_key_slot(&mac) {
+                    let _ = sink.on_clear_ccmp_slot(hw_slot);
+                }
             }
             idx += 1;
         }
@@ -3844,6 +3953,8 @@ mod tests {
         rates: [WifiPhyRate; 16],
         wait_acks: [bool; 16],
         count: usize,
+        cleared_ccmp_slots: [u8; 16],
+        cleared_ccmp_count: usize,
         fail_first_data_rate: bool,
         data_rate_attempts: usize,
         fail_all_data: bool,
@@ -3857,6 +3968,8 @@ mod tests {
                 rates: [WifiPhyRate::Rate1mL; 16],
                 wait_acks: [false; 16],
                 count: 0,
+                cleared_ccmp_slots: [0u8; 16],
+                cleared_ccmp_count: 0,
                 fail_first_data_rate: false,
                 data_rate_attempts: 0,
                 fail_all_data: false,
@@ -3899,6 +4012,16 @@ mod tests {
                     return Err(ApError::Hardware(LmacError::TxTimeout));
                 }
             }
+            Ok(())
+        }
+
+        fn on_clear_ccmp_slot(&mut self, slot: u8) -> Result<(), ApError> {
+            assert!(
+                self.cleared_ccmp_count < self.cleared_ccmp_slots.len(),
+                "RecordingSink cleared_ccmp_slots capacity exceeded"
+            );
+            self.cleared_ccmp_slots[self.cleared_ccmp_count] = slot;
+            self.cleared_ccmp_count += 1;
             Ok(())
         }
     }
@@ -3960,17 +4083,23 @@ mod tests {
         let cfg = ApConfig::for_setup_mac(AP_MAC, 1);
         assert_eq!(cfg.ssid_bytes(), b"KlipperCam-Setup-D4EC");
         assert_eq!(cfg.channel, 1);
-        assert!(ApMacCore::new(cfg).is_ok());
+        assert!(ApMacCore::new(cfg.clone()).is_ok());
 
-        let mut bad_ch = cfg;
+        let mut bad_ch = cfg.clone();
         bad_ch.channel = 0;
-        assert_eq!(ApMacCore::new(bad_ch).err(), Some(ApError::InvalidConfig));
+        assert_eq!(
+            ApMacCore::new(bad_ch.clone()).err(),
+            Some(ApError::InvalidConfig)
+        );
         bad_ch.channel = 12;
         assert_eq!(ApMacCore::new(bad_ch).err(), Some(ApError::InvalidConfig));
 
         let mut bad_ssid = cfg;
         bad_ssid.ssid_len = 0;
-        assert_eq!(ApMacCore::new(bad_ssid).err(), Some(ApError::InvalidConfig));
+        assert_eq!(
+            ApMacCore::new(bad_ssid.clone()).err(),
+            Some(ApError::InvalidConfig)
+        );
         bad_ssid.ssid_len = 33;
         assert_eq!(ApMacCore::new(bad_ssid).err(), Some(ApError::InvalidConfig));
     }
@@ -4011,7 +4140,7 @@ mod tests {
 
         let mut req = [0u8; 128];
         let len = build_probe_req(&mut req, sta, None, 1).expect("wildcard probe");
-        ap.handle_rx_mpdu(&req[..len], 10, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 10, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         assert_eq!(sink.rates[0], WifiPhyRate::Rate1mL);
         assert!(!sink.wait_acks[0]);
@@ -4020,12 +4149,12 @@ mod tests {
 
         let len =
             build_probe_req(&mut req, sta, Some(b"KlipperCam-Setup-D4EC"), 2).expect("exact probe");
-        ap.handle_rx_mpdu(&req[..len], 30, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 30, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
         assert!(!sink.wait_acks[1]);
 
         let len = build_probe_req(&mut req, sta, Some(b"WrongNetwork"), 3).expect("other probe");
-        ap.handle_rx_mpdu(&req[..len], 50, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 50, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
     }
 
@@ -4041,7 +4170,7 @@ mod tests {
         let len = build_open_auth_req(&mut auth, AP_MAC, sta, 1).expect("auth");
         // Set non-zero Auth Algorithm (Shared Key = 1).
         auth[24..26].copy_from_slice(&1u16.to_le_bytes());
-        ap.handle_rx_mpdu(&auth[..len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth[..len], 100, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         assert!(sink.wait_acks[0]);
         let (seq, status) = parse_auth_resp(sink.last_frame()).expect("auth reject");
@@ -4051,7 +4180,7 @@ mod tests {
 
         // Now send valid Open Auth (alg = 0, seq = 1).
         auth[24..26].copy_from_slice(&0u16.to_le_bytes());
-        ap.handle_rx_mpdu(&auth[..len], 110, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth[..len], 110, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
         let (seq2, status2) = parse_auth_resp(sink.last_frame()).expect("auth ok");
         assert_eq!(seq2, 2);
@@ -4079,7 +4208,7 @@ mod tests {
             10,
         )
         .expect("assoc");
-        ap.handle_rx_mpdu(&assoc[..assoc_len], 10, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&assoc[..assoc_len], 10, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0);
         assert_eq!(ap.associated_client_count(), 0);
 
@@ -4104,7 +4233,7 @@ mod tests {
         reassoc[36..36 + ssid.len()].copy_from_slice(ssid);
         let reassoc_len = 36 + ssid.len();
         sink.clear();
-        ap.handle_rx_mpdu(&reassoc[..reassoc_len], 250, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&reassoc[..reassoc_len], 250, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let resp = sink.last_frame();
         assert_eq!(resp[0], 0x30);
@@ -4128,7 +4257,7 @@ mod tests {
         // Deauth removes client and blocks subsequent Data.
         let mut deauth = [0u8; 32];
         let d_len = build_deauth(&mut deauth, AP_MAC, sta, 3, 9).expect("deauth");
-        ap.handle_rx_mpdu(&deauth[..d_len], 310, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&deauth[..d_len], 310, &mut sink, &mut eth_out);
         assert_eq!(ap.associated_client_count(), 0);
         assert_eq!(
             ap.handle_rx_mpdu(&mpdu[..mpdu_len], 320, &mut sink, &mut eth_out),
@@ -4318,17 +4447,17 @@ mod tests {
 
         let mut req = [0u8; 128];
         let wild_len = build_probe_req(&mut req, sta, None, 1).expect("wildcard probe");
-        ap.handle_rx_mpdu(&req[..wild_len], 110, &mut ok_sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..wild_len], 110, &mut ok_sink, &mut eth_out);
 
         let mut other_req = [0u8; 128];
         let mismatch_len =
             build_probe_req(&mut other_req, sta, Some(b"Other"), 2).expect("other probe");
-        ap.handle_rx_mpdu(&other_req[..mismatch_len], 120, &mut ok_sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&other_req[..mismatch_len], 120, &mut ok_sink, &mut eth_out);
 
         let mut err_probe_sink = FailingSink {
             err: ApError::Hardware(LmacError::TxDrainFailed),
         };
-        ap.handle_rx_mpdu(&req[..wild_len], 130, &mut err_probe_sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..wild_len], 130, &mut err_probe_sink, &mut eth_out);
 
         assert_eq!(
             ap.stats(),
@@ -4486,7 +4615,7 @@ mod tests {
         let sta = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let mut req = [0u8; 128];
         let req_len = build_probe_req(&mut req, sta, None, 1).expect("probe req");
-        ap.handle_rx_mpdu(&req[..req_len], 10, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..req_len], 10, &mut sink, &mut eth_out);
         let pr = parse_beacon_or_probe_resp(sink.last_frame(), -35).expect("probe resp");
         assert!(pr.privacy);
         assert!(pr.rsn_ie.is_some());
@@ -4598,14 +4727,14 @@ mod tests {
         let mut req = [0u8; 128];
         let len = build_probe_req(&mut req, sta, None, 1).expect("probe req");
 
-        ap.handle_rx_mpdu(&req[..len], 100, &mut sink, &mut eth_out);
-        ap.handle_rx_mpdu(&req[..len], 110, &mut sink, &mut eth_out);
-        ap.handle_rx_mpdu(&req[..len], 119, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 110, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 119, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         assert_eq!(ap.stats().probe_req_rx, 3);
         assert_eq!(ap.stats().probe_resp_ok, 1);
 
-        ap.handle_rx_mpdu(&req[..len], 120, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 120, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
         assert_eq!(ap.stats().probe_resp_ok, 2);
     }
@@ -4730,7 +4859,7 @@ mod tests {
         .expect("build commit");
 
         // Send SAE Commit at timestamp 1000.
-        ap.handle_rx_mpdu(&commit_frame[..c_len], 1000, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&commit_frame[..c_len], 1000, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let mut ap_commit_a = [0u8; 200];
         let ap_commit_a_len = sink.last_frame().len();
@@ -4741,7 +4870,7 @@ mod tests {
         let assoc_len =
             build_assoc_req(&mut assoc, AP_MAC, sta1, b"WPA3-Test", &[], 2, 10).expect("assoc");
         sink.clear();
-        ap.handle_rx_mpdu(&assoc[..assoc_len], 1005, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&assoc[..assoc_len], 1005, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0, "AssocReq before SAE Confirm must be dropped");
         assert_eq!(ap.associated_client_count(), 0);
 
@@ -4757,7 +4886,7 @@ mod tests {
             &commit1,
         )
         .expect("build commit 2");
-        ap.handle_rx_mpdu(&commit_frame[..c_len2], 1000, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&commit_frame[..c_len2], 1000, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let ap_commit_b = sink.last_frame();
         assert_ne!(
@@ -4789,7 +4918,7 @@ mod tests {
         // Open Auth first.
         let mut auth = [0u8; 64];
         let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta, 1).expect("auth");
-        ap.handle_rx_mpdu(&auth[..auth_len], 500, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth[..auth_len], 500, &mut sink, &mut eth_out);
 
         // Build ReassocReq containing SSID + OWE DH IE (CROSS-001).
         let peer_owe = OweState::generate(&[0x33u8; 32]).expect("peer owe");
@@ -4810,9 +4939,20 @@ mod tests {
         let dh_len = build_owe_dh_ie(SAE_GROUP_P256, peer_owe.public_key_x(), &mut reassoc[pos..])
             .expect("owe dh ie");
         pos += dh_len;
+        let rsn_len = gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_OWE,
+            0x00C0,
+            WPA_CIPHER_AES_128_CMAC,
+            &mut reassoc[pos..],
+        )
+        .expect("owe rsn ie");
+        pos += rsn_len;
 
         sink.clear();
-        ap.handle_rx_mpdu(&reassoc[..pos], 500, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&reassoc[..pos], 500, &mut sink, &mut eth_out);
         assert_eq!(
             sink.count, 2,
             "ReassocResp + EAPOL M1 expected for OWE reassoc"
@@ -4826,10 +4966,10 @@ mod tests {
         // LOGIC-007: Re-authenticating and reassociating at the same timestamp must use a fresh TRNG OWE key.
         let mut auth2 = [0u8; 64];
         let auth_len2 = build_open_auth_req(&mut auth2, AP_MAC, sta, 3).expect("auth2");
-        ap.handle_rx_mpdu(&auth2[..auth_len2], 500, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth2[..auth_len2], 500, &mut sink, &mut eth_out);
         reassoc[22..24].copy_from_slice(&(4u16 << 4).to_le_bytes());
         sink.clear();
-        ap.handle_rx_mpdu(&reassoc[..pos], 500, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&reassoc[..pos], 500, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
         let resp2 = &sink.frames[0][..sink.lens[0]];
         let pub2 = crate::frames_80211::parse_assoc_resp_owe_dh(resp2)
@@ -4862,7 +5002,7 @@ mod tests {
         let mut auth = [0u8; 64];
         let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta, 10).expect("auth");
         sink.clear();
-        ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1, "expected encrypted SA Query Req");
         let saq_req_hdr = parse_80211_header(sink.last_frame()).expect("saq hdr");
         assert!(saq_req_hdr.is_protected);
@@ -4889,7 +5029,7 @@ mod tests {
         let enc_len =
             encrypt_protected_mgmt_ccmp(&tk, 1, &hdr, &plain_resp[24..rlen], &mut enc_resp)
                 .expect("enc saq resp");
-        ap.handle_rx_mpdu(&enc_resp[..enc_len], 120, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&enc_resp[..enc_len], 120, &mut sink, &mut eth_out);
         assert_eq!(
             ap.clients[slot_idx].as_ref().and_then(|c| c.sa_query_tx_id),
             None,
@@ -4899,7 +5039,7 @@ mod tests {
         // LOGIC-038: Unencrypted spoofed Deauth during GroupRekeySent MUST be rejected.
         let mut unenc_deauth = [0u8; 32];
         let d_len = build_deauth(&mut unenc_deauth, AP_MAC, sta, 3, 12).expect("deauth");
-        ap.handle_rx_mpdu(&unenc_deauth[..d_len], 130, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&unenc_deauth[..d_len], 130, &mut sink, &mut eth_out);
         assert!(
             ap.is_authorized(&sta),
             "Unencrypted Deauth must not evict PMF client in GroupRekeySent"
@@ -5017,7 +5157,7 @@ mod tests {
             &commit_probe,
         )
         .expect("bad token commit");
-        ap.handle_rx_mpdu(&frame[..bad_len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&frame[..bad_len], 100, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let (alg, seq, status, _) = parse_auth_frame(sink.last_frame()).expect("anticlog resp");
         assert_eq!((alg, seq, status), (3, 1, 76));
@@ -5043,7 +5183,7 @@ mod tests {
             )
             .expect("build commit_i");
             sink.clear();
-            ap.handle_rx_mpdu(&frame[..len_i], 200 + (i as u64), &mut sink, &mut eth_out);
+            let _ = ap.handle_rx_mpdu(&frame[..len_i], 200 + (i as u64), &mut sink, &mut eth_out);
             assert_eq!(sink.count, 1);
             let (a_alg, a_seq, a_status, _) =
                 parse_auth_frame(sink.last_frame()).expect("sae commit resp");
@@ -5070,7 +5210,7 @@ mod tests {
         )
         .expect("tokenless over-threshold commit");
         sink.clear();
-        ap.handle_rx_mpdu(&frame[..over_len], 300, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&frame[..over_len], 300, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let (c_alg, c_seq, c_status, c_body) =
             parse_auth_frame(sink.last_frame()).expect("threshold anticlog resp");
@@ -5093,7 +5233,7 @@ mod tests {
         )
         .expect("tokened retry commit");
         sink.clear();
-        ap.handle_rx_mpdu(&frame[..retry_len], 305, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&frame[..retry_len], 305, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let (r_alg, r_seq, r_status, _) =
             parse_auth_frame(sink.last_frame()).expect("accepted commit resp");
@@ -5127,12 +5267,12 @@ mod tests {
         let mut auth_req = [0u8; 64];
         let auth_len = build_open_auth_req(&mut auth_req, AP_MAC, sta_m1, 1).expect("auth m1");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..auth_len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..auth_len], 100, &mut sink, &mut eth_out);
         let mut assoc_req = [0u8; 128];
         let assoc_len = build_assoc_req(&mut assoc_req, AP_MAC, sta_m1, b"Trans-Guard", &[], 2, 10)
             .expect("assoc m1");
         sink.clear();
-        ap.handle_rx_mpdu(&assoc_req[..assoc_len], 105, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&assoc_req[..assoc_len], 105, &mut sink, &mut eth_out);
         let m1_slot = ap.find_client_slot(&sta_m1).expect("sta_m1 slot");
         let orig_anonce = ap.clients[m1_slot].as_ref().expect("sta_m1").anonce;
         assert_eq!(
@@ -5145,7 +5285,7 @@ mod tests {
         let atk_open_len =
             build_open_auth_req(&mut auth_req, AP_MAC, attacker1, 10).expect("atk open auth");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..atk_open_len], 200, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..atk_open_len], 200, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         assert_eq!(
             parse_auth_resp(sink.last_frame()).expect("status 17 open"),
@@ -5173,7 +5313,7 @@ mod tests {
         )
         .expect("atk sae commit");
         sink.clear();
-        ap.handle_rx_mpdu(&sae_buf[..atk_sae_len], 205, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&sae_buf[..atk_sae_len], 205, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let (s_alg, s_seq, s_status, _) =
             parse_auth_frame(sink.last_frame()).expect("status 17 sae");
@@ -5191,7 +5331,7 @@ mod tests {
         let spoof_open_auth =
             build_open_auth_req(&mut auth_req, AP_MAC, victim_auth, 20).expect("spoof open");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..spoof_open_auth], 210, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..spoof_open_auth], 210, &mut sink, &mut eth_out);
         assert!(ap.is_authorized(&victim_auth));
         let v_slot = ap.find_client_slot(&victim_auth).expect("victim slot");
         assert_eq!(
@@ -5203,7 +5343,7 @@ mod tests {
         let spoof_open_m1 =
             build_open_auth_req(&mut auth_req, AP_MAC, sta_m1, 21).expect("spoof open m1");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..spoof_open_m1], 215, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..spoof_open_m1], 215, &mut sink, &mut eth_out);
         assert_eq!(
             ap.clients[m1_slot].as_ref().map(|c| (c.state, c.anonce)),
             Some((ApClientState::FourWayM1Sent, orig_anonce))
@@ -5234,7 +5374,7 @@ mod tests {
         )
         .expect("spoof sae commit");
         sink.clear();
-        ap.handle_rx_mpdu(&sae_buf[..spoof_sae_len], 220, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&sae_buf[..spoof_sae_len], 220, &mut sink, &mut eth_out);
         assert!(ap.is_authorized(&victim_auth));
         assert_eq!(
             ap.clients[v_slot].as_ref().and_then(|c| c.hw_key_slot),
@@ -5259,7 +5399,7 @@ mod tests {
         )
         .expect("bogus confirm");
         sink.clear();
-        ap.handle_rx_mpdu(&conf_buf[..conf_len], 225, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&conf_buf[..conf_len], 225, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0);
         assert!(ap.is_authorized(&victim_auth));
 
@@ -5281,7 +5421,7 @@ mod tests {
         )
         .expect("spoof m1 sae");
         sink.clear();
-        ap.handle_rx_mpdu(&sae_buf[..spoof_m1_sae_len], 230, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&sae_buf[..spoof_m1_sae_len], 230, &mut sink, &mut eth_out);
         assert_eq!(
             ap.clients[m1_slot].as_ref().map(|c| (c.state, c.anonce)),
             Some((ApClientState::FourWayM1Sent, orig_anonce))
@@ -5294,8 +5434,704 @@ mod tests {
         let downgrade_len =
             build_open_auth_req(&mut auth_req, AP_MAC, victim_auth, 25).expect("downgrade open");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..downgrade_len], 235, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..downgrade_len], 235, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0);
         assert!(ap.is_authorized(&victim_auth));
+    }
+
+    #[test]
+    fn sae_commit_rejects_invalid_status_code() {
+        let mut cfg =
+            ApConfig::new_wpa2(AP_MAC, b"SAE-Status-Guard", b"correcthorsebatterystaple", 6);
+        cfg.security = ApSecurity::Wpa3Sae;
+        let mut ap = ApMacCore::new(cfg).expect("sae ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 256];
+        let sta_mac = [0x02, 0x77, 0x00, 0x00, 0x00, 0x01];
+
+        let pwe = derive_pwe_hp(&AP_MAC, &sta_mac, b"correcthorsebatterystaple").expect("hp pwe");
+        let mut sae = SaeState::new(pwe);
+        let commit = sae
+            .build_commit(&[0x11u8; 32], &[0x22u8; 32])
+            .expect("commit");
+        let mut sae_buf = [0u8; 200];
+        let len =
+            build_sae_commit_frame(&mut sae_buf, AP_MAC, sta_mac, AP_MAC, 1, 77, None, &commit)
+                .expect("build sae commit");
+        let _ = ap.handle_rx_mpdu(&sae_buf[..len], 100, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 0);
+        assert!(ap.find_client_slot(&sta_mac).is_none());
+    }
+
+    #[test]
+    fn sae_commit_sent_preserves_active_handshake_on_impersonated_commit() {
+        let mut cfg =
+            ApConfig::new_wpa2(AP_MAC, b"SAE-Commit-Guard", b"correcthorsebatterystaple", 6);
+        cfg.security = ApSecurity::Wpa3Sae;
+        let mut ap = ApMacCore::new(cfg).expect("sae ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 256];
+        let sta_mac = [0x02, 0x88, 0x00, 0x00, 0x00, 0x01];
+
+        let pwe = derive_pwe_hp(&AP_MAC, &sta_mac, b"correcthorsebatterystaple").expect("hp pwe");
+        let mut legit_sae = SaeState::new(pwe);
+        let legit_commit = legit_sae
+            .build_commit(&[0x11u8; 32], &[0x22u8; 32])
+            .expect("legit commit");
+        let mut sae_buf = [0u8; 200];
+        let legit_len = build_sae_commit_frame(
+            &mut sae_buf,
+            AP_MAC,
+            sta_mac,
+            AP_MAC,
+            1,
+            0,
+            None,
+            &legit_commit,
+        )
+        .expect("build legit commit");
+        let _ = ap.handle_rx_mpdu(&sae_buf[..legit_len], 100, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        let ap_resp = &sink.frames[0][..sink.lens[0]];
+        let ap_commit = SaeCommit {
+            scalar: ap_resp[32..64].try_into().expect("scalar"),
+            element_x: ap_resp[64..96].try_into().expect("element_x"),
+            element_y: ap_resp[96..128].try_into().expect("element_y"),
+        };
+        legit_sae
+            .process_commit(&ap_commit)
+            .expect("legit process ap commit");
+
+        let slot = ap.find_client_slot(&sta_mac).expect("sta slot");
+        assert_eq!(
+            ap.clients[slot].as_ref().map(|c| c.state),
+            Some(ApClientState::SaeCommitSent)
+        );
+
+        let mut spoof_sae = SaeState::new(pwe);
+        let spoof_commit = spoof_sae
+            .build_commit(&[0x33u8; 32], &[0x44u8; 32])
+            .expect("spoof commit");
+        let spoof_len = build_sae_commit_frame(
+            &mut sae_buf,
+            AP_MAC,
+            sta_mac,
+            AP_MAC,
+            2,
+            0,
+            None,
+            &spoof_commit,
+        )
+        .expect("build spoof commit");
+        sink.clear();
+        let _ = ap.handle_rx_mpdu(&sae_buf[..spoof_len], 110, &mut sink, &mut eth_out);
+        assert_eq!(
+            ap.clients[slot].as_ref().map(|c| c.state),
+            Some(ApClientState::SaeCommitSent)
+        );
+        assert!(ap.clients[slot]
+            .as_ref()
+            .is_some_and(|c| c.pending_sae.is_some()));
+
+        let legit_confirm = legit_sae.build_confirm().expect("legit confirm");
+        let mut conf_buf = [0u8; 96];
+        let conf_len =
+            build_sae_confirm_frame(&mut conf_buf, AP_MAC, sta_mac, AP_MAC, 3, &legit_confirm)
+                .expect("build legit confirm");
+        sink.clear();
+        let _ = ap.handle_rx_mpdu(&conf_buf[..conf_len], 120, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        assert_eq!(
+            ap.clients[slot].as_ref().map(|c| c.state),
+            Some(ApClientState::Authenticated)
+        );
+        assert!(ap.clients[slot]
+            .as_ref()
+            .is_some_and(|c| c.pending_sae.is_none() && c.sae.is_none()));
+    }
+
+    #[test]
+    fn wpa2_pm_state_defers_until_ccmp_and_replay_succeed() {
+        let cfg = ApConfig::new_wpa2(AP_MAC, b"PM-Guard", b"correcthorse", 1);
+        let mut ap = ApMacCore::new(cfg).expect("ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x44];
+        let (tk, _gtk) = run_wpa2_4way_handshake(&mut ap, &mut sink, sta, b"correcthorse", 100);
+        let slot = ap.find_client_slot(&sta).expect("slot");
+
+        let mut pt = [0u8; 16];
+        pt[0..6].copy_from_slice(&LLC_SNAP_HDR);
+        pt[6..8].copy_from_slice(&[0x08, 0x00]);
+        pt[8..16].copy_from_slice(b"pm-data!");
+
+        let build_hdr = |pm_sleep: bool, protected: bool, seq_num: u16| -> [u8; 24] {
+            let mut hdr = [0u8; 24];
+            hdr[0] = 0x08;
+            hdr[1] =
+                0x01 | if pm_sleep { 0x10 } else { 0x00 } | if protected { 0x40 } else { 0x00 };
+            hdr[4..10].copy_from_slice(&AP_MAC);
+            hdr[10..16].copy_from_slice(&sta);
+            hdr[16..22].copy_from_slice(&AP_MAC);
+            let seq_ctrl = seq_num << 4;
+            hdr[22..24].copy_from_slice(&seq_ctrl.to_le_bytes());
+            hdr
+        };
+
+        // 1. Unencrypted frame with PM=1 MUST NOT set pm_sleeping.
+        let hdr_unenc_pm1 = build_hdr(true, false, 1);
+        let mut unenc_mpdu = [0u8; 40];
+        unenc_mpdu[..24].copy_from_slice(&hdr_unenc_pm1);
+        unenc_mpdu[24..40].copy_from_slice(&pt);
+        assert_eq!(
+            ap.handle_rx_mpdu(&unenc_mpdu, 100, &mut sink, &mut eth_out),
+            None
+        );
+        assert!(!ap.clients[slot].as_ref().expect("client").pm_sleeping);
+
+        // 2. Bad-MIC CCMP frame with PM=1 MUST NOT set pm_sleeping.
+        let hdr_pm1 = build_hdr(true, true, 2);
+        let mut bad_ccmp = [0u8; 128];
+        let bad_len = ccmp_encrypt_mpdu(&tk, 0, 1, &hdr_pm1, &pt, &mut bad_ccmp).expect("enc");
+        bad_ccmp[bad_len - 1] ^= 0xFF;
+        assert_eq!(
+            ap.handle_rx_mpdu(&bad_ccmp[..bad_len], 110, &mut sink, &mut eth_out),
+            None
+        );
+        assert!(!ap.clients[slot].as_ref().expect("client").pm_sleeping);
+
+        // 3. Valid CCMP frame with PM=1 and PN=1 sets pm_sleeping = true.
+        let mut enc_pm1 = [0u8; 128];
+        let enc_pm1_len =
+            ccmp_encrypt_mpdu(&tk, 0, 1, &hdr_pm1, &pt, &mut enc_pm1).expect("enc pm1");
+        assert!(ap
+            .handle_rx_mpdu(&enc_pm1[..enc_pm1_len], 120, &mut sink, &mut eth_out)
+            .is_some());
+        assert!(ap.clients[slot].as_ref().expect("client").pm_sleeping);
+
+        // Buffer a downlink Ethernet frame while client is sleeping.
+        let mut eth_tx = [0u8; 24];
+        eth_tx[0..6].copy_from_slice(&sta);
+        eth_tx[6..12].copy_from_slice(&AP_MAC);
+        eth_tx[12..14].copy_from_slice(&[0x08, 0x00]);
+        eth_tx[14..24].copy_from_slice(b"buffered!!");
+        sink.clear();
+        ap.transmit_eth(&eth_tx, &mut sink).expect("buffered tx");
+        assert_eq!(sink.count, 0);
+
+        // 4. Unencrypted frame with PM=0 MUST NOT wake client or drain PS queue.
+        let hdr_unenc_pm0 = build_hdr(false, false, 3);
+        unenc_mpdu[..24].copy_from_slice(&hdr_unenc_pm0);
+        assert_eq!(
+            ap.handle_rx_mpdu(&unenc_mpdu, 130, &mut sink, &mut eth_out),
+            None
+        );
+        assert!(ap.clients[slot].as_ref().expect("client").pm_sleeping);
+        assert_eq!(sink.count, 0);
+
+        // 5. Replayed CCMP frame (PN=1) with PM=0 MUST NOT wake client or drain PS queue.
+        let hdr_pm0_replay = build_hdr(false, true, 4);
+        let mut enc_pm0_replay = [0u8; 128];
+        let enc_pm0_replay_len =
+            ccmp_encrypt_mpdu(&tk, 0, 1, &hdr_pm0_replay, &pt, &mut enc_pm0_replay)
+                .expect("enc pm0 replay");
+        assert_eq!(
+            ap.handle_rx_mpdu(
+                &enc_pm0_replay[..enc_pm0_replay_len],
+                140,
+                &mut sink,
+                &mut eth_out
+            ),
+            None
+        );
+        assert!(ap.clients[slot].as_ref().expect("client").pm_sleeping);
+        assert_eq!(sink.count, 0);
+
+        // 6. Valid CCMP frame with PM=0 and PN=2 clears pm_sleeping and drains PS queue.
+        let hdr_pm0 = build_hdr(false, true, 5);
+        let mut enc_pm0 = [0u8; 128];
+        let enc_pm0_len =
+            ccmp_encrypt_mpdu(&tk, 0, 2, &hdr_pm0, &pt, &mut enc_pm0).expect("enc pm0");
+        assert!(ap
+            .handle_rx_mpdu(&enc_pm0[..enc_pm0_len], 150, &mut sink, &mut eth_out)
+            .is_some());
+        assert!(!ap.clients[slot].as_ref().expect("client").pm_sleeping);
+        assert_eq!(sink.count, 1);
+    }
+
+    #[test]
+    fn idle_client_expiration_clears_hw_ccmp_slot() {
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(
+            AP_MAC,
+            b"test-ssid",
+            b"test-passphrase",
+            1,
+        ))
+        .expect("ap");
+        let mut sink = RecordingSink::new();
+        let sta = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01];
+
+        ap.clients[0] = Some(ApClient::new_authenticated(sta, 1_000));
+        let hw_slot = ap.alloc_hw_key_slot(sta).expect("hw key slot allocated");
+        if let Some(client) = ap.clients[0].as_mut() {
+            client.state = ApClientState::Authorized;
+            client.hw_key_slot = Some(hw_slot);
+        }
+
+        ap.poll_tick(1_000 + CLIENT_IDLE_TIMEOUT_MS, &mut sink);
+
+        assert!(ap.find_client_slot(&sta).is_none());
+        assert_eq!(ap.release_hw_key_slot(&sta), None);
+        assert_eq!(sink.cleared_ccmp_count, 1);
+        assert_eq!(sink.cleared_ccmp_slots[0], hw_slot);
+    }
+
+    #[test]
+    fn ps_client_queue_pop_zeroizes_slot() {
+        let mut q = PsClientQueue::new();
+        let secret = b"plaintext-ps-frame-secret";
+        assert!(q.push(secret));
+
+        let mut out = [0u8; 64];
+        let (n, more) = q.pop(&mut out).expect("popped frame");
+        assert_eq!(n, secret.len());
+        assert!(!more);
+        assert_eq!(&out[..n], secret);
+        assert!(q.frames[0].iter().all(|&b| b == 0));
+        assert_eq!(q.lens[0], 0);
+    }
+
+    #[test]
+    fn derive_pmk_and_gtk_returns_ok_for_open_and_wpa2() {
+        let open_cfg = ApConfig::new(AP_MAC, b"open-ssid", 1);
+        let mut rng_open = HardwareTrng::new(&open_cfg.ap_mac);
+        let (open_pmk, open_gtk) =
+            ApMacCore::derive_pmk_and_gtk(&open_cfg, &mut rng_open).expect("open derive");
+        assert_eq!(open_pmk, [0u8; 32]);
+        assert_eq!(open_gtk, [0u8; 16]);
+
+        let wpa2_cfg = ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1);
+        let mut rng_wpa2 = HardwareTrng::new(&wpa2_cfg.ap_mac);
+        let (wpa2_pmk, _) =
+            ApMacCore::derive_pmk_and_gtk(&wpa2_cfg, &mut rng_wpa2).expect("wpa2 derive");
+        let mut expected_pmk = [0u8; 32];
+        pbkdf2_hmac_sha1(
+            wpa2_cfg.passphrase_bytes(),
+            wpa2_cfg.ssid_bytes(),
+            WPA2_PBKDF2_ITERS,
+            &mut expected_pmk,
+        )
+        .expect("pbkdf2");
+        assert_eq!(wpa2_pmk, expected_pmk);
+    }
+
+    #[test]
+    fn ps_client_queue_drop_zeroizes_frames() {
+        let mut q = core::mem::MaybeUninit::new(PsClientQueue::new());
+        // SAFETY: `q` is initialized above; `drop_in_place` runs `Drop` without
+        // deallocating stack storage, and `frames` is a plain `[u8]` array.
+        unsafe {
+            let ptr = q.as_mut_ptr();
+            assert!((*ptr).push(b"secret-plaintext-frame-1"));
+            assert!((*ptr).push(b"secret-plaintext-frame-2"));
+            core::ptr::drop_in_place(ptr);
+            let frames_ptr = core::ptr::addr_of!((*ptr).frames) as *const u8;
+            let frames_bytes =
+                core::slice::from_raw_parts(frames_ptr, AP_PS_QUEUE_CAP * AP_PS_FRAME_MAX);
+            assert!(frames_bytes.iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn rotate_gtk_commits_rekey_state_after_gm1_build() {
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(
+            AP_MAC,
+            b"test-ssid",
+            b"test-passphrase",
+            1,
+        ))
+        .expect("ap");
+        let mut sink = RecordingSink::new();
+        let sta_auth = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x61];
+        let sta_unauth = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x62];
+
+        let _ = ap.install_authorized_client_for_test(sta_auth, [0x11u8; 16], &mut sink);
+        let auth_slot = ap.find_client_slot(&sta_auth).expect("auth slot");
+        let initial_replay = ap.clients[auth_slot]
+            .as_ref()
+            .expect("auth client")
+            .replay_counter;
+
+        ap.clients[auth_slot + 1] = Some(ApClient::new_authenticated(sta_unauth, 1_000));
+        let unauth_replay = ap.clients[auth_slot + 1]
+            .as_ref()
+            .expect("unauth client")
+            .replay_counter;
+
+        sink.clear();
+        ap.rotate_gtk(2_000, &mut sink);
+
+        let auth_client = ap.clients[auth_slot].as_ref().expect("auth client");
+        assert_eq!(auth_client.replay_counter, initial_replay + 1);
+        assert_eq!(auth_client.state, ApClientState::GroupRekeySent);
+        assert_eq!(sink.count, 1);
+
+        let unauth_client = ap.clients[auth_slot + 1].as_ref().expect("unauth client");
+        assert_eq!(unauth_client.replay_counter, unauth_replay);
+        assert_eq!(unauth_client.state, ApClientState::Authenticated);
+    }
+
+    #[test]
+    fn initiate_tx_ba_masks_tid_and_commits_only_after_send() {
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(
+            AP_MAC,
+            b"test-ssid",
+            b"test-passphrase",
+            1,
+        ))
+        .expect("ap");
+        let mut ok_sink = RecordingSink::new();
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x71];
+        let _ = ap.install_authorized_client_for_test(sta, [0x22u8; 16], &mut ok_sink);
+        ok_sink.clear();
+
+        let mut err_sink = FailingSink {
+            err: ApError::Hardware(LmacError::TxTimeout),
+        };
+        let err = ap
+            .initiate_tx_ba(sta, 0xFB, &mut err_sink)
+            .expect_err("send failure must propagate");
+        assert_eq!(err, ApError::Hardware(LmacError::TxTimeout));
+        assert!(!ap.tx_ba().is_pending());
+        assert!(!ap.tx_ba().is_active());
+        assert_eq!(ap.tx_ba_peer, None);
+
+        ap.initiate_tx_ba(sta, 0xFB, &mut ok_sink)
+            .expect("initiate_tx_ba should succeed");
+        assert_eq!(ok_sink.count, 1);
+        assert!(ap.tx_ba().is_pending());
+        assert!(!ap.tx_ba().is_active());
+        assert_eq!(ap.tx_ba().tid(), 0xFB & 0x07);
+        assert_eq!(ap.tx_ba_peer, Some(sta));
+    }
+
+    #[test]
+    fn buffer_eth_if_ps_propagates_queue_full_and_oversized_errors() {
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(
+            AP_MAC,
+            b"test-ssid",
+            b"test-passphrase",
+            1,
+        ))
+        .expect("ap");
+        let mut sink = RecordingSink::new();
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x81];
+        let _ = ap.install_authorized_client_for_test(sta, [0x33u8; 16], &mut sink);
+        let slot = ap.find_client_slot(&sta).expect("sta slot");
+        ap.clients[slot].as_mut().expect("client").pm_sleeping = true;
+        sink.clear();
+
+        let mut unicast_eth = [0u8; 60];
+        unicast_eth[..6].copy_from_slice(&sta);
+        unicast_eth[6..12].copy_from_slice(&AP_MAC);
+        unicast_eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let mut mpdu_buf = [0u8; 2048];
+
+        for _ in 0..AP_PS_QUEUE_CAP {
+            ap.transmit_eth_into(&unicast_eth, &mut mpdu_buf, &mut sink)
+                .expect("unicast PS queue should accept up to capacity");
+        }
+        assert_eq!(
+            ap.transmit_eth_into(&unicast_eth, &mut mpdu_buf, &mut sink),
+            Err(ApError::BufferTooSmall)
+        );
+        assert!(!ap.buffer_eth_if_ps(&unicast_eth));
+
+        let mut bcast_eth = [0u8; 60];
+        bcast_eth[..6].copy_from_slice(&[0xFF; 6]);
+        bcast_eth[6..12].copy_from_slice(&AP_MAC);
+        bcast_eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+        for _ in 0..AP_PS_QUEUE_CAP {
+            ap.transmit_eth_into(&bcast_eth, &mut mpdu_buf, &mut sink)
+                .expect("broadcast PS queue should accept up to capacity");
+        }
+        assert_eq!(
+            ap.transmit_eth_into(&bcast_eth, &mut mpdu_buf, &mut sink),
+            Err(ApError::BufferTooSmall)
+        );
+        assert!(!ap.buffer_eth_if_ps(&bcast_eth));
+
+        // Oversized frame must also surface BufferTooSmall instead of silent drop.
+        ap.clients[slot].as_mut().expect("client").ps_queue = PsClientQueue::new();
+        let mut oversized_eth = [0u8; AP_PS_FRAME_MAX + 1];
+        oversized_eth[..6].copy_from_slice(&sta);
+        oversized_eth[6..12].copy_from_slice(&AP_MAC);
+        oversized_eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        assert_eq!(
+            ap.transmit_eth(&oversized_eth, &mut sink),
+            Err(ApError::BufferTooSmall)
+        );
+        assert!(!ap.buffer_eth_if_ps(&oversized_eth));
+        assert_eq!(sink.count, 0);
+    }
+
+    #[test]
+    fn open_auth_preserves_already_authorized_client() {
+        let cfg = ApConfig::for_setup_mac(AP_MAC, 1);
+        let mut ap = ApMacCore::new(cfg).expect("ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x91];
+
+        let aid = associate_sta(&mut ap, &mut sink, sta, 100);
+        assert_eq!(aid, 1);
+        assert!(ap.is_authorized(&sta));
+        assert_eq!(ap.associated_client_count(), 1);
+        sink.clear();
+
+        // Impersonated Open Auth (seq 1) with a fresh 802.11 sequence number
+        // must not reset the already-authorized Open client.
+        let mut auth = [0u8; 64];
+        let len = build_open_auth_req(&mut auth, AP_MAC, sta, 20).expect("auth");
+        let _ = ap.handle_rx_mpdu(&auth[..len], 200, &mut sink, &mut eth_out);
+
+        assert_eq!(sink.count, 1);
+        let (seq, status) = parse_auth_resp(sink.last_frame()).expect("auth resp");
+        assert_eq!(seq, 2);
+        assert_eq!(status, 0);
+        assert!(ap.is_authorized(&sta));
+        assert_eq!(ap.associated_client_count(), 1);
+    }
+
+    #[test]
+    fn assoc_req_pmf_required_rejects_omitted_rsn_ie() {
+        // 1. OWE (always pmf_required): AssocReq with OWE DH IE but omitted RSN IE must be dropped.
+        let mut owe_cfg = ApConfig::new(AP_MAC, b"OWE-PMF", 6);
+        owe_cfg.security = ApSecurity::Owe;
+        let mut owe_ap = ApMacCore::new(owe_cfg).expect("owe ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+        let sta_owe = [0x02, 0x77, 0x88, 0x99, 0xAA, 0x11];
+
+        let mut auth = [0u8; 64];
+        let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta_owe, 1).expect("auth");
+        let _ = owe_ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
+
+        let peer_owe = OweState::generate(&[0x44u8; 32]).expect("peer owe");
+        let mut owe_dh_ie = [0u8; 40];
+        let owe_dh_len = build_owe_dh_ie(SAE_GROUP_P256, peer_owe.public_key_x(), &mut owe_dh_ie)
+            .expect("owe dh ie");
+        let mut assoc = [0u8; 160];
+        let assoc_len = build_assoc_req(
+            &mut assoc,
+            AP_MAC,
+            sta_owe,
+            b"OWE-PMF",
+            &owe_dh_ie[..owe_dh_len],
+            2,
+            10,
+        )
+        .expect("assoc without rsn");
+        sink.clear();
+        let _ = owe_ap.handle_rx_mpdu(&assoc[..assoc_len], 110, &mut sink, &mut eth_out);
+        assert_eq!(
+            sink.count, 0,
+            "OWE AssocReq without RSN IE must be rejected"
+        );
+        assert_eq!(owe_ap.associated_client_count(), 0);
+
+        // 2. WPA2-PSK with PmfConfig::Required: AssocReq omitting RSN IE must be dropped.
+        let mut psk_cfg = ApConfig::new_wpa2(AP_MAC, b"PSK-PMF", b"correcthorse", 6);
+        psk_cfg.pmf = PmfConfig::Required;
+        let mut psk_ap = ApMacCore::new(psk_cfg).expect("psk ap");
+        let sta_psk = [0x02, 0x77, 0x88, 0x99, 0xAA, 0x12];
+        let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta_psk, 1).expect("auth");
+        let _ = psk_ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
+
+        let assoc_len =
+            build_assoc_req(&mut assoc, AP_MAC, sta_psk, b"PSK-PMF", &[], 2, 10).expect("assoc");
+        sink.clear();
+        let _ = psk_ap.handle_rx_mpdu(&assoc[..assoc_len], 110, &mut sink, &mut eth_out);
+        assert_eq!(
+            sink.count, 0,
+            "WPA2-PSK PMF-required AssocReq without RSN IE must be rejected"
+        );
+        assert_eq!(psk_ap.associated_client_count(), 0);
+
+        // With valid RSN IE carrying MFPC + AKM-SHA256, WPA2-PSK PMF-required association succeeds.
+        let mut rsn_ie = [0u8; 64];
+        let rsn_len = gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_PSK_SHA256,
+            0x00C0,
+            WPA_CIPHER_AES_128_CMAC,
+            &mut rsn_ie,
+        )
+        .expect("rsn ie");
+        let assoc_len_ok = build_assoc_req(
+            &mut assoc,
+            AP_MAC,
+            sta_psk,
+            b"PSK-PMF",
+            &rsn_ie[..rsn_len],
+            3,
+            10,
+        )
+        .expect("assoc with rsn");
+        sink.clear();
+        let _ = psk_ap.handle_rx_mpdu(&assoc[..assoc_len_ok], 120, &mut sink, &mut eth_out);
+        assert_eq!(
+            sink.count, 2,
+            "WPA2-PSK PMF-required AssocReq with valid RSN IE must succeed"
+        );
+        assert_eq!(psk_ap.associated_client_count(), 1);
+    }
+
+    #[test]
+    fn test_sa_query_retransmit_with_zero_tx_id_and_expiry() {
+        let mut cfg = ApConfig::new_wpa2(AP_MAC, b"PMF-AP", b"correcthorse", 6);
+        cfg.pmf = PmfConfig::Required;
+        let mut ap = ApMacCore::new(cfg).expect("pmf ap");
+        let mut sink = RecordingSink::new();
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x77];
+
+        let tk = [0x55u8; 16];
+        let _ = ap.install_authorized_client_for_test(sta, tk, &mut sink);
+        let slot_idx = ap.find_client_slot(&sta).expect("slot");
+        if let Some(c) = ap.clients[slot_idx].as_mut() {
+            c.pmf_active = true;
+            c.sa_query_tx_id = Some([0, 0]);
+            c.sa_query_started_ms = 100;
+            c.sa_query_last_tx_ms = 100;
+        }
+
+        // Before 200ms retransmit interval: no retransmission.
+        sink.clear();
+        ap.poll_sa_queries(250, &mut sink);
+        assert_eq!(sink.count, 0, "must not retransmit before 200ms");
+
+        // At 200ms retransmit interval with valid tx_id [0, 0]: must retransmit.
+        ap.poll_sa_queries(300, &mut sink);
+        assert_eq!(
+            sink.count, 1,
+            "LOGIC-125: valid tx_id [0, 0] must still retransmit at 200ms"
+        );
+        assert_eq!(
+            ap.clients[slot_idx].as_ref().map(|c| c.sa_query_last_tx_ms),
+            Some(300)
+        );
+        assert!(ap.is_authorized(&sta));
+
+        // At 1000ms total timeout: client is expired and evicted.
+        sink.clear();
+        ap.poll_sa_queries(1_100, &mut sink);
+        assert!(!ap.is_authorized(&sta));
+        assert!(ap.clients[slot_idx].is_none());
+    }
+
+    #[test]
+    fn test_logic166_handle_auth_req_rejects_invalid_source_mac() {
+        use crate::frames_80211::parse_auth_frame;
+
+        let mut cfg = ApConfig::new(AP_MAC, b"WPA3-Logic166", 6);
+        cfg.security = ApSecurity::Wpa3Sae;
+        cfg.set_passphrase(b"correcthorsebattery");
+        let mut ap = ApMacCore::new(cfg).expect("wpa3 ap");
+        ap.set_sae_anticlog_enabled(true);
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+
+        let valid_sta = [0x02, 0x44, 0x00, 0x00, 0x00, 0x01];
+        let pwe = derive_pwe_hp(&AP_MAC, &valid_sta, b"correcthorsebattery").expect("pwe");
+        let mut sae = SaeState::new(pwe);
+        let commit = sae
+            .build_commit(&[0x11u8; 32], &[0x22u8; 32])
+            .expect("commit");
+
+        let invalid_macs = [
+            [0x01, 0x11, 0x22, 0x33, 0x44, 0x55], // multicast
+            [0xFF; 6],                            // broadcast (multicast bit set)
+            [0x00; 6],                            // all-zero
+            AP_MAC,                               // AP's own MAC
+        ];
+
+        let mut frame = [0u8; 200];
+        for (idx, &bad_src) in invalid_macs.iter().enumerate() {
+            let len = build_sae_commit_frame(
+                &mut frame,
+                AP_MAC,
+                bad_src,
+                AP_MAC,
+                (10 + idx) as u16,
+                0,
+                None,
+                &commit,
+            )
+            .expect("build sae commit");
+            sink.clear();
+            let _ = ap.handle_rx_mpdu(&frame[..len], 100 + idx as u64, &mut sink, &mut eth_out);
+            assert_eq!(
+                sink.count, 0,
+                "LOGIC-166: invalid source MAC {bad_src:02x?} must not trigger SAE anti-clogging response"
+            );
+        }
+
+        // Valid unicast STA MAC still triggers the SAE anti-clogging challenge when enabled.
+        let valid_len =
+            build_sae_commit_frame(&mut frame, AP_MAC, valid_sta, AP_MAC, 20, 0, None, &commit)
+                .expect("build valid sae commit");
+        sink.clear();
+        let _ = ap.handle_rx_mpdu(&frame[..valid_len], 200, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        let (alg, seq, status, _) = parse_auth_frame(sink.last_frame()).expect("anticlog resp");
+        assert_eq!((alg, seq, status), (3, 1, 76));
+    }
+
+    #[test]
+    fn logic_167_bad_mic_ccmp_decrypt_returns_none_without_leaking_plaintext() {
+        let cfg = ApConfig::new_wpa2(AP_MAC, b"Logic167-AP", b"correcthorse", 1);
+        let mut ap = ApMacCore::new(cfg).expect("ap");
+        let mut sink = RecordingSink::new();
+        let sta = [0x02, 0x11, 0x22, 0x33, 0x44, 0x67];
+        let (tk, _gtk) = run_wpa2_4way_handshake(&mut ap, &mut sink, sta, b"correcthorse", 100);
+
+        let mut pt = [0u8; 24];
+        pt[0..6].copy_from_slice(&LLC_SNAP_HDR);
+        pt[6..8].copy_from_slice(&[0x08, 0x00]);
+        pt[8..24].copy_from_slice(b"secret-plaintext");
+
+        let mut hdr = [0u8; 24];
+        hdr[0] = 0x08;
+        hdr[1] = 0x41; // ToDS | Protected
+        hdr[4..10].copy_from_slice(&AP_MAC);
+        hdr[10..16].copy_from_slice(&sta);
+        hdr[16..22].copy_from_slice(&AP_MAC);
+        hdr[22..24].copy_from_slice(&(1u16 << 4).to_le_bytes());
+
+        let mut bad_ccmp = [0u8; 128];
+        let bad_len = ccmp_encrypt_mpdu(&tk, 0, 1, &hdr, &pt, &mut bad_ccmp).expect("enc");
+        bad_ccmp[bad_len - 1] ^= 0xFF;
+
+        let mut eth_out = [0xAAu8; 1536];
+        assert_eq!(
+            ap.handle_rx_mpdu(&bad_ccmp[..bad_len], 110, &mut sink, &mut eth_out),
+            None,
+            "LOGIC-167: bad-MIC CCMP frame must return None"
+        );
+        assert!(
+            eth_out.iter().all(|&b| b == 0xAA),
+            "LOGIC-167: eth_out must remain untouched on CCMP decrypt Err"
+        );
+
+        // A subsequent valid frame with PN=1 still succeeds (PN was not consumed).
+        let mut good_ccmp = [0u8; 128];
+        let good_len = ccmp_encrypt_mpdu(&tk, 0, 1, &hdr, &pt, &mut good_ccmp).expect("enc good");
+        let eth_len = ap
+            .handle_rx_mpdu(&good_ccmp[..good_len], 120, &mut sink, &mut eth_out)
+            .expect("valid frame after Err");
+        assert_eq!(&eth_out[14..eth_len], b"secret-plaintext");
     }
 }

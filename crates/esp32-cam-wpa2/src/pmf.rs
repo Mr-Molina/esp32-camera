@@ -100,11 +100,11 @@ pub enum PmfError {
 /// Stateful Integrity Group Temporal Key (IGTK) context for 802.11w BIP.
 #[derive(Clone)]
 pub struct IgtkState {
-    pub key_id: u16,
-    pub key: [u8; 32],
-    pub key_len: u8,
-    pub cipher: BipCipher,
-    pub last_ipn: u64,
+    key_id: u16,
+    key: [u8; 32],
+    key_len: u8,
+    cipher: BipCipher,
+    last_ipn: u64,
 }
 
 impl Drop for IgtkState {
@@ -158,6 +158,64 @@ impl IgtkState {
             cipher,
             last_ipn: initial_ipn,
         })
+    }
+
+    /// Returns the installed IGTK key ID (`4` or `5`).
+    #[must_use]
+    pub const fn key_id(&self) -> u16 {
+        self.key_id
+    }
+
+    /// Returns the installed IGTK length in bytes (`16` or `32`).
+    #[must_use]
+    pub const fn key_len(&self) -> u8 {
+        self.key_len
+    }
+
+    /// Returns the configured BIP cipher suite.
+    #[must_use]
+    pub const fn cipher(&self) -> BipCipher {
+        self.cipher
+    }
+
+    /// Returns the last accepted or transmitted 48-bit IPN.
+    #[must_use]
+    pub const fn last_ipn(&self) -> u64 {
+        self.last_ipn
+    }
+
+    /// Zeroizes the stored IGTK key material in place.
+    pub fn zeroize(&mut self) {
+        zeroize_bytes(&mut self.key);
+    }
+
+    /// Constant-time check for whether `key_id` and `key` match the installed IGTK.
+    #[must_use]
+    pub fn matches_key(&self, key_id: u16, key: &[u8]) -> bool {
+        self.key_id == key_id
+            && usize::from(self.key_len) == key.len()
+            && ct_eq(&self.key[..usize::from(self.key_len)], key)
+    }
+
+    /// Serializes an IEEE 802.11w IGTK KDE (`0xDD`, len, OUI `00-0F-AC:9`, KeyID, IPN, IGTK)
+    /// into `out` and returns the number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PmfError::BufferTooSmall`] if `out` is shorter than `14 + key_len`.
+    pub fn write_kde(&self, out: &mut [u8]) -> Result<usize, PmfError> {
+        let klen = usize::from(self.key_len);
+        let total_len = 14 + klen;
+        if out.len() < total_len {
+            return Err(PmfError::BufferTooSmall);
+        }
+        out[0] = 0xDD;
+        out[1] = (12 + klen) as u8;
+        out[2..6].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x09]);
+        out[6..8].copy_from_slice(&self.key_id.to_le_bytes());
+        out[8..14].copy_from_slice(&ipn_to_le_bytes(self.last_ipn));
+        out[14..total_len].copy_from_slice(&self.key[..klen]);
+        Ok(total_len)
     }
 
     /// Verifies a trailing MMIE on a received group-addressed management frame
@@ -234,6 +292,38 @@ impl IgtkState {
             .last_ipn
             .checked_add(1)
             .ok_or(PmfError::ReplayDetected)?;
+        let new_len = self.append_mmie_for_ipn((fc, a1, a2, a3), buf, body_len, next_ipn)?;
+        self.last_ipn = next_ipn;
+        Ok(new_len)
+    }
+
+    /// Appends an MMIE to `buf[..body_len]` using `base_ipn + 1` without mutating `self.last_ipn`.
+    ///
+    /// `mac_hdr` is `(fc, a1, a2, a3)`. Returns the new total body length (`body_len + mmie_total_len`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PmfError::BufferTooSmall`] if `buf` cannot hold the MMIE or
+    /// [`PmfError::ReplayDetected`] if the 48-bit IPN would overflow.
+    pub fn append_mmie_with_ipn(
+        &self,
+        mac_hdr: ([u8; 2], [u8; 6], [u8; 6], [u8; 6]),
+        buf: &mut [u8],
+        body_len: usize,
+        base_ipn: u64,
+    ) -> Result<usize, PmfError> {
+        let next_ipn = base_ipn.checked_add(1).ok_or(PmfError::ReplayDetected)?;
+        self.append_mmie_for_ipn(mac_hdr, buf, body_len, next_ipn)
+    }
+
+    fn append_mmie_for_ipn(
+        &self,
+        mac_hdr: ([u8; 2], [u8; 6], [u8; 6], [u8; 6]),
+        buf: &mut [u8],
+        body_len: usize,
+        next_ipn: u64,
+    ) -> Result<usize, PmfError> {
+        let (fc, a1, a2, a3) = mac_hdr;
         if next_ipn > MAX_IPN {
             return Err(PmfError::ReplayDetected);
         }
@@ -258,7 +348,6 @@ impl IgtkState {
 
         buf[body_len..body_len + 10].copy_from_slice(&mmie_hdr);
         buf[body_len + 10..new_len].copy_from_slice(&mic[..mic_len]);
-        self.last_ipn = next_ipn;
         Ok(new_len)
     }
 
@@ -329,7 +418,10 @@ impl IgtkState {
                         r
                     }
                     BipCipher::Gmac256 => aes_gmac_256(&self.key, &nonce, &aad[..aad_len], out_mic),
-                    BipCipher::Cmac128 => unreachable!(),
+                    BipCipher::Cmac128 => {
+                        zeroize_bytes(&mut aad[..aad_len]);
+                        return Err(PmfError::BufferTooSmall);
+                    }
                 };
                 zeroize_bytes(&mut aad[..aad_len]);
                 res.map_err(|_| PmfError::BufferTooSmall)
@@ -450,5 +542,22 @@ mod tests {
             IgtkState::new(6, &[0u8; 16], BipCipher::Cmac128, 0).err(),
             Some(PmfError::InvalidKeyId)
         );
+    }
+
+    #[test]
+    fn test_igtk_accessors_reflect_state() {
+        let key = [0x11u8; 16];
+        let mut state = IgtkState::new(4, &key, BipCipher::Cmac128, 7).expect("state");
+        assert_eq!(state.key_id(), 4);
+        assert_eq!(state.key_len(), 16);
+        assert_eq!(state.cipher(), BipCipher::Cmac128);
+        assert_eq!(state.last_ipn(), 7);
+
+        let mut body = [0u8; 32];
+        let len = state
+            .append_mmie([0xC0, 0x00], [0xFF; 6], [0x02; 6], [0x02; 6], &mut body, 2)
+            .expect("append");
+        assert_eq!(len, 20);
+        assert_eq!(state.last_ipn(), 8);
     }
 }

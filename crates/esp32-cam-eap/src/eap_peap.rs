@@ -115,6 +115,7 @@ impl PeapClient {
             msk.copy_from_slice(&exported);
             zeroize_vec(&mut exported);
             self.msk = Some(msk);
+            zeroize_bytes(&mut msk);
             self.phase = PeapPhase::InnerAuth;
         }
 
@@ -177,20 +178,28 @@ impl PeapClient {
         match MschapV2OpCode::try_from(data[0])? {
             MschapV2OpCode::Challenge => {
                 let ch = parse_mschapv2_challenge(data)?;
-                let nt_resp = generate_nt_response(
+                let mut nt_resp = generate_nt_response(
                     &ch.challenge,
                     &self.peer_challenge,
                     &self.username,
                     &self.password,
                 );
+                if let Some(ref mut prev) = self.last_auth_challenge {
+                    zeroize_bytes(prev);
+                }
+                if let Some(ref mut prev) = self.last_nt_response {
+                    zeroize_bytes(prev);
+                }
                 self.last_auth_challenge = Some(ch.challenge);
                 self.last_nt_response = Some(nt_resp);
-                let mut resp_body = build_mschapv2_response(
+                let resp_res = build_mschapv2_response(
                     ch.ms_chap_v2_id,
                     &self.peer_challenge,
                     &nt_resp,
                     &self.username,
-                )?;
+                );
+                zeroize_bytes(&mut nt_resp);
+                let mut resp_body = resp_res?;
                 let eap = try_build_eap(EapCode::Response, id, Some(EapType::MschapV2), &resp_body);
                 zeroize_vec(&mut resp_body);
                 eap

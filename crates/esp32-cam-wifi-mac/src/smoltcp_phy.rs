@@ -114,13 +114,16 @@ impl smoltcp::phy::RxToken for StaRxToken<'_> {
 
 /// External overflow queue receiving decapsulated Ethernet RX frames when
 /// the driver's fixed-capacity internal RX queue is full (`GAP-07`).
-pub trait ExternalRxSpillQueue {
+///
+/// Implementations must be lock-free SPSC and `Sync` so producer/consumer
+/// access never requires `&mut` aliasing.
+pub trait ExternalRxSpillQueue: Sync {
     /// Pushes a decapsulated Ethernet frame into the external queue, returning
     /// `true` if accepted.
-    fn push(&mut self, frame: &[u8]) -> bool;
+    fn push(&self, frame: &[u8]) -> bool;
     /// Pops the next queued Ethernet frame into `out`, returning its byte
     /// length if non-empty.
-    fn pop(&mut self, out: &mut [u8]) -> Option<usize>;
+    fn pop(&self, out: &mut [u8]) -> Option<usize>;
     /// Returns the number of frames currently stored in the external queue.
     fn len(&self) -> usize;
     /// Returns `true` when the external queue contains no frames.
@@ -550,7 +553,10 @@ unsafe fn send_in_place_on_slot_for_vif<C: crate::hal::ChipLmacHal, B: WifiMmioB
     // SAFETY: Forwarded from `send_in_place_on_slot_for_vif`'s pinned-slot contract.
     let desc_addr = unsafe { tx_slot.tx_prepare_in_place(mpdu_len) }.map_err(SlotTxError::Ring)?;
     let res = {
-        let mpdu = &tx_slot.buffer_slice()[..mpdu_len];
+        // JUSTIFICATION: `tx_prepare_in_place` marked the slot in-flight, but
+        // `submit_and_poll_tx_for_vif` has not triggered TX DMA yet.
+        // SAFETY: Hardware TX DMA is quiescent and cannot concurrently write `tx_slot`.
+        let mpdu = &unsafe { tx_slot.buffer_slice() }[..mpdu_len];
         let dur = estimate_tx_duration_us(mpdu.len(), rate);
         let tx_crypto = crate::lmac_mmio::default_tx_crypto(mpdu);
         lmac.submit_and_poll_tx_for_vif(
@@ -1399,7 +1405,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                     }
                 };
             let submit_res = {
-                let mpdu = &self.tx_slot.as_tx_slot().buffer_slice()[..mpdu_len];
+                // JUSTIFICATION: `tx_prepare_in_place` marked the slot in-flight,
+                // but `submit_tx_async_with_crypto` has not triggered TX DMA yet.
+                // SAFETY: Hardware TX DMA is quiescent and cannot concurrently write `tx_slot`.
+                let mpdu = &unsafe { self.tx_slot.as_tx_slot().buffer_slice() }[..mpdu_len];
                 let dur = estimate_tx_duration_us(mpdu.len(), rate);
                 self.lmac
                     .submit_tx_async_with_crypto(desc_addr, mpdu, rate, dur, true, tx_crypto)
@@ -2063,7 +2072,7 @@ mod tests {
     ) -> Pin<std::boxed::Box<Esp32StaWifiDriver<crate::hal::Esp32Chip, B>>> {
         let mut boxed =
             std::boxed::Box::<Esp32StaWifiDriver<crate::hal::Esp32Chip, B>>::new_uninit();
-        Esp32StaWifiDriver::init_in_place(&mut boxed, bus);
+        let _ = Esp32StaWifiDriver::init_in_place(&mut boxed, bus);
         // JUSTIFICATION: Every field of `Esp32StaWifiDriver` was initialized
         // in-place by `Esp32StaWifiDriver::init_in_place`.
         // SAFETY: `boxed` is fully initialized and pinned on the heap.
@@ -2226,7 +2235,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init");
@@ -2297,7 +2306,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init");
@@ -2373,7 +2382,7 @@ mod tests {
         bus.auto_tx_done = false;
         bus.auto_tx_err = 1;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init");
@@ -2396,7 +2405,9 @@ mod tests {
         assert_eq!(err1, Err(StaError::Hardware(LmacError::TxDrainFailed)));
         // M-074: Slot MUST remain in_flight so DMA buffer cannot be overwritten.
         assert!(driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame1);
+        // JUSTIFICATION: Verifying in-flight buffer contents in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(&unsafe { driver.tx_slot().buffer_slice() }[..24], &frame1);
 
         // Second TX attempt MUST fail with TxDrainFailed (from TxBusy) and MUST
         // NOT overwrite the in-flight buffer contents.
@@ -2410,7 +2421,9 @@ mod tests {
         let err2 = sink2.send_mpdu(&frame2, WifiPhyRate::Rate1mL, false, 101);
         assert_eq!(err2, Err(StaError::Hardware(LmacError::TxDrainFailed)));
         assert!(driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame1);
+        // JUSTIFICATION: Verifying in-flight buffer contents in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(&unsafe { driver.tx_slot().buffer_slice() }[..24], &frame1);
 
         // LOGIC-003: Once TX_ACTIVE clears (or abort reset drains), poll() and
         // subsequent send_mpdu() reclaim tx_slot cleanly instead of deadlocking.
@@ -2434,7 +2447,13 @@ mod tests {
             Ok(())
         );
         assert!(!driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame2);
+        assert_eq!(
+            &driver
+                .tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[..24],
+            &frame2
+        );
     }
 
     #[test]
@@ -2448,7 +2467,7 @@ mod tests {
         bus.auto_tx_done = false;
         bus.auto_tx_err = 1;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init_pinned");
@@ -2550,7 +2569,7 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init");
@@ -2627,7 +2646,7 @@ mod tests {
 
         {
             let mut driver = alloc_test_driver(SharedMockBus(&shared_bus));
-            driver
+            let _ = driver
                 .as_mut()
                 .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
                 .expect("init_pinned");
@@ -2706,9 +2725,12 @@ mod tests {
         let driver = unsafe { driver_pin.as_mut().get_unchecked_mut() };
 
         // Must fail before init.
-        assert_eq!(driver.enter_ap_mode(cfg), Err(DriverError::NotInitialized));
+        assert_eq!(
+            driver.enter_ap_mode(cfg.clone()),
+            Err(DriverError::NotInitialized)
+        );
 
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
@@ -2744,15 +2766,13 @@ mod tests {
             &mut expected_beacon,
         )
         .expect("expected beacon");
-        assert_eq!(
-            &driver.tx_slot().buffer_slice()[..beacon_len],
-            &expected_beacon[..beacon_len]
-        );
-        let beacon = crate::frames_80211::parse_beacon_or_probe_resp(
-            &driver.tx_slot().buffer_slice()[..beacon_len],
-            -35,
-        )
-        .expect("valid beacon in shared tx_slot");
+        let buf = driver
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed");
+        assert_eq!(&buf[..beacon_len], &expected_beacon[..beacon_len]);
+        let beacon = crate::frames_80211::parse_beacon_or_probe_resp(&buf[..beacon_len], -35)
+            .expect("valid beacon in shared tx_slot");
         assert_eq!(beacon.bssid, ap_mac);
         assert_eq!(beacon.ssid, b"KlipperCam-Setup-D4EC");
         assert_eq!(beacon.channel, Some(6));
@@ -2859,7 +2879,13 @@ mod tests {
             buf[14..20].copy_from_slice(b"reply!");
         });
         assert_eq!(driver.pending_eth_tx_failures(), 0);
-        assert_eq!(driver.tx_slot().buffer_slice()[1], 0x02); // FromDS=1
+        assert_eq!(
+            driver
+                .tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[1],
+            0x02
+        ); // FromDS=1
 
         driver.exit_ap_mode();
         assert!(!driver.is_ap_mode());
@@ -2881,7 +2907,7 @@ mod tests {
 
         {
             let mut driver = alloc_test_driver(SharedMockBus(&shared_bus));
-            driver
+            let _ = driver
                 .as_mut()
                 .init_pinned(Some(ap_mac))
                 .expect("init_pinned");
@@ -2916,7 +2942,7 @@ mod tests {
         bus.auto_tx_done = false;
         bus.auto_tx_err = 1;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC]))
             .expect("init");
@@ -2939,7 +2965,9 @@ mod tests {
         let err1 = sink.send_mpdu(&frame1, WifiPhyRate::Rate1mL, false);
         assert_eq!(err1, Err(ApError::Hardware(LmacError::TxDrainFailed)));
         assert!(driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame1);
+        // JUSTIFICATION: Verifying in-flight buffer contents in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(&unsafe { driver.tx_slot().buffer_slice() }[..24], &frame1);
 
         driver.lmac_mut().bus_mut().auto_tx_err = 0;
         driver.lmac_mut().bus_mut().auto_tx_done = true;
@@ -2960,7 +2988,13 @@ mod tests {
             Ok(())
         );
         assert!(!driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame2);
+        assert_eq!(
+            &driver
+                .tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[..24],
+            &frame2
+        );
     }
 
     #[test]
@@ -2973,7 +3007,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC]))
             .expect("init");
@@ -3033,7 +3067,7 @@ mod tests {
             saw_rx_enabled_during_mmio: false,
         };
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init_pinned");
@@ -3075,7 +3109,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
@@ -3199,7 +3233,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init_pinned");
@@ -3258,7 +3292,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -3390,7 +3424,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -3473,7 +3507,9 @@ mod tests {
         drv.poll(now_ms).expect("M1 poll");
 
         let mut snonce = [0u8; 32];
-        snonce.copy_from_slice(&drv.tx_slot().buffer_slice()[32 + 17..32 + 49]);
+        snonce.copy_from_slice(
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[32 + 17..32 + 49],
+        );
         let ptk = esp32_cam_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
             b"Pairwise key expansion",
@@ -3618,7 +3654,7 @@ mod tests {
             Err(DriverError::NotInitialized)
         );
 
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
@@ -3752,7 +3788,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
@@ -3918,7 +3954,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -3994,7 +4030,9 @@ mod tests {
         drv.poll(now_ms).expect("M1 poll");
 
         let mut snonce = [0u8; 32];
-        snonce.copy_from_slice(&drv.tx_slot().buffer_slice()[32 + 17..32 + 49]);
+        snonce.copy_from_slice(
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[32 + 17..32 + 49],
+        );
         let ptk = esp32_cam_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
             b"Pairwise key expansion",
@@ -4153,7 +4191,8 @@ mod tests {
         // Verify TX slot holds the encrypted Group Key M2 EAPOL response (Key Info = 0x0302).
         let tx_frame_len = drv.tx_slot().desc().payload_len() as usize;
         assert!(tx_frame_len > 4);
-        let tx_mpdu = &drv.tx_slot().buffer_slice()[..tx_frame_len - 4];
+        let tx_mpdu =
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[..tx_frame_len - 4];
         let mut gm2_plain = [0u8; 256];
         let (gm2_pt_len, _, _) =
             esp32_cam_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&ptk.tk, tx_mpdu, &mut gm2_plain)
@@ -4258,7 +4297,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -4333,7 +4372,9 @@ mod tests {
         drv.poll(now_ms).expect("M1 poll");
 
         let mut snonce = [0u8; 32];
-        snonce.copy_from_slice(&drv.tx_slot().buffer_slice()[32 + 17..32 + 49]);
+        snonce.copy_from_slice(
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[32 + 17..32 + 49],
+        );
         let ptk = esp32_cam_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
             b"Pairwise key expansion",
@@ -4411,7 +4452,8 @@ mod tests {
         assert!(!drv.tx_slot().is_in_flight());
         let tx_frame_len = usize::from(drv.tx_slot().desc().payload_len());
         assert_eq!(tx_frame_len, 26 + 8 + 8 + 1500 + 8 + 4);
-        let tx_mpdu = &drv.tx_slot().buffer_slice()[..tx_frame_len - 4];
+        let tx_mpdu =
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[..tx_frame_len - 4];
         let mut plain = [0u8; 1600];
         let (pt_len, _, _) =
             esp32_cam_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&ptk.tk, tx_mpdu, &mut plain)
@@ -4578,7 +4620,9 @@ mod tests {
         drv.poll(*now_ms).expect("M1 poll");
 
         let mut snonce = [0u8; 32];
-        snonce.copy_from_slice(&drv.tx_slot().buffer_slice()[32 + 17..32 + 49]);
+        snonce.copy_from_slice(
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[32 + 17..32 + 49],
+        );
         let ptk = esp32_cam_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
             b"Pairwise key expansion",
@@ -4666,7 +4710,7 @@ mod tests {
             assert!(pre_drv.receive(Instant::from_millis(0)).is_none());
         }
 
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -4814,7 +4858,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -4905,7 +4949,9 @@ mod tests {
         drv.poll(now_ms).expect("poll timeout -> Rate12m retry");
         assert!(drv.tx_slot().is_in_flight());
         assert!(!drv.controller.tx_mut().tx_pending_idle());
-        assert_eq!(drv.tx_slot().buffer_slice()[1] & 0x08, 0x08);
+        // JUSTIFICATION: Verifying in-flight retry frame in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(unsafe { drv.tx_slot().buffer_slice() }[1] & 0x08, 0x08);
         assert_eq!(
             (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
             u32::from(WifiPhyRate::Rate12m.hw_code())
@@ -4915,7 +4961,9 @@ mod tests {
         drv.poll(now_ms).expect("poll timeout -> Rate6m retry");
         assert!(drv.tx_slot().is_in_flight());
         assert!(!drv.controller.tx_mut().tx_pending_idle());
-        assert_eq!(drv.tx_slot().buffer_slice()[1] & 0x08, 0x08);
+        // JUSTIFICATION: Verifying in-flight retry frame in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(unsafe { drv.tx_slot().buffer_slice() }[1] & 0x08, 0x08);
         assert_eq!(
             (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
             u32::from(WifiPhyRate::Rate6m.hw_code())
@@ -4936,7 +4984,8 @@ mod tests {
 
         // Verify retried MPDU in tx_slot retains valid CCMP MIC.
         let tx_frame_len = usize::from(drv.tx_slot().desc().payload_len());
-        let tx_mpdu = &drv.tx_slot().buffer_slice()[..tx_frame_len - 4];
+        let tx_mpdu =
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[..tx_frame_len - 4];
         let mut plain = [0u8; 128];
         let (pt_len, _, _) =
             esp32_cam_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&tk, tx_mpdu, &mut plain)
@@ -4971,6 +5020,9 @@ mod tests {
         assert!(drv.controller.tx_mut().tx_pending_idle());
         assert_eq!(drv.pending_eth_tx_failures(), 1);
         drv.exit_ap_mode();
+        drv.lmac_mut().bus_mut().auto_tx_done = true;
+        let _ = connect_sta_for_test(drv, sta_mac, bssid, b"AsyncTxNet", &mut now_ms);
+        drv.lmac_mut().bus_mut().auto_tx_done = false;
 
         // Start another Pending TX, then verify shutdown() cleanly drains & reclaims tx_slot.
         now_ms += 10;
@@ -5006,7 +5058,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5043,7 +5095,10 @@ mod tests {
             (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
             u32::from(WifiPhyRate::Rate11mS.hw_code())
         );
-        assert_eq!(drv.tx_slot().buffer_slice()[1] & 0x08, 0x08);
+        assert_eq!(
+            drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[1] & 0x08,
+            0x08
+        );
     }
 
     #[test]
@@ -5061,7 +5116,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5123,7 +5178,9 @@ mod tests {
             usize::from(drv.tx_slot().desc().payload_len()),
             expected_mpdu_len + 4
         );
-        let dma_buf = &drv.tx_slot().buffer_slice()[..expected_mpdu_len];
+        // JUSTIFICATION: Verifying in-flight HW CCMP TX buffer layout in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        let dma_buf = &unsafe { drv.tx_slot().buffer_slice() }[..expected_mpdu_len];
         assert_eq!(&dma_buf[0..2], &[0x88, 0x41]);
         assert_eq!(
             &dma_buf[26..34],
@@ -5144,7 +5201,9 @@ mod tests {
             drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) & 0x01FE_0000,
             expected_hw_bits
         );
-        let retry_buf = &drv.tx_slot().buffer_slice()[..expected_mpdu_len];
+        // JUSTIFICATION: Verifying in-flight HW CCMP retry buffer layout in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        let retry_buf = &unsafe { drv.tx_slot().buffer_slice() }[..expected_mpdu_len];
         assert_eq!(&retry_buf[0..2], &[0x88, 0x49]);
         assert_eq!(&retry_buf[22..24], &seq_before);
         assert_eq!(
@@ -5165,7 +5224,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]))
             .expect("init_pinned");
@@ -5283,7 +5342,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5372,50 +5431,69 @@ mod tests {
     }
 
     struct FixedSpillQueue {
-        frames: [[u8; 64]; 8],
-        lens: [usize; 8],
-        head: usize,
-        tail: usize,
-        count: usize,
+        frames: core::cell::UnsafeCell<[[u8; 64]; 8]>,
+        lens: core::cell::UnsafeCell<[usize; 8]>,
+        head: core::sync::atomic::AtomicUsize,
+        tail: core::sync::atomic::AtomicUsize,
     }
+
+    // SAFETY: FixedSpillQueue is a single-producer single-consumer lock-free ring
+    // synchronized via Acquire/Release operations on `head` and `tail`.
+    unsafe impl Sync for FixedSpillQueue {}
 
     impl FixedSpillQueue {
         const fn new() -> Self {
             Self {
-                frames: [[0u8; 64]; 8],
-                lens: [0; 8],
-                head: 0,
-                tail: 0,
-                count: 0,
+                frames: core::cell::UnsafeCell::new([[0u8; 64]; 8]),
+                lens: core::cell::UnsafeCell::new([0; 8]),
+                head: core::sync::atomic::AtomicUsize::new(0),
+                tail: core::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
 
     impl ExternalRxSpillQueue for FixedSpillQueue {
-        fn push(&mut self, frame: &[u8]) -> bool {
-            if self.count >= 8 || frame.len() > 64 {
+        fn push(&self, frame: &[u8]) -> bool {
+            let tail = self.tail.load(core::sync::atomic::Ordering::Relaxed);
+            let head = self.head.load(core::sync::atomic::Ordering::Acquire);
+            if tail.wrapping_sub(head) >= 8 || frame.len() > 64 {
                 return false;
             }
-            self.frames[self.tail][..frame.len()].copy_from_slice(frame);
-            self.lens[self.tail] = frame.len();
-            self.tail = (self.tail + 1) % 8;
-            self.count += 1;
+            let slot = tail % 8;
+            // SAFETY: SPSC producer owns `slot` while `tail - head < 8` and `frame.len() <= 64`.
+            unsafe {
+                let dst = self.frames.get().cast::<[u8; 64]>().add(slot).cast::<u8>();
+                core::ptr::copy_nonoverlapping(frame.as_ptr(), dst, frame.len());
+                *self.lens.get().cast::<usize>().add(slot) = frame.len();
+            }
+            self.tail
+                .store(tail.wrapping_add(1), core::sync::atomic::Ordering::Release);
             true
         }
 
-        fn pop(&mut self, out: &mut [u8]) -> Option<usize> {
-            if self.count == 0 {
+        fn pop(&self, out: &mut [u8]) -> Option<usize> {
+            let head = self.head.load(core::sync::atomic::Ordering::Relaxed);
+            let tail = self.tail.load(core::sync::atomic::Ordering::Acquire);
+            if head == tail {
                 return None;
             }
-            let n = self.lens[self.head].min(out.len());
-            out[..n].copy_from_slice(&self.frames[self.head][..n]);
-            self.head = (self.head + 1) % 8;
-            self.count -= 1;
+            let slot = head % 8;
+            // SAFETY: SPSC consumer owns `slot` while `head != tail`.
+            let n = unsafe {
+                let len = (*self.lens.get().cast::<usize>().add(slot)).min(out.len());
+                let src = self.frames.get().cast::<[u8; 64]>().add(slot).cast::<u8>();
+                core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), len);
+                len
+            };
+            self.head
+                .store(head.wrapping_add(1), core::sync::atomic::Ordering::Release);
             Some(n)
         }
 
         fn len(&self) -> usize {
-            self.count
+            let tail = self.tail.load(core::sync::atomic::Ordering::Acquire);
+            let head = self.head.load(core::sync::atomic::Ordering::Acquire);
+            tail.wrapping_sub(head)
         }
     }
 
@@ -5431,7 +5509,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5441,7 +5519,7 @@ mod tests {
 
         // Configure AP mode and associate a client so open Data frames decapsulate cleanly.
         let cfg = ApConfig::for_setup_mac(bssid, 6);
-        drv.enter_ap_mode(cfg).expect("enter_ap_mode");
+        drv.enter_ap_mode(cfg.clone()).expect("enter_ap_mode");
         let client_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x55];
         {
             let (lmac, tx_slot, ap) = drv.controller.tx_mut().ap_sink_and_core();
@@ -5493,8 +5571,8 @@ mod tests {
             sim_hw_rx_slot(drv, (head + i) % 8, 0xD8, 0, 42, 42, &mpdu);
         }
 
-        let mut spill = FixedSpillQueue::new();
-        drv.poll_with_rx_spill(200, &mut spill)
+        let spill = FixedSpillQueue::new();
+        drv.poll_with_rx_spill(200, &spill)
             .expect("poll_with_rx_spill");
         assert_eq!(spill.len(), 2);
         let mut out = [0u8; 64];
@@ -5551,7 +5629,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5681,14 +5759,14 @@ mod tests {
         let mut boxed = std::boxed::Box::<
             crate::controller::WifiController<crate::hal::Esp32Chip, OneShotTxErrBus>,
         >::new_uninit();
-        crate::controller::WifiController::init_in_place(&mut boxed, bus);
+        let _ = crate::controller::WifiController::init_in_place(&mut boxed, bus);
         // JUSTIFICATION: `init_in_place` initialized every field of `WifiController`.
         // SAFETY: Heap-allocated `boxed` remains at a fixed address for the test lifetime.
         let mut ctrl_box = unsafe { boxed.assume_init() };
         let ctrl = &mut *ctrl_box;
         // JUSTIFICATION: `ctrl_box` is never moved out of its heap allocation.
         // SAFETY: Pinned reference holds until `ctrl.shutdown()`.
-        unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
+        let _ = unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
 
@@ -5708,7 +5786,10 @@ mod tests {
         }
         assert_eq!(ctrl.lmac().bus().tx_triggers_seen, 2);
         assert_ne!(
-            ctrl.tx_slot().buffer_slice()[1] & 0x08,
+            ctrl.tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[1]
+                & 0x08,
             0,
             "Retransmitted unicast management frame must set IEEE 802.11 Retry bit (0x08)"
         );
@@ -5733,14 +5814,14 @@ mod tests {
         let mut boxed = std::boxed::Box::<
             crate::controller::WifiController<crate::hal::Esp32Chip, OneShotTxErrBus>,
         >::new_uninit();
-        crate::controller::WifiController::init_in_place(&mut boxed, bus);
+        let _ = crate::controller::WifiController::init_in_place(&mut boxed, bus);
         // JUSTIFICATION: `init_in_place` initialized every field of `WifiController`.
         // SAFETY: Heap-allocated `boxed` remains at a fixed address for the test lifetime.
         let mut ctrl_box = unsafe { boxed.assume_init() };
         let ctrl = &mut *ctrl_box;
         // JUSTIFICATION: `ctrl_box` is never moved out of its heap allocation.
         // SAFETY: Pinned reference holds until `ctrl.shutdown()`.
-        unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
+        let _ = unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
 
@@ -5760,7 +5841,10 @@ mod tests {
         }
         assert_eq!(ctrl.lmac().bus().tx_triggers_seen, 2);
         assert_eq!(
-            ctrl.tx_slot().buffer_slice()[1] & 0x08,
+            ctrl.tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[1]
+                & 0x08,
             0,
             "Broadcast NO_ACK Beacon retry after pre-air CSMA collision must keep Retry bit 0"
         );

@@ -89,7 +89,7 @@ fn pump_sta_to_ap(
         let mut moved = false;
         while !sta_sink.frames.is_empty() {
             let f = sta_sink.frames.remove(0);
-            ap.handle_rx_mpdu(&f, now_ms, ap_sink, &mut eth_buf);
+            let _ = ap.handle_rx_mpdu(&f, now_ms, ap_sink, &mut eth_buf);
             moved = true;
         }
         while !ap_sink.frames.is_empty() {
@@ -247,7 +247,7 @@ fn softap_rejects_msg2_rsn_downgrade_and_bad_key_info() {
                 captured_m2 = Some(f);
                 break;
             }
-            ap.handle_rx_mpdu(&f, now_ms, &mut ap_sink, &mut eth_buf);
+            let _ = ap.handle_rx_mpdu(&f, now_ms, &mut ap_sink, &mut eth_buf);
         }
         if captured_m2.is_some() {
             break;
@@ -299,7 +299,7 @@ fn softap_rejects_msg2_rsn_downgrade_and_bad_key_info() {
     let mut bad_ki_m2 = orig_m2.clone();
     bad_ki_m2[32 + 6] |= 0x40; // Install bit
     recompute_m2_mic(&mut bad_ki_m2);
-    ap.handle_rx_mpdu(&bad_ki_m2, now_ms, &mut ap_sink, &mut eth_buf);
+    let _ = ap.handle_rx_mpdu(&bad_ki_m2, now_ms, &mut ap_sink, &mut eth_buf);
     assert!(
         ap_sink.frames.is_empty(),
         "SoftAP must reject M2 with Install bit set even with valid MIC"
@@ -328,14 +328,14 @@ fn softap_rejects_msg2_rsn_downgrade_and_bad_key_info() {
     tkip_m2[32 + 97..32 + 99].copy_from_slice(&(tkip_len as u16).to_be_bytes());
     tkip_m2[kd_off..kd_off + tkip_len].copy_from_slice(&tkip_rsn[..tkip_len]);
     recompute_m2_mic(&mut tkip_m2);
-    ap.handle_rx_mpdu(&tkip_m2, now_ms, &mut ap_sink, &mut eth_buf);
+    let _ = ap.handle_rx_mpdu(&tkip_m2, now_ms, &mut ap_sink, &mut eth_buf);
     assert!(
         ap_sink.frames.is_empty(),
         "SoftAP must reject M2 with TKIP RSN downgrade even with valid MIC"
     );
 
     // 3. Control: unmodified orig_m2 must advance the handshake and emit M3.
-    ap.handle_rx_mpdu(&orig_m2, now_ms, &mut ap_sink, &mut eth_buf);
+    let _ = ap.handle_rx_mpdu(&orig_m2, now_ms, &mut ap_sink, &mut eth_buf);
     assert!(
         !ap_sink.frames.is_empty(),
         "SoftAP must accept genuine M2 and emit M3"
@@ -407,7 +407,7 @@ fn softap_10_clients_and_gtk_rotation_on_leave_and_timer() {
     let mut deauth = [0u8; 64];
     let last_sta_mac = [0x02, 0x00, 0x00, 0x00, 0x10, MAX_AP_CLIENTS as u8];
     let dlen = build_deauth_frame(&mut deauth, AP_MAC, last_sta_mac, AP_MAC, 3, 1).expect("deauth");
-    ap.handle_rx_mpdu(&deauth[..dlen], now_ms, &mut ap_sink, &mut eth_buf);
+    let _ = ap.handle_rx_mpdu(&deauth[..dlen], now_ms, &mut ap_sink, &mut eth_buf);
 
     assert_eq!(ap.associated_client_count(), remaining);
     assert_eq!(ap.gtk_key_id(), 2);
@@ -429,7 +429,7 @@ fn softap_10_clients_and_gtk_rotation_on_leave_and_timer() {
     ap_sink.frames.clear();
     while !sta_sink.frames.is_empty() {
         let f = sta_sink.frames.remove(0);
-        ap.handle_rx_mpdu(&f, now_ms, &mut ap_sink, &mut eth_buf);
+        let _ = ap.handle_rx_mpdu(&f, now_ms, &mut ap_sink, &mut eth_buf);
     }
 
     // Advance by 60 s (`gtk_rekey_interval_s = 60`) -> periodic GTK rotation toggles 2 -> 1!

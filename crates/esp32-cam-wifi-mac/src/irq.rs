@@ -16,7 +16,6 @@ use portable_atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize};
 
 use crate::dma_ring::{RxPop, WifiRxCtrl, WifiRxRing};
 use crate::lmac_mmio::VifId;
-use crate::lmac_mmio::WifiMmioBus;
 use crate::regs;
 
 /// Interrupt status bit indicating scan completion (`1 << 12`).
@@ -33,8 +32,9 @@ const STATE_WAKING: u8 = 1 << 1;
 /// the active `STATE_REGISTERING` or `STATE_WAKING` holder releases.
 const STATE_RESET_PENDING: u8 = 1 << 2;
 
-/// Bounded spin limit for [`AtomicWakerSlot::register`] and [`AtomicWakerSlot::reset`]
-/// to prevent priority-inversion livelock on single-core preemptive systems.
+/// Bounded spin limit for [`AtomicWakerSlot::register`] and
+/// [`AtomicWakerSlot::restore_deferred_waker`] to prevent priority-inversion
+/// livelock on single-core preemptive systems.
 const MAX_WAKER_SPIN: u32 = 64;
 
 /// Set to `true` while SPI flash cache is disabled on Xtensa so IRAM-resident
@@ -119,6 +119,33 @@ impl AtomicWakerSlot {
             return;
         }
 
+        // RAII guard ensures `STATE_REGISTERING` (and any concurrent wake/reset
+        // bits) cannot remain stuck if `Waker::will_wake` or `clone` unwinds.
+        struct RegisterGuard<'a> {
+            slot: &'a AtomicWakerSlot,
+            armed: bool,
+        }
+
+        impl<'a> RegisterGuard<'a> {
+            fn new(slot: &'a AtomicWakerSlot) -> Self {
+                Self { slot, armed: true }
+            }
+
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+
+        impl Drop for RegisterGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.slot.state.store(STATE_WAITING, Ordering::Release);
+                }
+            }
+        }
+
+        let mut guard = RegisterGuard::new(self);
+
         // JUSTIFICATION: State transitioned `WAITING -> REGISTERING`, granting
         // exclusive mutable access to `slot`.
         // SAFETY: No other caller can access `slot` while `STATE_REGISTERING` is set.
@@ -144,16 +171,35 @@ impl AtomicWakerSlot {
                 )
                 .is_ok()
         {
+            guard.disarm();
             drop(replaced);
             return;
         }
 
         // Either a concurrent `wake()`, `reset()`, or prior deferred wake
-        // arrived while we held `STATE_REGISTERING`. Extract the waker under
-        // our exclusive lock before clearing `state` back to `STATE_WAITING`.
+        // arrived while we held `STATE_REGISTERING`. If flash cache is disabled
+        // and no reset is pending, keep the registered waker in `self.slot` and
+        // mark `deferred_wake` so `drain_deferred_wake()` can wake it later.
+        if FLASH_CACHE_DISABLED.load(Ordering::Acquire)
+            && (self.state.load(Ordering::Acquire) & STATE_RESET_PENDING) == 0
+        {
+            guard.disarm();
+            let final_state = self.state.swap(STATE_WAITING, Ordering::AcqRel);
+            drop(replaced);
+            if (final_state & STATE_RESET_PENDING) != 0 {
+                self.reset();
+            } else if deferred || (final_state & STATE_WAKING) != 0 {
+                self.deferred_wake.store(true, Ordering::Release);
+            }
+            return;
+        }
+
+        // Extract the waker under our exclusive lock before clearing `state`
+        // back to `STATE_WAITING`.
         // JUSTIFICATION: `STATE_REGISTERING` is still set, so `slot` remains exclusive.
         // SAFETY: No other thread accesses `slot` until `STATE_REGISTERING` clears.
         let pending_waker = unsafe { (*self.slot.get()).take() };
+        guard.disarm();
         let final_state = self.state.swap(STATE_WAITING, Ordering::AcqRel);
         drop(replaced);
 
@@ -162,13 +208,49 @@ impl AtomicWakerSlot {
                 drop(w);
             } else if deferred || (final_state & STATE_WAKING) != 0 {
                 if FLASH_CACHE_DISABLED.load(Ordering::Acquire) {
-                    self.deferred_wake.store(true, Ordering::Release);
-                    drop(w);
+                    self.restore_deferred_waker(w);
                 } else {
                     w.wake();
                 }
             }
         }
+    }
+
+    fn restore_deferred_waker(&self, w: Waker) {
+        let mut spins = 0u32;
+        while spins < MAX_WAKER_SPIN {
+            if self
+                .state
+                .compare_exchange_weak(
+                    STATE_WAITING,
+                    STATE_REGISTERING,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                // JUSTIFICATION: Transitioned `WAITING -> REGISTERING`, granting
+                // exclusive mutable access to `slot`.
+                // SAFETY: No other caller can access `slot` while `STATE_REGISTERING` is set.
+                unsafe {
+                    let cell = &mut *self.slot.get();
+                    if cell.is_none() {
+                        *cell = Some(w);
+                    }
+                }
+                let final_state = self.state.swap(STATE_WAITING, Ordering::AcqRel);
+                if (final_state & STATE_RESET_PENDING) != 0 {
+                    self.reset();
+                } else {
+                    self.deferred_wake.store(true, Ordering::Release);
+                }
+                return;
+            }
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        self.deferred_wake.store(true, Ordering::Release);
+        drop(w);
     }
 
     /// Wakes the registered [`Waker`], if one is currently stored.
@@ -225,10 +307,9 @@ impl AtomicWakerSlot {
     pub fn reset(&self) {
         self.deferred_wake.store(false, Ordering::Release);
         let mut cur = self.state.load(Ordering::Acquire);
-        let mut spins = 0u32;
-        while spins < MAX_WAKER_SPIN {
+        loop {
             if cur == STATE_WAITING {
-                match self.state.compare_exchange_weak(
+                match self.state.compare_exchange(
                     STATE_WAITING,
                     STATE_REGISTERING,
                     Ordering::Acquire,
@@ -249,7 +330,7 @@ impl AtomicWakerSlot {
                 if (cur & STATE_RESET_PENDING) != 0 {
                     return;
                 }
-                match self.state.compare_exchange_weak(
+                match self.state.compare_exchange(
                     cur,
                     cur | STATE_RESET_PENDING,
                     Ordering::AcqRel,
@@ -259,8 +340,6 @@ impl AtomicWakerSlot {
                     Err(next) => cur = next,
                 }
             }
-            core::hint::spin_loop();
-            spins += 1;
         }
     }
 }
@@ -323,6 +402,9 @@ impl Default for VifWakers {
     }
 }
 
+/// Bit flag in `tx_slot_latches` indicating the hardware TX slot completed.
+const TX_SLOT_LATCH_DONE: u8 = 0x80;
+
 /// Lock-free ISR-to-task notification state for Wi-Fi MAC interrupts.
 ///
 /// Uses atomic flags and counters for event signaling alongside 3-state
@@ -332,6 +414,8 @@ pub struct WifiIrqNotify {
     rx_pending: AtomicBool,
     tx_done: AtomicBool,
     scan_done: AtomicBool,
+    tx_timeout: AtomicBool,
+    tx_slot_latches: [AtomicU8; 5],
     rx_count: AtomicU32,
     tx_count: AtomicU32,
     rx_reload_timeouts: AtomicU32,
@@ -347,6 +431,14 @@ impl WifiIrqNotify {
             rx_pending: AtomicBool::new(false),
             tx_done: AtomicBool::new(false),
             scan_done: AtomicBool::new(false),
+            tx_timeout: AtomicBool::new(false),
+            tx_slot_latches: [
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+            ],
             rx_count: AtomicU32::new(0),
             tx_count: AtomicU32::new(0),
             rx_reload_timeouts: AtomicU32::new(0),
@@ -418,13 +510,13 @@ impl WifiIrqNotify {
     pub fn record_isr(&self, irq_bits: u32) {
         if (irq_bits & regs::INT_RX_MASK) != 0 {
             self.rx_pending.store(true, Ordering::Release);
-            self.rx_count.fetch_add(1, Ordering::Relaxed);
+            let _ = self.rx_count.fetch_add(1, Ordering::Relaxed);
             self.vifs[0].rx_waker.wake();
             self.vifs[1].rx_waker.wake();
         }
         if (irq_bits & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
             self.tx_done.store(true, Ordering::Release);
-            self.tx_count.fetch_add(1, Ordering::Relaxed);
+            let _ = self.tx_count.fetch_add(1, Ordering::Relaxed);
             self.vifs[0].tx_waker.wake();
             self.vifs[1].tx_waker.wake();
         }
@@ -475,6 +567,41 @@ impl WifiIrqNotify {
         self.scan_done.swap(false, Ordering::AcqRel)
     }
 
+    /// Latches a completed hardware TX slot and its 4-bit `TX_PMD_REG` status nibble
+    /// from the hard ISR before clearing `TX_DONE_CLEAR_REG`.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn latch_tx_slot_done(&self, slot: regs::HwTxSlot, pmd_status_nibble: u8) {
+        self.tx_slot_latches[slot.index()].store(
+            TX_SLOT_LATCH_DONE | (pmd_status_nibble & 0x0F),
+            Ordering::Release,
+        );
+    }
+
+    /// Atomically consumes a latched completion and `TX_PMD_REG` status nibble for `slot`.
+    #[inline]
+    pub fn take_tx_slot_done(&self, slot: regs::HwTxSlot) -> Option<u32> {
+        let val = self.tx_slot_latches[slot.index()].swap(0, Ordering::AcqRel);
+        if (val & TX_SLOT_LATCH_DONE) != 0 {
+            Some(u32::from(val & 0x0F))
+        } else {
+            None
+        }
+    }
+
+    /// Latches an `INT_TX_TIMEOUT` event cleared by the hard ISR.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn latch_tx_timeout(&self) {
+        self.tx_timeout.store(true, Ordering::Release);
+    }
+
+    /// Atomically reads and clears the latched `tx_timeout` flag.
+    #[inline]
+    pub fn take_tx_timeout(&self) -> bool {
+        self.tx_timeout.swap(false, Ordering::AcqRel)
+    }
+
     /// Returns the cumulative number of RX interrupt events recorded.
     #[inline]
     #[must_use]
@@ -510,6 +637,10 @@ impl WifiIrqNotify {
         self.rx_pending.store(false, Ordering::Release);
         self.tx_done.store(false, Ordering::Release);
         self.scan_done.store(false, Ordering::Release);
+        self.tx_timeout.store(false, Ordering::Release);
+        for slot in &self.tx_slot_latches {
+            slot.store(0, Ordering::Release);
+        }
         self.rx_count.store(0, Ordering::Release);
         self.tx_count.store(0, Ordering::Release);
         self.rx_reload_timeouts.store(0, Ordering::Release);
@@ -677,18 +808,29 @@ impl<const N: usize> Default for IsrRawRxQueue<N> {
     }
 }
 
+/// Host/test-only `&self + Sync` MMIO bus interface for [`WifiIsrContext`] so
+/// [`wifi_mac_hard_isr`] never materializes `&mut dyn WifiMmioBus` on host.
+pub trait IsrMmioBus: Sync {
+    /// Reads a 32-bit register from `addr`.
+    fn isr_read_reg(&self, addr: u32) -> u32;
+    /// Writes `val` to the 32-bit register at `addr`.
+    fn isr_write_reg(&self, addr: u32, val: u32);
+    /// Issues a memory write barrier / fence.
+    fn isr_mem_barrier(&self);
+}
+
 /// Context passed to [`wifi_mac_hard_isr`] for IRAM-only RX DMA draining,
 /// TX slot completion acknowledgement, and interrupt clearing.
 pub struct WifiIsrContext {
     rx_ring: *mut WifiRxRing<8, 1600>,
     raw_rx_ready: AtomicBool,
     raw_rx_queue: Option<NonNull<IsrRawRxQueue<ISR_RAW_RX_CAP>>>,
-    bus: *mut dyn WifiMmioBus,
+    bus: Option<NonNull<dyn IsrMmioBus>>,
 }
 
 impl WifiIsrContext {
     /// Creates a new [`WifiIsrContext`] bound to `rx_ring`, optional
-    /// `raw_rx_queue`, and MMIO `bus`.
+    /// `raw_rx_queue`, and optional host/test MMIO `bus` (`&dyn IsrMmioBus`).
     ///
     /// # Safety
     ///
@@ -699,13 +841,19 @@ impl WifiIsrContext {
     pub unsafe fn new<'a>(
         rx_ring: *mut WifiRxRing<8, 1600>,
         raw_rx_queue: Option<&'a IsrRawRxQueue<ISR_RAW_RX_CAP>>,
-        bus: *mut (dyn WifiMmioBus + 'a),
+        bus: Option<&'a (dyn IsrMmioBus + 'a)>,
     ) -> Self {
         let raw_rx_queue = raw_rx_queue.map(NonNull::from);
         let has_queue = raw_rx_queue.is_some();
-        // JUSTIFICATION: Erase lifetime on `bus` trait-object pointer for C ABI context.
-        // SAFETY: Caller guarantees `bus` outlives `WifiIsrContext`.
-        let erased_bus: *mut (dyn WifiMmioBus + 'static) = unsafe { core::mem::transmute(bus) };
+        let erased_bus = bus.map(|b| {
+            let ptr: *const (dyn IsrMmioBus + 'a) = core::ptr::from_ref(b);
+            // JUSTIFICATION: Erase lifetime on `&dyn IsrMmioBus` for C ABI context.
+            // SAFETY: Caller guarantees `bus` outlives `WifiIsrContext` and is `Sync`.
+            let static_ptr: *mut (dyn IsrMmioBus + 'static) =
+                unsafe { core::mem::transmute(ptr.cast_mut()) };
+            // SAFETY: `ptr` came from a valid reference, so it is non-null.
+            unsafe { NonNull::new_unchecked(static_ptr) }
+        });
         Self {
             rx_ring,
             raw_rx_ready: AtomicBool::new(has_queue),
@@ -740,113 +888,222 @@ impl WifiIsrContext {
     }
 }
 
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+#[cfg(target_os = "none")]
 #[inline(always)]
-#[link_section = ".iram1.text"]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+const fn isr_reg_map() -> crate::hal::ChipRegOffsets {
+    use crate::hal::ChipLmacHal;
+    #[cfg(feature = "esp32")]
+    {
+        crate::hal::Esp32Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32s2")]
+    {
+        crate::hal::Esp32S2Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32s3")]
+    {
+        crate::hal::Esp32S3Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32c2")]
+    {
+        crate::hal::Esp32C2Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32c3")]
+    {
+        crate::hal::Esp32C3Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32c6")]
+    {
+        crate::hal::Esp32C6Chip::REG_MAP
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+fn isr_is_valid_read_addr(addr: u32) -> bool {
+    use crate::hal::ChipLmacHal;
+    #[cfg(feature = "esp32")]
+    {
+        crate::hal::Esp32Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32s2")]
+    {
+        crate::hal::Esp32S2Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32s3")]
+    {
+        crate::hal::Esp32S3Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32c2")]
+    {
+        crate::hal::Esp32C2Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32c3")]
+    {
+        crate::hal::Esp32C3Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32c6")]
+    {
+        crate::hal::Esp32C6Chip::is_valid_mmio_read_addr(addr)
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+fn isr_is_valid_write_addr(addr: u32) -> bool {
+    use crate::hal::ChipLmacHal;
+    #[cfg(feature = "esp32")]
+    {
+        crate::hal::Esp32Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32s2")]
+    {
+        crate::hal::Esp32S2Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32s3")]
+    {
+        crate::hal::Esp32S3Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32c2")]
+    {
+        crate::hal::Esp32C2Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32c3")]
+    {
+        crate::hal::Esp32C3Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32c6")]
+    {
+        crate::hal::Esp32C6Chip::is_valid_mmio_write_addr(addr)
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn isr_mmio_read(addr: u32) -> u32 {
-    if !regs::is_valid_wifi_mmio_read_addr(addr) {
+    if !isr_is_valid_read_addr(addr) {
         return 0;
     }
     // JUSTIFICATION: Direct IRAM MMIO read avoids `.rodata` vtable dispatch
-    // through `dyn WifiMmioBus` when SPI flash cache is disabled.
-    // SAFETY: `addr` passed `is_valid_wifi_mmio_read_addr` confirming alignment
-    // and membership in ESP32 Wi-Fi MAC MMIO space.
+    // and `&mut dyn WifiMmioBus` aliasing when SPI flash cache is disabled.
+    // SAFETY: `addr` passed chip-specific `is_valid_mmio_read_addr` confirming
+    // alignment and membership in Wi-Fi MAC MMIO space.
     unsafe { core::ptr::read_volatile(addr as *const u32) }
 }
 
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+#[cfg(target_os = "none")]
 #[inline(always)]
-#[link_section = ".iram1.text"]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn isr_mmio_write(addr: u32, val: u32) {
-    if !regs::is_valid_wifi_mmio_write_addr(addr) {
+    if !isr_is_valid_write_addr(addr) {
         return;
     }
     // JUSTIFICATION: Direct IRAM MMIO write avoids `.rodata` vtable dispatch
-    // through `dyn WifiMmioBus` when SPI flash cache is disabled.
-    // SAFETY: `addr` passed `is_valid_wifi_mmio_write_addr` confirming alignment
-    // and membership in writable ESP32 Wi-Fi MAC MMIO space.
+    // and `&mut dyn WifiMmioBus` aliasing when SPI flash cache is disabled.
+    // SAFETY: `addr` passed chip-specific `is_valid_mmio_write_addr` confirming
+    // alignment and membership in writable Wi-Fi MAC MMIO space.
     unsafe {
         core::ptr::write_volatile(addr as *mut u32, val);
     }
 }
 
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+#[cfg(target_os = "none")]
 #[inline(always)]
-#[link_section = ".iram1.text"]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn isr_mmio_barrier() {
+    #[cfg(target_arch = "xtensa")]
     // JUSTIFICATION: Drains Xtensa MMIO writes in IRAM without vtable dispatch.
     // SAFETY: `memw` only orders processor memory/MMIO transactions.
     unsafe {
         core::arch::asm!("memw", options(nostack, preserves_flags));
     }
+    #[cfg(target_arch = "riscv32")]
+    crate::hal::riscv_memory_fence();
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
 /// Reloads the hardware RX DMA descriptor pointer from IRAM using direct
-/// volatile MMIO on ESP32 Xtensa (zero `.rodata` vtable dispatch) or via `bus`
-/// on host/other targets, restarting `RX_BASE_DSCR_REG` if hardware stopped at
-/// a former null-terminated tail (`RX_NEXT_DSCR_REG == 0x3FF0_0000`).
+/// volatile MMIO on bare-metal MCU targets (zero `.rodata` vtable dispatch and
+/// zero `&mut dyn WifiMmioBus` aliasing), restarting `rx_base_dscr` if
+/// hardware stopped at a former null-terminated tail (`rx_next_dscr == 0x3FF0_0000`).
 ///
 /// Returns `true` if `RX_CTRL_BIT_RELOAD` cleared within [`ISR_MAX_RX_RELOAD_POLLS`],
 /// or `false` on timeout.
 // DEVIATION R5-1: File-wide assertion ratio in irq.rs is below 2.0 under S-5, and ISR bool helper cannot return Result. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R8-8: Conditional compilation selects direct volatile Xtensa MMIO in IRAM versus generic WifiMmioBus on host/other targets. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R9-6: Trait object `&mut dyn WifiMmioBus` matches cross-target ISR context bus signature with zero recursion. Approved by Jose Molina on 2026-12-14.
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
-#[link_section = ".iram1.text"]
-fn reload_rx_dma_iram(_bus: &mut dyn WifiMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
-    let r = isr_mmio_read(regs::RX_CTRL_REG);
-    isr_mmio_write(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+// DEVIATION R8-8: Conditional compilation selects direct volatile MCU MMIO in IRAM versus `&dyn IsrMmioBus` on host targets. Approved by Jose Molina on 2026-12-14.
+#[cfg(target_os = "none")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+fn pulse_rx_reload_iram(rx_ctrl_reg: usize) -> bool {
+    let r = isr_mmio_read(rx_ctrl_reg);
+    isr_mmio_write(rx_ctrl_reg, r | regs::RX_CTRL_BIT_RELOAD);
     isr_mmio_barrier();
-    let mut reloaded = false;
     for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
-        if (isr_mmio_read(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-            reloaded = true;
-            break;
+        if (isr_mmio_read(rx_ctrl_reg) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+            return true;
         }
         core::hint::spin_loop();
     }
-    if isr_mmio_read(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
-        let last = isr_mmio_read(regs::RX_LAST_DSCR_REG);
-        if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
-            isr_mmio_barrier();
-            isr_mmio_write(regs::RX_BASE_DSCR_REG, restart);
-            isr_mmio_barrier();
-        }
-    }
-    reloaded
+    false
 }
 
-/// Reloads the hardware RX DMA descriptor pointer via `bus` on non-ESP32 or host targets.
+#[cfg(target_os = "none")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+fn reload_rx_dma_iram(ring: &WifiRxRing<8, 1600>) -> bool {
+    let map = isr_reg_map();
+    crate::phy_bridge::with_mmio_rmw_lock(|| {
+        let mut reloaded = pulse_rx_reload_iram(map.rx_ctrl);
+        if isr_mmio_read(map.rx_next_dscr) == 0x3FF0_0000 {
+            let last = isr_mmio_read(map.rx_last_dscr);
+            if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
+                isr_mmio_barrier();
+                isr_mmio_write(map.rx_base_dscr, restart);
+                isr_mmio_barrier();
+                reloaded = pulse_rx_reload_iram(map.rx_ctrl);
+            }
+        }
+        reloaded
+    })
+}
+
+/// Reloads the hardware RX DMA descriptor pointer via `&dyn IsrMmioBus` on host targets.
 ///
 /// Returns `true` if `RX_CTRL_BIT_RELOAD` cleared within [`ISR_MAX_RX_RELOAD_POLLS`],
 /// or `false` on timeout.
 // DEVIATION R5-1: File-wide assertion ratio in irq.rs is below 2.0 under S-5, and ISR bool helper cannot return Result. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R8-8: Conditional compilation selects generic WifiMmioBus on non-ESP32/host targets and `.iram1.text` on Xtensa. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R9-6: Trait object `&mut dyn WifiMmioBus` matches cross-target ISR context bus signature with zero recursion. Approved by Jose Molina on 2026-12-14.
-#[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
-#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-fn reload_rx_dma_iram(bus: &mut dyn WifiMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
-    let r = bus.read_reg(regs::RX_CTRL_REG);
-    bus.write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
-    bus.mem_barrier();
-    let mut reloaded = false;
+// DEVIATION R8-8: Conditional compilation selects `&dyn IsrMmioBus` on host targets and direct volatile MMIO on MCU targets. Approved by Jose Molina on 2026-12-14.
+#[cfg(not(target_os = "none"))]
+fn pulse_rx_reload_bus(bus: &dyn IsrMmioBus) -> bool {
+    let r = bus.isr_read_reg(regs::RX_CTRL_REG);
+    bus.isr_write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+    bus.isr_mem_barrier();
     for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
-        if (bus.read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-            reloaded = true;
-            break;
+        if (bus.isr_read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+            return true;
         }
         core::hint::spin_loop();
     }
-    if bus.read_reg(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
-        let last = bus.read_reg(regs::RX_LAST_DSCR_REG);
-        if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
-            bus.mem_barrier();
-            bus.write_reg(regs::RX_BASE_DSCR_REG, restart);
-            bus.mem_barrier();
+    false
+}
+
+#[cfg(not(target_os = "none"))]
+fn reload_rx_dma_iram(bus: &dyn IsrMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
+    crate::phy_bridge::with_mmio_rmw_lock(|| {
+        let mut reloaded = pulse_rx_reload_bus(bus);
+        if bus.isr_read_reg(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
+            let last = bus.isr_read_reg(regs::RX_LAST_DSCR_REG);
+            if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
+                bus.isr_mem_barrier();
+                bus.isr_write_reg(regs::RX_BASE_DSCR_REG, restart);
+                bus.isr_mem_barrier();
+                reloaded = pulse_rx_reload_bus(bus);
+            }
         }
-    }
-    reloaded
+        reloaded
+    })
 }
 
 /// Copies `len` bytes from `src` to `dst` without invoking `memcpy` or panic paths.
@@ -883,7 +1140,7 @@ unsafe fn copy_bytes_iram(dst: *mut u8, src: *const u8, len: usize) {
 // DEVIATION R8-8: Conditional compilation selects direct volatile Xtensa MMIO in `.iram1.text` versus `WifiMmioBus` on host tests. Approved by Jose Molina on 2026-12-14.
 // DEVIATION R9-1: C ABI interrupt handler dereferences raw context pointers and constructs initialized staging slices via `unsafe`. Approved by Jose Molina on 2026-12-14.
 // DEVIATION R9-2: C ABI interrupt entry point receives `*mut WifiIsrContext` and reads raw staging buffer pointer. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R9-6: Context holds trait-object pointers (`WifiMmioBus` and `ExternalRxSpillQueue`) with an acyclic call graph. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R9-6: Context holds host/test trait-object pointer (`IsrMmioBus`) and concrete IRAM-resident `IsrRawRxQueue` with an acyclic call graph. Approved by Jose Molina on 2026-12-14.
 // DEVIATION R10-8: Retains C ABI ISR signature and lint posture required by hardware interrupt vector registration. Approved by Jose Molina on 2026-12-14.
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
@@ -893,49 +1150,47 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
     // JUSTIFICATION: Caller guarantees `ctx` is non-null and valid for ISR duration.
     // SAFETY: Exclusive ISR access to `WifiIsrContext` checked non-null above.
     let ctx_ref = unsafe { &mut *ctx };
-    if ctx_ref.bus.is_null() {
-        return;
-    }
-    // JUSTIFICATION: `ctx_ref.bus` was checked non-null and points to a valid MMIO bus.
-    // SAFETY: Caller guarantees `bus` outlives the ISR invocation.
-    let bus = unsafe { &mut *ctx_ref.bus };
 
-    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+    #[cfg(target_os = "none")]
     let status = {
-        let st = isr_mmio_read(regs::INT_STATUS_REG);
+        let map = isr_reg_map();
+        let st = isr_mmio_read(map.int_status);
         let handled = st & regs::INT_HANDLED_MASK;
         if handled != 0 {
-            isr_mmio_write(regs::INT_CLEAR_REG, handled);
+            isr_mmio_write(map.int_clear, handled);
             isr_mmio_barrier();
-            // Read-back flushes posted INT_CLEAR_REG write across the Xtensa peripheral bridge.
-            let _ = isr_mmio_read(regs::INT_STATUS_REG);
+            // Read-back flushes posted int_clear write across the peripheral bridge.
+            let _ = isr_mmio_read(map.int_status);
         }
-        if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
-            let tx_done = isr_mmio_read(regs::TX_DONE_STATUS_REG);
-            if tx_done != 0 {
-                isr_mmio_write(regs::TX_DONE_CLEAR_REG, tx_done);
-                isr_mmio_barrier();
-            }
+        if (st & regs::INT_TX_TIMEOUT) != 0 {
+            WIFI_IRQ_NOTIFY.latch_tx_timeout();
         }
         st
     };
 
-    #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
+    #[cfg(not(target_os = "none"))]
+    let bus = {
+        let Some(bus_ptr) = ctx_ref.bus else {
+            return;
+        };
+        // JUSTIFICATION: `ctx_ref.bus` was checked `Some` and points to a `Sync` `IsrMmioBus`.
+        // SAFETY: Caller guarantees `bus` outlives the ISR invocation; shared `&dyn IsrMmioBus`
+        // never materializes `&mut`.
+        unsafe { bus_ptr.as_ref() }
+    };
+
+    #[cfg(not(target_os = "none"))]
     let status = {
-        let st = bus.read_reg(regs::INT_STATUS_REG);
+        let st = bus.isr_read_reg(regs::INT_STATUS_REG);
         let handled = st & regs::INT_HANDLED_MASK;
         if handled != 0 {
-            bus.write_reg(regs::INT_CLEAR_REG, handled);
-            bus.mem_barrier();
+            bus.isr_write_reg(regs::INT_CLEAR_REG, handled);
+            bus.isr_mem_barrier();
             // Read-back flushes posted INT_CLEAR_REG write on the MMIO bus.
-            let _ = bus.read_reg(regs::INT_STATUS_REG);
+            let _ = bus.isr_read_reg(regs::INT_STATUS_REG);
         }
-        if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
-            let tx_done = bus.read_reg(regs::TX_DONE_STATUS_REG);
-            if tx_done != 0 {
-                bus.write_reg(regs::TX_DONE_CLEAR_REG, tx_done);
-                bus.mem_barrier();
-            }
+        if (st & regs::INT_TX_TIMEOUT) != 0 {
+            WIFI_IRQ_NOTIFY.latch_tx_timeout();
         }
         st
     };
@@ -969,10 +1224,16 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                     }
                 }
 
-                if recycled > 0 && !reload_rx_dma_iram(bus, rx_ring) {
-                    WIFI_IRQ_NOTIFY
-                        .rx_reload_timeouts
-                        .fetch_add(1, Ordering::Relaxed);
+                if recycled > 0 {
+                    #[cfg(target_os = "none")]
+                    let reloaded = reload_rx_dma_iram(rx_ring);
+                    #[cfg(not(target_os = "none"))]
+                    let reloaded = reload_rx_dma_iram(bus, rx_ring);
+                    if !reloaded {
+                        let _ = WIFI_IRQ_NOTIFY
+                            .rx_reload_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -999,14 +1260,14 @@ mod tests {
         // JUSTIFICATION: Test waker increments a caller-owned `AtomicUsize`.
         // SAFETY: `ptr` points to a live `AtomicUsize` for the test's lifetime.
         let counter = unsafe { &*ptr.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::SeqCst);
+        let _ = counter.fetch_add(1, Ordering::SeqCst);
     }
 
     unsafe fn raw_wake_by_ref(ptr: *const ()) {
         // JUSTIFICATION: Test waker increments a caller-owned `AtomicUsize`.
         // SAFETY: `ptr` points to a live `AtomicUsize` for the test's lifetime.
         let counter = unsafe { &*ptr.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::SeqCst);
+        let _ = counter.fetch_add(1, Ordering::SeqCst);
     }
 
     unsafe fn raw_drop(_ptr: *const ()) {}
@@ -1021,8 +1282,34 @@ mod tests {
         unsafe { Waker::from_raw(raw) }
     }
 
+    static FLASH_CACHE_TEST_LOCK: AtomicBool = AtomicBool::new(false);
+
+    struct FlashCacheTestGuard;
+
+    impl FlashCacheTestGuard {
+        fn acquire() -> Self {
+            while FLASH_CACHE_TEST_LOCK
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            set_flash_cache_disabled(false);
+            Self
+        }
+    }
+
+    impl Drop for FlashCacheTestGuard {
+        fn drop(&mut self) {
+            set_flash_cache_disabled(false);
+            WIFI_IRQ_NOTIFY.reset();
+            FLASH_CACHE_TEST_LOCK.store(false, Ordering::Release);
+        }
+    }
+
     #[test]
     fn test_wifi_irq_notify_waker_and_flags() {
+        let _guard = FlashCacheTestGuard::acquire();
         let notify = WifiIrqNotify::new();
         let wakes = AtomicUsize::new(0);
         let waker = make_test_waker(&wakes);
@@ -1057,6 +1344,7 @@ mod tests {
 
     #[test]
     fn test_on_wifi_mac_isr_updates_counters_and_wakes() {
+        let _guard = FlashCacheTestGuard::acquire();
         WIFI_IRQ_NOTIFY.reset();
         let wakes = AtomicUsize::new(0);
         let waker = make_test_waker(&wakes);
@@ -1076,6 +1364,7 @@ mod tests {
 
     #[test]
     fn test_per_vif_waker_slots_are_independent() {
+        let _guard = FlashCacheTestGuard::acquire();
         let notify = WifiIrqNotify::new();
         let sta_rx = AtomicUsize::new(0);
         let sta_tx = AtomicUsize::new(0);
@@ -1110,6 +1399,7 @@ mod tests {
 
     #[test]
     fn test_atomic_waker_slot_does_not_lose_wake_during_register() {
+        let _guard = FlashCacheTestGuard::acquire();
         // Simulate an ISR calling `wake()` while a registrant holds `STATE_REGISTERING`.
         let slot = AtomicWakerSlot::new();
         let wakes = AtomicUsize::new(0);
@@ -1148,6 +1438,7 @@ mod tests {
 
     #[test]
     fn test_atomic_waker_slot_bounded_register_and_reset_race() {
+        let _guard = FlashCacheTestGuard::acquire();
         let slot = AtomicWakerSlot::new();
         let wakes = AtomicUsize::new(0);
         let waker = make_test_waker(&wakes);
@@ -1165,7 +1456,51 @@ mod tests {
     }
 
     #[test]
+    fn test_atomic_waker_slot_reset_sets_pending_on_waking_and_survives_contention() {
+        let _guard = FlashCacheTestGuard::acquire();
+        let slot = AtomicWakerSlot::new();
+        let wakes = AtomicUsize::new(0);
+        let waker = make_test_waker(&wakes);
+
+        // Reset when idle clears stored waker and deferred_wake without waking.
+        slot.register(&waker);
+        slot.deferred_wake.store(true, Ordering::Release);
+        slot.reset();
+        assert_eq!(slot.state.load(Ordering::Acquire), STATE_WAITING);
+        assert!(!slot.deferred_wake.load(Ordering::Acquire));
+        slot.wake();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        // Reset while STATE_WAKING is held sets STATE_RESET_PENDING.
+        slot.state.store(STATE_WAKING, Ordering::Release);
+        slot.reset();
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            STATE_WAKING | STATE_RESET_PENDING
+        );
+        slot.state.store(STATE_WAITING, Ordering::Release);
+
+        // Reset while STATE_REGISTERING | STATE_WAKING is held sets STATE_RESET_PENDING.
+        slot.state
+            .store(STATE_REGISTERING | STATE_WAKING, Ordering::Release);
+        slot.reset();
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            STATE_REGISTERING | STATE_WAKING | STATE_RESET_PENDING
+        );
+
+        // Reset when STATE_RESET_PENDING is already set is an idempotent no-op.
+        slot.reset();
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            STATE_REGISTERING | STATE_WAKING | STATE_RESET_PENDING
+        );
+        slot.state.store(STATE_WAITING, Ordering::Release);
+    }
+
+    #[test]
     fn test_atomic_waker_slot_defers_wake_when_flash_cache_disabled() {
+        let _guard = FlashCacheTestGuard::acquire();
         let slot = AtomicWakerSlot::new();
         let wakes = AtomicUsize::new(0);
         let waker = make_test_waker(&wakes);
@@ -1178,6 +1513,171 @@ mod tests {
         set_flash_cache_disabled(false);
         slot.drain_deferred_wake();
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_atomic_waker_slot_register_keeps_waker_when_flash_cache_disabled() {
+        let _guard = FlashCacheTestGuard::acquire();
+        use core::task::{RawWaker, RawWakerVTable};
+
+        struct HookCtx<'a> {
+            slot: &'a AtomicWakerSlot,
+            wakes: &'a AtomicUsize,
+        }
+
+        unsafe fn hook_clone(data: *const ()) -> RawWaker {
+            // SAFETY: `data` points to a live `HookCtx` for the test duration.
+            let ctx = unsafe { &*(data as *const HookCtx<'_>) };
+            let _ = ctx.slot.state.fetch_or(STATE_WAKING, Ordering::AcqRel);
+            set_flash_cache_disabled(true);
+            RawWaker::new(data, &HOOK_VTABLE)
+        }
+        unsafe fn hook_wake(data: *const ()) {
+            // SAFETY: `data` points to a live `HookCtx` for the test duration.
+            let ctx = unsafe { &*(data as *const HookCtx<'_>) };
+            let _ = ctx.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn hook_wake_by_ref(data: *const ()) {
+            // SAFETY: `data` points to a live `HookCtx` for the test duration.
+            unsafe { hook_wake(data) };
+        }
+        unsafe fn hook_drop(_: *const ()) {}
+
+        static HOOK_VTABLE: RawWakerVTable =
+            RawWakerVTable::new(hook_clone, hook_wake, hook_wake_by_ref, hook_drop);
+
+        let slot = AtomicWakerSlot::new();
+        let wakes = AtomicUsize::new(0);
+        let ctx = HookCtx {
+            slot: &slot,
+            wakes: &wakes,
+        };
+        // SAFETY: `ctx` outlives `waker` and `slot`, and `HOOK_VTABLE` functions match `HookCtx`.
+        let waker =
+            unsafe { Waker::from_raw(RawWaker::new((&raw const ctx).cast::<()>(), &HOOK_VTABLE)) };
+
+        slot.register(&waker);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(slot.deferred_wake.load(Ordering::Acquire));
+        assert_eq!(slot.state.load(Ordering::Acquire), STATE_WAITING);
+
+        set_flash_cache_disabled(false);
+        slot.drain_deferred_wake();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_atomic_waker_slot_register_restores_waker_on_flash_cache_toctou() {
+        let _guard = FlashCacheTestGuard::acquire();
+        use core::task::{RawWaker, RawWakerVTable};
+
+        struct OldCtx;
+        unsafe fn old_clone(data: *const ()) -> RawWaker {
+            RawWaker::new(data, &OLD_VTABLE)
+        }
+        unsafe fn old_wake(_: *const ()) {}
+        unsafe fn old_wake_by_ref(_: *const ()) {}
+        unsafe fn old_drop(_: *const ()) {
+            // Simulate flash cache becoming disabled right after `take()` and
+            // `swap(STATE_WAITING)` during `drop(replaced)`.
+            set_flash_cache_disabled(true);
+        }
+        static OLD_VTABLE: RawWakerVTable =
+            RawWakerVTable::new(old_clone, old_wake, old_wake_by_ref, old_drop);
+
+        struct NewCtx<'a> {
+            slot: &'a AtomicWakerSlot,
+            wakes: &'a AtomicUsize,
+        }
+        unsafe fn new_clone(data: *const ()) -> RawWaker {
+            // SAFETY: `data` points to a live `NewCtx` for the test duration.
+            let ctx = unsafe { &*(data as *const NewCtx<'_>) };
+            let _ = ctx.slot.state.fetch_or(STATE_WAKING, Ordering::AcqRel);
+            RawWaker::new(data, &NEW_VTABLE)
+        }
+        unsafe fn new_wake(data: *const ()) {
+            // SAFETY: `data` points to a live `NewCtx` for the test duration.
+            let ctx = unsafe { &*(data as *const NewCtx<'_>) };
+            let _ = ctx.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn new_wake_by_ref(data: *const ()) {
+            // SAFETY: `data` points to a live `NewCtx` for the test duration.
+            unsafe { new_wake(data) };
+        }
+        unsafe fn new_drop(_: *const ()) {}
+        static NEW_VTABLE: RawWakerVTable =
+            RawWakerVTable::new(new_clone, new_wake, new_wake_by_ref, new_drop);
+
+        let slot = AtomicWakerSlot::new();
+        let old_ctx = OldCtx;
+        // SAFETY: `old_ctx` outlives `old_waker` and `OLD_VTABLE` matches `OldCtx`.
+        let old_waker = unsafe {
+            Waker::from_raw(RawWaker::new(
+                (&raw const old_ctx).cast::<()>(),
+                &OLD_VTABLE,
+            ))
+        };
+        set_flash_cache_disabled(false);
+        slot.register(&old_waker);
+
+        let wakes = AtomicUsize::new(0);
+        let new_ctx = NewCtx {
+            slot: &slot,
+            wakes: &wakes,
+        };
+        // SAFETY: `new_ctx` outlives `new_waker` and `slot`, and `NEW_VTABLE` matches `NewCtx`.
+        let new_waker = unsafe {
+            Waker::from_raw(RawWaker::new(
+                (&raw const new_ctx).cast::<()>(),
+                &NEW_VTABLE,
+            ))
+        };
+
+        slot.register(&new_waker);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(slot.deferred_wake.load(Ordering::Acquire));
+        assert_eq!(slot.state.load(Ordering::Acquire), STATE_WAITING);
+
+        set_flash_cache_disabled(false);
+        slot.drain_deferred_wake();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "simulated waker clone panic")]
+    fn test_atomic_waker_slot_register_recovers_state_on_clone_panic() {
+        let _guard = FlashCacheTestGuard::acquire();
+        use core::task::{RawWaker, RawWakerVTable};
+
+        struct StateCheck<'a>(&'a AtomicWakerSlot);
+        impl Drop for StateCheck<'_> {
+            fn drop(&mut self) {
+                assert_eq!(self.0.state.load(Ordering::Acquire), STATE_WAITING);
+                let wakes = AtomicUsize::new(0);
+                let normal_waker = make_test_waker(&wakes);
+                self.0.register(&normal_waker);
+                self.0.wake();
+                assert_eq!(wakes.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        unsafe fn panic_clone(_: *const ()) -> RawWaker {
+            panic!("simulated waker clone panic");
+        }
+        unsafe fn noop_wake(_: *const ()) {}
+        unsafe fn noop_wake_by_ref(_: *const ()) {}
+        unsafe fn noop_drop(_: *const ()) {}
+
+        static PANIC_VTABLE: RawWakerVTable =
+            RawWakerVTable::new(panic_clone, noop_wake, noop_wake_by_ref, noop_drop);
+
+        let slot = AtomicWakerSlot::new();
+        let _check = StateCheck(&slot);
+        // SAFETY: `PANIC_VTABLE` functions are valid for null pointer data.
+        let panicking_waker =
+            unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &PANIC_VTABLE)) };
+
+        slot.register(&panicking_waker);
     }
 
     #[test]
@@ -1215,34 +1715,34 @@ mod tests {
     }
 
     struct StuckReloadBus {
-        regs_status: u32,
-        reload_reads: core::cell::Cell<u32>,
+        regs_status: core::sync::atomic::AtomicU32,
+        reload_reads: core::sync::atomic::AtomicU32,
     }
 
-    impl WifiMmioBus for StuckReloadBus {
-        fn read_reg(&self, addr: u32) -> u32 {
+    impl IsrMmioBus for StuckReloadBus {
+        fn isr_read_reg(&self, addr: u32) -> u32 {
             if addr == regs::RX_CTRL_REG {
-                self.reload_reads.set(self.reload_reads.get() + 1);
+                let _ = self.reload_reads.fetch_add(1, Ordering::Relaxed);
                 return regs::RX_CTRL_BIT_RELOAD;
             }
             if addr == regs::INT_STATUS_REG {
-                return self.regs_status;
+                return self.regs_status.load(Ordering::Acquire);
             }
             0
         }
 
-        fn write_reg(&mut self, addr: u32, val: u32) {
+        fn isr_write_reg(&self, addr: u32, val: u32) {
             if addr == regs::INT_CLEAR_REG {
-                self.regs_status &= !val;
+                let _ = self.regs_status.fetch_and(!val, Ordering::Release);
             }
         }
 
-        fn delay_us(&mut self, _us: u32) {}
-        fn mem_barrier(&mut self) {}
+        fn isr_mem_barrier(&self) {}
     }
 
     #[test]
     fn test_hard_isr_drops_nonzero_rx_state_and_bounds_reload_timeout() {
+        let _guard = FlashCacheTestGuard::acquire();
         WIFI_IRQ_NOTIFY.reset();
         let mut ring = WifiRxRing::<8, 1600>::new();
         // SAFETY: `ring` stays pinned on stack for the test lifetime.
@@ -1261,13 +1761,12 @@ mod tests {
         }
 
         let raw_queue = IsrRawRxQueue::<ISR_RAW_RX_CAP>::new();
-        let mut bus = StuckReloadBus {
-            regs_status: regs::INT_RX_MASK,
-            reload_reads: core::cell::Cell::new(0),
+        let bus = StuckReloadBus {
+            regs_status: core::sync::atomic::AtomicU32::new(regs::INT_RX_MASK),
+            reload_reads: core::sync::atomic::AtomicU32::new(0),
         };
-        let bus_ptr: *mut dyn WifiMmioBus = &mut bus;
         // SAFETY: All pointers live for the ISR call.
-        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), bus_ptr) };
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), Some(&bus)) };
         // SAFETY: `ctx` pointers are valid.
         unsafe {
             wifi_mac_hard_isr(&mut ctx);
@@ -1275,7 +1774,195 @@ mod tests {
 
         assert_eq!(raw_queue.len(), 0, "nonzero rx_state frame must not queue");
         assert_eq!(WIFI_IRQ_NOTIFY.rx_reload_timeouts(), 1);
-        assert!(bus.reload_reads.get() <= ISR_MAX_RX_RELOAD_POLLS + 2);
+        assert!(bus.reload_reads.load(Ordering::Relaxed) <= ISR_MAX_RX_RELOAD_POLLS + 2);
         WIFI_IRQ_NOTIFY.reset();
+    }
+
+    struct TxLatchBus {
+        int_status: core::sync::atomic::AtomicU32,
+        tx_done_status: core::sync::atomic::AtomicU32,
+        tx_pmd_vo: u32,
+        tx_pmd_be: u32,
+    }
+
+    impl IsrMmioBus for TxLatchBus {
+        fn isr_read_reg(&self, addr: u32) -> u32 {
+            if addr == regs::INT_STATUS_REG {
+                return self.int_status.load(Ordering::Acquire);
+            }
+            if addr == regs::TX_DONE_STATUS_REG {
+                return self.tx_done_status.load(Ordering::Acquire);
+            }
+            if addr == regs::tx_pmd_reg(regs::HwTxSlot::AcVo) {
+                return self.tx_pmd_vo;
+            }
+            if addr == regs::tx_pmd_reg(regs::HwTxSlot::AcBe) {
+                return self.tx_pmd_be;
+            }
+            0
+        }
+
+        fn isr_write_reg(&self, addr: u32, val: u32) {
+            if addr == regs::INT_CLEAR_REG {
+                let _ = self.int_status.fetch_and(!val, Ordering::Release);
+            } else if addr == regs::TX_DONE_CLEAR_REG {
+                let _ = self.tx_done_status.fetch_and(!val, Ordering::Release);
+            }
+        }
+
+        fn isr_mem_barrier(&self) {}
+    }
+
+    #[test]
+    fn test_hard_isr_preserves_tx_done_status_and_latches_timeout() {
+        let _guard = FlashCacheTestGuard::acquire();
+        WIFI_IRQ_NOTIFY.reset();
+        let mut ring = WifiRxRing::<8, 1600>::new();
+        let expected_done = regs::tx_done_slot_mask(regs::HwTxSlot::AcVo)
+            | regs::tx_done_slot_mask(regs::HwTxSlot::AcBe);
+        let bus = TxLatchBus {
+            int_status: core::sync::atomic::AtomicU32::new(
+                regs::INT_TX_DONE | regs::INT_TX_TIMEOUT,
+            ),
+            tx_done_status: core::sync::atomic::AtomicU32::new(expected_done),
+            tx_pmd_vo: 0x0000_0000,
+            tx_pmd_be: 0x0000_5000,
+        };
+        // SAFETY: `ring` and `bus` remain valid for the ISR invocation.
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, None, Some(&bus)) };
+        // SAFETY: `ctx` is valid.
+        unsafe {
+            wifi_mac_hard_isr(&mut ctx);
+        }
+
+        assert_eq!(bus.tx_done_status.load(Ordering::Acquire), expected_done);
+        assert_eq!(
+            bus.int_status.load(Ordering::Acquire) & regs::INT_TX_TIMEOUT,
+            0
+        );
+        assert!(WIFI_IRQ_NOTIFY.take_tx_timeout());
+        assert!(!WIFI_IRQ_NOTIFY.take_tx_timeout());
+        WIFI_IRQ_NOTIFY.reset();
+    }
+
+    struct RxReloadOkBus {
+        int_status: core::sync::atomic::AtomicU32,
+    }
+
+    impl IsrMmioBus for RxReloadOkBus {
+        fn isr_read_reg(&self, addr: u32) -> u32 {
+            if addr == regs::INT_STATUS_REG {
+                return self.int_status.load(Ordering::Acquire);
+            }
+            0
+        }
+
+        fn isr_write_reg(&self, addr: u32, val: u32) {
+            if addr == regs::INT_CLEAR_REG {
+                let _ = self.int_status.fetch_and(!val, Ordering::Release);
+            }
+        }
+
+        fn isr_mem_barrier(&self) {}
+    }
+
+    #[test]
+    fn test_hard_isr_drains_rx_to_concrete_iram_queue_with_flash_cache_disabled() {
+        let _guard = FlashCacheTestGuard::acquire();
+        WIFI_IRQ_NOTIFY.reset();
+        let wakes = AtomicUsize::new(0);
+        let waker = make_test_waker(&wakes);
+        WIFI_IRQ_NOTIFY.register_waker(&waker);
+
+        let mut ring = WifiRxRing::<8, 1600>::new();
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+
+        let mut mpdu = [0u8; 40];
+        mpdu[0] = 0x08;
+        mpdu[1] = 0x02;
+        mpdu[24..30].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        mpdu[30..32].copy_from_slice(&[0x08, 0x00]);
+        ring.test_inject_hw_rx_frame(0, 40, &mpdu);
+
+        let raw_queue = IsrRawRxQueue::<ISR_RAW_RX_CAP>::new();
+        let bus = RxReloadOkBus {
+            int_status: core::sync::atomic::AtomicU32::new(regs::INT_RX_MASK),
+        };
+        // SAFETY: All pointers live for the ISR call.
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), Some(&bus)) };
+
+        set_flash_cache_disabled(true);
+        // SAFETY: `ctx` pointers are valid.
+        unsafe {
+            wifi_mac_hard_isr(&mut ctx);
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        set_flash_cache_disabled(false);
+        WIFI_IRQ_NOTIFY.drain_deferred_wakes();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        assert_eq!(raw_queue.len(), 1);
+        let mut out = [0u8; 64];
+        let (ctrl, len) = raw_queue.pop(&mut out).expect("queued frame");
+        assert_eq!(ctrl.rx_state, 0);
+        assert_eq!(len, 40);
+        assert_eq!(&out[..len], &mpdu);
+        assert_eq!(WIFI_IRQ_NOTIFY.rx_reload_timeouts(), 0);
+        WIFI_IRQ_NOTIFY.reset();
+    }
+
+    struct HaltedRestartBus {
+        rx_next_dscr: u32,
+        rx_last_dscr: u32,
+        rx_base_dscr: core::sync::atomic::AtomicU32,
+        reload_pulses: core::sync::atomic::AtomicU32,
+    }
+
+    impl IsrMmioBus for HaltedRestartBus {
+        fn isr_read_reg(&self, addr: u32) -> u32 {
+            match addr {
+                regs::RX_NEXT_DSCR_REG => self.rx_next_dscr,
+                regs::RX_LAST_DSCR_REG => self.rx_last_dscr,
+                regs::RX_BASE_DSCR_REG => self.rx_base_dscr.load(Ordering::Acquire),
+                _ => 0,
+            }
+        }
+
+        fn isr_write_reg(&self, addr: u32, val: u32) {
+            if addr == regs::RX_CTRL_REG && (val & regs::RX_CTRL_BIT_RELOAD) != 0 {
+                let _ = self.reload_pulses.fetch_add(1, Ordering::Relaxed);
+            } else if addr == regs::RX_BASE_DSCR_REG {
+                self.rx_base_dscr.store(val, Ordering::Release);
+            }
+        }
+
+        fn isr_mem_barrier(&self) {}
+    }
+
+    #[test]
+    fn test_reload_rx_dma_iram_pulses_reload_after_rx_base_dscr_restart() {
+        let mut ring = WifiRxRing::<8, 1600>::new();
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+
+        let stride = core::mem::size_of::<crate::dma_ring::WifiRxDmaDesc>() as u32;
+        let desc0_addr = ring.base_desc_addr();
+        let desc1_addr = desc0_addr + stride;
+        let bus = HaltedRestartBus {
+            rx_next_dscr: 0x3FF0_0000,
+            rx_last_dscr: desc0_addr,
+            rx_base_dscr: core::sync::atomic::AtomicU32::new(0),
+            reload_pulses: core::sync::atomic::AtomicU32::new(0),
+        };
+
+        assert!(reload_rx_dma_iram(&bus, &ring));
+        assert_eq!(bus.rx_base_dscr.load(Ordering::Acquire), desc1_addr);
+        assert_eq!(
+            bus.reload_pulses.load(Ordering::Relaxed),
+            2,
+            "Halted-tail RX_BASE_DSCR_REG restart in ISR must pulse a follow-up RX_CTRL_BIT_RELOAD"
+        );
     }
 }
