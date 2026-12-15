@@ -368,8 +368,8 @@ pub const SPI_FLASH_SR1_QE_BIT: u8 = 0x40;
 /// SPI NOR status register 2 Quad-Enable bit (bit 1 of SR2, Winbond/GD).
 pub const SPI_FLASH_SR2_QE_BIT: u8 = 0x02;
 
-/// Flash offset of the ESP32 2nd-stage bootloader `0xE9` image header.
-pub const ESP_BOOTLOADER_FLASH_OFFSET: u32 = 0x1000;
+/// Flash offset of the active `SoC` 2nd-stage bootloader `0xE9` image header.
+pub const ESP_BOOTLOADER_FLASH_OFFSET: u32 = crate::soc::ACTIVE_SOC.bootloader_flash_offset;
 
 /// Mask ROM SPI flash chip geometry and status definition
 /// (`esp_rom_spiflash.h`).
@@ -407,6 +407,8 @@ pub enum ClockSpiError {
     XtalCalibrationTimeout,
     /// Measured XTAL cycle count fell outside all supported frequency buckets.
     XtalOutOfRange,
+    /// Requested CPU frequency is not supported by the target `SoC` PLL plan.
+    UnsupportedCpuFreq,
 }
 
 /// Alias for clock subsystem errors.
@@ -469,11 +471,21 @@ pub struct SocClockPlan {
 }
 
 /// Selects the target ESP32 BBPLL frequency (`320` or `480` MHz) for `cpu`.
-#[must_use]
-pub const fn bbpll_freq_for_cpu(cpu: CpuFreqMhz) -> BbpllFreqMhz {
+///
+/// # Errors
+/// Returns [`ClockError::UnsupportedCpuFreq`] if `cpu` is not a valid ESP32
+/// PLL CPU frequency (`80`, `160`, or `240` MHz).
+pub const fn bbpll_freq_for_cpu(cpu: CpuFreqMhz) -> Result<BbpllFreqMhz, ClockError> {
     match cpu {
-        CpuFreqMhz::Mhz240 => BbpllFreqMhz::Mhz480,
-        _ => BbpllFreqMhz::Mhz320,
+        CpuFreqMhz::Mhz80 | CpuFreqMhz::Mhz160 => Ok(BbpllFreqMhz::Mhz320),
+        CpuFreqMhz::Mhz240 => Ok(BbpllFreqMhz::Mhz480),
+        CpuFreqMhz::Mhz48
+        | CpuFreqMhz::Mhz64
+        | CpuFreqMhz::Mhz90
+        | CpuFreqMhz::Mhz96
+        | CpuFreqMhz::Mhz120
+        | CpuFreqMhz::Mhz360
+        | CpuFreqMhz::Mhz400 => Err(ClockError::UnsupportedCpuFreq),
     }
 }
 
@@ -518,112 +530,104 @@ pub const fn soc_max_cpu_freq(family: crate::soc::SocFamily) -> CpuFreqMhz {
     }
 }
 
-const fn gen12_cpu_clock_plan(family: crate::soc::SocFamily, cpu: CpuFreqMhz) -> SocClockPlan {
-    match family {
-        crate::soc::SocFamily::Esp32 => SocClockPlan {
-            clk_sel_mask: RTC_SOC_CLK_SEL_MASK,
-            clk_sel_val: RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT,
-            cpu_conf_mask: DPORT_CPUPERIOD_SEL_MASK,
-            cpu_conf_val: match cpu {
-                CpuFreqMhz::Mhz80 => DPORT_CPUPERIOD_80M,
-                CpuFreqMhz::Mhz160 => DPORT_CPUPERIOD_160M,
-                _ => DPORT_CPUPERIOD_240M,
-            },
-            apb_mhz: 80,
-        },
-        crate::soc::SocFamily::Esp32S2 | crate::soc::SocFamily::Esp32S3 => SocClockPlan {
-            clk_sel_mask: 0x3 << 10,
-            clk_sel_val: 1 << 10,
-            cpu_conf_mask: 0x7,
-            cpu_conf_val: match cpu {
-                CpuFreqMhz::Mhz80 => 0,
-                CpuFreqMhz::Mhz160 => 1,
-                _ => 2 | (1 << 2),
-            },
-            apb_mhz: 80,
-        },
-        crate::soc::SocFamily::Esp32C2 => SocClockPlan {
-            clk_sel_mask: 0x3 << 10,
-            clk_sel_val: 1 << 10,
-            cpu_conf_mask: 0x7,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
-                0
-            } else {
-                5
-            },
-            apb_mhz: 40,
-        },
-        _ => SocClockPlan {
-            clk_sel_mask: 0x3 << 10,
-            clk_sel_val: 1 << 10,
-            cpu_conf_mask: 0x7,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
-                4
-            } else {
-                5
-            },
-            apb_mhz: 80,
-        },
-    }
+const fn gen12_cpu_clock_plan(
+    family: crate::soc::SocFamily,
+    cpu: CpuFreqMhz,
+) -> Result<SocClockPlan, ClockError> {
+    const SYSTEM_PLL_FREQ_SEL: u32 = 1 << 2;
+    let (clk_sel_mask, clk_sel_val, cpu_conf_mask, cpu_conf_val, apb_mhz) = match (family, cpu) {
+        (crate::soc::SocFamily::Esp32, CpuFreqMhz::Mhz80) => (
+            RTC_SOC_CLK_SEL_MASK,
+            RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT,
+            DPORT_CPUPERIOD_SEL_MASK,
+            DPORT_CPUPERIOD_80M,
+            80,
+        ),
+        (crate::soc::SocFamily::Esp32, CpuFreqMhz::Mhz160) => (
+            RTC_SOC_CLK_SEL_MASK,
+            RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT,
+            DPORT_CPUPERIOD_SEL_MASK,
+            DPORT_CPUPERIOD_160M,
+            80,
+        ),
+        (crate::soc::SocFamily::Esp32, CpuFreqMhz::Mhz240) => (
+            RTC_SOC_CLK_SEL_MASK,
+            RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT,
+            DPORT_CPUPERIOD_SEL_MASK,
+            DPORT_CPUPERIOD_240M,
+            80,
+        ),
+        (
+            crate::soc::SocFamily::Esp32S2
+            | crate::soc::SocFamily::Esp32S3
+            | crate::soc::SocFamily::Esp32C3,
+            CpuFreqMhz::Mhz80,
+        ) => (0x3 << 10, 1 << 10, 0x7, SYSTEM_PLL_FREQ_SEL, 80),
+        (
+            crate::soc::SocFamily::Esp32S2
+            | crate::soc::SocFamily::Esp32S3
+            | crate::soc::SocFamily::Esp32C3,
+            CpuFreqMhz::Mhz160,
+        ) => (0x3 << 10, 1 << 10, 0x7, 1 | SYSTEM_PLL_FREQ_SEL, 80),
+        (crate::soc::SocFamily::Esp32S2 | crate::soc::SocFamily::Esp32S3, CpuFreqMhz::Mhz240) => {
+            (0x3 << 10, 1 << 10, 0x7, 2 | SYSTEM_PLL_FREQ_SEL, 80)
+        }
+        (crate::soc::SocFamily::Esp32C2, CpuFreqMhz::Mhz80) => {
+            (0x3 << 10, 1 << 10, 0x7, SYSTEM_PLL_FREQ_SEL, 40)
+        }
+        (crate::soc::SocFamily::Esp32C2, CpuFreqMhz::Mhz120) => {
+            (0x3 << 10, 1 << 10, 0x7, 1 | SYSTEM_PLL_FREQ_SEL, 40)
+        }
+        _ => return Err(ClockError::UnsupportedCpuFreq),
+    };
+    Ok(SocClockPlan {
+        clk_sel_mask,
+        clk_sel_val,
+        cpu_conf_mask,
+        cpu_conf_val,
+        apb_mhz,
+    })
 }
 
-const fn gen34_cpu_clock_plan(family: crate::soc::SocFamily, cpu: CpuFreqMhz) -> SocClockPlan {
-    match family {
-        crate::soc::SocFamily::Esp32C5 => SocClockPlan {
-            clk_sel_mask: 0x3 << 16,
-            clk_sel_val: if matches!(cpu, CpuFreqMhz::Mhz240) {
-                3 << 16
-            } else {
-                2 << 16
-            },
-            cpu_conf_mask: 0xFF,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
-                1
-            } else {
-                0
-            },
-            apb_mhz: 80,
-        },
-        crate::soc::SocFamily::Esp32C6 => SocClockPlan {
-            clk_sel_mask: 0x3 << 16,
-            clk_sel_val: 1 << 16,
-            cpu_conf_mask: 0xFF << 8,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
-                1 << 8
-            } else {
-                0
-            },
-            apb_mhz: 80,
-        },
-        crate::soc::SocFamily::Esp32H2 => SocClockPlan {
-            clk_sel_mask: 0x3 << 16,
-            clk_sel_val: 1 << 16,
-            cpu_conf_mask: 0xFF,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz48 | CpuFreqMhz::Mhz64) {
-                1
-            } else {
-                0
-            },
-            apb_mhz: 32,
-        },
-        _ => SocClockPlan {
-            clk_sel_mask: 0x3,
-            clk_sel_val: 1,
-            cpu_conf_mask: 0xFF << 5,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz160) {
-                1 << 5
-            } else {
-                0
-            },
-            apb_mhz: 90,
-        },
-    }
+const fn gen34_cpu_clock_plan(
+    family: crate::soc::SocFamily,
+    cpu: CpuFreqMhz,
+) -> Result<SocClockPlan, ClockError> {
+    let (clk_sel_mask, clk_sel_val, cpu_conf_mask, cpu_conf_val, apb_mhz) = match (family, cpu) {
+        (crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz80) => (0x3 << 16, 2 << 16, 0xFF, 1, 80),
+        (crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz160) => (0x3 << 16, 2 << 16, 0xFF, 0, 80),
+        (crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz240) => (0x3 << 16, 3 << 16, 0xFF, 0, 80),
+        (crate::soc::SocFamily::Esp32C6, CpuFreqMhz::Mhz80) => {
+            (0x3 << 16, 1 << 16, 0xFF << 8, 1 << 8, 80)
+        }
+        (crate::soc::SocFamily::Esp32C6, CpuFreqMhz::Mhz160) => {
+            (0x3 << 16, 1 << 16, 0xFF << 8, 0, 80)
+        }
+        (crate::soc::SocFamily::Esp32H2, CpuFreqMhz::Mhz48) => (0x3 << 16, 1 << 16, 0xFF, 1, 32),
+        (crate::soc::SocFamily::Esp32H2, CpuFreqMhz::Mhz96) => (0x3 << 16, 1 << 16, 0xFF, 0, 32),
+        (crate::soc::SocFamily::Esp32P4, CpuFreqMhz::Mhz90) => (0x3, 1, 0xFF << 5, 3 << 5, 90),
+        (crate::soc::SocFamily::Esp32P4, CpuFreqMhz::Mhz360) => (0x3, 1, 0xFF << 5, 0, 90),
+        _ => return Err(ClockError::UnsupportedCpuFreq),
+    };
+    Ok(SocClockPlan {
+        clk_sel_mask,
+        clk_sel_val,
+        cpu_conf_mask,
+        cpu_conf_val,
+        apb_mhz,
+    })
 }
 
 /// Computes the verified per-SoC clock source and CPU divider encoding
 /// (`periph_regs_v55.md` §4B) for `family` and `cpu`.
-#[must_use]
-pub const fn soc_cpu_clock_plan(family: crate::soc::SocFamily, cpu: CpuFreqMhz) -> SocClockPlan {
+///
+/// # Errors
+/// Returns [`ClockError::UnsupportedCpuFreq`] if `cpu` is not a supported PLL
+/// CPU frequency for `family`.
+pub const fn soc_cpu_clock_plan(
+    family: crate::soc::SocFamily,
+    cpu: CpuFreqMhz,
+) -> Result<SocClockPlan, ClockError> {
     match family {
         crate::soc::SocFamily::Esp32
         | crate::soc::SocFamily::Esp32S2
@@ -803,11 +807,11 @@ impl ClockReadReg {
         Self::Timg0RtcCaliCfg1,
     ];
 
-    /// Returns the verified 4-byte-aligned physical MMIO address for this
-    /// register.
+    /// Returns the verified 4-byte-aligned Gen1 ESP32 physical MMIO address
+    /// for this register.
     #[must_use]
     #[inline]
-    pub const fn addr(self) -> u32 {
+    pub const fn esp32_addr(self) -> u32 {
         match self {
             Self::EfuseBlk0Rdata3 => EFUSE_BLK0_RDATA3_REG,
             Self::EfuseBlk0Rdata5 => EFUSE_BLK0_RDATA5_REG,
@@ -840,6 +844,43 @@ impl ClockReadReg {
             Self::Timg0RtcCaliCfg => TIMG0_RTCCALICFG_REG,
             Self::Timg0RtcCaliCfg1 => TIMG0_RTCCALICFG1_REG,
         }
+    }
+
+    /// Resolves the verified 4-byte-aligned physical MMIO address for this
+    /// register on `soc`, or `None` when the register does not exist on `soc`
+    /// or `soc` is misconfigured.
+    #[must_use]
+    pub fn addr_for_soc(self, soc: &crate::soc::SocProfile) -> Option<u32> {
+        let addr = match soc.hal_gen {
+            crate::soc::HalGeneration::Gen1Esp32 => {
+                if crate::soc::ensure(soc.family == crate::soc::SocFamily::Esp32, ()).is_err() {
+                    return None;
+                }
+                self.esp32_addr()
+            }
+            crate::soc::HalGeneration::Gen2Extmem => {
+                crate::hal_gen2_extmem::clock_read_addr_for_soc(soc, self)?
+            }
+            crate::soc::HalGeneration::Gen3PmuLp => {
+                crate::hal_gen3_pmu_lp::clock_read_addr_for_soc(soc, self)?
+            }
+            crate::soc::HalGeneration::Gen4P4 => {
+                crate::hal_gen4_p4::clock_read_addr_for_soc(soc, self)?
+            }
+        };
+        if crate::soc::ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err() {
+            return None;
+        }
+        Some(addr)
+    }
+
+    /// Returns the verified 4-byte-aligned physical MMIO address for this
+    /// register on [`crate::soc::ACTIVE_SOC`], or `0` when the register is
+    /// absent on the active `SoC`.
+    #[must_use]
+    #[inline]
+    pub fn addr(self) -> u32 {
+        self.addr_for_soc(&crate::soc::ACTIVE_SOC).unwrap_or(0)
     }
 }
 
@@ -945,11 +986,11 @@ impl ClockWriteReg {
         Self::Timg0RtcCaliCfg,
     ];
 
-    /// Returns the verified 4-byte-aligned physical MMIO address for this
-    /// register.
+    /// Returns the verified 4-byte-aligned Gen1 ESP32 physical MMIO address
+    /// for this register.
     #[must_use]
     #[inline]
-    pub const fn addr(self) -> u32 {
+    pub const fn esp32_addr(self) -> u32 {
         match self {
             Self::RtcCntlClkConf => RTC_CNTL_CLK_CONF_REG,
             Self::RtcCntl => RTC_CNTL_REG,
@@ -980,6 +1021,43 @@ impl ClockWriteReg {
             Self::IoMuxGpio11 => IO_MUX_GPIO11_REG,
             Self::Timg0RtcCaliCfg => TIMG0_RTCCALICFG_REG,
         }
+    }
+
+    /// Resolves the verified 4-byte-aligned physical MMIO address for this
+    /// register on `soc`, or `None` when the register does not exist on `soc`
+    /// or `soc` is misconfigured.
+    #[must_use]
+    pub fn addr_for_soc(self, soc: &crate::soc::SocProfile) -> Option<u32> {
+        let addr = match soc.hal_gen {
+            crate::soc::HalGeneration::Gen1Esp32 => {
+                if crate::soc::ensure(soc.family == crate::soc::SocFamily::Esp32, ()).is_err() {
+                    return None;
+                }
+                self.esp32_addr()
+            }
+            crate::soc::HalGeneration::Gen2Extmem => {
+                crate::hal_gen2_extmem::clock_write_addr_for_soc(soc, self)?
+            }
+            crate::soc::HalGeneration::Gen3PmuLp => {
+                crate::hal_gen3_pmu_lp::clock_write_addr_for_soc(soc, self)?
+            }
+            crate::soc::HalGeneration::Gen4P4 => {
+                crate::hal_gen4_p4::clock_write_addr_for_soc(soc, self)?
+            }
+        };
+        if crate::soc::ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err() {
+            return None;
+        }
+        Some(addr)
+    }
+
+    /// Returns the verified 4-byte-aligned physical MMIO address for this
+    /// register on [`crate::soc::ACTIVE_SOC`], or `0` when the register is
+    /// absent on the active `SoC`.
+    #[must_use]
+    #[inline]
+    pub fn addr(self) -> u32 {
+        self.addr_for_soc(&crate::soc::ACTIVE_SOC).unwrap_or(0)
     }
 }
 
@@ -1572,6 +1650,7 @@ fn measure_xtal_cycles_100<K: ClockMmio>(clk: &mut K) -> Result<u32, ClockError>
     const RTC_CALI_RDY: u32 = 1 << 15;
     const MAX_POLLS: u32 = 100_000;
 
+    clk.write_u32(ClockWriteReg::Timg0RtcCaliCfg, CAL_CYCLES << 16);
     clk.write_u32(
         ClockWriteReg::Timg0RtcCaliCfg,
         (CAL_CYCLES << 16) | RTC_CALI_START,
@@ -1694,7 +1773,8 @@ fn apply_esp32_bbpll_i2c(cfg: Esp32BbpllConfig) {
 /// calibration for `soc`.
 ///
 /// # Errors
-/// Returns `ClockError` if XTAL frequency estimation fails.
+/// Returns `ClockError` if XTAL frequency estimation fails or the target CPU
+/// frequency is unsupported for `soc`.
 pub fn configure_system_clocks_for_soc<K: ClockMmio, W: crate::wdt::WdtMmio>(
     clk: &mut K,
     wdt: &mut W,
@@ -1707,7 +1787,7 @@ pub fn configure_system_clocks_for_soc<K: ClockMmio, W: crate::wdt::WdtMmio>(
     } else {
         max_cpu
     };
-    let plan = soc_cpu_clock_plan(soc.family, cpu);
+    let plan = soc_cpu_clock_plan(soc.family, cpu)?;
     let xtal_switch = switch_cpu_to_xtal_if_pll_mmio(clk);
     if xtal_switch.switched_from_pll {
         rom_update_cpu_freq(xtal as u32);
@@ -1716,7 +1796,7 @@ pub fn configure_system_clocks_for_soc<K: ClockMmio, W: crate::wdt::WdtMmio>(
         bbpll_clear_pd_mmio(wdt);
         bbpll_set_dbias_240m_mmio(clk);
         let bbpll_cfg =
-            esp32_bbpll_config(bbpll_freq_for_cpu(cpu), xtal).ok_or(ClockError::XtalOutOfRange)?;
+            esp32_bbpll_config(bbpll_freq_for_cpu(cpu)?, xtal).ok_or(ClockError::XtalOutOfRange)?;
         apply_esp32_bbpll_i2c(bbpll_cfg);
     }
     let cpu_conf = clk.read_u32(ClockReadReg::DportCpuPerConf);
@@ -2019,18 +2099,48 @@ use crate::rom_boundary::{RomCache, RomFlash};
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal PhantomData
 // import.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 use core::marker::PhantomData;
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal AtomicBool
 // import.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 use core::sync::atomic::AtomicBool;
 
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal clock MMIO
 // singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 static XTENSA_CLOCK_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
 // DEVIATION R8-8: Target architecture cfg gate for Mask ROM SPI/clock FFI
@@ -2154,7 +2264,7 @@ unsafe fn probe_flash_id_and_header<C: ClockMmio>(
     // SAFETY: `hdr_word` is a valid 4-byte stack buffer at 20 MHz SPI1 clock.
     let read_rc = unsafe {
         esp_rom_spiflash_read(
-            ESP_BOOTLOADER_FLASH_OFFSET,
+            crate::soc::ACTIVE_SOC.bootloader_flash_offset,
             core::ptr::addr_of_mut!(hdr_word),
             4,
         )
@@ -2291,12 +2401,42 @@ pub fn attach_flash_4mb_dio<G: crate::gpio16::GpioMmio, C: ClockMmio>(
         .unwrap_or(Err(ClockSpiError::RomSpiError))
 }
 
+/// Returns `true` when `soc` is a Generation 1 `ESP32` `SoC` permitted to
+/// claim [`XtensaClockMmio`].
+#[must_use]
+pub fn xtensa_clock_take_allowed(soc: &crate::soc::SocProfile) -> bool {
+    crate::soc::ensure(
+        soc.family == crate::soc::SocFamily::Esp32
+            && soc.hal_gen == crate::soc::HalGeneration::Gen1Esp32,
+        (),
+    )
+    .is_ok()
+        && crate::soc::ensure(
+            soc.sys_clk_base != 0
+                && soc.rtc_cntl_base != 0
+                && soc.spi0_base != 0
+                && soc.spi1_base != 0,
+            (),
+        )
+        .is_ok()
+}
+
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaClockMmio
 // struct.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-/// Real hardware MMIO singleton accessor for Xtensa Clock and SPI registers
-/// (`!Send + !Sync`).
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
+/// Real hardware MMIO singleton accessor for Gen1 ESP32 Clock and SPI
+/// registers (`!Send + !Sync`).
 ///
 /// Register validity and read/write permissions are enforced statically by the
 /// closed [`ClockReadReg`] and [`ClockWriteReg`] enums with zero runtime
@@ -2310,11 +2450,22 @@ pub struct XtensaClockMmio {
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaClockMmio
 // impl.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 impl XtensaClockMmio {
-    /// Claims exclusive ownership of the Xtensa Clock/SPI MMIO singleton.
+    /// Claims exclusive ownership of the Gen1 ESP32 Clock/SPI MMIO singleton.
     ///
-    /// Returns `None` if the singleton has already been claimed.
+    /// Returns `None` if `ACTIVE_SOC` is not Gen1 `ESP32` or if the singleton
+    /// has already been claimed.
     ///
     /// # Safety
     ///
@@ -2332,6 +2483,9 @@ impl XtensaClockMmio {
     // unsafe contract.
     // Approved by Jose Molina on 2026-12-12.
     pub unsafe fn take() -> Option<Self> {
+        if crate::soc::ensure(xtensa_clock_take_allowed(&crate::soc::ACTIVE_SOC), ()).is_err() {
+            return None;
+        }
         if crate::soc::claim_singleton(&XTENSA_CLOCK_MMIO_TAKEN) {
             Some(Self {
                 _private: (),
@@ -2346,35 +2500,67 @@ impl XtensaClockMmio {
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal ClockMmio trait
 // impl.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 impl ClockMmio for XtensaClockMmio {
     #[inline]
     fn read_u32(&self, reg: ClockReadReg) -> u32 {
+        if crate::soc::ensure(
+            crate::soc::ACTIVE_SOC.family == crate::soc::SocFamily::Esp32,
+            (),
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        let Some(addr) = reg.addr_for_soc(&crate::soc::ACTIVE_SOC) else {
+            return 0;
+        };
         // DEVIATION R9-1: Volatile MMIO read of verified ESP32 Clock/SPI
         // register.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading compile-time-verified ESP32 Clock/SPI MMIO
         // registers on physical Xtensa SoC without runtime panic paths.
-        // SAFETY: `ClockReadReg` is a closed `#[repr(u32)]` enum verified at
-        // compile time to lie in the ESP32 DPORT/APB MMIO range with 4-byte
-        // alignment, and `XtensaClockMmio::take` enforces singleton ownership.
-        unsafe { core::ptr::read_volatile(reg.addr() as *const u32) }
+        // SAFETY: `ClockReadReg::addr_for_soc` restricts access to Gen1
+        // `ESP32` and resolves a verified 4-byte-aligned DPORT/APB MMIO
+        // address, and `XtensaClockMmio::take` enforces singleton ownership.
+        unsafe { core::ptr::read_volatile(addr as *const u32) }
     }
 
     #[inline]
     fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
+        if crate::soc::ensure(
+            crate::soc::ACTIVE_SOC.family == crate::soc::SocFamily::Esp32,
+            (),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let Some(addr) = reg.addr_for_soc(&crate::soc::ACTIVE_SOC) else {
+            return;
+        };
         // DEVIATION R9-1: Volatile MMIO write of verified ESP32 Clock/SPI
         // register.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Writing compile-time-verified writable ESP32
         // Clock/SPI MMIO registers on physical Xtensa SoC without runtime panic
         // paths.
-        // SAFETY: `ClockWriteReg` is a closed `#[repr(u32)]` enum verified at
-        // compile time to exclude read-only and cross-domain registers;
-        // `&mut self` on the `XtensaClockMmio` singleton enforces exclusive RMW
-        // access and `XtensaClockMmio::take` discharges bus/clock safety
-        // preconditions.
-        unsafe { core::ptr::write_volatile(reg.addr() as *mut u32, val) }
+        // SAFETY: `ClockWriteReg::addr_for_soc` restricts access to Gen1
+        // `ESP32` and resolves a verified 4-byte-aligned writable DPORT/APB
+        // MMIO address; `&mut self` on the `XtensaClockMmio` singleton enforces
+        // exclusive RMW access and `XtensaClockMmio::take` discharges
+        // bus/clock safety preconditions.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
     }
 }
 
@@ -3493,15 +3679,18 @@ mod tests {
         );
 
         // Multi-SoC §4B plans:
-        let s3 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32S3, CpuFreqMhz::Mhz240);
+        let s3 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32S3, CpuFreqMhz::Mhz240)
+            .expect("s3 240mhz plan");
         assert_eq!(s3.clk_sel_val, 1 << 10);
         assert_eq!(s3.cpu_conf_val, 2 | (1 << 2));
 
-        let c5 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz240);
+        let c5 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz240)
+            .expect("c5 240mhz plan");
         assert_eq!(c5.clk_sel_val, 3 << 16);
         assert_eq!(c5.cpu_conf_val, 0);
 
-        let p4 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32P4, CpuFreqMhz::Mhz360);
+        let p4 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32P4, CpuFreqMhz::Mhz360)
+            .expect("p4 360mhz plan");
         assert_eq!(p4.clk_sel_val, 1);
         assert_eq!(p4.cpu_conf_mask, 0xFF << 5);
 
@@ -3547,5 +3736,322 @@ mod tests {
         );
         assert_eq!(decode_jedec_flash_size(0x00EF_4013), None);
         assert_eq!(decode_jedec_flash_size(0x00EF_401C), None);
+    }
+
+    #[test]
+    fn test_bootloader_flash_offset_is_soc_aware() {
+        assert_eq!(
+            ESP_BOOTLOADER_FLASH_OFFSET,
+            crate::soc::ACTIVE_SOC.bootloader_flash_offset
+        );
+        for prof in &crate::soc::ALL_SOC_PROFILES {
+            let expected = match prof.family {
+                crate::soc::SocFamily::Esp32 | crate::soc::SocFamily::Esp32S2 => 0x1000,
+                crate::soc::SocFamily::Esp32S3
+                | crate::soc::SocFamily::Esp32C2
+                | crate::soc::SocFamily::Esp32C3
+                | crate::soc::SocFamily::Esp32C6
+                | crate::soc::SocFamily::Esp32H2 => 0x0000,
+                crate::soc::SocFamily::Esp32C5 | crate::soc::SocFamily::Esp32P4 => 0x2000,
+            };
+            assert_eq!(
+                prof.bootloader_flash_offset, expected,
+                "unexpected bootloader_flash_offset for {}",
+                prof.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_bbpll_freq_for_cpu_validates_esp32_frequencies() {
+        assert_eq!(
+            bbpll_freq_for_cpu(CpuFreqMhz::Mhz80),
+            Ok(BbpllFreqMhz::Mhz320)
+        );
+        assert_eq!(
+            bbpll_freq_for_cpu(CpuFreqMhz::Mhz160),
+            Ok(BbpllFreqMhz::Mhz320)
+        );
+        assert_eq!(
+            bbpll_freq_for_cpu(CpuFreqMhz::Mhz240),
+            Ok(BbpllFreqMhz::Mhz480)
+        );
+        for unsupported in [
+            CpuFreqMhz::Mhz48,
+            CpuFreqMhz::Mhz64,
+            CpuFreqMhz::Mhz90,
+            CpuFreqMhz::Mhz96,
+            CpuFreqMhz::Mhz120,
+            CpuFreqMhz::Mhz360,
+            CpuFreqMhz::Mhz400,
+        ] {
+            assert_eq!(
+                bbpll_freq_for_cpu(unsupported),
+                Err(ClockError::UnsupportedCpuFreq),
+                "unexpected bbpll acceptance for {unsupported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_soc_cpu_clock_plan_all_90_pairs_and_dividers() {
+        use crate::soc::SocFamily;
+
+        const ALL_FREQS: [CpuFreqMhz; 10] = [
+            CpuFreqMhz::Mhz48,
+            CpuFreqMhz::Mhz64,
+            CpuFreqMhz::Mhz80,
+            CpuFreqMhz::Mhz90,
+            CpuFreqMhz::Mhz96,
+            CpuFreqMhz::Mhz120,
+            CpuFreqMhz::Mhz160,
+            CpuFreqMhz::Mhz240,
+            CpuFreqMhz::Mhz360,
+            CpuFreqMhz::Mhz400,
+        ];
+
+        for prof in &crate::soc::ALL_SOC_PROFILES {
+            let max_freq = soc_max_cpu_freq(prof.family);
+            assert!(
+                soc_cpu_clock_plan(prof.family, max_freq).is_ok(),
+                "max freq {max_freq:?} must be valid for {}",
+                prof.name
+            );
+
+            for freq in ALL_FREQS {
+                let actual = soc_cpu_clock_plan(prof.family, freq);
+                let expected: Result<(u32, u32, u32), ClockError> = match (prof.family, freq) {
+                    (SocFamily::Esp32, CpuFreqMhz::Mhz80) => Ok((0x3, DPORT_CPUPERIOD_80M, 80)),
+                    (SocFamily::Esp32, CpuFreqMhz::Mhz160) => Ok((0x3, DPORT_CPUPERIOD_160M, 80)),
+                    (SocFamily::Esp32, CpuFreqMhz::Mhz240) => Ok((0x3, DPORT_CPUPERIOD_240M, 80)),
+                    (SocFamily::Esp32S2 | SocFamily::Esp32S3, CpuFreqMhz::Mhz80) => {
+                        Ok((0x7, 4, 80))
+                    }
+                    (SocFamily::Esp32S2 | SocFamily::Esp32S3, CpuFreqMhz::Mhz160) => {
+                        Ok((0x7, 5, 80))
+                    }
+                    (SocFamily::Esp32S2 | SocFamily::Esp32S3, CpuFreqMhz::Mhz240) => {
+                        Ok((0x7, 6, 80))
+                    }
+                    (SocFamily::Esp32C2, CpuFreqMhz::Mhz80) => Ok((0x7, 4, 40)),
+                    (SocFamily::Esp32C2, CpuFreqMhz::Mhz120) => Ok((0x7, 5, 40)),
+                    (SocFamily::Esp32C3, CpuFreqMhz::Mhz80) => Ok((0x7, 4, 80)),
+                    (SocFamily::Esp32C3, CpuFreqMhz::Mhz160) => Ok((0x7, 5, 80)),
+                    (SocFamily::Esp32C5, CpuFreqMhz::Mhz80) => Ok((0xFF, 1, 80)),
+                    (SocFamily::Esp32C5, CpuFreqMhz::Mhz160) => Ok((0xFF, 0, 80)),
+                    (SocFamily::Esp32C5, CpuFreqMhz::Mhz240) => Ok((0xFF, 0, 80)),
+                    (SocFamily::Esp32C6, CpuFreqMhz::Mhz80) => Ok((0xFF << 8, 1 << 8, 80)),
+                    (SocFamily::Esp32C6, CpuFreqMhz::Mhz160) => Ok((0xFF << 8, 0, 80)),
+                    (SocFamily::Esp32H2, CpuFreqMhz::Mhz48) => Ok((0xFF, 1, 32)),
+                    (SocFamily::Esp32H2, CpuFreqMhz::Mhz96) => Ok((0xFF, 0, 32)),
+                    (SocFamily::Esp32P4, CpuFreqMhz::Mhz90) => Ok((0xFF << 5, 3 << 5, 90)),
+                    (SocFamily::Esp32P4, CpuFreqMhz::Mhz360) => Ok((0xFF << 5, 0, 90)),
+                    _ => Err(ClockError::UnsupportedCpuFreq),
+                };
+                match expected {
+                    Ok((mask, conf_val, apb)) => {
+                        let plan = actual.expect("expected valid clock plan");
+                        assert_eq!(plan.cpu_conf_mask, mask, "{:?} {freq:?}", prof.family);
+                        assert_eq!(plan.cpu_conf_val, conf_val, "{:?} {freq:?}", prof.family);
+                        assert_eq!(plan.apb_mhz, apb, "{:?} {freq:?}", prof.family);
+                    }
+                    Err(err) => {
+                        assert_eq!(actual, Err(err), "{:?} {freq:?}", prof.family);
+                    }
+                }
+            }
+        }
+
+        // Verify C5 160 MHz vs 240 MHz PLL source selection:
+        let c5_80 = soc_cpu_clock_plan(SocFamily::Esp32C5, CpuFreqMhz::Mhz80).expect("c5 80");
+        let c5_160 = soc_cpu_clock_plan(SocFamily::Esp32C5, CpuFreqMhz::Mhz160).expect("c5 160");
+        let c5_240 = soc_cpu_clock_plan(SocFamily::Esp32C5, CpuFreqMhz::Mhz240).expect("c5 240");
+        assert_eq!(c5_80.clk_sel_val, 2 << 16);
+        assert_eq!(c5_160.clk_sel_val, 2 << 16);
+        assert_eq!(c5_240.clk_sel_val, 3 << 16);
+    }
+
+    #[test]
+    fn test_clock_reg_addr_for_soc_dispatches_across_all_nine_socs() {
+        use crate::soc::{
+            HalGeneration, SocFamily, ALL_SOC_PROFILES, ESP32P4_PROFILE, ESP32S2_PROFILE,
+            ESP32_PROFILE,
+        };
+
+        for reg in ClockReadReg::ALL {
+            assert_eq!(reg.addr_for_soc(&ESP32_PROFILE), Some(reg.esp32_addr()));
+            assert_eq!(reg.addr(), reg.esp32_addr());
+        }
+        for reg in ClockWriteReg::ALL {
+            assert_eq!(reg.addr_for_soc(&ESP32_PROFILE), Some(reg.esp32_addr()));
+            assert_eq!(reg.addr(), reg.esp32_addr());
+        }
+
+        for prof in &ALL_SOC_PROFILES {
+            for reg in ClockReadReg::ALL {
+                let resolved = reg.addr_for_soc(prof);
+                let expected = match prof.hal_gen {
+                    HalGeneration::Gen1Esp32 => Some(reg.esp32_addr()),
+                    HalGeneration::Gen2Extmem => {
+                        crate::hal_gen2_extmem::clock_read_addr_for_soc(prof, reg)
+                    }
+                    HalGeneration::Gen3PmuLp => {
+                        crate::hal_gen3_pmu_lp::clock_read_addr_for_soc(prof, reg)
+                    }
+                    HalGeneration::Gen4P4 => crate::hal_gen4_p4::clock_read_addr_for_soc(prof, reg),
+                };
+                assert_eq!(resolved, expected, "{} read {:?}", prof.name, reg);
+                if let Some(addr) = resolved {
+                    assert_ne!(addr, 0);
+                    assert_eq!(addr & 3, 0);
+                    if prof.family != SocFamily::Esp32 {
+                        assert_ne!(
+                            addr,
+                            reg.esp32_addr(),
+                            "{} must not reuse Gen1 ESP32 address for {:?}",
+                            prof.name,
+                            reg
+                        );
+                    }
+                }
+            }
+
+            for reg in ClockWriteReg::ALL {
+                let resolved = reg.addr_for_soc(prof);
+                let expected = match prof.hal_gen {
+                    HalGeneration::Gen1Esp32 => Some(reg.esp32_addr()),
+                    HalGeneration::Gen2Extmem => {
+                        crate::hal_gen2_extmem::clock_write_addr_for_soc(prof, reg)
+                    }
+                    HalGeneration::Gen3PmuLp => {
+                        crate::hal_gen3_pmu_lp::clock_write_addr_for_soc(prof, reg)
+                    }
+                    HalGeneration::Gen4P4 => {
+                        crate::hal_gen4_p4::clock_write_addr_for_soc(prof, reg)
+                    }
+                };
+                assert_eq!(resolved, expected, "{} write {:?}", prof.name, reg);
+                if let Some(addr) = resolved {
+                    assert_ne!(addr, 0);
+                    assert_eq!(addr & 3, 0);
+                    if prof.family != SocFamily::Esp32 {
+                        assert_ne!(
+                            addr,
+                            reg.esp32_addr(),
+                            "{} must not reuse Gen1 ESP32 address for {:?}",
+                            prof.name,
+                            reg
+                        );
+                    }
+                }
+            }
+        }
+
+        // Regression: ESP32-P4 DPORT_CPU_PER_CONF_REG must not alias ESP32 0x3FF0_003C
+        // or P4 CACHE_BASE 0x3FF1_0000, and Gen1 SYSCON tick regs return None on P4.
+        let p4_cpu = ClockReadReg::DportCpuPerConf
+            .addr_for_soc(&ESP32P4_PROFILE)
+            .expect("P4 CPU clock reg");
+        assert_ne!(p4_cpu, DPORT_CPU_PER_CONF_REG);
+        assert_ne!(p4_cpu, 0x3FF1_0000);
+        assert_eq!(
+            ClockWriteReg::SysconXtalTickConf.addr_for_soc(&ESP32P4_PROFILE),
+            None
+        );
+
+        // Mismatched family/hal_gen fails closed.
+        let mut mismatched = ESP32S2_PROFILE;
+        mismatched.hal_gen = HalGeneration::Gen1Esp32;
+        assert_eq!(
+            ClockReadReg::DportCpuPerConf.addr_for_soc(&mismatched),
+            None
+        );
+        assert_eq!(
+            ClockWriteReg::DportCpuPerConf.addr_for_soc(&mismatched),
+            None
+        );
+    }
+
+    #[test]
+    fn test_xtensa_clock_mmio_is_gated_to_gen1_esp32_only() {
+        use crate::soc::{HalGeneration, SocFamily, ALL_SOC_PROFILES, ESP32_PROFILE};
+
+        assert!(xtensa_clock_take_allowed(&ESP32_PROFILE));
+        for prof in &ALL_SOC_PROFILES {
+            if prof.family != SocFamily::Esp32 {
+                assert!(
+                    !xtensa_clock_take_allowed(prof),
+                    "non-Gen1 SoC {} must not claim XtensaClockMmio",
+                    prof.name
+                );
+            }
+        }
+
+        let mut bad_gen = ESP32_PROFILE;
+        bad_gen.hal_gen = HalGeneration::Gen2Extmem;
+        assert!(!xtensa_clock_take_allowed(&bad_gen));
+
+        let mut zero_base = ESP32_PROFILE;
+        zero_base.sys_clk_base = 0;
+        assert!(!xtensa_clock_take_allowed(&zero_base));
+
+        let prod_src = include_str!("clock_spi_psram.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("clock_spi_psram.rs production source");
+        let taken_idx = prod_src
+            .find("static XTENSA_CLOCK_MMIO_TAKEN")
+            .expect("XTENSA_CLOCK_MMIO_TAKEN");
+        let taken_gate_start = prod_src[..taken_idx]
+            .rfind("#[cfg(")
+            .expect("XTENSA_CLOCK_MMIO_TAKEN cfg gate");
+        let taken_gate = &prod_src[taken_gate_start..taken_idx];
+        assert!(taken_gate.contains("target_arch = \"xtensa\""));
+        assert!(!taken_gate.contains("target_arch = \"riscv32\""));
+
+        let xtensa_section = prod_src
+            .split("pub fn xtensa_clock_take_allowed")
+            .nth(1)
+            .expect("XtensaClockMmio section");
+        assert!(!xtensa_section.contains("target_arch = \"riscv32\""));
+        assert!(!xtensa_section.contains("reg.addr()"));
+        assert!(xtensa_section.contains("addr_for_soc(&crate::soc::ACTIVE_SOC)"));
+        let non_gen1_gates = [
+            "not(feature = \"esp32s2\")",
+            "not(feature = \"esp32s3\")",
+            "not(feature = \"esp32c2\")",
+            "not(feature = \"esp32c3\")",
+            "not(feature = \"esp32c5\")",
+            "not(feature = \"esp32c6\")",
+            "not(feature = \"esp32h2\")",
+            "not(feature = \"esp32p4\")",
+        ];
+        for needle in non_gen1_gates {
+            assert!(
+                taken_gate.contains(needle),
+                "XTENSA_CLOCK_MMIO_TAKEN missing {needle} gate"
+            );
+            assert!(
+                xtensa_section.contains(needle),
+                "clock_spi_psram.rs missing {needle} gate"
+            );
+        }
+
+        let lib_src = include_str!("lib.rs");
+        let reexport_idx = lib_src
+            .find("pub use clock_spi_psram::XtensaClockMmio;")
+            .expect("lib.rs XtensaClockMmio re-export");
+        let reexport_start = lib_src[..reexport_idx]
+            .rfind("#[cfg(")
+            .expect("lib.rs XtensaClockMmio cfg gate");
+        let reexport_gate = &lib_src[reexport_start..reexport_idx];
+        assert!(reexport_gate.contains("target_arch = \"xtensa\""));
+        assert!(!reexport_gate.contains("target_arch = \"riscv32\""));
+        for needle in non_gen1_gates {
+            assert!(
+                reexport_gate.contains(needle),
+                "lib.rs XtensaClockMmio re-export missing {needle} gate"
+            );
+        }
     }
 }

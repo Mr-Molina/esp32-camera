@@ -4559,7 +4559,10 @@ fn run_provisioning_ap_loop(
     phy_set_max_tx_power_qdbm(WIFI_MAX_TX_POWER_QDBM);
 
     let ap_cfg = ApConfig::for_setup_mac(hw_mac, 1);
-    let ap_ssid = core::str::from_utf8(ap_cfg.ssid_bytes()).unwrap_or("KlipperCam-Setup");
+    let mut ap_ssid_buf = [0u8; 32];
+    let ap_ssid_len = ap_cfg.ssid_bytes().len().min(ap_ssid_buf.len());
+    ap_ssid_buf[..ap_ssid_len].copy_from_slice(&ap_cfg.ssid_bytes()[..ap_ssid_len]);
+    let ap_ssid = core::str::from_utf8(&ap_ssid_buf[..ap_ssid_len]).unwrap_or("KlipperCam-Setup");
     let mut scan_buf = [esp32_cam_wifi_mac::DiscoveredNetwork::empty();
         esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS];
     let mut scan_count = net_device
@@ -5433,6 +5436,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             }
             last_wifi_connected_ms = now_u64;
             cached_wifi_rssi = Some(i32::from(net_device.rssi()));
+            FW_STATS.update_wifi_tx_stats(
+                u32::from(net_device.sta_tx_rate_mbps_x2()),
+                net_device.sta_tx_primary_ok(),
+                net_device.sta_tx_fallback_ok(),
+            );
             if now_u64.saturating_sub(last_pwctrl_ms) >= 1_000 {
                 last_pwctrl_ms = now_u64;
                 phy_run_tx_pwctrl_bg();
@@ -7377,6 +7385,13 @@ fn main() -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::_240MHz);
     let peripherals = esp_hal::init(config);
     arm_rtc_wdt_15s();
+    // Keep UART0 at 115200 baud for 80 MHz APB regardless of bootloader clock fallback.
+    // SAFETY: Single-core init before any UART0 console writes; 80_000_000 / 115_200 = 694 + 7/16.
+    unsafe {
+        let uart0 = esp_hal::peripherals::UART0::regs();
+        while uart0.status().read().txfifo_cnt().bits() > 0 {}
+        uart0.clkdiv().write(|w| w.bits((7 << 20) | 694));
+    }
     esp_rtc_wifi_force_pd(true);
     let delay = Delay::new();
 

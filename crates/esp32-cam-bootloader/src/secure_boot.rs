@@ -492,7 +492,7 @@ pub trait RsaModExp {
     /// # Errors
     ///
     /// Returns [`SecureBootError::SignatureInvalid`] if `e == 0`, `n` is even,
-    /// or hardware RSA execution times out.
+    /// `sig >= n`, `out >= n`, or hardware RSA execution times out.
     fn modexp_3072(
         &mut self,
         sig: &[u32; RSA3072_WORDS],
@@ -642,6 +642,7 @@ impl RsaModExp for SoftwareRsa {
         out: &mut [u32; RSA3072_WORDS],
     ) -> Result<(), SecureBootError> {
         crate::soc::ensure(e != 0 && (n[0] & 1) != 0, SecureBootError::SignatureInvalid)?;
+        crate::soc::ensure(!Self::gte(sig, n), SecureBootError::SignatureInvalid)?;
         let mut one = [0u32; RSA3072_WORDS];
         one[0] = 1;
 
@@ -663,7 +664,7 @@ impl RsaModExp for SoftwareRsa {
         }
 
         Self::mont_mul(&acc, &one, n, m_dash, out);
-        crate::soc::ensure(Self::gte(n, out), SecureBootError::SignatureInvalid)?;
+        crate::soc::ensure(!Self::gte(out, n), SecureBootError::SignatureInvalid)?;
         Ok(())
     }
 }
@@ -747,9 +748,9 @@ pub const fn rsa_hw_layout_for_soc(soc: &crate::soc::SocProfile) -> Option<RsaHw
             return Some(RsaHwLayout {
                 rsa_base: soc.rsa_base,
                 clk_reg: 0x3FF0_001C,
-                clk_bit: 1 << 3,
+                clk_bit: 1 << 2,
                 rst_reg: 0x3FF0_0020,
-                rst_bit: 1 << 3,
+                rst_bit: 1 << 2,
                 pd_reg: 0x3FF0_00EC,
                 pd_bit: 1 << 0,
                 m_prime_off: 0x800,
@@ -940,6 +941,7 @@ impl RsaModExp for RomRsa {
         out: &mut [u32; RSA3072_WORDS],
     ) -> Result<(), SecureBootError> {
         crate::soc::ensure(e != 0 && (n[0] & 1) != 0, SecureBootError::SignatureInvalid)?;
+        crate::soc::ensure(!SoftwareRsa::gte(sig, n), SecureBootError::SignatureInvalid)?;
         let layout = rsa_hw_layout_for_soc(&crate::soc::ACTIVE_SOC)
             .ok_or(SecureBootError::SignatureInvalid)?;
         crate::soc::ensure(
@@ -953,12 +955,15 @@ impl RsaModExp for RomRsa {
         // modular exponentiation requires volatile MMIO to clock and RSA RAM.
         // SAFETY: `layout` is derived from `rsa_hw_layout_for_soc(&ACTIVE_SOC)`
         // with verified non-zero 4-byte-aligned addresses.
-        unsafe {
+        let run_res = unsafe {
             Self::power_on_and_wait_clean(&layout)?;
-            let run_res = Self::load_operands_and_run(&layout, sig, n, r_inv, m_dash, e, out);
+            let res = Self::load_operands_and_run(&layout, sig, n, r_inv, m_dash, e, out);
             Self::power_down_if_supported(&layout);
-            run_res
-        }
+            res
+        };
+        run_res?;
+        crate::soc::ensure(!SoftwareRsa::gte(out, n), SecureBootError::SignatureInvalid)?;
+        Ok(())
     }
 }
 
@@ -996,6 +1001,10 @@ pub fn verify_rsa3072_pss_sha256<R: RsaModExp>(
     signature: &[u32; RSA3072_WORDS],
     digest: &[u8; 32],
 ) -> Result<(), SecureBootError> {
+    crate::soc::ensure(
+        !SoftwareRsa::gte(signature, &pubkey.n),
+        SecureBootError::SignatureInvalid,
+    )?;
     let mut em_words = [0u32; RSA3072_WORDS];
     rsa.modexp_3072(
         signature,
@@ -1941,14 +1950,16 @@ pub fn read_app_secure_version<F: FlashIo>(
     let addr = part_offset
         .checked_add(ESP_APP_DESC_OFFSET)
         .ok_or(SecureBootError::OutOfBounds)?;
+    let end = addr.checked_add(8).ok_or(SecureBootError::OutOfBounds)?;
+    crate::soc::ensure(end <= flash.capacity_bytes(), SecureBootError::OutOfBounds)?;
     let mut buf = [0u8; 8];
     flash.read(addr, &mut buf)?;
-    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let [m0, m1, m2, m3, v0, v1, v2, v3] = buf;
+    let magic = u32::from_le_bytes([m0, m1, m2, m3]);
     if magic != ESP_APP_DESC_MAGIC {
         return Ok(None);
     }
-    let version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    Ok(Some(version))
+    Ok(Some(u32::from_le_bytes([v0, v1, v2, v3])))
 }
 
 /// Enforces `SECURE_VERSION` anti-rollback and optionally burns newer versions.
@@ -2859,9 +2870,9 @@ mod tests {
         let esp32 = rsa_hw_layout_for_soc(&ESP32_PROFILE).expect("esp32 rsa layout");
         assert_eq!(esp32.rsa_base, 0x3FF0_2000);
         assert_eq!(esp32.clk_reg, 0x3FF0_001C);
-        assert_eq!(esp32.clk_bit, 1 << 3);
+        assert_eq!(esp32.clk_bit, 1 << 2);
         assert_eq!(esp32.rst_reg, 0x3FF0_0020);
-        assert_eq!(esp32.rst_bit, 1 << 3);
+        assert_eq!(esp32.rst_bit, 1 << 2);
         assert_eq!(esp32.pd_reg, 0x3FF0_00EC);
         assert_eq!(esp32.m_prime_off, 0x800);
         assert_eq!(esp32.mode_off, 0x804);
@@ -2948,5 +2959,187 @@ mod tests {
             assert_eq!(layout.done_poll_off, 0x818);
             assert_eq!(layout.done_poll_mode, RsaDonePollMode::Gen2PlusQueryIdle);
         }
+    }
+
+    #[test]
+    fn esp32_rsa_dport_bitmask_uses_peri_en_rsa_bit_2() {
+        const DPORT_PERI_EN_RSA: u32 = 1 << 2;
+        const DPORT_PERI_EN_SECUREBOOT: u32 = 1 << 3;
+
+        let layout = rsa_hw_layout_for_soc(&crate::soc::ESP32_PROFILE);
+        assert!(layout.is_some());
+        if let Some(esp32) = layout {
+            assert_eq!(esp32.clk_reg, 0x3FF0_001C);
+            assert_eq!(esp32.rst_reg, 0x3FF0_0020);
+            assert_eq!(esp32.clk_bit, DPORT_PERI_EN_RSA);
+            assert_eq!(esp32.rst_bit, DPORT_PERI_EN_RSA);
+            assert_ne!(esp32.clk_bit, DPORT_PERI_EN_SECUREBOOT);
+            assert_ne!(esp32.rst_bit, DPORT_PERI_EN_SECUREBOOT);
+        }
+    }
+
+    #[test]
+    fn read_app_secure_version_handles_valid_missing_oob_and_flash_errors() {
+        struct FailReadFlash;
+        impl FlashIo for FailReadFlash {
+            fn capacity_bytes(&self) -> u32 {
+                0x2_0000
+            }
+            fn read(&mut self, _offset: u32, _buf: &mut [u8]) -> Result<(), FlashError> {
+                Err(FlashError::ReadFailed)
+            }
+            fn write(&mut self, _offset: u32, _data: &[u8]) -> Result<(), FlashError> {
+                Ok(())
+            }
+            fn write_encrypted(&mut self, _offset: u32, _data: &[u8]) -> Result<(), FlashError> {
+                Ok(())
+            }
+            fn erase_sector(&mut self, _sector: u32) -> Result<(), FlashError> {
+                Ok(())
+            }
+        }
+
+        let mut flash = MockFlash::<32>::new();
+        let part_offset = 0x1_0000u32;
+
+        // Missing magic returns Ok(None).
+        assert_eq!(
+            read_app_secure_version(&mut flash, part_offset, 0x1000),
+            Ok(None)
+        );
+
+        // Partition smaller than 40 bytes returns Ok(None).
+        assert_eq!(
+            read_app_secure_version(&mut flash, part_offset, ESP_APP_DESC_OFFSET + 7),
+            Ok(None)
+        );
+
+        // Valid magic and version returns Ok(Some(version)).
+        let mut desc = [0u8; 8];
+        desc[0..4].copy_from_slice(&ESP_APP_DESC_MAGIC.to_le_bytes());
+        desc[4..8].copy_from_slice(&7u32.to_le_bytes());
+        flash
+            .write_raw(part_offset + ESP_APP_DESC_OFFSET, &desc)
+            .unwrap();
+        assert_eq!(
+            read_app_secure_version(&mut flash, part_offset, 0x1000),
+            Ok(Some(7))
+        );
+
+        // Offset and end wraparound return Err(OutOfBounds).
+        assert_eq!(
+            read_app_secure_version(&mut flash, u32::MAX - 16, 0x1000),
+            Err(SecureBootError::OutOfBounds)
+        );
+        assert_eq!(
+            read_app_secure_version(&mut flash, u32::MAX - 35, 0x1000),
+            Err(SecureBootError::OutOfBounds)
+        );
+
+        // Read extending past flash capacity returns Err(OutOfBounds).
+        let cap = flash.capacity_bytes();
+        assert_eq!(
+            read_app_secure_version(&mut flash, cap - ESP_APP_DESC_OFFSET - 4, 0x1000),
+            Err(SecureBootError::OutOfBounds)
+        );
+
+        // Underlying flash I/O error propagates as Err(Flash(ReadFailed)).
+        let mut fail_flash = FailReadFlash;
+        assert_eq!(
+            read_app_secure_version(&mut fail_flash, part_offset, 0x1000),
+            Err(SecureBootError::Flash(FlashError::ReadFailed))
+        );
+    }
+
+    fn add_3072_words(
+        a: &[u32; RSA3072_WORDS],
+        b: &[u32; RSA3072_WORDS],
+    ) -> ([u32; RSA3072_WORDS], u64) {
+        let mut sum = [0u32; RSA3072_WORDS];
+        let mut carry = 0u64;
+        for (idx, dst) in sum.iter_mut().enumerate() {
+            let total = u64::from(a[idx]) + u64::from(b[idx]) + carry;
+            *dst = (total & 0xFFFF_FFFF) as u32;
+            carry = total >> 32;
+        }
+        (sum, carry)
+    }
+
+    #[test]
+    fn rsa3072_rsavp1_rejects_non_canonical_signature_ge_n_and_checks_strict_lt_n() {
+        let block = parse_v2_sig_block(&RSA3072_KAT_BLOCK).expect("valid KAT block");
+        let digest = block.image_digest;
+        let mut rsa = SoftwareRsa;
+        assert_eq!(
+            verify_rsa3072_pss_sha256(&mut rsa, &block.pubkey, &block.signature, &digest),
+            Ok(())
+        );
+
+        // Malleable signature s' = s + n (same residue mod n) must be rejected.
+        let (malleable_sig, carry) = add_3072_words(&block.signature, &block.pubkey.n);
+        assert_eq!(carry, 0);
+        assert!(SoftwareRsa::gte(&malleable_sig, &block.pubkey.n));
+        let mut out = [0u32; RSA3072_WORDS];
+        assert_eq!(
+            rsa.modexp_3072(
+                &malleable_sig,
+                &block.pubkey.n,
+                &block.pubkey.r_inv,
+                block.pubkey.m_dash,
+                block.pubkey.e,
+                &mut out,
+            ),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        assert_eq!(
+            verify_rsa3072_pss_sha256(&mut rsa, &block.pubkey, &malleable_sig, &digest),
+            Err(SecureBootError::SignatureInvalid)
+        );
+
+        // Boundary sig == n must be rejected.
+        assert_eq!(
+            rsa.modexp_3072(
+                &block.pubkey.n,
+                &block.pubkey.n,
+                &block.pubkey.r_inv,
+                block.pubkey.m_dash,
+                block.pubkey.e,
+                &mut out,
+            ),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        assert_eq!(
+            verify_rsa3072_pss_sha256(&mut rsa, &block.pubkey, &block.pubkey.n, &digest),
+            Err(SecureBootError::SignatureInvalid)
+        );
+
+        // verify_rsa3072_pss_sha256 must reject sig >= n before calling RsaModExp.
+        struct RejectIfCalledRsa {
+            called: bool,
+        }
+        impl RsaModExp for RejectIfCalledRsa {
+            fn modexp_3072(
+                &mut self,
+                _sig: &[u32; RSA3072_WORDS],
+                _n: &[u32; RSA3072_WORDS],
+                _r_inv: &[u32; RSA3072_WORDS],
+                _m_dash: u32,
+                _e: u32,
+                _out: &mut [u32; RSA3072_WORDS],
+            ) -> Result<(), SecureBootError> {
+                self.called = true;
+                Ok(())
+            }
+        }
+        let mut spy_rsa = RejectIfCalledRsa { called: false };
+        assert_eq!(
+            verify_rsa3072_pss_sha256(&mut spy_rsa, &block.pubkey, &malleable_sig, &digest),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        assert!(!spy_rsa.called);
+
+        // Strict out < n predicate (!SoftwareRsa::gte(out, n)) rejects out == n.
+        assert!(SoftwareRsa::gte(&block.pubkey.n, &block.pubkey.n));
+        assert!(!SoftwareRsa::gte(&out, &block.pubkey.n) || out == [0u32; RSA3072_WORDS]);
     }
 }

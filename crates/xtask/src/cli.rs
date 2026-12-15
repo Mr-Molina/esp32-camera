@@ -30,8 +30,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "ota-deploy" => ota_deploy::run(rest),
         "ensure-serial-passive" => serial_passive::run(rest),
         "bootstrap-env" => bootstrap_env::run(rest),
-        "wrap-esp-image-elf" => elf_wrap::run(rest),
-        "build-bootloader" => elf_wrap::run_build_bootloader(rest),
+        "wrap-esp-image-elf" => {
+            let os_rest: Vec<std::ffi::OsString> =
+                rest.iter().map(std::ffi::OsString::from).collect();
+            elf_wrap::run(&os_rest)
+        }
+        "build-bootloader" => {
+            let os_rest: Vec<std::ffi::OsString> =
+                rest.iter().map(std::ffi::OsString::from).collect();
+            elf_wrap::run_build_bootloader(&os_rest)
+        }
         "verify-pure-rust" => pure_rust_audit::run(rest),
         other => Err(format!("Unknown subcommand '{other}'")),
     }

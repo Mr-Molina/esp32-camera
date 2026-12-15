@@ -825,6 +825,7 @@ pub struct WifiIsrContext {
     rx_ring: *mut WifiRxRing<8, 1600>,
     raw_rx_ready: AtomicBool,
     raw_rx_queue: Option<NonNull<IsrRawRxQueue<ISR_RAW_RX_CAP>>>,
+    #[cfg_attr(target_os = "none", allow(dead_code))]
     bus: Option<NonNull<dyn IsrMmioBus>>,
 }
 
@@ -1037,7 +1038,7 @@ fn isr_mmio_barrier() {
 // DEVIATION R8-8: Conditional compilation selects direct volatile MCU MMIO in IRAM versus `&dyn IsrMmioBus` on host targets. Approved by Jose Molina on 2026-12-14.
 #[cfg(target_os = "none")]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-fn pulse_rx_reload_iram(rx_ctrl_reg: usize) -> bool {
+fn pulse_rx_reload_iram(rx_ctrl_reg: u32) -> bool {
     let r = isr_mmio_read(rx_ctrl_reg);
     isr_mmio_write(rx_ctrl_reg, r | regs::RX_CTRL_BIT_RELOAD);
     isr_mmio_barrier();

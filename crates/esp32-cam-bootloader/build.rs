@@ -21,6 +21,42 @@ const NOSTARTFILES_LINK_ARG: &str = "-nostartfiles";
 const LINKER_SCRIPT_LINK_ARG: &str = "-Tlinkall.x";
 const ORPHAN_HANDLING_LINK_ARG: &str = "-Wl,--orphan-handling=error";
 const RISCV_ORPHAN_HANDLING_LINK_ARG: &str = "--orphan-handling=error";
+const BOOTLOADER_STACK_SIZE: u32 = 0x2000;
+const BOOTLOADER_STACK_GUARD_BYTES: u32 = 0x200;
+
+const ROM_PROVIDES_ESP32: &str = r"PROVIDE(Cache_Read_Disable_rom = 0x40009ab8);
+PROVIDE(Cache_Flush_rom = 0x40009a14);
+PROVIDE(Cache_Read_Init_rom = 0x40009950);
+PROVIDE(mmu_init = 0x400095a4);
+PROVIDE(cache_flash_mmu_set_rom = 0x400095e0);
+PROVIDE(Cache_Read_Enable_rom = 0x40009a84);
+PROVIDE(uart_tx_flush = 0x40009258);
+PROVIDE(ets_printf = 0x40007d54);
+PROVIDE(ets_delay_us = 0x40008534);
+PROVIDE(software_reset = 0x4000824c);
+PROVIDE(crc32_le = 0x4005cfec);
+PROVIDE(esp_rom_spiflash_attach = 0x40062a6c);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x40062b64);
+PROVIDE(esp_rom_spiflash_config_clk = 0x40062bc8);
+PROVIDE(esp_rom_spiflash_config_param = 0x40063238);
+PROVIDE(esp_rom_spiflash_read = 0x40062ed8);
+PROVIDE(esp_rom_spiflash_write = 0x40062d50);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x40062e78);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x40062ccc);
+PROVIDE(esp_rom_spiflash_read_status = 0x4006226c);
+PROVIDE(esp_rom_spiflash_write_status = 0x400622f0);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x400622c0);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x400621b0);
+PROVIDE(rom_i2c_writeReg = 0x400041a4);
+PROVIDE(ets_update_cpu_frequency_rom = 0x40008550);
+PROVIDE(ets_efuse_get_spiconfig = 0x40008658);
+PROVIDE(gpio_matrix_in = 0x40009edc);
+PROVIDE(gpio_matrix_out = 0x40009f0c);
+PROVIDE(g_rom_flashchip = 0x3ffae270);
+PROVIDE(g_rom_spiflash_dummy_len_plus = 0x3ffae290);
+PROVIDE(rtc_get_reset_reason = 0x400081d4);
+PROVIDE(calc_rtc_memory_crc = 0x40008170);
+";
 
 const LINKER_SCRIPT: &str = r#"MEMORY
 {
@@ -86,13 +122,15 @@ SECTIONS
   /* Bootloader stack: grows down from _stack_top inside bootloader-reserved
      DRAM (0x3FFF0000..0x3FFF8000). dram_seg starts at 0x3FFF0030 (reserving
      the lower 0x30 bytes) and ends at _stack_bottom (0x3FFF5FF0) so MEMORY
-     overflow catches any section encroaching on the stack.
+     overflow catches any section encroaching on the stack, with an additional
+     0x200-byte guard gap required between .dram.data/.bss and _stack_bottom.
      _start loads _stack_top into a1 before any Rust code runs and discards
      the ROM register-window frames, so nothing is ever written to the ROM
      stack once app segments are being copied. At least _stack_size bytes
      are guaranteed free below _stack_top. */
   _stack_top = 0x3FFF7FF0;
   _stack_size = 0x2000;
+  _stack_guard = 0x200;
   _stack_bottom = _stack_top - _stack_size;
   ASSERT((_stack_top & 0xF) == 0, "_stack_top must be 16-byte aligned")
   ASSERT(_stack_top <= 0x3FFF8000, "_stack_top must stay inside bootloader DRAM")
@@ -100,8 +138,10 @@ SECTIONS
   ASSERT(_data_end <= _bss_start, ".dram.data overlaps .bss")
   ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom,
     "dram_seg overlaps the bootloader stack")
-  ASSERT(_bss_end <= _stack_bottom, ".bss collides with the bootloader stack")
-  ASSERT(_data_end <= _stack_bottom, ".dram.data collides with the bootloader stack")
+  ASSERT(_bss_end <= _stack_bottom - _stack_guard,
+    ".bss encroaches on bootloader stack guard")
+  ASSERT(_data_end <= _stack_bottom - _stack_guard,
+    ".dram.data encroaches on bootloader stack guard")
   /* Non-allocatable compiler metadata and DWARF sections mapped explicitly
      so --orphan-handling=error rejects any unexpected allocatable section. */
   .comment 0 : { KEEP(*(.comment)) }
@@ -519,22 +559,22 @@ impl SocTarget {
     }
 
     const fn stack_top(self) -> u32 {
+        self.dram_origin() + self.dram_len() + BOOTLOADER_STACK_SIZE
+    }
+
+    const fn iram_to_dram_alias_offset(self) -> Option<u32> {
         match self {
-            Self::Esp32 => 0x3FFF_7FF0,
-            Self::Esp32S2 => 0x3FFE_CB00,
-            Self::Esp32S3 => 0x3FCE_9700,
-            Self::Esp32C2 => 0x3FCD_CB70,
-            Self::Esp32C3 => 0x3FCD_C710,
-            Self::Esp32C5 => 0x4085_C5A0,
-            Self::Esp32C6 => 0x4087_C610,
-            Self::Esp32H2 => 0x4084_DFD0,
-            Self::Esp32P4 => 0x4FFB_CFC0,
+            Self::Esp32S2 => Some(0x0007_0000),
+            Self::Esp32S3 => Some(0x006F_0000),
+            Self::Esp32C2 => Some(0x006D_C000),
+            Self::Esp32C3 => Some(0x0070_0000),
+            Self::Esp32 | Self::Esp32C5 | Self::Esp32C6 | Self::Esp32H2 | Self::Esp32P4 => None,
         }
     }
 
     const fn rom_provides(self) -> &'static str {
         match self {
-            Self::Esp32 => "",
+            Self::Esp32 => ROM_PROVIDES_ESP32,
             Self::Esp32S2 => ROM_PROVIDES_ESP32S2,
             Self::Esp32S3 => ROM_PROVIDES_ESP32S3,
             Self::Esp32C2 => ROM_PROVIDES_ESP32C2,
@@ -544,6 +584,69 @@ impl SocTarget {
             Self::Esp32H2 => ROM_PROVIDES_ESP32H2,
             Self::Esp32P4 => ROM_PROVIDES_ESP32P4,
         }
+    }
+
+    const fn max_gpio_pin(self) -> u8 {
+        match self {
+            Self::Esp32 => 39,
+            Self::Esp32S2 => 46,
+            Self::Esp32S3 => 48,
+            Self::Esp32C2 => 20,
+            Self::Esp32C3 => 21,
+            Self::Esp32C5 => 28,
+            Self::Esp32C6 => 30,
+            Self::Esp32H2 => 27,
+            Self::Esp32P4 => 54,
+        }
+    }
+
+    const fn spi_flash_gpio_mask(self) -> u64 {
+        match self {
+            Self::Esp32 => 0x3F << 6,
+            Self::Esp32S2 | Self::Esp32S3 => 0x7F << 26,
+            Self::Esp32C2 | Self::Esp32C3 => 0x3F << 12,
+            Self::Esp32C5 => 0x7F << 16,
+            Self::Esp32C6 => 0x7F << 24,
+            Self::Esp32H2 => 0x7F << 15,
+            Self::Esp32P4 => 0,
+        }
+    }
+
+    const fn unbonded_gpio_mask(self) -> u64 {
+        match self {
+            Self::Esp32 => (1u64 << 20) | (1u64 << 24) | (0xFu64 << 28),
+            Self::Esp32S2 | Self::Esp32S3 => 0xFu64 << 22,
+            Self::Esp32C2
+            | Self::Esp32C3
+            | Self::Esp32C5
+            | Self::Esp32C6
+            | Self::Esp32H2
+            | Self::Esp32P4 => 0,
+        }
+    }
+
+    const fn input_only_gpio_mask(self) -> u64 {
+        match self {
+            Self::Esp32 => 0x3Fu64 << 34,
+            Self::Esp32S2 => 1u64 << 46,
+            Self::Esp32S3
+            | Self::Esp32C2
+            | Self::Esp32C3
+            | Self::Esp32C5
+            | Self::Esp32C6
+            | Self::Esp32H2
+            | Self::Esp32P4 => 0,
+        }
+    }
+
+    const fn valid_gpio_mask(self) -> u64 {
+        let count = (self.max_gpio_pin() as u32) + 1;
+        let all_pins = (1u64 << count) - 1;
+        all_pins & !self.spi_flash_gpio_mask() & !self.unbonded_gpio_mask()
+    }
+
+    const fn valid_output_gpio_mask(self) -> u64 {
+        self.valid_gpio_mask() & !self.input_only_gpio_mask()
     }
 }
 
@@ -603,7 +706,22 @@ struct ParsedBootEnv {
 #[derive(Debug, PartialEq, Eq)]
 enum BuildError {
     MissingTarget,
-    UnsupportedXtensaTarget(String),
+    UnsupportedTarget {
+        arch: String,
+        triple: String,
+    },
+    MultipleSocFeatures(usize),
+    SocFeatureTargetMismatch {
+        feature: &'static str,
+        expected_arch: &'static str,
+        expected_triple: &'static str,
+        actual_arch: String,
+        actual_triple: String,
+    },
+    MissingSocFeatureForTarget {
+        triple: String,
+        required_feature: &'static str,
+    },
     MissingOutDir,
     InvalidOutDir,
     WritableIramSeg,
@@ -614,18 +732,54 @@ enum BuildError {
     MissingCommentSection,
     InvalidRomSymbols,
     InvalidBootEnv(String),
-    WriteLinkerScript { path: PathBuf, detail: String },
+    WriteLinkerScript {
+        path: PathBuf,
+        detail: String,
+    },
+}
+
+fn fmt_target_error(err: &BuildError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match err {
+        BuildError::MissingTarget => write!(f, "TARGET environment variable is not set"),
+        BuildError::UnsupportedTarget { arch, triple } => {
+            write!(f, "unsupported target '{triple}' for arch '{arch}'")
+        }
+        BuildError::MultipleSocFeatures(count) => write!(
+            f,
+            "selected {count} SoC features; select at most one of esp32, esp32s2, esp32s3, \
+             esp32c2, esp32c3, esp32c5, esp32c6, esp32h2, esp32p4"
+        ),
+        BuildError::SocFeatureTargetMismatch {
+            feature,
+            expected_arch,
+            expected_triple,
+            actual_arch,
+            actual_triple,
+        } => write!(
+            f,
+            "SoC feature '{feature}' requires arch '{expected_arch}' and triple \
+             '{expected_triple}', got arch '{actual_arch}' and triple '{actual_triple}'"
+        ),
+        BuildError::MissingSocFeatureForTarget {
+            triple,
+            required_feature,
+        } => write!(
+            f,
+            "target '{triple}' requires explicit SoC feature '{required_feature}' so linker, \
+             HAL, and ACTIVE_SOC profiles match"
+        ),
+        _ => Ok(()),
+    }
 }
 
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingTarget => write!(f, "TARGET environment variable is not set"),
-            Self::UnsupportedXtensaTarget(triple) => write!(
-                f,
-                "unsupported Xtensa target '{triple}'; ESP32 Mask ROM linker script only \
-                 supports '{SUPPORTED_XTENSA_TARGET}'"
-            ),
+            Self::MissingTarget
+            | Self::UnsupportedTarget { .. }
+            | Self::MultipleSocFeatures(_)
+            | Self::SocFeatureTargetMismatch { .. }
+            | Self::MissingSocFeatureForTarget { .. } => fmt_target_error(self, f),
             Self::MissingOutDir => write!(f, "OUT_DIR environment variable is not set"),
             Self::InvalidOutDir => write!(
                 f,
@@ -634,7 +788,8 @@ impl fmt::Display for BuildError {
             Self::WritableIramSeg => write!(f, "iram_seg must be read/execute-only (RX), not RWX"),
             Self::UnboundedDramSeg => write!(
                 f,
-                "dram_seg must start at 0x3FFF0030 with LENGTH = 0x5FC0 bounded below _stack_bottom"
+                "dram_seg must sit above _stack_top with checked non-overlapping bounds inside \
+                 bootloader DRAM"
             ),
             Self::InvalidDramSectionOrder => write!(
                 f,
@@ -642,7 +797,8 @@ impl fmt::Display for BuildError {
             ),
             Self::MissingDramFloorAssert => write!(
                 f,
-                "linker script must assert _data_start >= 0x3FFF0030 and _data_end <= _bss_start"
+                "linker script is missing reserved DRAM floor, stack floor, or section order \
+                 asserts"
             ),
             Self::MissingStackBoundAssert => {
                 write!(f, "linker script is missing bootloader stack bound asserts")
@@ -674,19 +830,115 @@ fn ensure(condition: bool, error: BuildError) -> Result<(), BuildError> {
     }
 }
 
+struct SocFeatureSpec {
+    env_var: &'static str,
+    feature_name: &'static str,
+    soc: SocTarget,
+    expected_arch: &'static str,
+    expected_triple: &'static str,
+}
+
+const SOC_FEATURE_SPECS: [SocFeatureSpec; 9] = [
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32",
+        feature_name: "esp32",
+        soc: SocTarget::Esp32,
+        expected_arch: "xtensa",
+        expected_triple: SUPPORTED_XTENSA_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32S2",
+        feature_name: "esp32s2",
+        soc: SocTarget::Esp32S2,
+        expected_arch: "xtensa",
+        expected_triple: SUPPORTED_ESP32S2_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32S3",
+        feature_name: "esp32s3",
+        soc: SocTarget::Esp32S3,
+        expected_arch: "xtensa",
+        expected_triple: SUPPORTED_ESP32S3_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32C2",
+        feature_name: "esp32c2",
+        soc: SocTarget::Esp32C2,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C3_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32C3",
+        feature_name: "esp32c3",
+        soc: SocTarget::Esp32C3,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C3_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32C5",
+        feature_name: "esp32c5",
+        soc: SocTarget::Esp32C5,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C6_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32C6",
+        feature_name: "esp32c6",
+        soc: SocTarget::Esp32C6,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C6_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32H2",
+        feature_name: "esp32h2",
+        soc: SocTarget::Esp32H2,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C6_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32P4",
+        feature_name: "esp32p4",
+        soc: SocTarget::Esp32P4,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C6_TARGET,
+    },
+];
+
 #[cfg(test)]
 fn resolve_target_action(
     target_arch: &str,
     target_triple: Option<&str>,
 ) -> Result<TargetAction, BuildError> {
-    resolve_target_action_with_features(target_arch, target_triple, &|_| false)
+    resolve_target_action_with_features(target_arch, target_triple, |_: &str| false)
+}
+
+fn resolve_selected_soc_feature(
+    has_feature: impl Fn(&str) -> bool,
+) -> Result<Option<&'static SocFeatureSpec>, BuildError> {
+    let mut selected: Option<&'static SocFeatureSpec> = None;
+    let mut count = 0usize;
+    for spec in &SOC_FEATURE_SPECS {
+        if has_feature(spec.env_var) {
+            count += 1;
+            if selected.is_none() {
+                selected = Some(spec);
+            }
+        }
+    }
+    ensure(count <= 1, BuildError::MultipleSocFeatures(count))?;
+    ensure(
+        selected.is_some() == (count == 1),
+        BuildError::MultipleSocFeatures(count),
+    )?;
+    Ok(selected)
 }
 
 fn resolve_target_action_with_features(
     target_arch: &str,
     target_triple: Option<&str>,
-    has_feature: &dyn Fn(&str) -> bool,
+    has_feature: impl Fn(&str) -> bool,
 ) -> Result<TargetAction, BuildError> {
+    let selected_spec = resolve_selected_soc_feature(has_feature)?;
     if target_arch != "xtensa" && target_arch != "riscv32" {
         return Ok(TargetAction::SkipHost);
     }
@@ -694,33 +946,42 @@ fn resolve_target_action_with_features(
     let Some(triple) = target_triple else {
         return Err(BuildError::MissingTarget);
     };
+    ensure(!triple.is_empty(), BuildError::MissingTarget)?;
 
-    if has_feature("CARGO_FEATURE_ESP32C2") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C2));
-    }
-    if has_feature("CARGO_FEATURE_ESP32C3") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C3));
-    }
-    if has_feature("CARGO_FEATURE_ESP32C5") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C5));
-    }
-    if has_feature("CARGO_FEATURE_ESP32C6") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C6));
-    }
-    if has_feature("CARGO_FEATURE_ESP32H2") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32H2));
-    }
-    if has_feature("CARGO_FEATURE_ESP32P4") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32P4));
+    if let Some(spec) = selected_spec {
+        ensure(
+            target_arch == spec.expected_arch && triple == spec.expected_triple,
+            BuildError::SocFeatureTargetMismatch {
+                feature: spec.feature_name,
+                expected_arch: spec.expected_arch,
+                expected_triple: spec.expected_triple,
+                actual_arch: target_arch.to_owned(),
+                actual_triple: triple.to_owned(),
+            },
+        )?;
+        return Ok(TargetAction::EmitLinkerScript(spec.soc));
     }
 
-    match triple {
-        SUPPORTED_XTENSA_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32)),
-        SUPPORTED_ESP32S2_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32S2)),
-        SUPPORTED_ESP32S3_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32S3)),
-        SUPPORTED_ESP32C3_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C3)),
-        SUPPORTED_ESP32C6_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C6)),
-        _ => Err(BuildError::UnsupportedXtensaTarget(triple.to_owned())),
+    match (target_arch, triple) {
+        ("xtensa", SUPPORTED_XTENSA_TARGET) => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32)),
+        ("xtensa", SUPPORTED_ESP32S2_TARGET) => Err(BuildError::MissingSocFeatureForTarget {
+            triple: triple.to_owned(),
+            required_feature: "esp32s2",
+        }),
+        ("xtensa", SUPPORTED_ESP32S3_TARGET) => Err(BuildError::MissingSocFeatureForTarget {
+            triple: triple.to_owned(),
+            required_feature: "esp32s3",
+        }),
+        ("riscv32", SUPPORTED_ESP32C3_TARGET) => {
+            Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C3))
+        }
+        ("riscv32", SUPPORTED_ESP32C6_TARGET) => {
+            Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C6))
+        }
+        _ => Err(BuildError::UnsupportedTarget {
+            arch: target_arch.to_owned(),
+            triple: triple.to_owned(),
+        }),
     }
 }
 
@@ -769,14 +1030,15 @@ fn render_linker_script(soc: SocTarget) -> String {
          \x20   _bss_end = ABSOLUTE(.);\n\
          \x20 }} > dram_seg\n\
          \x20 _stack_top = 0x{stack_top:08X};\n\
-         \x20 _stack_size = 0x2000;\n\
+         \x20 _stack_size = 0x{BOOTLOADER_STACK_SIZE:X};\n\
+         \x20 _stack_guard = 0x{BOOTLOADER_STACK_GUARD_BYTES:X};\n\
          \x20 _stack_bottom = _stack_top - _stack_size;\n\
          \x20 ASSERT((_stack_top & 0xF) == 0, \"_stack_top must be 16-byte aligned\")\n\
          \x20 ASSERT(_data_start >= 0x{dram_orig:08X}, \".dram.data below DRAM floor\")\n\
          \x20 ASSERT(_data_end <= _bss_start, \".dram.data overlaps .bss\")\n\
          \x20 ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom, \"dram_seg stack\")\n\
-         \x20 ASSERT(_bss_end <= _stack_bottom, \".bss collides with the bootloader stack\")\n\
-         \x20 ASSERT(_data_end <= _stack_bottom, \".dram.data collides with stack\")\n\
+         \x20 ASSERT(_bss_end <= _stack_bottom - _stack_guard, \".bss encroaches stack guard\")\n\
+         \x20 ASSERT(_data_end <= _stack_bottom - _stack_guard, \".dram.data encroaches guard\")\n\
          \x20 .comment 0 : {{ KEEP(*(.comment)) }}\n\
          \x20 .note.esp_boot_cfg 0 (INFO) : {{ KEEP(*(.note.esp_boot_cfg)) }}\n\
          {extra_arch}{NON_ESP32_TAIL_SECTIONS}"
@@ -821,16 +1083,165 @@ fn validate_linker_script(script: &str) -> Result<(), BuildError> {
     validate_soc_linker_script(SocTarget::Esp32, script)
 }
 
+fn ranges_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+fn address_in_reserved_segments(soc: SocTarget, addr: u32) -> Result<bool, BuildError> {
+    let iram_orig = soc.iram_origin();
+    let iram_end = iram_orig
+        .checked_add(soc.iram_len())
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let dram_orig = soc.dram_origin();
+    let dram_end = dram_orig
+        .checked_add(soc.dram_len())
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let stack_top = soc.stack_top();
+    let stack_bottom = stack_top
+        .checked_sub(BOOTLOADER_STACK_SIZE)
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+
+    let addr_end = addr.saturating_add(1);
+    if ranges_overlap(addr, addr_end, iram_orig, iram_end)
+        || ranges_overlap(addr, addr_end, stack_bottom, stack_top)
+        || ranges_overlap(addr, addr_end, dram_orig, dram_end)
+    {
+        return Ok(true);
+    }
+    if let Some(alias_offset) = soc.iram_to_dram_alias_offset() {
+        let alias_start = iram_orig
+            .checked_sub(alias_offset)
+            .ok_or(BuildError::UnboundedDramSeg)?;
+        let alias_end = iram_end
+            .checked_sub(alias_offset)
+            .ok_or(BuildError::UnboundedDramSeg)?;
+        if ranges_overlap(addr, addr_end, alias_start, alias_end) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn validate_soc_geometry(soc: SocTarget) -> Result<(), BuildError> {
+    let iram_orig = soc.iram_origin();
+    let iram_len = soc.iram_len();
+    let iram_end = iram_orig
+        .checked_add(iram_len)
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let dram_orig = soc.dram_origin();
+    let dram_len = soc.dram_len();
+    let dram_end = dram_orig
+        .checked_add(dram_len)
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let stack_top = soc.stack_top();
+    let stack_bottom = stack_top
+        .checked_sub(BOOTLOADER_STACK_SIZE)
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+
+    ensure((stack_top & 0xF) == 0, BuildError::MissingStackBoundAssert)?;
+    ensure(dram_end <= stack_bottom, BuildError::UnboundedDramSeg)?;
+    ensure(
+        !ranges_overlap(iram_orig, iram_end, stack_bottom, stack_top),
+        BuildError::UnboundedDramSeg,
+    )?;
+    ensure(
+        !ranges_overlap(iram_orig, iram_end, dram_orig, dram_end),
+        BuildError::UnboundedDramSeg,
+    )?;
+
+    if let Some(alias_offset) = soc.iram_to_dram_alias_offset() {
+        let alias_start = iram_orig
+            .checked_sub(alias_offset)
+            .ok_or(BuildError::UnboundedDramSeg)?;
+        let alias_end = iram_end
+            .checked_sub(alias_offset)
+            .ok_or(BuildError::UnboundedDramSeg)?;
+        ensure(
+            !ranges_overlap(alias_start, alias_end, stack_bottom, stack_top),
+            BuildError::UnboundedDramSeg,
+        )?;
+        ensure(
+            !ranges_overlap(alias_start, alias_end, dram_orig, dram_end),
+            BuildError::UnboundedDramSeg,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn parse_hex_u32(raw: &str) -> Option<u32> {
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn parse_memory_segment(script: &str, name: &str, attrs: &str) -> Option<(u32, u32)> {
+    for line in script.lines() {
+        let trimmed = line.trim();
+        let Some(after_name) = trimmed.strip_prefix(name) else {
+            continue;
+        };
+        let rest = after_name.trim_start();
+        let Some(after_attrs) = rest.strip_prefix(attrs) else {
+            continue;
+        };
+        let Some((_, rhs)) = after_attrs.split_once(':') else {
+            continue;
+        };
+        let Some((orig_part, len_part)) = rhs.split_once(',') else {
+            continue;
+        };
+        let orig_val = orig_part
+            .trim()
+            .strip_prefix("ORIGIN")?
+            .trim()
+            .strip_prefix('=')?;
+        let len_val = len_part
+            .trim()
+            .strip_prefix("LENGTH")?
+            .trim()
+            .strip_prefix('=')?;
+        let origin = parse_hex_u32(orig_val)?;
+        let length = parse_hex_u32(len_val)?;
+        return Some((origin, length));
+    }
+    None
+}
+
+fn parse_linker_assignment_hex(script: &str, symbol: &str) -> Option<u32> {
+    for line in script.lines() {
+        let trimmed = line.trim();
+        let Some(after_sym) = trimmed.strip_prefix(symbol) else {
+            continue;
+        };
+        let Some(after_eq) = after_sym.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let Some(expr) = after_eq.trim().strip_suffix(';') else {
+            continue;
+        };
+        if let Some(val) = parse_hex_u32(expr) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn parse_provide_line(line: &str) -> Option<(&str, u32)> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix("PROVIDE(")?.strip_suffix(");")?;
+    let (sym, addr_str) = inner.split_once('=')?;
+    let sym = sym.trim();
+    if sym.is_empty() {
+        return None;
+    }
+    let addr = parse_hex_u32(addr_str)?;
+    Some((sym, addr))
+}
+
 fn validate_rom_symbols(soc: SocTarget, script: &str) -> Result<(), BuildError> {
-    ensure(
-        script.contains("PROVIDE(software_reset = 0x") && script.contains("PROVIDE(crc32_le = 0x"),
-        BuildError::InvalidRomSymbols,
-    )?;
-    ensure(
-        script.contains("PROVIDE(gpio_matrix_in = 0x")
-            && script.contains("PROVIDE(gpio_matrix_out = 0x"),
-        BuildError::InvalidRomSymbols,
-    )?;
     if soc != SocTarget::Esp32 {
         const FORBIDDEN_ALIASES: [&str; 13] = [
             "Cache_Read_Disable_rom",
@@ -851,68 +1262,102 @@ fn validate_rom_symbols(soc: SocTarget, script: &str) -> Result<(), BuildError> 
             ensure(!script.contains(forbidden), BuildError::InvalidRomSymbols)?;
         }
     }
-    if soc == SocTarget::Esp32P4 {
+
+    for expected_line in soc.rom_provides().lines() {
+        let trimmed = expected_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (_sym, addr) = parse_provide_line(trimmed).ok_or(BuildError::InvalidRomSymbols)?;
+        ensure(script.contains(trimmed), BuildError::InvalidRomSymbols)?;
         ensure(
-            script.contains("PROVIDE(Cache_Disable_L1_CORE0_ICache = 0x4fc004d0);")
-                && script.contains("PROVIDE(Cache_Enable_L1_CORE0_ICache = 0x4fc004d4);")
-                && script.contains("PROVIDE(Cache_Invalidate_All = 0x4fc00404);"),
-            BuildError::InvalidRomSymbols,
-        )?;
-        ensure(
-            script.contains("PROVIDE(Cache_FLASH_MMU_Init = 0x4fc00510);")
-                && script.contains("PROVIDE(Cache_FLASH_MMU_Set = 0x4fc00518);"),
+            !address_in_reserved_segments(soc, addr)?,
             BuildError::InvalidRomSymbols,
         )?;
     }
+
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("PROVIDE(") {
+            let (_sym, addr) = parse_provide_line(trimmed).ok_or(BuildError::InvalidRomSymbols)?;
+            ensure(
+                !address_in_reserved_segments(soc, addr)?,
+                BuildError::InvalidRomSymbols,
+            )?;
+        }
+    }
+
     Ok(())
 }
 
 fn validate_soc_linker_script(soc: SocTarget, script: &str) -> Result<(), BuildError> {
-    let iram_hdr = format!(
-        "iram_seg (RX)  : ORIGIN = 0x{:08X}, LENGTH = 0x{:X}",
-        soc.iram_origin(),
-        soc.iram_len()
-    );
-    let dram_hdr = format!(
-        "dram_seg (RW)  : ORIGIN = 0x{:08X}, LENGTH = 0x{:X}",
-        soc.dram_origin(),
-        soc.dram_len()
-    );
-    let dram_floor = format!("ASSERT(_data_start >= 0x{:08X}", soc.dram_origin());
-    let stack_top_line = format!("_stack_top = 0x{:08X};", soc.stack_top());
+    validate_soc_geometry(soc)?;
+
     ensure(
-        script.contains(&iram_hdr) && !script.contains("iram_seg (RWX)"),
+        !script.contains("iram_seg (RWX)"),
         BuildError::WritableIramSeg,
     )?;
+    let (iram_orig, iram_len) =
+        parse_memory_segment(script, "iram_seg", "(RX)").ok_or(BuildError::WritableIramSeg)?;
     ensure(
-        script.contains(&dram_hdr)
-            && !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0000")
-            && !script.contains("LENGTH = 0x8000\n}\nENTRY")
-            && !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x8000"),
+        iram_orig == soc.iram_origin() && iram_len == soc.iram_len(),
+        BuildError::WritableIramSeg,
+    )?;
+
+    let (dram_orig, dram_len) =
+        parse_memory_segment(script, "dram_seg", "(RW)").ok_or(BuildError::UnboundedDramSeg)?;
+    let dram_end = dram_orig
+        .checked_add(dram_len)
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let stack_top = parse_linker_assignment_hex(script, "_stack_top")
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+    let stack_size = parse_linker_assignment_hex(script, "_stack_size")
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+    let stack_guard = parse_linker_assignment_hex(script, "_stack_guard")
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+    let stack_bottom = stack_top
+        .checked_sub(stack_size)
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+    ensure(
+        dram_orig == soc.dram_origin() && dram_len == soc.dram_len() && dram_end <= stack_bottom,
         BuildError::UnboundedDramSeg,
     )?;
+
+    ensure(
+        script.lines().any(|line| line.trim() == "ENTRY(_start)"),
+        BuildError::InvalidRomSymbols,
+    )?;
+
     let data_pos = script.find(".dram.data : ALIGN(16)");
     let bss_pos = script.find(".bss (NOLOAD) : ALIGN(8)");
     let ordered = matches!((data_pos, bss_pos), (Some(d), Some(b)) if d < b);
     ensure(
-        ordered && !script.contains(". = MAX(., 0x3FFF0030);"),
+        ordered && !script.contains(". = MAX(., "),
         BuildError::InvalidDramSectionOrder,
     )?;
+
+    let dram_floor_assert = format!("ASSERT(_data_start >= 0x{dram_orig:08X}");
     ensure(
-        script.contains(&dram_floor) && script.contains("ASSERT(_data_end <= _bss_start"),
+        script.contains(&dram_floor_assert) && script.contains("ASSERT(_data_end <= _bss_start"),
         BuildError::MissingDramFloorAssert,
     )?;
+
     ensure(
-        script.contains(&stack_top_line)
-            && script.contains("_stack_size = 0x2000;")
+        stack_size == BOOTLOADER_STACK_SIZE
+            && stack_guard >= BOOTLOADER_STACK_GUARD_BYTES
+            && (stack_top & 0xF) == 0
+            && stack_top == soc.stack_top()
             && script.contains("_stack_bottom = _stack_top - _stack_size;")
+            && script.contains("ASSERT((_stack_top & 0xF) == 0")
             && script.contains("ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom")
-            && script.contains("ASSERT(_bss_end <= _stack_bottom")
-            && script.contains("ASSERT(_data_end <= _stack_bottom"),
+            && script.contains("ASSERT(_bss_end <= _stack_bottom - _stack_guard")
+            && script.contains("ASSERT(_data_end <= _stack_bottom - _stack_guard"),
         BuildError::MissingStackBoundAssert,
     )?;
+
     ensure(
-        script.contains(".comment 0 : { KEEP(*(.comment)) }"),
+        script.contains(".comment 0 : { KEEP(*(.comment)) }")
+            && script.contains(".note.esp_boot_cfg 0 (INFO) : { KEEP(*(.note.esp_boot_cfg)) }"),
         BuildError::MissingCommentSection,
     )?;
     validate_rom_symbols(soc, script)
@@ -952,11 +1397,63 @@ fn parse_u32_hex_or_dec(raw: &str, name: &str) -> Result<u32, BuildError> {
     val.map_err(|_| BuildError::InvalidBootEnv(format!("invalid {name}: '{trimmed}'")))
 }
 
+const MAX_ANY_SOC_GPIO_PIN: u8 = 54;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinCapability {
+    InputOrStrap,
+    OutputCapable,
+}
+
+fn validate_soc_gpio(
+    soc: Option<SocTarget>,
+    pin: u32,
+    name: &str,
+    capability: PinCapability,
+) -> Result<u8, BuildError> {
+    let max_pin = match soc {
+        Some(target) => target.max_gpio_pin(),
+        None => MAX_ANY_SOC_GPIO_PIN,
+    };
+    ensure(
+        pin <= u32::from(max_pin),
+        BuildError::InvalidBootEnv(format!("{name} pin {pin} > {max_pin}")),
+    )?;
+    let pin_u8 = u8::try_from(pin)
+        .map_err(|_| BuildError::InvalidBootEnv(format!("{name} pin {pin} > {max_pin}")))?;
+    let Some(target) = soc else {
+        return Ok(pin_u8);
+    };
+    let bit = 1u64 << pin_u8;
+    ensure(
+        (target.spi_flash_gpio_mask() & bit) == 0,
+        BuildError::InvalidBootEnv(format!(
+            "{name} pin {pin_u8} is reserved for SPI0/SPI1 flash"
+        )),
+    )?;
+    ensure(
+        (target.valid_gpio_mask() & bit) != 0,
+        BuildError::InvalidBootEnv(format!("{name} pin {pin_u8} does not exist on target SoC")),
+    )?;
+    if capability == PinCapability::OutputCapable {
+        ensure(
+            (target.valid_output_gpio_mask() & bit) != 0,
+            BuildError::InvalidBootEnv(format!("{name} pin {pin_u8} is input-only on target SoC")),
+        )?;
+    }
+    Ok(pin_u8)
+}
+
 fn parse_opt_gpio(
     get: &dyn Fn(&str) -> Option<String>,
     name: &str,
+    soc: Option<SocTarget>,
     factory_reset_enabled: bool,
 ) -> Result<Option<u8>, BuildError> {
+    ensure(
+        !name.is_empty(),
+        BuildError::InvalidBootEnv("empty GPIO variable name".to_owned()),
+    )?;
     let Some(raw) = get(name) else {
         return Ok(None);
     };
@@ -965,39 +1462,47 @@ fn parse_opt_gpio(
         BuildError::InvalidBootEnv(format!("{name} requires feature profile-factory-reset")),
     )?;
     let pin = parse_u32_hex_or_dec(&raw, name)?;
-    ensure(
-        pin <= 48,
-        BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")),
-    )?;
-    let pin_u8 = u8::try_from(pin)
-        .map_err(|_| BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")))?;
-    Ok(Some(pin_u8))
+    Ok(Some(validate_soc_gpio(
+        soc,
+        pin,
+        name,
+        PinCapability::InputOrStrap,
+    )?))
 }
 
 fn parse_opt_uart_gpio(
     get: &dyn Fn(&str) -> Option<String>,
     name: &str,
+    soc: Option<SocTarget>,
+    capability: PinCapability,
 ) -> Result<Option<u8>, BuildError> {
+    ensure(
+        !name.is_empty(),
+        BuildError::InvalidBootEnv("empty UART GPIO variable name".to_owned()),
+    )?;
     let Some(raw) = get(name) else {
         return Ok(None);
     };
     let pin = parse_u32_hex_or_dec(&raw, name)?;
-    ensure(
-        pin <= 48,
-        BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")),
-    )?;
-    let pin_u8 = u8::try_from(pin)
-        .map_err(|_| BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")))?;
-    Ok(Some(pin_u8))
+    Ok(Some(validate_soc_gpio(soc, pin, name, capability)?))
 }
 
 fn parse_trigger_level(
     get: &dyn Fn(&str) -> Option<String>,
     name: &str,
+    factory_reset_enabled: bool,
 ) -> Result<&'static str, BuildError> {
+    ensure(
+        !name.is_empty(),
+        BuildError::InvalidBootEnv("empty trigger level variable name".to_owned()),
+    )?;
     let Some(raw) = get(name) else {
         return Ok("PinTriggerLevel::ActiveLow");
     };
+    ensure(
+        factory_reset_enabled,
+        BuildError::InvalidBootEnv(format!("{name} requires feature profile-factory-reset")),
+    )?;
     match raw.trim().to_ascii_lowercase().as_str() {
         "activelow" | "active_low" | "low" | "0" => Ok("PinTriggerLevel::ActiveLow"),
         "activehigh" | "active_high" | "high" | "1" => Ok("PinTriggerLevel::ActiveHigh"),
@@ -1051,22 +1556,62 @@ fn parse_erase_labels(
     Ok((labels, count_u8))
 }
 
-fn parse_boot_env(
+fn parse_part_offset(
     boot_offset: u32,
-    feats: BootFeatures,
     get: &dyn Fn(&str) -> Option<String>,
-) -> Result<ParsedBootEnv, BuildError> {
+) -> Result<u32, BuildError> {
     let part_offset = match get("ESP_BOOT_PART_OFFSET") {
         Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_PART_OFFSET")?,
         None => 0x8000,
     };
     let min_offset = boot_offset.saturating_add(0x2000);
     ensure(
-        part_offset % 0x1000 == 0 && part_offset >= min_offset && part_offset <= 0x20000,
+        part_offset.is_multiple_of(0x1000),
         BuildError::InvalidBootEnv(format!(
             "ESP_BOOT_PART_OFFSET=0x{part_offset:X} out of range"
         )),
     )?;
+    ensure(
+        part_offset >= min_offset && part_offset <= 0x20000,
+        BuildError::InvalidBootEnv(format!(
+            "ESP_BOOT_PART_OFFSET=0x{part_offset:X} out of range"
+        )),
+    )?;
+    Ok(part_offset)
+}
+
+fn validate_distinct_gpio_assignments(
+    assignments: [(&str, Option<u8>); 4],
+) -> Result<(), BuildError> {
+    for i in 0..4 {
+        let Some((name_a, Some(pin_a))) = assignments.get(i).copied() else {
+            continue;
+        };
+        for j in 0..4 {
+            if j <= i {
+                continue;
+            }
+            let Some((name_b, Some(pin_b))) = assignments.get(j).copied() else {
+                continue;
+            };
+            ensure(
+                pin_a != pin_b,
+                BuildError::InvalidBootEnv(format!(
+                    "{name_a} and {name_b} cannot use the same GPIO {pin_a}"
+                )),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_boot_env(
+    boot_offset: u32,
+    soc: Option<SocTarget>,
+    feats: BootFeatures,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<ParsedBootEnv, BuildError> {
+    let part_offset = parse_part_offset(boot_offset, get)?;
     let md5_policy = match get("ESP_BOOT_MD5_POLICY").as_deref().map(str::trim) {
         None => "Md5Policy::Mandatory",
         Some(s) if s.eq_ignore_ascii_case("mandatory") => "Md5Policy::Mandatory",
@@ -1077,17 +1622,23 @@ fn parse_boot_env(
             )));
         }
     };
-    let factory_gpio = parse_opt_gpio(get, "ESP_BOOT_FACTORY_GPIO", feats.factory_reset())?;
-    let test_gpio = parse_opt_gpio(get, "ESP_BOOT_TEST_GPIO", feats.factory_reset())?;
-    let factory_level = parse_trigger_level(get, "ESP_BOOT_FACTORY_LEVEL")?;
-    let test_level = parse_trigger_level(get, "ESP_BOOT_TEST_LEVEL")?;
+    let factory_gpio = parse_opt_gpio(get, "ESP_BOOT_FACTORY_GPIO", soc, feats.factory_reset())?;
+    let test_gpio = parse_opt_gpio(get, "ESP_BOOT_TEST_GPIO", soc, feats.factory_reset())?;
+    let factory_level = parse_trigger_level(get, "ESP_BOOT_FACTORY_LEVEL", feats.factory_reset())?;
+    let test_level = parse_trigger_level(get, "ESP_BOOT_TEST_LEVEL", feats.factory_reset())?;
     let hold_time_sec = parse_hold_time_sec(get)?;
     let erase_ota = parse_erase_ota(get, feats.factory_reset())?;
     let (erase_labels, erase_label_count) =
         parse_erase_labels(get("ESP_BOOT_ERASE_LABELS"), feats.factory_reset())?;
     let skip_validate = parse_skip_validate(get, feats.fast_deepsleep())?;
     let enc_release_mode = parse_enc_release_mode(get, feats.flash_enc())?;
-    let (uart_num, uart_transmit_pin, uart_receive_pin, uart_baud) = parse_uart_env(get)?;
+    let (uart_num, uart_transmit_pin, uart_receive_pin, uart_baud) = parse_uart_env(soc, get)?;
+    validate_distinct_gpio_assignments([
+        ("ESP_BOOT_FACTORY_GPIO", factory_gpio),
+        ("ESP_BOOT_TEST_GPIO", test_gpio),
+        ("ESP_BOOT_UART_TX_GPIO", uart_transmit_pin),
+        ("ESP_BOOT_UART_RX_GPIO", uart_receive_pin),
+    ])?;
     let sbv1_pubkey = parse_sbv1_pubkey_env(get, feats.secboot_v1())?;
     Ok(ParsedBootEnv {
         part_offset,
@@ -1201,6 +1752,7 @@ fn parse_enc_release_mode(
 }
 
 fn parse_uart_env(
+    soc: Option<SocTarget>,
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(u8, Option<u8>, Option<u8>, u32), BuildError> {
     let uart_num = match get("ESP_BOOT_UART_NUM") {
@@ -1211,8 +1763,25 @@ fn parse_uart_env(
         uart_num <= 1,
         BuildError::InvalidBootEnv(format!("UART num {uart_num} > 1")),
     )?;
-    let tx = parse_opt_uart_gpio(get, "ESP_BOOT_UART_TX_GPIO")?;
-    let rx = parse_opt_uart_gpio(get, "ESP_BOOT_UART_RX_GPIO")?;
+    let tx = parse_opt_uart_gpio(
+        get,
+        "ESP_BOOT_UART_TX_GPIO",
+        soc,
+        PinCapability::OutputCapable,
+    )?;
+    let rx = parse_opt_uart_gpio(
+        get,
+        "ESP_BOOT_UART_RX_GPIO",
+        soc,
+        PinCapability::InputOrStrap,
+    )?;
+    let tx_rx_distinct = !matches!((tx, rx), (Some(tx_pin), Some(rx_pin)) if tx_pin == rx_pin);
+    ensure(
+        tx_rx_distinct,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_UART_TX_GPIO and ESP_BOOT_UART_RX_GPIO cannot use the same pin".to_owned(),
+        ),
+    )?;
     let baud = match get("ESP_BOOT_UART_BAUD") {
         Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_UART_BAUD")?,
         None => 115_200,
@@ -1408,14 +1977,20 @@ fn run() -> Result<(), BuildError> {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_triple = env::var("TARGET").ok();
     let action =
-        resolve_target_action_with_features(&target_arch, target_triple.as_deref(), &|k| {
+        resolve_target_action_with_features(&target_arch, target_triple.as_deref(), |k: &str| {
             env::var_os(k).is_some()
         })?;
-    let boot_offset = match action {
-        TargetAction::EmitLinkerScript(soc) => soc.bootloader_flash_offset(),
-        TargetAction::SkipHost => 0x1000,
+    let soc_target = match action {
+        TargetAction::EmitLinkerScript(soc) => Some(soc),
+        TargetAction::SkipHost => None,
     };
-    let parsed_cfg = parse_boot_env(boot_offset, active_boot_features(), &|k| env::var(k).ok())?;
+    let boot_offset = match soc_target {
+        Some(soc) => soc.bootloader_flash_offset(),
+        None => 0x1000,
+    };
+    let parsed_cfg = parse_boot_env(boot_offset, soc_target, active_boot_features(), &|k| {
+        env::var(k).ok()
+    })?;
     write_boot_cfg_rs(&out_dir, &parsed_cfg)?;
     write_active_hal_rs(&out_dir, &action)?;
     if let TargetAction::EmitLinkerScript(soc) = action {
@@ -1429,21 +2004,30 @@ fn run() -> Result<(), BuildError> {
     Ok(())
 }
 
+fn active_hal_spec(action: &TargetAction) -> (&'static str, &'static str, &'static str) {
+    match action {
+        TargetAction::SkipHost => ("hal_gen1_esp32", "Gen1", "None"),
+        TargetAction::EmitLinkerScript(soc) => match soc {
+            SocTarget::Esp32 => ("hal_gen1_esp32", "Gen1", "Some(SocFamily::Esp32)"),
+            SocTarget::Esp32S2 => ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32S2)"),
+            SocTarget::Esp32S3 => ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32S3)"),
+            SocTarget::Esp32C2 => ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32C2)"),
+            SocTarget::Esp32C3 => ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32C3)"),
+            SocTarget::Esp32C5 => ("hal_gen3_pmu_lp", "Gen3", "Some(SocFamily::Esp32C5)"),
+            SocTarget::Esp32C6 => ("hal_gen3_pmu_lp", "Gen3", "Some(SocFamily::Esp32C6)"),
+            SocTarget::Esp32H2 => ("hal_gen3_pmu_lp", "Gen3", "Some(SocFamily::Esp32H2)"),
+            SocTarget::Esp32P4 => ("hal_gen4_p4", "Gen4", "Some(SocFamily::Esp32P4)"),
+        },
+    }
+}
+
 fn write_active_hal_rs(out_dir: &Path, action: &TargetAction) -> Result<(), BuildError> {
-    let (mod_name, prefix) = match action {
-        TargetAction::EmitLinkerScript(
-            SocTarget::Esp32S2 | SocTarget::Esp32S3 | SocTarget::Esp32C2 | SocTarget::Esp32C3,
-        ) => ("hal_gen2_extmem", "Gen2"),
-        TargetAction::EmitLinkerScript(
-            SocTarget::Esp32C5 | SocTarget::Esp32C6 | SocTarget::Esp32H2,
-        ) => ("hal_gen3_pmu_lp", "Gen3"),
-        TargetAction::EmitLinkerScript(SocTarget::Esp32P4) => ("hal_gen4_p4", "Gen4"),
-        TargetAction::EmitLinkerScript(SocTarget::Esp32) | TargetAction::SkipHost => {
-            ("hal_gen1_esp32", "Gen1")
-        }
-    };
+    let out_dir_str = out_dir.to_str().ok_or(BuildError::InvalidOutDir)?;
+    let _ = validate_out_dir(out_dir_str)?;
+    let (mod_name, prefix, soc_family_expr) = active_hal_spec(action);
     let body = format!(
         "// Generated by build.rs; do not edit.\n\
+         const BUILD_TARGET_SOC_FAMILY: Option<SocFamily> = {soc_family_expr};\n\
          // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
          Approved by Jose Molina on 2026-12-13.\n\
          #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
@@ -1510,12 +2094,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linker_script_bounds_dram_seg_to_stack_bottom() {
+    fn linker_script_bounds_dram_seg_with_stack_guard() {
         assert_eq!(validate_linker_script(LINKER_SCRIPT), Ok(()));
         assert!(LINKER_SCRIPT.contains("iram_seg (RX)  : ORIGIN = 0x40078000, LENGTH = 0x8000"));
         assert!(LINKER_SCRIPT.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x5FC0"));
         assert!(LINKER_SCRIPT.contains("_stack_top = 0x3FFF7FF0;"));
         assert!(LINKER_SCRIPT.contains("_stack_size = 0x2000;"));
+        assert!(LINKER_SCRIPT.contains("_stack_guard = 0x200;"));
         assert!(LINKER_SCRIPT.contains("_stack_bottom = _stack_top - _stack_size;"));
         assert!(LINKER_SCRIPT.contains("ASSERT(_data_start >= 0x3FFF0030"));
         assert!(LINKER_SCRIPT.contains("ASSERT(_data_end <= _bss_start"));
@@ -1545,7 +2130,7 @@ mod tests {
         );
         let unreserved = LINKER_SCRIPT.replace(
             "ORIGIN = 0x3FFF0030, LENGTH = 0x5FC0",
-            "ORIGIN = 0x3FFF0000, LENGTH = 0x5FF0",
+            "ORIGIN = 0x3FFF0000, LENGTH = 0x5FC0",
         );
         assert_eq!(
             validate_linker_script(&unreserved),
@@ -1597,6 +2182,57 @@ mod tests {
             validate_linker_script(&altered_stack),
             Err(BuildError::MissingStackBoundAssert)
         );
+
+        let unaligned_stack =
+            LINKER_SCRIPT.replace("_stack_top = 0x3FFF7FF0;", "_stack_top = 0x3FFF7FF4;");
+        assert_eq!(
+            validate_linker_script(&unaligned_stack),
+            Err(BuildError::MissingStackBoundAssert)
+        );
+
+        let zero_guard = LINKER_SCRIPT.replace("_stack_guard = 0x200;", "_stack_guard = 0x0;");
+        assert_eq!(
+            validate_linker_script(&zero_guard),
+            Err(BuildError::MissingStackBoundAssert)
+        );
+    }
+
+    #[test]
+    fn validate_soc_linker_script_rejects_missing_entry_note_and_rom_symbols() {
+        let s3 = render_linker_script(SocTarget::Esp32S3);
+        let no_entry = s3.replace("ENTRY(_start)", "/* no entry */");
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32S3, &no_entry),
+            Err(BuildError::InvalidRomSymbols)
+        );
+
+        let no_note = s3.replace(
+            ".note.esp_boot_cfg 0 (INFO) : { KEEP(*(.note.esp_boot_cfg)) }",
+            "/* no note */",
+        );
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32S3, &no_note),
+            Err(BuildError::MissingCommentSection)
+        );
+
+        let c3 = render_linker_script(SocTarget::Esp32C3);
+        let missing_rom = c3.replace(
+            "PROVIDE(esp_rom_spiflash_read = 0x40000130);",
+            "/* missing */",
+        );
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32C3, &missing_rom),
+            Err(BuildError::InvalidRomSymbols)
+        );
+
+        let overlapping_rom = format!(
+            "{c3}\nPROVIDE(bad_rom_sym = 0x{:08X});\n",
+            SocTarget::Esp32C3.dram_origin()
+        );
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32C3, &overlapping_rom),
+            Err(BuildError::InvalidRomSymbols)
+        );
     }
 
     #[test]
@@ -1607,11 +2243,17 @@ mod tests {
         );
         assert_eq!(
             resolve_target_action("xtensa", Some("xtensa-esp32s2-none-elf")),
-            Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32S2))
+            Err(BuildError::MissingSocFeatureForTarget {
+                triple: "xtensa-esp32s2-none-elf".to_owned(),
+                required_feature: "esp32s2",
+            })
         );
         assert_eq!(
             resolve_target_action("xtensa", Some("xtensa-esp32s3-none-elf")),
-            Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32S3))
+            Err(BuildError::MissingSocFeatureForTarget {
+                triple: "xtensa-esp32s3-none-elf".to_owned(),
+                required_feature: "esp32s3",
+            })
         );
         assert_eq!(
             resolve_target_action("riscv32", Some("riscv32imc-unknown-none-elf")),
@@ -1623,17 +2265,238 @@ mod tests {
         );
         assert_eq!(
             resolve_target_action("xtensa", Some("xtensa-esp8266-none-elf")),
-            Err(BuildError::UnsupportedXtensaTarget(
-                "xtensa-esp8266-none-elf".to_owned()
-            ))
+            Err(BuildError::UnsupportedTarget {
+                arch: "xtensa".to_owned(),
+                triple: "xtensa-esp8266-none-elf".to_owned(),
+            })
+        );
+        assert_eq!(
+            resolve_target_action("xtensa", Some("riscv32imc-unknown-none-elf")),
+            Err(BuildError::UnsupportedTarget {
+                arch: "xtensa".to_owned(),
+                triple: "riscv32imc-unknown-none-elf".to_owned(),
+            })
+        );
+        assert_eq!(
+            resolve_target_action("riscv32", Some("xtensa-esp32-none-elf")),
+            Err(BuildError::UnsupportedTarget {
+                arch: "riscv32".to_owned(),
+                triple: "xtensa-esp32-none-elf".to_owned(),
+            })
         );
         assert_eq!(
             resolve_target_action("xtensa", None),
             Err(BuildError::MissingTarget)
         );
         assert_eq!(
+            resolve_target_action("xtensa", Some("")),
+            Err(BuildError::MissingTarget)
+        );
+        assert_eq!(
             resolve_target_action("x86_64", Some("x86_64-unknown-linux-gnu")),
             Ok(TargetAction::SkipHost)
+        );
+    }
+
+    #[test]
+    fn resolve_target_action_with_features_enforces_exclusivity_and_isa_parity() {
+        let valid_cases = [
+            (
+                "CARGO_FEATURE_ESP32",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+                SocTarget::Esp32,
+            ),
+            (
+                "CARGO_FEATURE_ESP32S2",
+                "xtensa",
+                "xtensa-esp32s2-none-elf",
+                SocTarget::Esp32S2,
+            ),
+            (
+                "CARGO_FEATURE_ESP32S3",
+                "xtensa",
+                "xtensa-esp32s3-none-elf",
+                SocTarget::Esp32S3,
+            ),
+            (
+                "CARGO_FEATURE_ESP32C2",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                SocTarget::Esp32C2,
+            ),
+            (
+                "CARGO_FEATURE_ESP32C3",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                SocTarget::Esp32C3,
+            ),
+            (
+                "CARGO_FEATURE_ESP32C5",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                SocTarget::Esp32C5,
+            ),
+            (
+                "CARGO_FEATURE_ESP32C6",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                SocTarget::Esp32C6,
+            ),
+            (
+                "CARGO_FEATURE_ESP32H2",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                SocTarget::Esp32H2,
+            ),
+            (
+                "CARGO_FEATURE_ESP32P4",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                SocTarget::Esp32P4,
+            ),
+        ];
+        for (feat, arch, triple, expected_soc) in valid_cases {
+            assert_eq!(
+                resolve_target_action_with_features(arch, Some(triple), |k| k == feat),
+                Ok(TargetAction::EmitLinkerScript(expected_soc)),
+                "expected {feat} on ({arch}, {triple}) to resolve to {expected_soc:?}"
+            );
+            assert_eq!(
+                resolve_target_action_with_features(
+                    "x86_64",
+                    Some("x86_64-unknown-linux-gnu"),
+                    |k| k == feat
+                ),
+                Ok(TargetAction::SkipHost)
+            );
+        }
+
+        // Multiple SoC features must be rejected everywhere (including host).
+        assert_eq!(
+            resolve_target_action_with_features("xtensa", Some("xtensa-esp32-none-elf"), |k| {
+                k == "CARGO_FEATURE_ESP32" || k == "CARGO_FEATURE_ESP32S3"
+            }),
+            Err(BuildError::MultipleSocFeatures(2))
+        );
+        assert_eq!(
+            resolve_target_action_with_features(
+                "riscv32",
+                Some("riscv32imc-unknown-none-elf"),
+                |k| k == "CARGO_FEATURE_ESP32C2" || k == "CARGO_FEATURE_ESP32C3"
+            ),
+            Err(BuildError::MultipleSocFeatures(2))
+        );
+        assert_eq!(
+            resolve_target_action_with_features("x86_64", Some("x86_64-unknown-linux-gnu"), |k| {
+                k == "CARGO_FEATURE_ESP32S2" || k == "CARGO_FEATURE_ESP32C6"
+            }),
+            Err(BuildError::MultipleSocFeatures(2))
+        );
+
+        // Feature-to-triple, cross-arch, and RISC-V ISA (+a vs no +a) mismatches.
+        let mismatches = [
+            (
+                "CARGO_FEATURE_ESP32S3",
+                "esp32s3",
+                "xtensa",
+                "xtensa-esp32s3-none-elf",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32",
+                "esp32",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+                "xtensa",
+                "xtensa-esp32s2-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C2",
+                "esp32c2",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C3",
+                "esp32c3",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C5",
+                "esp32c5",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C6",
+                "esp32c6",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32H2",
+                "esp32h2",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32P4",
+                "esp32p4",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C3",
+                "esp32c3",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32",
+                "esp32",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+        ];
+        for (env_var, feature, exp_arch, exp_triple, act_arch, act_triple) in mismatches {
+            assert_eq!(
+                resolve_target_action_with_features(act_arch, Some(act_triple), |k| k == env_var),
+                Err(BuildError::SocFeatureTargetMismatch {
+                    feature,
+                    expected_arch: exp_arch,
+                    expected_triple: exp_triple,
+                    actual_arch: act_arch.to_owned(),
+                    actual_triple: act_triple.to_owned(),
+                })
+            );
+        }
+
+        assert_eq!(
+            active_hal_spec(&TargetAction::SkipHost),
+            ("hal_gen1_esp32", "Gen1", "None")
+        );
+        assert_eq!(
+            active_hal_spec(&TargetAction::EmitLinkerScript(SocTarget::Esp32S3)),
+            ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32S3)")
         );
     }
 
@@ -1770,8 +2633,13 @@ mod tests {
     #[test]
     fn config_parse_boot_env_defaults_and_rejects_invalid() {
         let empty = |_k: &str| -> Option<String> { None };
-        let cfg = parse_boot_env(0x1000, BootFeatures::default(), &empty)
-            .expect("default boot env should parse");
+        let cfg = parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &empty,
+        )
+        .expect("default boot env should parse");
         assert_eq!(cfg.part_offset, 0x8000);
         assert_eq!(cfg.hold_time_sec, 5);
         assert_eq!(cfg.erase_label_count, 0);
@@ -1779,27 +2647,224 @@ mod tests {
         let unaligned = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_PART_OFFSET").then(|| "0x8500".to_owned())
         };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &unaligned).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &unaligned
+        )
+        .is_err());
 
         let too_low = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_PART_OFFSET").then(|| "0x2000".to_owned())
         };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &too_low).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &too_low
+        )
+        .is_err());
 
         let too_high = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_PART_OFFSET").then(|| "0x21000".to_owned())
         };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &too_high).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &too_high
+        )
+        .is_err());
 
         let too_many_labels = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_ERASE_LABELS").then(|| "a,b,c,d,e,f,g,h,i".to_owned())
         };
         let reset_feats = BootFeatures(BootFeatures::FACTORY_RESET);
-        assert!(parse_boot_env(0x1000, reset_feats, &too_many_labels).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            reset_feats,
+            &too_many_labels
+        )
+        .is_err());
 
         let inactive_factory =
             |k: &str| -> Option<String> { (k == "ESP_BOOT_FACTORY_GPIO").then(|| "0".to_owned()) };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &inactive_factory).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &inactive_factory
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn gpio_validation_enforces_per_soc_bounds_flash_pins_input_only_and_collisions() {
+        let reset_feats = BootFeatures(BootFeatures::FACTORY_RESET);
+
+        // Per-SoC upper bounds: rejected pin > max_gpio_pin, accepted valid pin.
+        let invalid_bounds = [
+            (SocTarget::Esp32C2, "21"),
+            (SocTarget::Esp32C3, "22"),
+            (SocTarget::Esp32H2, "28"),
+            (SocTarget::Esp32C5, "29"),
+            (SocTarget::Esp32C6, "31"),
+            (SocTarget::Esp32, "40"),
+            (SocTarget::Esp32S2, "47"),
+            (SocTarget::Esp32S3, "49"),
+            (SocTarget::Esp32P4, "55"),
+        ];
+        for (soc, pin) in invalid_bounds {
+            let env = |k: &str| -> Option<String> {
+                (k == "ESP_BOOT_UART_RX_GPIO").then(|| pin.to_owned())
+            };
+            assert!(
+                parse_boot_env(soc.bootloader_flash_offset(), Some(soc), reset_feats, &env)
+                    .is_err(),
+                "expected {soc:?} to reject out-of-range pin {pin}"
+            );
+        }
+
+        // ESP32-P4 permits pins 49..=54 for both UART TX/RX and strap GPIOs.
+        for pin in ["49", "54"] {
+            let env = |k: &str| -> Option<String> {
+                match k {
+                    "ESP_BOOT_UART_TX_GPIO" => Some(pin.to_owned()),
+                    "ESP_BOOT_FACTORY_GPIO" => Some("0".to_owned()),
+                    _ => None,
+                }
+            };
+            let cfg = parse_boot_env(
+                SocTarget::Esp32P4.bootloader_flash_offset(),
+                Some(SocTarget::Esp32P4),
+                reset_feats,
+                &env,
+            )
+            .expect("ESP32-P4 should accept pins 49..=54");
+            assert_eq!(cfg.uart_tx_gpio, Some(pin.parse::<u8>().unwrap()));
+        }
+
+        // Input-only pins: allowed for RX/strap, rejected for UART TX.
+        for (soc, input_pin) in [
+            (SocTarget::Esp32, "34"),
+            (SocTarget::Esp32, "39"),
+            (SocTarget::Esp32S2, "46"),
+        ] {
+            let rx_env = |k: &str| -> Option<String> {
+                (k == "ESP_BOOT_UART_RX_GPIO").then(|| input_pin.to_owned())
+            };
+            assert!(parse_boot_env(
+                soc.bootloader_flash_offset(),
+                Some(soc),
+                reset_feats,
+                &rx_env
+            )
+            .is_ok());
+
+            let tx_env = |k: &str| -> Option<String> {
+                (k == "ESP_BOOT_UART_TX_GPIO").then(|| input_pin.to_owned())
+            };
+            assert!(
+                parse_boot_env(
+                    soc.bootloader_flash_offset(),
+                    Some(soc),
+                    reset_feats,
+                    &tx_env
+                )
+                .is_err(),
+                "expected {soc:?} to reject input-only TX pin {input_pin}"
+            );
+        }
+
+        // Non-existent / unbonded pins and reserved SPI0/SPI1 flash pins.
+        let forbidden_pins = [
+            (SocTarget::Esp32, "6"),
+            (SocTarget::Esp32, "11"),
+            (SocTarget::Esp32, "20"),
+            (SocTarget::Esp32, "24"),
+            (SocTarget::Esp32, "28"),
+            (SocTarget::Esp32S2, "22"),
+            (SocTarget::Esp32S2, "26"),
+            (SocTarget::Esp32S2, "32"),
+            (SocTarget::Esp32S3, "22"),
+            (SocTarget::Esp32S3, "25"),
+            (SocTarget::Esp32S3, "26"),
+            (SocTarget::Esp32S3, "32"),
+            (SocTarget::Esp32C2, "12"),
+            (SocTarget::Esp32C2, "17"),
+            (SocTarget::Esp32C3, "12"),
+            (SocTarget::Esp32C3, "17"),
+            (SocTarget::Esp32C5, "16"),
+            (SocTarget::Esp32C5, "22"),
+            (SocTarget::Esp32C6, "24"),
+            (SocTarget::Esp32C6, "30"),
+            (SocTarget::Esp32H2, "15"),
+            (SocTarget::Esp32H2, "21"),
+        ];
+        for (soc, pin) in forbidden_pins {
+            let env = |k: &str| -> Option<String> {
+                (k == "ESP_BOOT_FACTORY_GPIO").then(|| pin.to_owned())
+            };
+            assert!(
+                parse_boot_env(soc.bootloader_flash_offset(), Some(soc), reset_feats, &env)
+                    .is_err(),
+                "expected {soc:?} to reject non-existent/flash pin {pin}"
+            );
+        }
+
+        // Colliding pin assignments must be rejected.
+        let tx_rx_collide = |k: &str| -> Option<String> {
+            match k {
+                "ESP_BOOT_UART_TX_GPIO" | "ESP_BOOT_UART_RX_GPIO" => Some("4".to_owned()),
+                _ => None,
+            }
+        };
+        assert!(
+            parse_boot_env(0x1000, Some(SocTarget::Esp32), reset_feats, &tx_rx_collide).is_err()
+        );
+
+        let factory_test_collide = |k: &str| -> Option<String> {
+            match k {
+                "ESP_BOOT_FACTORY_GPIO" | "ESP_BOOT_TEST_GPIO" => Some("5".to_owned()),
+                _ => None,
+            }
+        };
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            reset_feats,
+            &factory_test_collide
+        )
+        .is_err());
+
+        let factory_tx_collide = |k: &str| -> Option<String> {
+            match k {
+                "ESP_BOOT_FACTORY_GPIO" | "ESP_BOOT_UART_TX_GPIO" => Some("13".to_owned()),
+                _ => None,
+            }
+        };
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            reset_feats,
+            &factory_tx_collide
+        )
+        .is_err());
+
+        // Trigger levels gated on profile-factory-reset.
+        for var in ["ESP_BOOT_FACTORY_LEVEL", "ESP_BOOT_TEST_LEVEL"] {
+            let env = |k: &str| -> Option<String> { (k == var).then(|| "high".to_owned()) };
+            assert!(parse_boot_env(
+                0x1000,
+                Some(SocTarget::Esp32),
+                BootFeatures::default(),
+                &env
+            )
+            .is_err());
+            assert!(parse_boot_env(0x1000, Some(SocTarget::Esp32), reset_feats, &env).is_ok());
+        }
     }
 
     #[test]
@@ -1824,7 +2889,13 @@ mod tests {
         let inactive_sbv1 = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_SBV1_PUBKEY_PATH").then(|| "k.der".to_owned())
         };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &inactive_sbv1).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &inactive_sbv1
+        )
+        .is_err());
     }
 
     #[test]
@@ -1838,7 +2909,13 @@ mod tests {
         assert_eq!(format_u32_underscored(u32::MAX), "4_294_967_295");
 
         let empty = |_k: &str| -> Option<String> { None };
-        let cfg = parse_boot_env(0x1000, BootFeatures::default(), &empty).expect("default cfg");
+        let cfg = parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &empty,
+        )
+        .expect("default cfg");
         let rendered = render_boot_cfg_rs(&cfg);
         assert!(rendered.contains("uart_baud: 115_200,"));
         assert!(!rendered.contains("uart_baud: 115200,"));

@@ -25,175 +25,6 @@ struct JacPoint<const W: usize> {
     z: Fe<W>,
 }
 
-const P192_PARAMS: CurveParams<6> = CurveParams {
-    p: [
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFE,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-    ],
-    n: [
-        0xB4D2_2831,
-        0x146B_C9B1,
-        0x99DE_F836,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-    ],
-    b: [
-        0xC146_B9B1,
-        0xFEB8_DEEC,
-        0x7224_3049,
-        0x0FA7_E9AB,
-        0xE59C_80E7,
-        0x6421_0519,
-    ],
-    gx: [
-        0x82FF_1012,
-        0xF4FF_0AFD,
-        0x43A1_8800,
-        0x7CBF_20EB,
-        0xB030_90F6,
-        0x188D_A80E,
-    ],
-    gy: [
-        0x1E79_4811,
-        0x73F9_77A1,
-        0x6B24_CDD5,
-        0x6310_11ED,
-        0xFFC8_DA78,
-        0x0719_2B95,
-    ],
-};
-
-const P256_PARAMS: CurveParams<8> = CurveParams {
-    p: [
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0x0000_0000,
-        0x0000_0000,
-        0x0000_0000,
-        0x0000_0001,
-        0xFFFF_FFFF,
-    ],
-    n: [
-        0xFC63_2551,
-        0xF3B9_CAC2,
-        0xA717_9E84,
-        0xBCE6_FAAD,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0x0000_0000,
-        0xFFFF_FFFF,
-    ],
-    b: [
-        0x27D2_604B,
-        0x3BCE_3C3E,
-        0xCC53_B0F6,
-        0x651D_06B0,
-        0x7698_86BC,
-        0xB3EB_BD55,
-        0xAA3A_93E7,
-        0x5AC6_35D8,
-    ],
-    gx: [
-        0xD898_C296,
-        0xF4A1_3945,
-        0x2DEB_33A0,
-        0x7703_7D81,
-        0x63A4_40F2,
-        0xF8BC_E6E5,
-        0xE12C_4247,
-        0x6B17_D1F2,
-    ],
-    gy: [
-        0x37BF_51F5,
-        0xCBB6_4068,
-        0x6B31_5ECE,
-        0x2BCE_3357,
-        0x7C0F_9E16,
-        0x8EE7_EB4A,
-        0xFE1A_7F9B,
-        0x4FE3_42E2,
-    ],
-};
-
-const P384_PARAMS: CurveParams<12> = CurveParams {
-    p: [
-        0xFFFF_FFFF,
-        0x0000_0000,
-        0x0000_0000,
-        0xFFFF_FFFF,
-        0xFFFF_FFFE,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-    ],
-    n: [
-        0xCCC5_2973,
-        0xECEC_196A,
-        0x48B0_A77A,
-        0x581A_0DB2,
-        0xF437_2DDF,
-        0xC763_4D81,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-        0xFFFF_FFFF,
-    ],
-    b: [
-        0xD3EC_2AEF,
-        0x2A85_C8ED,
-        0x8A2E_D19D,
-        0xC656_398D,
-        0x5013_875A,
-        0x0314_088F,
-        0xFE81_4112,
-        0x181D_9C6E,
-        0xE3F8_2D19,
-        0x988E_056B,
-        0xE23E_E7E4,
-        0xB331_2FA7,
-    ],
-    gx: [
-        0x7276_0AB7,
-        0x3A54_5E38,
-        0xBF55_296C,
-        0x5502_F25D,
-        0x8254_2A38,
-        0x59F7_41E0,
-        0x8BA7_9B98,
-        0x6E1D_3B62,
-        0xF320_AD74,
-        0x8EB1_C71E,
-        0xBE8B_0537,
-        0xAA87_CA22,
-    ],
-    gy: [
-        0x90EA_0E5F,
-        0x7A43_1D7C,
-        0x1D7E_819D,
-        0x0A60_B1CE,
-        0xB5F0_B8C0,
-        0xE9DA_3113,
-        0x289A_147C,
-        0xF8F4_1DBD,
-        0x9292_DC29,
-        0x5D9E_98BF,
-        0x9626_2C6F,
-        0x3617_DE4A,
-    ],
-};
-
 const fn mont_m_dash(m0: u32) -> u32 {
     let mut inv = 1u32;
     let mut i = 0;
@@ -677,6 +508,15 @@ fn verify_ecdsa_generic<const W: usize>(
 }
 
 /// Pure-Rust NIST P-192 (`secp192r1`) ECDSA verifier (`6` x `32`-bit limbs).
+///
+/// # Security Notice
+///
+/// NIST P-192 provides ~96-bit security strength and is disallowed for new
+/// signature generation under NIST SP 800-131A Rev. 2 and FIPS 186-5 (legacy
+/// verification only). This type is retained solely for legacy ESP-IDF
+/// hardware ECDSA parity on ESP32-C2/C6/H2; prefer NIST P-256
+/// ([`crate::secure_boot::SoftwareEcdsaP256`]) or NIST P-384
+/// ([`SoftwareEcdsaP384`]) for new secure boot deployments.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SoftwareEcdsaP192;
 
@@ -686,6 +526,12 @@ impl SoftwareEcdsaP192 {
     /// Expects big-endian byte order for `pubkey` (`Qx[24] || Qy[24]`),
     /// `digest` (big-endian SHA-256 truncated to its leftmost `24` bytes per
     /// FIPS 186-4 / RFC 6979), and `sig` (`r[24] || s[24]`).
+    ///
+    /// # Security Notice
+    ///
+    /// NIST P-192 is retained only for legacy ESP-IDF hardware parity
+    /// (NIST SP 800-131A Rev. 2 / FIPS 186-5 legacy verification). Prefer
+    /// NIST P-256 or P-384 for new secure boot deployments.
     ///
     /// # Errors
     ///
@@ -697,6 +543,48 @@ impl SoftwareEcdsaP192 {
         digest: &[u8; 32],
         sig: &[u8; 48],
     ) -> Result<(), SecureBootError> {
+        const P192_PARAMS: CurveParams<6> = CurveParams {
+            p: [
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFE,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+            ],
+            n: [
+                0xB4D2_2831,
+                0x146B_C9B1,
+                0x99DE_F836,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+            ],
+            b: [
+                0xC146_B9B1,
+                0xFEB8_DEEC,
+                0x7224_3049,
+                0x0FA7_E9AB,
+                0xE59C_80E7,
+                0x6421_0519,
+            ],
+            gx: [
+                0x82FF_1012,
+                0xF4FF_0AFD,
+                0x43A1_8800,
+                0x7CBF_20EB,
+                0xB030_90F6,
+                0x188D_A80E,
+            ],
+            gy: [
+                0x1E79_4811,
+                0x73F9_77A1,
+                0x6B24_CDD5,
+                0x6310_11ED,
+                0xFFC8_DA78,
+                0x0719_2B95,
+            ],
+        };
         ensure(pubkey.len() == 48, SecureBootError::SignatureInvalid)?;
         ensure(digest.len() == 32, SecureBootError::SignatureInvalid)?;
         ensure(sig.len() == 48, SecureBootError::SignatureInvalid)?;
@@ -730,6 +618,78 @@ impl SoftwareEcdsaP384 {
         digest: &[u8; 48],
         sig: &[u8; 96],
     ) -> Result<(), SecureBootError> {
+        const P384_PARAMS: CurveParams<12> = CurveParams {
+            p: [
+                0xFFFF_FFFF,
+                0x0000_0000,
+                0x0000_0000,
+                0xFFFF_FFFF,
+                0xFFFF_FFFE,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+            ],
+            n: [
+                0xCCC5_2973,
+                0xECEC_196A,
+                0x48B0_A77A,
+                0x581A_0DB2,
+                0xF437_2DDF,
+                0xC763_4D81,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+                0xFFFF_FFFF,
+            ],
+            b: [
+                0xD3EC_2AEF,
+                0x2A85_C8ED,
+                0x8A2E_D19D,
+                0xC656_398D,
+                0x5013_875A,
+                0x0314_088F,
+                0xFE81_4112,
+                0x181D_9C6E,
+                0xE3F8_2D19,
+                0x988E_056B,
+                0xE23E_E7E4,
+                0xB331_2FA7,
+            ],
+            gx: [
+                0x7276_0AB7,
+                0x3A54_5E38,
+                0xBF55_296C,
+                0x5502_F25D,
+                0x8254_2A38,
+                0x59F7_41E0,
+                0x8BA7_9B98,
+                0x6E1D_3B62,
+                0xF320_AD74,
+                0x8EB1_C71E,
+                0xBE8B_0537,
+                0xAA87_CA22,
+            ],
+            gy: [
+                0x90EA_0E5F,
+                0x7A43_1D7C,
+                0x1D7E_819D,
+                0x0A60_B1CE,
+                0xB5F0_B8C0,
+                0xE9DA_3113,
+                0x289A_147C,
+                0xF8F4_1DBD,
+                0x9292_DC29,
+                0x5D9E_98BF,
+                0x9626_2C6F,
+                0x3617_DE4A,
+            ],
+        };
         ensure(pubkey.len() == 96, SecureBootError::SignatureInvalid)?;
         ensure(digest.len() == 48, SecureBootError::SignatureInvalid)?;
         ensure(sig.len() == 96, SecureBootError::SignatureInvalid)?;
@@ -752,6 +712,58 @@ pub(crate) fn verify_p256_ecdsa(
     digest: &[u8; 32],
     sig: &[u8; 64],
 ) -> Result<(), SecureBootError> {
+    const P256_PARAMS: CurveParams<8> = CurveParams {
+        p: [
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0001,
+            0xFFFF_FFFF,
+        ],
+        n: [
+            0xFC63_2551,
+            0xF3B9_CAC2,
+            0xA717_9E84,
+            0xBCE6_FAAD,
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            0x0000_0000,
+            0xFFFF_FFFF,
+        ],
+        b: [
+            0x27D2_604B,
+            0x3BCE_3C3E,
+            0xCC53_B0F6,
+            0x651D_06B0,
+            0x7698_86BC,
+            0xB3EB_BD55,
+            0xAA3A_93E7,
+            0x5AC6_35D8,
+        ],
+        gx: [
+            0xD898_C296,
+            0xF4A1_3945,
+            0x2DEB_33A0,
+            0x7703_7D81,
+            0x63A4_40F2,
+            0xF8BC_E6E5,
+            0xE12C_4247,
+            0x6B17_D1F2,
+        ],
+        gy: [
+            0x37BF_51F5,
+            0xCBB6_4068,
+            0x6B31_5ECE,
+            0x2BCE_3357,
+            0x7C0F_9E16,
+            0x8EE7_EB4A,
+            0xFE1A_7F9B,
+            0x4FE3_42E2,
+        ],
+    };
     ensure(pubkey.len() == 64, SecureBootError::SignatureInvalid)?;
     ensure(digest.len() == 32, SecureBootError::SignatureInvalid)?;
     ensure(sig.len() == 64, SecureBootError::SignatureInvalid)?;

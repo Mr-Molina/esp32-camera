@@ -117,6 +117,10 @@ const fn s1(x: u32) -> u32 {
 /// `2^64` bits).
 pub const MAX_MESSAGE_BYTES: u64 = u64::MAX >> 3;
 
+/// Maximum 64-byte SHA-256 blocks accepted in a single [`Sha256::update`] call
+/// (256 MiB, sized for host bootloader images).
+const MAX_UPDATE_BLOCKS: usize = 4_194_304;
+
 /// Error returned when a SHA-256 input exceeds the RFC 6234 maximum length
 /// (`< 2^64` bits, i.e., `<= 2^61 - 1` bytes) or internal buffer invariants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +185,7 @@ impl Sha256 {
     pub fn update(&mut self, mut data: &[u8]) -> Result<(), Sha256LengthError> {
         ensure_len(self.buf_len < 64)?;
         ensure_len(self.total_len_bytes <= MAX_MESSAGE_BYTES)?;
+        ensure_len(data.len() / 64 <= MAX_UPDATE_BLOCKS)?;
         let added = u64::try_from(data.len()).map_err(|_| Sha256LengthError)?;
         ensure_len(added <= MAX_MESSAGE_BYTES)?;
         let new_total = self
@@ -208,20 +213,17 @@ impl Sha256 {
             {
                 dst.copy_from_slice(src);
             }
-            let block = self.buffer;
-            self.transform(&block);
+            Self::transform_block(&mut self.state, &self.buffer);
             self.buf_len = 0;
             data = data.get(needed..).unwrap_or(&[]);
+            ensure_len(u64::try_from(data.len()).is_ok_and(|n| n < added))?;
         }
 
         ensure_len(self.buf_len == 0)?;
+        ensure_len(u64::try_from(data.len()).is_ok_and(|n| n <= MAX_MESSAGE_BYTES))?;
         let (chunks, remainder) = data.as_chunks::<64>();
         ensure_len(remainder.len() < 64)?;
-        ensure_len(chunks.len().saturating_mul(64) <= data.len())?;
-        for chunk in chunks {
-            ensure_len(chunk.len() == 64)?;
-            self.transform(chunk);
-        }
+        Self::process_chunks(&mut self.state, chunks)?;
 
         if !remainder.is_empty() {
             ensure_len(remainder.len() < 64)?;
@@ -238,8 +240,21 @@ impl Sha256 {
         Ok(())
     }
 
-    fn transform(&mut self, block: &[u8; 64]) {
-        let mut schedule = [0u32; 64];
+    fn process_chunks(state: &mut [u32; 8], chunks: &[[u8; 64]]) -> Result<(), Sha256LengthError> {
+        ensure_len(chunks.len() <= MAX_UPDATE_BLOCKS)?;
+        let mut processed_blocks: usize = 0;
+        for i in 0..MAX_UPDATE_BLOCKS {
+            let Some(chunk) = chunks.get(i) else {
+                break;
+            };
+            Self::transform_block(state, chunk);
+            processed_blocks += 1;
+        }
+        ensure_len(processed_blocks == chunks.len())?;
+        Ok(())
+    }
+
+    fn expand_schedule(block: &[u8; 64], schedule: &mut [u32; 64]) {
         for (word, chunk) in schedule
             .iter_mut()
             .take(16)
@@ -263,15 +278,20 @@ impl Sha256 {
                     .wrapping_add(w16);
             }
         }
+    }
 
-        let mut va = self.state[0];
-        let mut vb = self.state[1];
-        let mut vc = self.state[2];
-        let mut vd = self.state[3];
-        let mut ve = self.state[4];
-        let mut vf = self.state[5];
-        let mut vg = self.state[6];
-        let mut vh = self.state[7];
+    fn transform_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut schedule = [0u32; 64];
+        Self::expand_schedule(block, &mut schedule);
+
+        let mut va = state[0];
+        let mut vb = state[1];
+        let mut vc = state[2];
+        let mut vd = state[3];
+        let mut ve = state[4];
+        let mut vf = state[5];
+        let mut vg = state[6];
+        let mut vh = state[7];
 
         for (&k, &wi) in K.iter().zip(schedule.iter()) {
             let t1 = vh
@@ -290,14 +310,17 @@ impl Sha256 {
             va = t1.wrapping_add(t2);
         }
 
-        self.state[0] = self.state[0].wrapping_add(va);
-        self.state[1] = self.state[1].wrapping_add(vb);
-        self.state[2] = self.state[2].wrapping_add(vc);
-        self.state[3] = self.state[3].wrapping_add(vd);
-        self.state[4] = self.state[4].wrapping_add(ve);
-        self.state[5] = self.state[5].wrapping_add(vf);
-        self.state[6] = self.state[6].wrapping_add(vg);
-        self.state[7] = self.state[7].wrapping_add(vh);
+        state[0] = state[0].wrapping_add(va);
+        state[1] = state[1].wrapping_add(vb);
+        state[2] = state[2].wrapping_add(vc);
+        state[3] = state[3].wrapping_add(vd);
+        state[4] = state[4].wrapping_add(ve);
+        state[5] = state[5].wrapping_add(vf);
+        state[6] = state[6].wrapping_add(vg);
+        state[7] = state[7].wrapping_add(vh);
+
+        schedule.fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 
     // DEVIATION R9-1: SHA-256 hardware/fast unaligned block load.
@@ -352,8 +375,7 @@ impl Sha256 {
             if let Some(tail) = self.buffer.get_mut(self.buf_len..64) {
                 tail.fill(0);
             }
-            let block = self.buffer;
-            self.transform(&block);
+            Self::transform_block(&mut self.state, &self.buffer);
             self.buf_len = 0;
         }
         ensure_len(self.buf_len <= 56)?;
@@ -365,8 +387,7 @@ impl Sha256 {
             .get_mut(56..64)
             .ok_or(Sha256LengthError)?
             .copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buffer;
-        self.transform(&block);
+        Self::transform_block(&mut self.state, &self.buffer);
 
         let mut out = [0u8; 32];
         for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state.iter()) {
@@ -400,6 +421,7 @@ impl Sha256 {
         ensure_len(hasher.total_len_bytes == 0)?;
         hasher.update(data)?;
         ensure_len(hasher.total_len_bytes == data.len() as u64)?;
+        ensure_len(hasher.buf_len == (data.len() % 64))?;
         let digest = hasher.finalize()?;
         ensure_len(digest.len() == 32)?;
         Ok(digest)
@@ -419,6 +441,7 @@ impl Sha256 {
         ensure_len(hex.len() == 64)?;
         ensure_len(hex.is_ascii())?;
         ensure_len(!hex.is_empty())?;
+        ensure_len(hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
         Ok(hex)
     }
 
@@ -691,6 +714,37 @@ mod tests {
             let mut hasher = Sha256::new();
             hasher.update(&msg[..1]).expect("prefix byte");
             hasher.update(&msg[1..]).expect("multi-block tail");
+            assert_eq!(
+                hasher.finalize().expect("finalize"),
+                Sha256::digest(&msg),
+                "total_len {total_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_transform_block_and_direct_buffer_borrow_paths() {
+        let mut block = [0u8; 64];
+        block[..3].copy_from_slice(b"abc");
+        block[3] = 0x80;
+        block[56..64].copy_from_slice(&24u64.to_be_bytes());
+
+        let mut state = INITIAL_H;
+        Sha256::transform_block(&mut state, &block);
+        let mut out = [0u8; 32];
+        for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state.iter()) {
+            *dst = word.to_be_bytes();
+        }
+        assert_eq!(out, Sha256::digest(b"abc"));
+
+        // Exercise `update` completing a partial buffer and `finalize`
+        // hitting both the two-block spill path (`buf_len > 56`) and single
+        // final block path (`buf_len <= 56`).
+        for total_len in [55usize, 56, 63, 64, 119, 120] {
+            let msg = pattern(total_len);
+            let mut hasher = Sha256::new();
+            hasher.update(&msg[..10]).expect("prefix update");
+            hasher.update(&msg[10..]).expect("tail update");
             assert_eq!(
                 hasher.finalize().expect("finalize"),
                 Sha256::digest(&msg),

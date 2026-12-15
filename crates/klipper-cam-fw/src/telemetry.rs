@@ -87,6 +87,9 @@ pub struct FwStatsSnapshot {
     pub send_partial: u32,
     pub ring_build_failures: u32,
     pub i2s_stop_timeouts: u32,
+    pub wifi_tx_mbps_x2: u32,
+    pub wifi_tx_primary_ok: u32,
+    pub wifi_tx_fallback_ok: u32,
 }
 
 /// Lock-free firmware statistics counters and EWMA estimators.
@@ -110,6 +113,9 @@ pub struct FwStats {
     send_partial: AtomicU32,
     ring_build_failures: AtomicU32,
     i2s_stop_timeouts: AtomicU32,
+    wifi_tx_mbps_x2: AtomicU32,
+    wifi_tx_primary_ok: AtomicU32,
+    wifi_tx_fallback_ok: AtomicU32,
 }
 
 impl FwStats {
@@ -135,6 +141,9 @@ impl FwStats {
             send_partial: AtomicU32::new(0),
             ring_build_failures: AtomicU32::new(0),
             i2s_stop_timeouts: AtomicU32::new(0),
+            wifi_tx_mbps_x2: AtomicU32::new(0),
+            wifi_tx_primary_ok: AtomicU32::new(0),
+            wifi_tx_fallback_ok: AtomicU32::new(0),
         }
     }
 
@@ -160,6 +169,9 @@ impl FwStats {
             send_partial: self.send_partial.load(Ordering::Relaxed),
             ring_build_failures: self.ring_build_failures.load(Ordering::Relaxed),
             i2s_stop_timeouts: self.i2s_stop_timeouts.load(Ordering::Relaxed),
+            wifi_tx_mbps_x2: self.wifi_tx_mbps_x2.load(Ordering::Relaxed),
+            wifi_tx_primary_ok: self.wifi_tx_primary_ok.load(Ordering::Relaxed),
+            wifi_tx_fallback_ok: self.wifi_tx_fallback_ok.load(Ordering::Relaxed),
         }
     }
 
@@ -290,6 +302,14 @@ impl FwStats {
     pub fn inc_i2s_stop_timeouts(&self) {
         self.i2s_stop_timeouts.fetch_add(1, Ordering::Relaxed);
     }
+
+    #[inline]
+    pub fn update_wifi_tx_stats(&self, mbps_x2: u32, primary_ok: u32, fallback_ok: u32) {
+        self.wifi_tx_mbps_x2.store(mbps_x2, Ordering::Relaxed);
+        self.wifi_tx_primary_ok.store(primary_ok, Ordering::Relaxed);
+        self.wifi_tx_fallback_ok
+            .store(fallback_ok, Ordering::Relaxed);
+    }
 }
 
 impl Default for FwStats {
@@ -322,6 +342,9 @@ impl FwStatsSnapshot {
             send_partial: 0,
             ring_build_failures: 0,
             i2s_stop_timeouts: 0,
+            wifi_tx_mbps_x2: 0,
+            wifi_tx_primary_ok: 0,
+            wifi_tx_fallback_ok: 0,
         }
     }
 }

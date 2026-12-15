@@ -252,7 +252,8 @@ impl RtcRetainIo for TargetRtcRetainIo {
     }
 }
 
-/// Computes the little-endian CRC32 over the first 28 bytes of `rec`.
+/// Computes the ESP-IDF `bootloader_common_get_rtc_retain_mem_crc()` CRC32
+/// (`esp_rom_crc32_le(UINT32_MAX, ...)`) over the first 28 bytes of `rec`.
 #[must_use]
 pub fn crc32_rtc_retain(rec: &RtcRetainRecord) -> u32 {
     let mut buf = [0u8; 28];
@@ -261,7 +262,7 @@ pub fn crc32_rtc_retain(rec: &RtcRetainRecord) -> u32 {
     buf[8..10].copy_from_slice(&rec.reboot_counter.to_le_bytes());
     buf[10..12].copy_from_slice(&rec.flags.to_le_bytes());
     buf[12..28].copy_from_slice(&rec.custom);
-    crc32_le(u32::MAX, &buf) ^ u32::MAX
+    crc32_le(0x0000_0000, &buf)
 }
 
 /// Validates geometry, reboot counter, and CRC32 integrity of `rec`.
@@ -587,5 +588,32 @@ mod tests {
         .unwrap();
         assert_eq!(mode_sat, ImageLoadMode::SkipHashVerify);
         assert_eq!(rtc.rec.reboot_counter, u16::MAX);
+    }
+
+    #[test]
+    fn crc32_rtc_retain_matches_esp_idf_known_answer_vectors() {
+        // Verified against ESP-IDF `bootloader_common_get_rtc_retain_mem_crc()`
+        // (`esp_rom_crc32_le(UINT32_MAX, buf, 28)`).
+        assert_eq!(crc32_rtc_retain(&RtcRetainRecord::ZERO), 0xFFFF_FFFF);
+
+        let rec1 = RtcRetainRecord {
+            part_offset: 0x0001_0000,
+            part_size: 0x0010_0000,
+            reboot_counter: 1,
+            flags: 0,
+            custom: [0u8; 16],
+            crc: 0,
+        };
+        assert_eq!(crc32_rtc_retain(&rec1), 0xD472_286F);
+
+        let rec2 = RtcRetainRecord {
+            part_offset: 0x0001_0000,
+            part_size: 0x0010_0000,
+            reboot_counter: 7,
+            flags: 0x1234,
+            custom: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            crc: 0xDEAD_BEEF,
+        };
+        assert_eq!(crc32_rtc_retain(&rec2), 0x0E86_448A);
     }
 }

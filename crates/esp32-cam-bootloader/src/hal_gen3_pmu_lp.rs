@@ -91,62 +91,74 @@ pub fn wdt_reg_addr_for_soc(soc: &SocProfile, reg: WdtReg) -> Option<u32> {
     Some(addr)
 }
 
+fn validated_gen3_base(base: u32) -> Result<u32, &'static str> {
+    ensure(base != 0, "zero gen3 mmio base")?;
+    ensure(base.trailing_zeros() >= 2, "unaligned gen3 mmio base")?;
+    ensure(
+        (0x6000_0000..0x6010_0000).contains(&base),
+        "gen3 mmio base outside aperture",
+    )?;
+    Ok(base)
+}
+
 fn gen3_spi_iomux_addr(
     soc: &SocProfile,
     spi0_off: u32,
     spi1_off: u32,
     gpio_pin: u8,
 ) -> Option<u32> {
-    if ensure(soc.spi0_base != 0 && soc.spi1_base != 0, ()).is_err()
-        || ensure(soc.io_mux_base != 0, ()).is_err()
-    {
+    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err() {
         return None;
     }
+    let spi0 = validated_gen3_base(soc.spi0_base).ok()?;
+    let spi1 = validated_gen3_base(soc.spi1_base).ok()?;
+    let io_mux = validated_gen3_base(soc.io_mux_base).ok()?;
     let addr = if spi0_off != u32::MAX {
-        soc.spi0_base + spi0_off
+        spi0.checked_add(spi0_off)?
     } else if spi1_off != u32::MAX {
-        soc.spi1_base + spi1_off
+        spi1.checked_add(spi1_off)?
     } else {
-        soc.io_mux_base + 0x0004 + u32::from(gpio_pin) * 4
+        let pin_off = u32::from(gpio_pin).checked_mul(4)?;
+        io_mux.checked_add(0x0004)?.checked_add(pin_off)?
     };
-    Some(addr)
+    validated_gen3_base(addr).ok()
 }
 
 fn gen3_pcr_clk_addrs(soc: &SocProfile) -> Option<(u32, u32)> {
-    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err()
-        || ensure(soc.sys_clk_base != 0, ()).is_err()
-    {
+    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err() {
         return None;
     }
-    let pair = match soc.family {
-        SocFamily::Esp32C5 | SocFamily::Esp32C6 => {
-            (soc.sys_clk_base + 0x0110, soc.sys_clk_base + 0x0118)
-        }
-        SocFamily::Esp32H2 => (soc.sys_clk_base + 0x010C, soc.sys_clk_base + 0x0114),
+    let sys_clk = validated_gen3_base(soc.sys_clk_base).ok()?;
+    let (sys_off, cpu_off) = match soc.family {
+        SocFamily::Esp32C5 | SocFamily::Esp32C6 => (0x0110, 0x0118),
+        SocFamily::Esp32H2 => (0x010C, 0x0114),
         _ => return None,
     };
-    Some(pair)
+    let pcr_sysclk = validated_gen3_base(sys_clk.checked_add(sys_off)?).ok()?;
+    let pcr_cpu_freq = validated_gen3_base(sys_clk.checked_add(cpu_off)?).ok()?;
+    Some((pcr_sysclk, pcr_cpu_freq))
 }
 
 /// Translates `reg` into a verified Generation 3 readable Clock/SPI/UART/eFuse
 /// MMIO address, or `None` when not present on `soc`.
 #[must_use]
 pub fn clock_read_addr_for_soc(soc: &SocProfile, reg: ClockReadReg) -> Option<u32> {
-    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err()
-        || ensure(soc.uart0_base != 0 && soc.efuse_base != 0, ()).is_err()
-    {
+    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err() {
         return None;
     }
+    let uart0 = validated_gen3_base(soc.uart0_base).ok()?;
+    let efuse = validated_gen3_base(soc.efuse_base).ok()?;
+    let timg0 = validated_gen3_base(soc.timg0_base).ok()?;
     let (pcr_sysclk, pcr_cpu_freq) = gen3_pcr_clk_addrs(soc)?;
     let addr = match reg {
         ClockReadReg::RtcCntl => return None,
-        ClockReadReg::EfuseBlk0Rdata3 => soc.efuse_base + 0x0038,
-        ClockReadReg::EfuseBlk0Rdata5 => soc.efuse_base + 0x0040,
+        ClockReadReg::EfuseBlk0Rdata3 => efuse.checked_add(0x0038)?,
+        ClockReadReg::EfuseBlk0Rdata5 => efuse.checked_add(0x0040)?,
         ClockReadReg::RtcCntlClkConf => pcr_sysclk,
         ClockReadReg::DportCpuPerConf => pcr_cpu_freq,
-        ClockReadReg::Uart0Status => soc.uart0_base + 0x001C,
-        ClockReadReg::Timg0RtcCaliCfg => soc.timg0_base + 0x0068,
-        ClockReadReg::Timg0RtcCaliCfg1 => soc.timg0_base + 0x006C,
+        ClockReadReg::Uart0Status => uart0.checked_add(0x001C)?,
+        ClockReadReg::Timg0RtcCaliCfg => timg0.checked_add(0x0068)?,
+        ClockReadReg::Timg0RtcCaliCfg1 => timg0.checked_add(0x006C)?,
         ClockReadReg::Spi0Ctrl => gen3_spi_iomux_addr(soc, 0x08, u32::MAX, 0)?,
         ClockReadReg::Spi0Ctrl2 => gen3_spi_iomux_addr(soc, 0x10, u32::MAX, 0)?,
         ClockReadReg::Spi0Clock => gen3_spi_iomux_addr(soc, 0x14, u32::MAX, 0)?,
@@ -170,21 +182,18 @@ pub fn clock_read_addr_for_soc(soc: &SocProfile, reg: ClockReadReg) -> Option<u3
         ClockReadReg::IoMuxGpio10 => gen3_spi_iomux_addr(soc, u32::MAX, u32::MAX, 10)?,
         ClockReadReg::IoMuxGpio11 => gen3_spi_iomux_addr(soc, u32::MAX, u32::MAX, 11)?,
     };
-    if ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err() {
-        return None;
-    }
-    Some(addr)
+    validated_gen3_base(addr).ok()
 }
 
 /// Translates `reg` into a verified Generation 3 writable Clock/SPI/UART
 /// MMIO address, or `None` when not present on `soc`.
 #[must_use]
 pub fn clock_write_addr_for_soc(soc: &SocProfile, reg: ClockWriteReg) -> Option<u32> {
-    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err()
-        || ensure(soc.uart0_base != 0, ()).is_err()
-    {
+    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err() {
         return None;
     }
+    let uart0 = validated_gen3_base(soc.uart0_base).ok()?;
+    let timg0 = validated_gen3_base(soc.timg0_base).ok()?;
     let (pcr_sysclk, pcr_cpu_freq) = gen3_pcr_clk_addrs(soc)?;
     let addr = match reg {
         ClockWriteReg::SysconXtalTickConf
@@ -192,8 +201,8 @@ pub fn clock_write_addr_for_soc(soc: &SocProfile, reg: ClockWriteReg) -> Option<
         | ClockWriteReg::RtcCntl => return None,
         ClockWriteReg::RtcCntlClkConf => pcr_sysclk,
         ClockWriteReg::DportCpuPerConf => pcr_cpu_freq,
-        ClockWriteReg::Uart0Clkdiv => soc.uart0_base + 0x0014,
-        ClockWriteReg::Timg0RtcCaliCfg => soc.timg0_base + 0x0068,
+        ClockWriteReg::Uart0Clkdiv => uart0.checked_add(0x0014)?,
+        ClockWriteReg::Timg0RtcCaliCfg => timg0.checked_add(0x0068)?,
         ClockWriteReg::Spi0Ctrl => gen3_spi_iomux_addr(soc, 0x08, u32::MAX, 0)?,
         ClockWriteReg::Spi0Ctrl2 => gen3_spi_iomux_addr(soc, 0x10, u32::MAX, 0)?,
         ClockWriteReg::Spi0Clock => gen3_spi_iomux_addr(soc, 0x14, u32::MAX, 0)?,
@@ -216,10 +225,7 @@ pub fn clock_write_addr_for_soc(soc: &SocProfile, reg: ClockWriteReg) -> Option<
         ClockWriteReg::IoMuxGpio10 => gen3_spi_iomux_addr(soc, u32::MAX, u32::MAX, 10)?,
         ClockWriteReg::IoMuxGpio11 => gen3_spi_iomux_addr(soc, u32::MAX, u32::MAX, 11)?,
     };
-    if ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err() {
-        return None;
-    }
-    Some(addr)
+    validated_gen3_base(addr).ok()
 }
 
 struct Gen3GpioLayout {
@@ -356,6 +362,58 @@ pub trait Gen3MmioBus {
     fn write_u32(&mut self, addr: u32, val: u32);
 }
 
+const MAX_GEN3_PAGES: u32 = 512;
+
+struct Gen3MmuWindow {
+    valid_bit: u32,
+    slot_base: u32,
+    phys_page: u32,
+}
+
+fn validated_gen3_mmu_window(
+    profile: &SocProfile,
+    vaddr: u32,
+    paddr: u32,
+    pages: u32,
+) -> Result<Gen3MmuWindow, &'static str> {
+    ensure(pages > 0 && pages <= MAX_GEN3_PAGES, "invalid mmu pages")?;
+    let page_size = profile.mmu_page_size;
+    ensure(page_size > 0, "invalid mmu_page_size")?;
+    ensure(
+        vaddr.is_multiple_of(page_size) && paddr.is_multiple_of(page_size),
+        "unaligned mmu address",
+    )?;
+    let span = pages.checked_mul(page_size).ok_or("mmu vaddr overflow")?;
+    let vaddr_end = vaddr.checked_add(span).ok_or("mmu vaddr end overflow")?;
+    let fits_data_win = profile.drom0_start < profile.drom0_end
+        && vaddr >= profile.drom0_start
+        && vaddr_end <= profile.drom0_end;
+    let fits_code_win = profile.irom0_start < profile.irom0_end
+        && vaddr >= profile.irom0_start
+        && vaddr_end <= profile.irom0_end;
+    ensure(fits_data_win || fits_code_win, "vaddr outside xip window")?;
+    let valid_bit = if profile.family == SocFamily::Esp32C5 {
+        1u32 << 10
+    } else {
+        1u32 << 9
+    };
+    let slot_base = (vaddr / page_size) & 0x1FF;
+    let slot_end = slot_base.checked_add(pages).ok_or("mmu slot overflow")?;
+    ensure(slot_end <= MAX_GEN3_PAGES, "mmu slot index out of bounds")?;
+    let phys_page = paddr / page_size;
+    let max_phys_pages = profile.max_xip_flash_bytes / page_size;
+    let phys_end = phys_page.checked_add(pages).ok_or("mmu phys overflow")?;
+    ensure(
+        phys_end <= valid_bit && phys_end <= max_phys_pages,
+        "mmu phys page out of bounds",
+    )?;
+    Ok(Gen3MmuWindow {
+        valid_bit,
+        slot_base,
+        phys_page,
+    })
+}
+
 /// Generation 3 (`PCR` + `PMU` + `LP_WDT`) hardware driver.
 pub struct Gen3PmuLpHal<B: Gen3MmioBus> {
     bus: B,
@@ -427,37 +485,46 @@ impl<B: Gen3MmioBus> Gen3PmuLpHal<B> {
     /// verified per-SoC valid bits (`C5`: `BIT10`, `C6`/`H2`: `BIT9`).
     ///
     /// # Errors
-    /// Returns an error if `pages` is zero or exceeds `512`, or if addresses
-    /// are not aligned to `mmu_page_size`.
+    /// Returns an error if `pages` is zero or exceeds `512`, `mmu_page_size` or
+    /// `spi0_base` is invalid, addresses are unaligned or out of range, or the
+    /// mapping loop fails to write all `pages` entries.
     pub fn map_cache_window(
         &mut self,
         vaddr: u32,
         paddr: u32,
         pages: u32,
     ) -> Result<(), &'static str> {
-        const MAX_GEN3_PAGES: u32 = 512;
-        ensure(pages > 0 && pages <= MAX_GEN3_PAGES, "invalid mmu pages")?;
+        ensure(self.profile.spi0_base != 0, "invalid spi0_base")?;
+        let idx_reg = self
+            .profile
+            .spi0_base
+            .checked_add(SPI_MEM_MMU_ITEM_INDEX_OFF)
+            .ok_or("spi0 idx_reg overflow")?;
+        let val_reg = self
+            .profile
+            .spi0_base
+            .checked_add(SPI_MEM_MMU_ITEM_CONTENT_OFF)
+            .ok_or("spi0 val_reg overflow")?;
         ensure(
-            vaddr.is_multiple_of(self.profile.mmu_page_size)
-                && paddr.is_multiple_of(self.profile.mmu_page_size),
-            "unaligned mmu address",
+            idx_reg.trailing_zeros() >= 2 && val_reg.trailing_zeros() >= 2,
+            "unaligned spi0 mmu reg",
         )?;
-        let idx_reg = self.profile.spi0_base + SPI_MEM_MMU_ITEM_INDEX_OFF;
-        let val_reg = self.profile.spi0_base + SPI_MEM_MMU_ITEM_CONTENT_OFF;
-        let valid_bit = if self.profile.family == SocFamily::Esp32C5 {
-            1u32 << 10
-        } else {
-            1u32 << 9
-        };
-        let slot_base = (vaddr / self.profile.mmu_page_size) & 0x1FF;
-        let phys_page = paddr / self.profile.mmu_page_size;
+        let win = validated_gen3_mmu_window(&self.profile, vaddr, paddr, pages)?;
+        let mut mapped = 0u32;
         for idx in 0..MAX_GEN3_PAGES {
             if idx >= pages {
                 break;
             }
-            self.bus.write_u32(idx_reg, slot_base + idx);
-            self.bus.write_u32(val_reg, valid_bit | (phys_page + idx));
+            let slot = win.slot_base.checked_add(idx).ok_or("mmu slot overflow")?;
+            let entry = win
+                .phys_page
+                .checked_add(idx)
+                .ok_or("mmu phys page overflow")?;
+            self.bus.write_u32(idx_reg, slot);
+            self.bus.write_u32(val_reg, win.valid_bit | entry);
+            mapped = mapped.checked_add(1).ok_or("mmu count overflow")?;
         }
+        ensure(mapped == pages, "mmu window mapping incomplete")?;
         Ok(())
     }
 
@@ -473,35 +540,94 @@ impl<B: Gen3MmioBus> Gen3PmuLpHal<B> {
     }
 }
 
+fn validate_gen3_mmio_addr_for_soc(soc: &SocProfile, addr: u32) -> Result<u32, &'static str> {
+    ensure(
+        soc.hal_gen == HalGeneration::Gen3PmuLp,
+        "active soc is not Gen3PmuLp",
+    )?;
+    ensure(addr != 0, "null gen3 mmio address")?;
+    ensure(addr.trailing_zeros() >= 2, "unaligned gen3 mmio address")?;
+    ensure(
+        (0x6000_0000..0x6010_0000).contains(&addr),
+        "gen3 mmio address outside aperture",
+    )?;
+    let windows = [
+        (soc.uart0_base, 0x0400u32),
+        (soc.spi0_base, 0x0400),
+        (soc.spi1_base, 0x0400),
+        (soc.timg0_base, 0x0400),
+        (soc.timg1_base, 0x0400),
+        (soc.io_mux_base, 0x0400),
+        (soc.gpio_base, 0x1000),
+        (soc.sys_clk_base, 0x0400),
+        (soc.efuse_base, 0x0400),
+        (soc.rtc_cntl_base, 0x0400),
+        (soc.cache_mmu_base, 0x0400),
+    ];
+    let mut in_periph = false;
+    for (base, size) in windows {
+        if base == 0 || !(0x6000_0000..0x6010_0000).contains(&base) {
+            continue;
+        }
+        let Some(end) = base.checked_add(size) else {
+            continue;
+        };
+        if (base..end).contains(&addr) {
+            in_periph = true;
+            break;
+        }
+    }
+    let in_fixed_lp = matches!(
+        addr,
+        LP_AON_STORE0_ADDR
+            | LP_AON_SYS_CFG_ADDR
+            | LP_ANA_BOD_MODE0_CNTL_ADDR
+            | LP_ANA_FIB_ENABLE_ADDR
+    );
+    ensure(in_periph || in_fixed_lp, "disallowed gen3 mmio address")?;
+    Ok(addr)
+}
+
 /// Bare-metal volatile MMIO bus for `Gen3PmuLpHal`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Gen3VolatileBus;
+struct Gen3VolatileBus {
+    _private: (),
+}
+
+impl Gen3VolatileBus {
+    const fn new() -> Self {
+        Self { _private: () }
+    }
+}
 
 impl Gen3MmioBus for Gen3VolatileBus {
     fn read_u32(&self, addr: u32) -> u32 {
-        if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
+        let Ok(valid_addr) = validate_gen3_mmio_addr_for_soc(&ACTIVE_SOC, addr) else {
             return 0;
-        }
+        };
         // DEVIATION R9-1: Volatile MMIO read for bare-metal Gen3 HAL.
         // Approved by Jose Molina on 2026-12-13.
         // DEVIATION R9-2: Raw pointer cast to verified MMIO address.
         // Approved by Jose Molina on 2026-12-13.
         // JUSTIFICATION: Gen3 peripherals are memory-mapped at fixed addresses.
-        // SAFETY: `addr` is non-zero and 4-byte aligned from `ACTIVE_SOC`.
-        unsafe { core::ptr::read_volatile(addr as *const u32) }
+        // SAFETY: `Gen3VolatileBus` is module-private and
+        // `validate_gen3_mmio_addr_for_soc` verified `ACTIVE_SOC` is Gen3 and
+        // `valid_addr` is non-zero, 4-byte aligned, and inside the allowlist.
+        unsafe { core::ptr::read_volatile(valid_addr as *const u32) }
     }
 
     fn write_u32(&mut self, addr: u32, val: u32) {
-        if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
+        let Ok(valid_addr) = validate_gen3_mmio_addr_for_soc(&ACTIVE_SOC, addr) else {
             return;
-        }
+        };
         // DEVIATION R9-1: Volatile MMIO write for bare-metal Gen3 HAL.
         // Approved by Jose Molina on 2026-12-13.
         // DEVIATION R9-2: Raw pointer cast to verified MMIO address.
         // Approved by Jose Molina on 2026-12-13.
         // JUSTIFICATION: Gen3 peripherals are memory-mapped at fixed addresses.
-        // SAFETY: `addr` is non-zero and 4-byte aligned from `ACTIVE_SOC`.
-        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+        // SAFETY: `Gen3VolatileBus` is module-private and
+        // `validate_gen3_mmio_addr_for_soc` verified `ACTIVE_SOC` is Gen3 and
+        // `valid_addr` is non-zero, 4-byte aligned, and inside the allowlist.
+        unsafe { core::ptr::write_volatile(valid_addr as *mut u32, val) }
     }
 }
 
@@ -570,7 +696,7 @@ impl WdtMmio for Gen3WdtMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return 0;
         }
-        Gen3VolatileBus.read_u32(addr)
+        Gen3VolatileBus::new().read_u32(addr)
     }
 
     fn write_u32(&mut self, reg: WdtReg, val: u32) {
@@ -580,7 +706,7 @@ impl WdtMmio for Gen3WdtMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return;
         }
-        Gen3VolatileBus.write_u32(addr, val);
+        Gen3VolatileBus::new().write_u32(addr, val);
     }
 }
 
@@ -624,7 +750,7 @@ impl ClockMmio for Gen3ClockMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return 0;
         }
-        Gen3VolatileBus.read_u32(addr)
+        Gen3VolatileBus::new().read_u32(addr)
     }
 
     fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
@@ -634,7 +760,7 @@ impl ClockMmio for Gen3ClockMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return;
         }
-        Gen3VolatileBus.write_u32(addr, val);
+        Gen3VolatileBus::new().write_u32(addr, val);
     }
 }
 
@@ -678,7 +804,7 @@ impl GpioMmio for Gen3GpioMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return 0;
         }
-        Gen3VolatileBus.read_u32(addr)
+        Gen3VolatileBus::new().read_u32(addr)
     }
 
     fn write_u32(&mut self, reg: Gpio16WriteReg, val: u32) {
@@ -688,7 +814,7 @@ impl GpioMmio for Gen3GpioMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return;
         }
-        Gen3VolatileBus.write_u32(addr, val);
+        Gen3VolatileBus::new().write_u32(addr, val);
     }
 
     fn set_gpio16_out_high(&mut self) {
@@ -697,7 +823,7 @@ impl GpioMmio for Gen3GpioMmio {
         {
             return;
         }
-        Gen3VolatileBus.write_u32(ACTIVE_SOC.gpio_base + 0x0008, 1 << 16);
+        Gen3VolatileBus::new().write_u32(ACTIVE_SOC.gpio_base + 0x0008, 1 << 16);
     }
 
     fn set_gpio16_output_enable(&mut self) {
@@ -709,7 +835,7 @@ impl GpioMmio for Gen3GpioMmio {
         {
             return;
         }
-        Gen3VolatileBus.write_u32(ACTIVE_SOC.gpio_base + layout.enable_w1ts, 1 << 16);
+        Gen3VolatileBus::new().write_u32(ACTIVE_SOC.gpio_base + layout.enable_w1ts, 1 << 16);
     }
 
     fn read_gpio_level(&mut self, pin: u8) -> Option<bool> {
@@ -736,8 +862,9 @@ impl GpioMmio for Gen3GpioMmio {
         };
         let cfg = (1u32 << 12) | (1u32 << 9) | pull_bit;
         let mux_addr = ACTIVE_SOC.io_mux_base + 0x0004 + u32::from(pin) * 4;
-        Gen3VolatileBus.write_u32(ACTIVE_SOC.gpio_base + layout.enable_w1tc, 1u32 << pin);
-        Gen3VolatileBus.write_u32(mux_addr, cfg);
+        let mut bus = Gen3VolatileBus::new();
+        bus.write_u32(ACTIVE_SOC.gpio_base + layout.enable_w1tc, 1u32 << pin);
+        bus.write_u32(mux_addr, cfg);
         Ok(())
     }
 
@@ -749,9 +876,10 @@ impl GpioMmio for Gen3GpioMmio {
         if ensure(io_mux != 0 && func_in != 0, ()).is_err() || ensure(func_out != 0, ()).is_err() {
             return;
         }
-        Gen3VolatileBus.write_u32(io_mux, (1u32 << 12) | (1u32 << 9));
-        Gen3VolatileBus.write_u32(func_in, (1u32 << 7) | u32::from(pin));
-        Gen3VolatileBus.write_u32(func_out, sig_idx);
+        let mut bus = Gen3VolatileBus::new();
+        bus.write_u32(io_mux, (1u32 << 12) | (1u32 << 9));
+        bus.write_u32(func_in, (1u32 << 7) | u32::from(pin));
+        bus.write_u32(func_out, sig_idx);
     }
 }
 
@@ -767,8 +895,9 @@ impl Gen2Compat {
         if ensure(soc.gpio_base != 0, ()).is_err() || ensure(bit != 0, ()).is_err() {
             return None;
         }
-        Gen3VolatileBus.write_u32(soc.gpio_base + enable_w1tc_off, bit);
-        let sampled = Gen3VolatileBus.read_u32(soc.gpio_base + in_reg_off);
+        let mut bus = Gen3VolatileBus::new();
+        bus.write_u32(soc.gpio_base + enable_w1tc_off, bit);
+        let sampled = bus.read_u32(soc.gpio_base + in_reg_off);
         Some((sampled & bit) != 0)
     }
 }
@@ -864,10 +993,11 @@ impl CacheMaskControl for Gen3CacheMask {
         if ensure(pwr_reg != 0, ()).is_err() || ensure(l1_ctrl != 0, ()).is_err() {
             return;
         }
-        let pwr = Gen3VolatileBus.read_u32(pwr_reg);
-        Gen3VolatileBus.write_u32(pwr_reg, (pwr & !(1 << 1)) | (1 << 0) | (1 << 2));
-        let ctrl = Gen3VolatileBus.read_u32(l1_ctrl);
-        Gen3VolatileBus.write_u32(l1_ctrl, ctrl & !0x03);
+        let mut bus = Gen3VolatileBus::new();
+        let pwr = bus.read_u32(pwr_reg);
+        bus.write_u32(pwr_reg, (pwr & !(1 << 1)) | (1 << 0) | (1 << 2));
+        let ctrl = bus.read_u32(l1_ctrl);
+        bus.write_u32(l1_ctrl, ctrl & !0x03);
     }
 }
 
@@ -966,11 +1096,19 @@ mod tests {
             for reg in ClockReadReg::ALL {
                 if let Some(addr) = clock_read_addr_for_soc(&prof, reg) {
                     assert_not_esp32_mmio(addr);
+                    assert!(
+                        (0x6000_0000..0x6010_0000).contains(&addr),
+                        "Gen3 read address outside aperture: {addr:#010X}"
+                    );
                 }
             }
             for reg in ClockWriteReg::ALL {
                 if let Some(addr) = clock_write_addr_for_soc(&prof, reg) {
                     assert_not_esp32_mmio(addr);
+                    assert!(
+                        (0x6000_0000..0x6010_0000).contains(&addr),
+                        "Gen3 write address outside aperture: {addr:#010X}"
+                    );
                 }
             }
             for reg in Gpio16ReadReg::ALL {
@@ -1022,5 +1160,311 @@ mod tests {
         assert_eq!(c6_in, 0x6009_1000 + 0x0154 + 124 * 4);
         assert_eq!(c6_out, 0x6009_1000 + 0x0554 + 5 * 4);
         assert_eq!(c6_sig, 124);
+    }
+
+    #[test]
+    fn gen3_clock_addrs_reject_zero_timg0_unaligned_overflow_and_out_of_aperture() {
+        let mut zero_timg0 = ESP32C6_PROFILE;
+        zero_timg0.timg0_base = 0;
+        assert_eq!(
+            clock_read_addr_for_soc(&zero_timg0, ClockReadReg::Timg0RtcCaliCfg),
+            None
+        );
+        assert_eq!(
+            clock_read_addr_for_soc(&zero_timg0, ClockReadReg::Timg0RtcCaliCfg1),
+            None
+        );
+        assert_eq!(
+            clock_write_addr_for_soc(&zero_timg0, ClockWriteReg::Timg0RtcCaliCfg),
+            None
+        );
+        assert_eq!(
+            clock_read_addr_for_soc(&zero_timg0, ClockReadReg::Uart0Status),
+            None
+        );
+
+        for bad_base in [
+            0x3FF5_F000,
+            0x5000_0000,
+            0x6000_8002,
+            0x600F_FFC0,
+            0x6010_0000,
+            u32::MAX - 4,
+        ] {
+            let mut bad_timg0 = ESP32C5_PROFILE;
+            bad_timg0.timg0_base = bad_base;
+            assert_eq!(
+                clock_read_addr_for_soc(&bad_timg0, ClockReadReg::Timg0RtcCaliCfg),
+                None
+            );
+            assert_eq!(
+                clock_read_addr_for_soc(&bad_timg0, ClockReadReg::Timg0RtcCaliCfg1),
+                None
+            );
+            assert_eq!(
+                clock_write_addr_for_soc(&bad_timg0, ClockWriteReg::Timg0RtcCaliCfg),
+                None
+            );
+        }
+
+        let mut bad_uart = ESP32H2_PROFILE;
+        bad_uart.uart0_base = 0x600F_FFF0;
+        assert_eq!(
+            clock_read_addr_for_soc(&bad_uart, ClockReadReg::Uart0Status),
+            None
+        );
+        assert_eq!(
+            clock_write_addr_for_soc(&bad_uart, ClockWriteReg::Uart0Clkdiv),
+            None
+        );
+
+        let mut bad_spi0 = ESP32C6_PROFILE;
+        bad_spi0.spi0_base = 0x600F_FFF8;
+        assert_eq!(
+            clock_read_addr_for_soc(&bad_spi0, ClockReadReg::Spi0Ctrl),
+            None
+        );
+        assert_eq!(
+            clock_write_addr_for_soc(&bad_spi0, ClockWriteReg::Spi0Ctrl),
+            None
+        );
+
+        let mut bad_pcr = ESP32C5_PROFILE;
+        bad_pcr.sys_clk_base = 0x600F_FF00;
+        assert_eq!(
+            clock_read_addr_for_soc(&bad_pcr, ClockReadReg::RtcCntlClkConf),
+            None
+        );
+        assert_eq!(
+            clock_write_addr_for_soc(&bad_pcr, ClockWriteReg::DportCpuPerConf),
+            None
+        );
+
+        for prof in [ESP32C5_PROFILE, ESP32C6_PROFILE, ESP32H2_PROFILE] {
+            assert_eq!(
+                clock_read_addr_for_soc(&prof, ClockReadReg::Timg0RtcCaliCfg),
+                Some(prof.timg0_base + 0x0068)
+            );
+            assert_eq!(
+                clock_read_addr_for_soc(&prof, ClockReadReg::Timg0RtcCaliCfg1),
+                Some(prof.timg0_base + 0x006C)
+            );
+            assert_eq!(
+                clock_write_addr_for_soc(&prof, ClockWriteReg::Timg0RtcCaliCfg),
+                Some(prof.timg0_base + 0x0068)
+            );
+        }
+    }
+
+    struct CountingGen3Bus {
+        write_count: usize,
+        last_idx: u32,
+        last_val: u32,
+    }
+
+    impl CountingGen3Bus {
+        fn new() -> Self {
+            Self {
+                write_count: 0,
+                last_idx: 0,
+                last_val: 0,
+            }
+        }
+    }
+
+    impl Gen3MmioBus for CountingGen3Bus {
+        fn read_u32(&self, _addr: u32) -> u32 {
+            0
+        }
+
+        fn write_u32(&mut self, addr: u32, val: u32) {
+            self.write_count += 1;
+            if addr.ends_with_idx_off() {
+                self.last_idx = val;
+            } else {
+                self.last_val = val;
+            }
+        }
+    }
+
+    trait MmuAddrHelper {
+        fn ends_with_idx_off(self) -> bool;
+    }
+
+    impl MmuAddrHelper for u32 {
+        fn ends_with_idx_off(self) -> bool {
+            (self & 0x0FFF) == SPI_MEM_MMU_ITEM_INDEX_OFF
+        }
+    }
+
+    #[test]
+    fn gen3_map_cache_window_rejects_invalid_page_size_spi0_vaddr_slot_and_phys_bounds() {
+        let mut zero_page = ESP32C6_PROFILE;
+        zero_page.mmu_page_size = 0;
+        let mut hal_zero_page = Gen3PmuLpHal::new(MockGen3Bus::new(), zero_page).expect("gen3");
+        assert!(hal_zero_page.map_cache_window(0, 0, 1).is_err());
+
+        for bad_spi0 in [0, 0x6000_2002, u32::MAX - 0x100] {
+            let mut bad_prof = ESP32C5_PROFILE;
+            bad_prof.spi0_base = bad_spi0;
+            let mut hal = Gen3PmuLpHal::new(MockGen3Bus::new(), bad_prof).expect("gen3");
+            assert!(hal.map_cache_window(0x4200_0000, 0, 1).is_err());
+        }
+
+        for prof in [ESP32C5_PROFILE, ESP32C6_PROFILE, ESP32H2_PROFILE] {
+            let mut hal = Gen3PmuLpHal::new(MockGen3Bus::new(), prof).expect("gen3");
+            assert!(hal.map_cache_window(0x41FF_0000, 0, 1).is_err());
+            assert!(hal.map_cache_window(prof.drom0_end, 0, 1).is_err());
+            assert!(hal
+                .map_cache_window(prof.drom0_end - prof.mmu_page_size, 0, 2)
+                .is_err());
+            assert!(hal
+                .map_cache_window(prof.drom0_start + prof.mmu_page_size, 0, 512)
+                .is_err());
+            assert!(hal
+                .map_cache_window(
+                    prof.drom0_start,
+                    prof.max_xip_flash_bytes - prof.mmu_page_size,
+                    2
+                )
+                .is_err());
+            assert!(hal
+                .map_cache_window(prof.drom0_start, prof.max_xip_flash_bytes, 1)
+                .is_err());
+        }
+
+        let mut c5_wide_flash = ESP32C5_PROFILE;
+        c5_wide_flash.max_xip_flash_bytes = 128 * 1024 * 1024;
+        let mut hal_c5_wide = Gen3PmuLpHal::new(MockGen3Bus::new(), c5_wide_flash).expect("c5");
+        assert!(hal_c5_wide
+            .map_cache_window(0x4200_0000, 1024 * c5_wide_flash.mmu_page_size, 1)
+            .is_err());
+        assert!(hal_c5_wide
+            .map_cache_window(0x4200_0000, 1023 * c5_wide_flash.mmu_page_size, 2)
+            .is_err());
+
+        let mut c6_wide_flash = ESP32C6_PROFILE;
+        c6_wide_flash.max_xip_flash_bytes = 32 * 1024 * 1024;
+        let mut hal_c6_wide = Gen3PmuLpHal::new(MockGen3Bus::new(), c6_wide_flash).expect("c6");
+        assert!(hal_c6_wide
+            .map_cache_window(0x4200_0000, 512 * c6_wide_flash.mmu_page_size, 1)
+            .is_err());
+        assert!(hal_c6_wide
+            .map_cache_window(0x4200_0000, 511 * c6_wide_flash.mmu_page_size, 2)
+            .is_err());
+    }
+
+    #[test]
+    fn gen3_map_cache_window_accepts_max_valid_boundaries() {
+        let mut hal_c5 = Gen3PmuLpHal::new(CountingGen3Bus::new(), ESP32C5_PROFILE).expect("c5");
+        hal_c5
+            .map_cache_window(0x4200_0000, 0, 512)
+            .expect("c5 512 pages");
+        let bus_c5 = hal_c5.into_bus();
+        assert_eq!(bus_c5.write_count, 1024);
+        assert_eq!(bus_c5.last_idx, 511);
+        assert_eq!(bus_c5.last_val, (1 << 10) | 511);
+
+        let mut hal_c6 = Gen3PmuLpHal::new(CountingGen3Bus::new(), ESP32C6_PROFILE).expect("c6");
+        hal_c6
+            .map_cache_window(0x42FF_8000, 511 * 32_768, 1)
+            .expect("c6 last page");
+        let bus_c6 = hal_c6.into_bus();
+        assert_eq!(bus_c6.write_count, 2);
+        assert_eq!(bus_c6.last_idx, 511);
+        assert_eq!(bus_c6.last_val, (1 << 9) | 511);
+
+        let mut hal_h2 = Gen3PmuLpHal::new(CountingGen3Bus::new(), ESP32H2_PROFILE).expect("h2");
+        hal_h2
+            .map_cache_window(0x4200_0000, 0, 256)
+            .expect("h2 256 pages");
+        let bus_h2 = hal_h2.into_bus();
+        assert_eq!(bus_h2.write_count, 512);
+        assert_eq!(bus_h2.last_idx, 255);
+        assert_eq!(bus_h2.last_val, (1 << 9) | 255);
+    }
+
+    #[test]
+    fn gen3_mmio_allowlist_accepts_expected_and_rejects_arbitrary_addresses() {
+        use crate::soc::ESP32C3_PROFILE;
+        use crate::soc::ESP32P4_PROFILE;
+        use crate::soc::ESP32S3_PROFILE;
+        use crate::soc::ESP32_PROFILE;
+
+        for prof in [ESP32C5_PROFILE, ESP32C6_PROFILE, ESP32H2_PROFILE] {
+            for reg in WdtReg::ALL {
+                if let Some(addr) = wdt_reg_addr_for_soc(&prof, reg) {
+                    assert!(validate_gen3_mmio_addr_for_soc(&prof, addr).is_ok());
+                }
+            }
+            for reg in ClockReadReg::ALL {
+                if let Some(addr) = clock_read_addr_for_soc(&prof, reg) {
+                    assert!(validate_gen3_mmio_addr_for_soc(&prof, addr).is_ok());
+                }
+            }
+            for reg in ClockWriteReg::ALL {
+                if let Some(addr) = clock_write_addr_for_soc(&prof, reg) {
+                    assert!(validate_gen3_mmio_addr_for_soc(&prof, addr).is_ok());
+                }
+            }
+            for reg in Gpio16ReadReg::ALL {
+                if let Some(addr) = gpio_read_addr_for_soc(&prof, reg) {
+                    assert!(validate_gen3_mmio_addr_for_soc(&prof, addr).is_ok());
+                }
+            }
+            for reg in Gpio16WriteReg::ALL {
+                if let Some(addr) = gpio_write_addr_for_soc(&prof, reg) {
+                    assert!(validate_gen3_mmio_addr_for_soc(&prof, addr).is_ok());
+                }
+            }
+            let (io_mux, func_in, func_out, _) = gpio_wp_addrs_for_soc(&prof, 5).expect("wp");
+            assert!(validate_gen3_mmio_addr_for_soc(&prof, io_mux).is_ok());
+            assert!(validate_gen3_mmio_addr_for_soc(&prof, func_in).is_ok());
+            assert!(validate_gen3_mmio_addr_for_soc(&prof, func_out).is_ok());
+            let (pwr, l1) = gen3_unmask_ops(&prof).expect("unmask");
+            assert!(validate_gen3_mmio_addr_for_soc(&prof, pwr).is_ok());
+            assert!(validate_gen3_mmio_addr_for_soc(&prof, l1).is_ok());
+
+            let rejected = [
+                0,
+                prof.spi0_base + 1,
+                prof.spi0_base + 2,
+                LP_AON_STORE0_ADDR + 1,
+                0x3FF4_8000,
+                0x4080_0000,
+                0x5000_0000,
+                0x5FFF_FFFC,
+                0x6000_4000,
+                0x6008_0000,
+                prof.spi0_base + 0x0400,
+                prof.gpio_base + 0x1000,
+                prof.rtc_cntl_base + 0x0400,
+                LP_AON_STORE0_ADDR + 4,
+                LP_ANA_BOD_MODE0_CNTL_ADDR + 4,
+                0x6010_0000,
+            ];
+            for bad in rejected {
+                assert!(
+                    validate_gen3_mmio_addr_for_soc(&prof, bad).is_err(),
+                    "expected {bad:#010X} to be rejected on {}",
+                    prof.name
+                );
+            }
+        }
+
+        for non_gen3 in [
+            ESP32_PROFILE,
+            ESP32S3_PROFILE,
+            ESP32C3_PROFILE,
+            ESP32P4_PROFILE,
+        ] {
+            assert!(validate_gen3_mmio_addr_for_soc(&non_gen3, LP_AON_STORE0_ADDR).is_err());
+        }
+
+        if ACTIVE_SOC.hal_gen != HalGeneration::Gen3PmuLp {
+            let mut bus = Gen3VolatileBus::new();
+            assert_eq!(bus.read_u32(LP_AON_STORE0_ADDR), 0);
+            bus.write_u32(LP_AON_STORE0_ADDR, 0xA55A_0001);
+        }
     }
 }

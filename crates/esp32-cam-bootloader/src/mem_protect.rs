@@ -26,25 +26,74 @@ pub struct MpuRegion {
     pub attr: MpuRegionAttr,
 }
 
-/// Default ESP32/RISC-V bootloader protection table: null page, Mask ROM
-/// read-only guard, and unmapped high-aperture trap.
-pub const BOOTLOADER_PROTECT_REGIONS: [MpuRegion; 3] = [
+const fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+const fn unmapped_high_start(soc: &SocProfile) -> u32 {
+    let mut start = match soc.family {
+        // ESP32-P4 peripherals and LP SRAM occupy 0x5000_0000..0x5020_0000.
+        SocFamily::Esp32P4 => 0x5020_0000,
+        _ => 0x5000_0000,
+    };
+    if let Some((lo, hi)) = soc.rtc_fast_iram {
+        if lo >= 0x5000_0000 && hi <= 0x6000_0000 {
+            start = max_u32(start, hi);
+        }
+    }
+    if let Some((lo, hi)) = soc.rtc_slow_ram {
+        if lo >= 0x5000_0000 && hi <= 0x6000_0000 {
+            start = max_u32(start, hi);
+        }
+    }
+    start
+}
+
+const fn rom_region(soc: &SocProfile) -> MpuRegion {
+    let (base, size) = match soc.family {
+        SocFamily::Esp32P4 => (0x4FC0_0000, 0x0004_0000),
+        SocFamily::Esp32S2 => (0x4000_0000, 0x0002_0000),
+        SocFamily::Esp32 => (0x4000_0000, 0x0007_0000),
+        _ => (0x4000_0000, 0x0008_0000),
+    };
     MpuRegion {
-        base: 0x0000_0000,
-        size: 0x0000_1000,
-        attr: MpuRegionAttr::NoAccess,
-    },
-    MpuRegion {
-        base: 0x4000_0000,
-        size: 0x0007_0000,
+        base,
+        size,
         attr: MpuRegionAttr::ReadOnly,
-    },
-    MpuRegion {
-        base: 0x5000_0000,
-        size: 0x1000_0000,
-        attr: MpuRegionAttr::NoAccess,
-    },
-];
+    }
+}
+
+/// Derives the 3-entry bootloader memory protection table for `soc`,
+/// matching its Mask ROM aperture and excluding active RTC/LP RAM and
+/// peripheral MMIO windows from the unmapped `NoAccess` trap.
+#[must_use]
+pub const fn protect_regions_for_soc(soc: &SocProfile) -> [MpuRegion; 3] {
+    let high_start = unmapped_high_start(soc);
+    let high_size = 0x6000_0000u32.saturating_sub(high_start);
+    [
+        MpuRegion {
+            base: 0x0000_0000,
+            size: 0x0000_1000,
+            attr: MpuRegionAttr::NoAccess,
+        },
+        rom_region(soc),
+        MpuRegion {
+            base: high_start,
+            size: high_size,
+            attr: MpuRegionAttr::NoAccess,
+        },
+    ]
+}
+
+/// Active-`SoC` bootloader protection table: null page, Mask ROM
+/// read-only guard, and unmapped high-aperture trap excluding RTC/LP RAM
+/// and peripheral MMIO windows.
+pub const BOOTLOADER_PROTECT_REGIONS: [MpuRegion; 3] =
+    protect_regions_for_soc(&crate::soc::ACTIVE_SOC);
 
 /// Target TLB cache attribute operation for Xtensa 512 MiB region protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,14 +177,18 @@ pub const PMP_OFF: u8 = 0x00;
 pub const PMP_TOR: u8 = 0x08;
 /// RISC-V PMP Naturally-Aligned Power-of-Two mode (`NAPOT`).
 pub const PMP_NAPOT: u8 = 0x18;
-/// RISC-V PMP lock bit (`L`, always cleared in bootloader builds).
+/// RISC-V PMP lock bit (`L`, enforces entry permissions in M-mode and locks until reset).
 pub const PMP_L: u8 = 0x80;
 
 /// Bitmask covering all four `PMP_L` lock bits inside a 32-bit `pmpcfg` CSR.
 const PMP_LOCK_WORD_MASK: u32 = 0x8080_8080;
 
+/// Bitmask covering the `PMP_L` lock bits for entries `4..=6` inside `pmpcfg1`.
+const PMP_CFG1_UNLOCKED_SLOTS_MASK: u32 = 0x0080_8080;
+
 /// Pre-encoded 8-entry RISC-V PMP CSR register image (`pmpaddr0..7`,
-/// `pmpcfg0..1`) with `PMP_L = 0` so the application can lock entries later.
+/// `pmpcfg0..1`) with `PMP_L` set on invariant `NoAccess` trap entries and
+/// remaining slots left unlocked (`PMP_L = 0`) for the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiscvPmpPlan {
     /// Values written to `pmpaddr0` through `pmpaddr7`.
@@ -229,10 +282,24 @@ fn align_up_4k(addr: u32) -> Result<u32, BootError> {
 }
 
 fn pack_pmp_plan(pmpaddr: [u32; 8], cfg: [u8; 8]) -> Result<RiscvPmpPlan, BootError> {
+    const PMP_PERM_MASK: u8 = PMP_R | PMP_W | PMP_X;
     let pmpcfg0 = u32::from_le_bytes([cfg[0], cfg[1], cfg[2], cfg[3]]);
     let pmpcfg1 = u32::from_le_bytes([cfg[4], cfg[5], cfg[6], cfg[7]]);
-    ensure((pmpcfg0 & PMP_LOCK_WORD_MASK) == 0, BootError::HardwareInit)?;
-    ensure((pmpcfg1 & PMP_LOCK_WORD_MASK) == 0, BootError::HardwareInit)?;
+    // Entry 0 (null-page guard) must lock NoAccess; entries 1..=3 remain unlocked.
+    ensure(
+        (pmpcfg0 & PMP_LOCK_WORD_MASK) == u32::from(PMP_L),
+        BootError::HardwareInit,
+    )?;
+    ensure((cfg[0] & PMP_PERM_MASK) == 0, BootError::HardwareInit)?;
+    // Entries 4..=6 remain unlocked; if entry 7 is locked it must be NoAccess.
+    ensure(
+        (pmpcfg1 & PMP_CFG1_UNLOCKED_SLOTS_MASK) == 0,
+        BootError::HardwareInit,
+    )?;
+    ensure(
+        (cfg[7] & PMP_L) == 0 || (cfg[7] & PMP_PERM_MASK) == 0,
+        BootError::HardwareInit,
+    )?;
     Ok(RiscvPmpPlan {
         pmpaddr,
         pmpcfg0,
@@ -277,7 +344,7 @@ fn build_split_sram_pmp_plan(soc: &SocProfile) -> Result<RiscvPmpPlan, BootError
         pmp_napot_addr(0x6000_0000, 0x0010_0000)?,
     ];
     let cfg = [
-        PMP_NAPOT,
+        PMP_L | PMP_NAPOT,
         PMP_NAPOT | PMP_R,
         PMP_NAPOT | PMP_R | PMP_X,
         PMP_OFF,
@@ -329,20 +396,21 @@ fn build_unified_sram_pmp_plan(soc: &SocProfile) -> Result<RiscvPmpPlan, BootErr
         pmp_napot_addr(0x8000_0000, 0x8000_0000)?,
     ];
     let cfg = [
-        PMP_NAPOT,
+        PMP_L | PMP_NAPOT,
         PMP_NAPOT | PMP_R | PMP_X,
         PMP_NAPOT | PMP_R | PMP_X,
         PMP_OFF,
         PMP_TOR | PMP_R | PMP_W | PMP_X,
         PMP_NAPOT | PMP_R | PMP_W | PMP_X,
         PMP_NAPOT | PMP_R | PMP_W,
-        PMP_NAPOT,
+        PMP_L | PMP_NAPOT,
     ];
     pack_pmp_plan(pmpaddr, cfg)
 }
 
-/// Computes the non-locked (`PMP_L = 0`) 8-entry RISC-V PMP CSR configuration
-/// derived from `soc`.
+/// Computes the 8-entry RISC-V PMP CSR configuration derived from `soc`,
+/// locking invariant `NoAccess` trap entries (`PMP_L`) while leaving
+/// remaining slots unlocked for the application.
 ///
 /// # Errors
 /// Returns `BootError::HardwareInit` if `soc` is not a RISC-V `SoC` or any
@@ -418,18 +486,20 @@ fn apply_arch_region_protection() -> Result<usize, BootError> {
 fn apply_arch_region_protection() -> Result<usize, BootError> {
     let plan = compute_riscv_pmp_plan(&crate::soc::ACTIVE_SOC)?;
     ensure(
-        (plan.pmpcfg0 & PMP_LOCK_WORD_MASK) == 0,
+        (plan.pmpcfg0 & PMP_LOCK_WORD_MASK) == u32::from(PMP_L),
         BootError::HardwareInit,
     )?;
     ensure(
-        (plan.pmpcfg1 & PMP_LOCK_WORD_MASK) == 0,
+        (plan.pmpcfg1 & PMP_CFG1_UNLOCKED_SLOTS_MASK) == 0,
         BootError::HardwareInit,
     )?;
     // DEVIATION R9-1: Programming RISC-V PMP CSRs requires inline assembly.
     // Approved by Jose Molina on 2026-12-13.
     // JUSTIFICATION: RISC-V PMP CSRs require csrw inline assembly.
-    // SAFETY: All entries are validated non-locked (PMP_L = 0) against
-    // ACTIVE_SOC bounds so bootloader RAM/ROM/MMIO remain accessible.
+    // SAFETY: Invariant NoAccess trap entries (null page and unmapped high
+    // aperture on unified SRAM) set PMP_L while remaining slots stay unlocked
+    // (PMP_L = 0) against ACTIVE_SOC bounds so bootloader RAM/ROM/MMIO remain
+    // accessible.
     unsafe {
         core::arch::asm!(
             "csrw pmpaddr0, {a0}",
@@ -558,6 +628,101 @@ mod tests {
         assert_eq!(target_ops.applied_count, 3);
     }
 
+    fn ranges_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+        a_start < b_end && b_start < a_end
+    }
+
+    #[test]
+    fn test_protect_regions_for_all_socs_exclude_rtc_periph_and_match_rom() {
+        let all_socs = [
+            &ESP32_PROFILE,
+            &ESP32S2_PROFILE,
+            &ESP32S3_PROFILE,
+            &ESP32C2_PROFILE,
+            &ESP32C3_PROFILE,
+            &ESP32C5_PROFILE,
+            &ESP32C6_PROFILE,
+            &ESP32H2_PROFILE,
+            &ESP32P4_PROFILE,
+        ];
+        for soc in all_socs {
+            let regions = protect_regions_for_soc(soc);
+            assert_eq!(validate_region_table(&regions), Ok(()), "soc {}", soc.name);
+            assert_eq!(regions[0].base, 0x0000_0000);
+            assert_eq!(regions[0].attr, MpuRegionAttr::NoAccess);
+
+            let rom = regions[1];
+            assert_eq!(rom.attr, MpuRegionAttr::ReadOnly, "soc {}", soc.name);
+            let rom_end = rom.base + rom.size;
+            assert!(
+                soc.rom_ets_printf >= rom.base && soc.rom_ets_printf < rom_end,
+                "soc {} rom_ets_printf outside ROM region",
+                soc.name
+            );
+            assert!(
+                !ranges_overlap(rom.base, rom_end, soc.drom0_start, soc.drom0_end),
+                "soc {} ROM overlaps drom0",
+                soc.name
+            );
+            assert!(
+                !ranges_overlap(rom.base, rom_end, soc.app_iram.0, soc.app_iram.1),
+                "soc {} ROM overlaps app_iram",
+                soc.name
+            );
+
+            let high = regions[2];
+            assert_eq!(high.attr, MpuRegionAttr::NoAccess, "soc {}", soc.name);
+            let high_end = high.base + high.size;
+            if let Some((lo, hi)) = soc.rtc_fast_iram {
+                assert!(
+                    !ranges_overlap(high.base, high_end, lo, hi),
+                    "soc {} NoAccess overlaps rtc_fast_iram",
+                    soc.name
+                );
+            }
+            if let Some((lo, hi)) = soc.rtc_slow_ram {
+                assert!(
+                    !ranges_overlap(high.base, high_end, lo, hi),
+                    "soc {} NoAccess overlaps rtc_slow_ram",
+                    soc.name
+                );
+            }
+            for periph in [
+                soc.uart0_base,
+                soc.uart1_base,
+                soc.usb_jtag_base,
+                soc.rng_data_reg,
+                soc.spi0_base,
+                soc.spi1_base,
+                soc.gpio_base,
+                soc.io_mux_base,
+                soc.rtc_cntl_base,
+                soc.timg0_base,
+                soc.timg1_base,
+                soc.efuse_base,
+                soc.sha_base,
+                soc.rsa_base,
+                soc.ecc_base,
+                soc.cache_mmu_base,
+                soc.mmu_table_base,
+                soc.sys_clk_base,
+            ] {
+                if periph != 0 {
+                    assert!(
+                        periph < high.base || periph >= high_end,
+                        "soc {} NoAccess overlaps peripheral {:#x}",
+                        soc.name,
+                        periph
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            BOOTLOADER_PROTECT_REGIONS,
+            protect_regions_for_soc(&crate::soc::ACTIVE_SOC)
+        );
+    }
+
     #[test]
     fn test_xtensa_region_table_matches_esp_idf() {
         assert_eq!(
@@ -597,12 +762,35 @@ mod tests {
         for soc in riscv_socs {
             let plan = compute_riscv_pmp_plan(soc).expect("RISC-V PMP plan must succeed");
             assert_eq!(plan.entry_count(), 8);
-            // Bootloader builds must never set PMP_L so the app can lock later.
-            assert_eq!(plan.pmpcfg0 & PMP_LOCK_WORD_MASK, 0, "soc {}", soc.name);
-            assert_eq!(plan.pmpcfg1 & PMP_LOCK_WORD_MASK, 0, "soc {}", soc.name);
-            // Entry 0 is always the 4 KiB null-page NoAccess NAPOT guard.
+            // Entry 0 (null-page guard) must lock M-mode; entries 1..=6 stay unlocked.
+            assert_eq!(
+                plan.pmpcfg0 & PMP_LOCK_WORD_MASK,
+                u32::from(PMP_L),
+                "soc {}",
+                soc.name
+            );
+            assert_eq!(
+                plan.pmpcfg1 & PMP_CFG1_UNLOCKED_SLOTS_MASK,
+                0,
+                "soc {}",
+                soc.name
+            );
+            // Entry 0 is always the locked 4 KiB null-page NoAccess NAPOT guard.
             assert_eq!(plan.pmpaddr[0], 0x01FF, "soc {}", soc.name);
-            assert_eq!((plan.pmpcfg0 & 0xFF) as u8, PMP_NAPOT, "soc {}", soc.name);
+            assert_eq!(
+                (plan.pmpcfg0 & 0xFF) as u8,
+                PMP_L | PMP_NAPOT,
+                "soc {}",
+                soc.name
+            );
+            // Entry 7 is locked NoAccess high-aperture trap on unified-SRAM SoCs.
+            let cfg7 = ((plan.pmpcfg1 >> 24) & 0xFF) as u8;
+            if soc.app_dram == soc.app_iram {
+                assert_eq!(cfg7, PMP_L | PMP_NAPOT, "soc {}", soc.name);
+                assert_eq!(plan.pmpaddr[7], 0x2FFF_FFFF, "soc {}", soc.name);
+            } else {
+                assert_eq!(cfg7, PMP_NAPOT | PMP_R | PMP_W, "soc {}", soc.name);
+            }
             // Entry 4 is TOR top-of-range over SRAM with R|W (and X on unified SRAM).
             assert!(plan.pmpaddr[4] > plan.pmpaddr[3], "soc {}", soc.name);
             let cfg4 = (plan.pmpcfg1 & 0xFF) as u8;
@@ -629,5 +817,49 @@ mod tests {
         assert_eq!(pmp_tor_addr(0x4080_0000), Ok(0x1020_0000));
         assert_eq!(pmp_tor_addr(0x0000_0000), Err(BootError::HardwareInit));
         assert_eq!(pmp_tor_addr(0x4080_0002), Err(BootError::HardwareInit));
+    }
+
+    #[test]
+    fn test_pack_pmp_plan_enforces_lock_invariants() {
+        let addrs = [0x01FF, 0, 0, 0, 0, 0, 0, 0x2FFF_FFFF];
+        let valid = [
+            PMP_L | PMP_NAPOT,
+            PMP_NAPOT | PMP_R,
+            PMP_OFF,
+            PMP_OFF,
+            PMP_OFF,
+            PMP_OFF,
+            PMP_OFF,
+            PMP_L | PMP_NAPOT,
+        ];
+        assert!(pack_pmp_plan(addrs, valid).is_ok());
+
+        let mut unlocked_null = valid;
+        unlocked_null[0] = PMP_NAPOT;
+        assert_eq!(
+            pack_pmp_plan(addrs, unlocked_null),
+            Err(BootError::HardwareInit)
+        );
+
+        let mut permissive_locked_null = valid;
+        permissive_locked_null[0] = PMP_L | PMP_NAPOT | PMP_R;
+        assert_eq!(
+            pack_pmp_plan(addrs, permissive_locked_null),
+            Err(BootError::HardwareInit)
+        );
+
+        let mut locked_mid_slot = valid;
+        locked_mid_slot[4] = PMP_L | PMP_TOR;
+        assert_eq!(
+            pack_pmp_plan(addrs, locked_mid_slot),
+            Err(BootError::HardwareInit)
+        );
+
+        let mut permissive_locked_high = valid;
+        permissive_locked_high[7] = PMP_L | PMP_NAPOT | PMP_R | PMP_W;
+        assert_eq!(
+            pack_pmp_plan(addrs, permissive_locked_high),
+            Err(BootError::HardwareInit)
+        );
     }
 }

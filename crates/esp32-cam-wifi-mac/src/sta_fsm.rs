@@ -1433,6 +1433,18 @@ impl StaMacCore {
             .current_data_rate_clamped(self.selected_supported_rates_mask())
     }
 
+    /// Returns the count of STA data frames acknowledged at the primary PHY rate.
+    #[must_use]
+    pub const fn data_tx_primary_ok(&self) -> u32 {
+        self.data_tx_primary_ok
+    }
+
+    /// Returns the count of STA data frames acknowledged after fallback retries.
+    #[must_use]
+    pub const fn data_tx_fallback_ok(&self) -> u32 {
+        self.data_tx_fallback_ok
+    }
+
     /// Sets the 802.11 power save mode.
     pub fn set_power_save_mode(&mut self, mode: PowerSaveMode) {
         self.ps.set_mode(mode);

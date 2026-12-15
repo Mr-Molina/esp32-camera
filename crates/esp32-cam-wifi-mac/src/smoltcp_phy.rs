@@ -398,7 +398,7 @@ fn drop_tx_token_with_scratch<R, F: FnOnce(&mut [u8]) -> R>(len: usize, f: F) ->
 
 /// Timeout per asynchronous STA data TX rate attempt (`Rate11mL`, `Rate11mS`,
 /// `Rate6m`) before aborting and stepping down the rate inside `poll()`.
-const ASYNC_TX_ATTEMPT_TIMEOUT_MS: u64 = 50;
+const ASYNC_TX_ATTEMPT_TIMEOUT_MS: u64 = 15;
 
 /// Hardware `rx_state` (`-0x0b` in `wdev.o`: `wDev_ProcessRxSucData`) emitted
 /// when an encrypted MPDU passes through for software crypto decryption.

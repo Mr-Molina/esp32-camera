@@ -32,7 +32,7 @@
 
 use crate::rom_boundary::{
     AlignedBounce64, EfuseControl, FlashError, FlashIo, RevokePolicy, SecureBootMode,
-    MAX_ROM_FLASH_SIZE,
+    BOOTLOADER_REGION_SIZE, FLASH_SECTOR_SIZE_U32, MAX_ROM_FLASH_SIZE,
 };
 use crate::secure_boot::{
     verify_v2_signature_sector_for_span, verify_v2_signature_sector_slots_for_span, RsaModExp,
@@ -98,6 +98,12 @@ pub const OTADATA_MIN_SIZE: u32 = 0x2000;
 
 /// Maximum number of 32-byte entries in the partition table region.
 const MAX_PARTITION_ENTRIES: usize = PARTITION_TABLE_MAX_BYTES / 32;
+
+/// Maximum supported custom partition table flash offset (`0x20000`).
+const MAX_PARTITION_TABLE_OFFSET: u32 = 0x2_0000;
+
+/// Maximum number of reserved flash-encryption journal sectors below `table_offset`.
+const MAX_JOURNAL_SECTORS: u8 = 2;
 
 /// Returns `true` if at most one partition of this `(type, subtype)` may
 /// exist: every app subtype and the `otadata` data subtype.
@@ -328,6 +334,9 @@ const MD5_S: [u32; 64] = [
     21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
 ];
 
+/// Maximum 64-byte block iterations per [`Md5Hasher::update`] call (4 MiB).
+const MAX_MD5_UPDATE_CHUNKS: usize = 65_536;
+
 /// Stack-only RFC 1321 MD5 streaming state hasher.
 #[derive(Debug, Clone)]
 pub struct Md5Hasher {
@@ -350,8 +359,18 @@ impl Md5Hasher {
     }
 
     /// Feeds a chunk of bytes into the hasher.
-    pub fn update(&mut self, mut data: &[u8]) {
-        while !data.is_empty() {
+    pub fn update(&mut self, data: &[u8]) {
+        let _ = self.try_update(data);
+    }
+
+    /// Feeds a chunk of bytes into the hasher, returning an error if `data`
+    /// exceeds [`MAX_MD5_UPDATE_CHUNKS`] iterations or the buffer invariant is violated.
+    fn try_update(&mut self, mut data: &[u8]) -> Result<(), PartitionError> {
+        crate::soc::ensure(self.buf_len < 64, PartitionError::InvalidTable)?;
+        for _ in 0..MAX_MD5_UPDATE_CHUNKS {
+            if data.is_empty() {
+                break;
+            }
             let available = 64 - self.buf_len;
             let take = if data.len() < available {
                 data.len()
@@ -373,6 +392,8 @@ impl Md5Hasher {
                 self.buf_len = 0;
             }
         }
+        crate::soc::ensure(data.is_empty(), PartitionError::InvalidTable)?;
+        Ok(())
     }
 
     /// Finalizes hashing and returns the 16-byte MD5 digest.
@@ -487,6 +508,15 @@ fn process_partition_entries<F: FlashIo>(
     table_offset: u32,
     layout: &mut PartitionLayout,
 ) -> Result<(bool, bool, usize), PartitionError> {
+    crate::soc::ensure(
+        flash_capacity > 0 && flash_capacity <= MAX_ROM_FLASH_SIZE,
+        PartitionError::InvalidTable,
+    )?;
+    crate::soc::ensure(
+        table_offset.is_multiple_of(FLASH_SECTOR_SIZE_U32)
+            && table_offset >= PARTITION_TABLE_OFFSET,
+        PartitionError::InvalidTable,
+    )?;
     let mut bounce = AlignedBounce64::new();
     let mut md5 = Md5Hasher::new();
     let mut app_found = false;
@@ -494,7 +524,10 @@ fn process_partition_entries<F: FlashIo>(
     let mut spans = [(0u32, 0u32); MAX_PARTITION_ENTRIES];
     let mut seen_types = [(0u8, 0u8); MAX_PARTITION_ENTRIES];
     let mut span_count = 0usize;
-    let min_part_offset = table_offset.saturating_add(0x1000);
+    let post_table_floor = table_offset
+        .checked_add(FLASH_SECTOR_SIZE_U32)
+        .ok_or(PartitionError::InvalidTable)?;
+    let min_part_offset = post_table_floor.max(MIN_PARTITION_OFFSET);
     for idx in 0..MAX_PARTITION_ENTRIES {
         let entry_buf = read_partition_entry_at(flash, &mut bounce, table_offset, idx)?;
         if is_md5_trailer(entry_buf) {
@@ -539,6 +572,31 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
     parse_partition_table_with_opts(flash, PartitionParseOpts::default())
 }
 
+fn min_table_offset_for(boot_offset: u32, journal_sectors: u8) -> Result<u32, PartitionError> {
+    crate::soc::ensure(
+        journal_sectors <= MAX_JOURNAL_SECTORS,
+        PartitionError::InvalidTable,
+    )?;
+    let boot_end = if boot_offset < PARTITION_TABLE_OFFSET {
+        PARTITION_TABLE_OFFSET
+    } else {
+        boot_offset
+            .checked_add(BOOTLOADER_REGION_SIZE)
+            .ok_or(PartitionError::InvalidTable)?
+    };
+    let journal_bytes = u32::from(journal_sectors)
+        .checked_mul(FLASH_SECTOR_SIZE_U32)
+        .ok_or(PartitionError::InvalidTable)?;
+    let min_offset = boot_end
+        .checked_add(journal_bytes)
+        .ok_or(PartitionError::InvalidTable)?;
+    crate::soc::ensure(
+        min_offset <= MAX_PARTITION_TABLE_OFFSET,
+        PartitionError::InvalidTable,
+    )?;
+    Ok(min_offset)
+}
+
 /// Reads and parses the flash partition table using custom [`PartitionParseOpts`].
 ///
 /// # Errors
@@ -548,10 +606,14 @@ pub fn parse_partition_table_with_opts<F: FlashIo>(
     flash: &mut F,
     opts: PartitionParseOpts,
 ) -> Result<PartitionLayout, PartitionError> {
+    let min_table_offset = min_table_offset_for(
+        crate::soc::ACTIVE_SOC.bootloader_flash_offset(),
+        opts.journal_sectors,
+    )?;
     crate::soc::ensure(
-        opts.table_offset.is_multiple_of(0x1000)
-            && opts.table_offset >= 0x2000
-            && opts.table_offset <= 0x2_0000,
+        opts.table_offset.is_multiple_of(FLASH_SECTOR_SIZE_U32)
+            && opts.table_offset >= min_table_offset
+            && opts.table_offset <= MAX_PARTITION_TABLE_OFFSET,
         PartitionError::InvalidTable,
     )?;
     let flash_capacity = flash.capacity_bytes();
@@ -559,6 +621,11 @@ pub fn parse_partition_table_with_opts<F: FlashIo>(
         flash_capacity > 0 && flash_capacity <= MAX_ROM_FLASH_SIZE,
         PartitionError::InvalidTable,
     )?;
+    let table_end = opts
+        .table_offset
+        .checked_add(FLASH_SECTOR_SIZE_U32)
+        .ok_or(PartitionError::InvalidTable)?;
+    crate::soc::ensure(table_end <= flash_capacity, PartitionError::InvalidTable)?;
     flash.set_write_floor(crate::rom_boundary::min_writable_flash_offset(
         opts.table_offset,
     ));
@@ -1407,6 +1474,26 @@ mod tests {
     }
 
     #[test]
+    fn md5_try_update_enforces_r2_8_bounds() {
+        let mut h_ok = Md5Hasher::new();
+        assert_eq!(h_ok.try_update(b"abc"), Ok(()));
+        assert_eq!(
+            h_ok.finalize(),
+            [
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
+                0x7f, 0x72,
+            ]
+        );
+
+        let mut h_bad_buf = Md5Hasher::new();
+        h_bad_buf.buf_len = 64;
+        assert_eq!(
+            h_bad_buf.try_update(b"a"),
+            Err(PartitionError::InvalidTable)
+        );
+    }
+
+    #[test]
     fn parse_partition_table_respects_dynamic_flash_capacity() {
         let mut raw = [0xFFu8; 64];
         let ota_3m = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20_0000, 0x10_0000);
@@ -1600,6 +1687,139 @@ mod tests {
                 &mut flash, &mut efuse, &mut rsa, 0xD000, 0xE000
             ),
             Err(SecureBootError::DigestMismatch)
+        );
+    }
+
+    #[test]
+    fn parse_partition_table_with_opts_enforces_bootloader_floor_journal_sectors_and_capacity() {
+        let mut raw = [0xFFu8; 64];
+        let app = make_entry(PART_TYPE_APP, PART_SUBTYPE_FACTORY, 0x2_0000, 0x10_0000);
+        let md5 = encode_md5_entry(&app);
+        raw[0..32].copy_from_slice(&app);
+        raw[32..64].copy_from_slice(&md5);
+
+        let mut flash = MockFlash::<32>::with_capacity_bytes(FLASH_SIZE_BYTES);
+        for off in [0x2000u32, 0x3000, 0x4000, 0x7000, 0x8000, 0x9000, 0xA000] {
+            flash.write_raw(off, &raw).expect("write table");
+        }
+
+        // Offsets in 0x2000..=0x7000 overlap the 2nd-stage bootloader and must fail.
+        for bad_off in [0x2000u32, 0x3000, 0x4000, 0x7000, 0x8500, 0x2_1000] {
+            let opts = PartitionParseOpts {
+                table_offset: bad_off,
+                md5_policy: crate::config::Md5Policy::Optional,
+                journal_sectors: 0,
+            };
+            assert_eq!(
+                parse_partition_table_with_opts(&mut flash, opts),
+                Err(PartitionError::InvalidTable),
+                "bad table_offset 0x{bad_off:X}"
+            );
+        }
+
+        // journal_sectors > MAX_JOURNAL_SECTORS must be rejected.
+        for bad_journal in [3u8, u8::MAX] {
+            let opts = PartitionParseOpts {
+                table_offset: 0xA000,
+                md5_policy: crate::config::Md5Policy::Mandatory,
+                journal_sectors: bad_journal,
+            };
+            assert_eq!(
+                parse_partition_table_with_opts(&mut flash, opts),
+                Err(PartitionError::InvalidTable)
+            );
+        }
+
+        // journal_sectors = 1 requires table_offset >= 0x9000.
+        assert_eq!(
+            parse_partition_table_with_opts(
+                &mut flash,
+                PartitionParseOpts {
+                    table_offset: 0x8000,
+                    md5_policy: crate::config::Md5Policy::Mandatory,
+                    journal_sectors: 1,
+                },
+            ),
+            Err(PartitionError::InvalidTable)
+        );
+        assert!(parse_partition_table_with_opts(
+            &mut flash,
+            PartitionParseOpts {
+                table_offset: 0x9000,
+                md5_policy: crate::config::Md5Policy::Mandatory,
+                journal_sectors: 1,
+            },
+        )
+        .is_ok());
+
+        // journal_sectors = 2 requires table_offset >= 0xA000.
+        for too_low in [0x8000u32, 0x9000] {
+            assert_eq!(
+                parse_partition_table_with_opts(
+                    &mut flash,
+                    PartitionParseOpts {
+                        table_offset: too_low,
+                        md5_policy: crate::config::Md5Policy::Mandatory,
+                        journal_sectors: 2,
+                    },
+                ),
+                Err(PartitionError::InvalidTable)
+            );
+        }
+        assert!(parse_partition_table_with_opts(
+            &mut flash,
+            PartitionParseOpts {
+                table_offset: 0xA000,
+                md5_policy: crate::config::Md5Policy::Mandatory,
+                journal_sectors: 2,
+            },
+        )
+        .is_ok());
+
+        // Up-front table_offset + 0x1000 <= flash_capacity check.
+        let mut tiny_flash = MockFlash::<16>::with_capacity_bytes(0xD000);
+        tiny_flash.write_raw(0x8000, &raw).expect("write 0x8000");
+        assert_eq!(
+            parse_partition_table_with_opts(
+                &mut tiny_flash,
+                PartitionParseOpts {
+                    table_offset: 0xD000,
+                    md5_policy: crate::config::Md5Policy::Mandatory,
+                    journal_sectors: 0,
+                },
+            ),
+            Err(PartitionError::InvalidTable)
+        );
+
+        // min_part_offset clamps below MIN_PARTITION_OFFSET and below table_offset + 0x1000.
+        let mut nvs_raw = [0xFFu8; 96];
+        let bad_nvs = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_NVS, 0xD000, 0x1000);
+        nvs_raw[0..32].copy_from_slice(&bad_nvs);
+        nvs_raw[32..64].copy_from_slice(&app);
+        let nvs_md5 = encode_md5_entry(&nvs_raw[..64]);
+        nvs_raw[64..96].copy_from_slice(&nvs_md5);
+        flash.write_raw(0xD000, &nvs_raw).expect("write nvs bad");
+        assert_eq!(
+            parse_partition_table_with_opts(
+                &mut flash,
+                PartitionParseOpts {
+                    table_offset: 0xD000,
+                    md5_policy: crate::config::Md5Policy::Mandatory,
+                    journal_sectors: 0,
+                },
+            ),
+            Err(PartitionError::InvalidTable)
+        );
+
+        // min_table_offset_for computes SoC-aware floors across boot offsets.
+        assert_eq!(min_table_offset_for(0x0000, 0), Ok(0x8000));
+        assert_eq!(min_table_offset_for(0x1000, 0), Ok(0x8000));
+        assert_eq!(min_table_offset_for(0x2000, 0), Ok(0x8000));
+        assert_eq!(min_table_offset_for(0x1000, 1), Ok(0x9000));
+        assert_eq!(min_table_offset_for(0x1000, 2), Ok(0xA000));
+        assert_eq!(
+            min_table_offset_for(0x2_0000, 0),
+            Err(PartitionError::InvalidTable)
         );
     }
 }

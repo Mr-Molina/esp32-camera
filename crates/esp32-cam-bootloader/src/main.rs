@@ -16,11 +16,12 @@
 /// Reset entry called by the 1st-stage Mask ROM.
 ///
 /// The ROM enters on its own stack (around `0x3FFE_0000..0x3FFE_4000`),
-/// which lies inside the application DRAM load window. Before any Rust code
-/// runs, this masks Xtensa CPU interrupts (`rsil` + `wsr.intenable = 0`),
-/// switches `a1` (SP) to `_stack_top` in bootloader-reserved DRAM, discards
-/// the ROM's register-window frames so a later window overflow can never spill
-/// into memory that application segments are copied over, and zeroes
+/// which lies inside the application DRAM load window. Because `_start` is
+/// naked, no compiler prologue writes to the ROM stack before switching `a1`
+/// (SP). This masks Xtensa CPU interrupts (`rsil` + `wsr.intenable = 0`),
+/// discards the ROM's register-window frames so a later window overflow can
+/// never spill into memory that application segments are copied over, switches
+/// `a1` (SP) to `_stack_top` in bootloader-reserved DRAM, and zeroes
 /// `[_bss_start, _bss_end)` in assembly outside Rust's provenance model.
 ///
 /// # Safety
@@ -36,6 +37,7 @@
 // JUSTIFICATION: Reset vector ABI requires a naked/assembly-initialized
 // entry point before any Rust stack or `.bss` invariants exist.
 #[cfg(target_arch = "xtensa")]
+#[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
     // JUSTIFICATION: Linker script `linkall.x` exports the 16-byte aligned
@@ -46,49 +48,48 @@ pub unsafe extern "C" fn _start() -> ! {
         static _bss_end: u8;
     }
 
-    // DEVIATION R9-1: Inline asm required for Xtensa stack/window/bss init.
-    // Approved by Jose Molina on 2026-12-12.
-    // JUSTIFICATION: Mask interrupts, move SP to `_stack_top`, clear prior
-    // register windows, and zero `.bss` in asm before Rust code runs.
+    // JUSTIFICATION: Mask interrupts, clear prior register windows, move SP to
+    // `_stack_top`, and zero `.bss` in naked asm before any Rust prologue runs.
     // SAFETY: Runs first at reset; `_stack_top` (0x3FFF_7FF0) is 16-byte
     // aligned with >= 0x2000 free below; `[_bss_start, _bss_end)` is 8-byte
     // aligned inside `dram_seg` below `_stack_bottom`. `a8`..`a11` are not
-    // clobbered by `callx4`. `nomem` is omitted as a memory barrier; `noreturn`
-    // prevents observing modified registers.
-    unsafe {
-        core::arch::asm!(
-            "rsil a0, 15",
-            "movi a0, 0",
-            "wsr.intenable a0",
-            "rsync",
-            "rsr.windowbase a0",
-            "ssl a0",
-            "movi a0, 1",
-            "sll a0, a0",
-            "wsr.windowstart a0",
-            "rsync",
-            "movi a0, 0",
-            "mov a1, a8",
-            "2:",
-            "bgeu a10, a11, 3f",
-            "s32i a0, a10, 0",
-            "addi a10, a10, 4",
-            "j 2b",
-            "3:",
-            "callx4 a9",
-            in("a8") core::ptr::addr_of!(_stack_top) as usize,
-            in("a9") start_rust as extern "C" fn() -> !,
-            in("a10") core::ptr::addr_of!(_bss_start) as usize,
-            in("a11") core::ptr::addr_of!(_bss_end) as usize,
-            options(noreturn),
-        );
-    }
+    // clobbered by `callx4`.
+    core::arch::naked_asm!(
+        "rsil a0, 15",
+        "movi a0, 0",
+        "wsr.intenable a0",
+        "rsync",
+        "rsr.windowbase a0",
+        "ssl a0",
+        "movi a0, 1",
+        "sll a0, a0",
+        "wsr.windowstart a0",
+        "rsync",
+        "movi a0, 0",
+        "movi a8, {stack_top}",
+        "movi a9, {start_rust}",
+        "movi a10, {bss_start}",
+        "movi a11, {bss_end}",
+        "mov a1, a8",
+        "2:",
+        "bgeu a10, a11, 3f",
+        "s32i a0, a10, 0",
+        "addi a10, a10, 4",
+        "j 2b",
+        "3:",
+        "callx4 a9",
+        stack_top = sym _stack_top,
+        start_rust = sym start_rust,
+        bss_start = sym _bss_start,
+        bss_end = sym _bss_end,
+    )
 }
 
 /// RISC-V reset entry called by the 1st-stage Mask ROM.
 ///
-/// Masks machine interrupts, switches `sp` to `_stack_top` in bootloader DRAM,
-/// zeroes `[_bss_start, _bss_end)`, and jumps to `start_rust`.
+/// Naked entrypoint: masks machine interrupts, switches `sp` to `_stack_top`
+/// in bootloader DRAM, zeroes `[_bss_start, _bss_end)`, and jumps to
+/// `start_rust` with zero compiler-emitted prologue on the ROM stack.
 ///
 /// # Safety
 ///
@@ -101,6 +102,7 @@ pub unsafe extern "C" fn _start() -> ! {
 // JUSTIFICATION: Reset vector ABI requires a naked/assembly-initialized
 // entry point before any Rust stack or `.bss` invariants exist.
 #[cfg(target_arch = "riscv32")]
+#[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
     // JUSTIFICATION: Linker script `linkall.x` exports the 16-byte aligned
@@ -111,32 +113,30 @@ pub unsafe extern "C" fn _start() -> ! {
         static _bss_end: u8;
     }
 
-    // DEVIATION R9-1: Inline asm required for RISC-V stack/bss init.
-    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Interrupts must be masked, `sp` moved to `_stack_top`,
-    // and `.bss` zeroed in assembly before any Rust code accesses static
-    // storage.
+    // and `.bss` zeroed in naked assembly before any Rust prologue or static
+    // storage access runs.
     // SAFETY: Runs first at reset with `_stack_top` 16-byte aligned and
     // `[_bss_start, _bss_end)` 8-byte aligned inside `dram_seg`.
-    unsafe {
-        core::arch::asm!(
-            "csrw mie, zero",
-            "csrci mstatus, 8",
-            "mv sp, a0",
-            "2:",
-            "bgeu a1, a2, 3f",
-            "sw zero, 0(a1)",
-            "addi a1, a1, 4",
-            "j 2b",
-            "3:",
-            "jr a3",
-            in("a0") core::ptr::addr_of!(_stack_top) as usize,
-            in("a1") core::ptr::addr_of!(_bss_start) as usize,
-            in("a2") core::ptr::addr_of!(_bss_end) as usize,
-            in("a3") start_rust as extern "C" fn() -> !,
-            options(noreturn),
-        );
-    }
+    core::arch::naked_asm!(
+        "csrw mie, zero",
+        "csrci mstatus, 8",
+        "la sp, {stack_top}",
+        "la a1, {bss_start}",
+        "la a2, {bss_end}",
+        "2:",
+        "bgeu a1, a2, 3f",
+        "sw zero, 0(a1)",
+        "addi a1, a1, 4",
+        "j 2b",
+        "3:",
+        "la a3, {start_rust}",
+        "jr a3",
+        stack_top = sym _stack_top,
+        bss_start = sym _bss_start,
+        bss_end = sym _bss_end,
+        start_rust = sym start_rust,
+    )
 }
 
 /// Rust-side reset continuation running on the bootloader stack.
@@ -172,18 +172,58 @@ extern "C" fn start_rust() -> ! {
     esp32_cam_bootloader::run_bootloader()
 }
 
+/// Byte offset of `UART_STATUS_REG` from the UART peripheral base address.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+const UART_STATUS_OFFSET: u32 = 0x001C;
+
+/// Mask covering `UART_TXFIFO_CNT` (`[23:16]`) and `UART_ST_UTX_OUT` (`[27:24]`).
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+const UART_TX_BUSY_MASK: u32 = 0x0FFF_0000;
+
+/// Maximum poll iterations when draining the active UART TX FIFO on panic.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+const PANIC_UART_TX_DRAIN_MAX_POLLS: u32 = 500_000;
+
+/// Returns the `UART_STATUS_REG` MMIO address to drain on panic, or `None`
+/// when UART flushing is skipped (`log-none` or USB-Serial-JTAG console).
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+const fn panic_uart_status_reg_addr(
+    log_level: esp32_cam_bootloader::BootLogLevel,
+    usb_jtag_enabled: bool,
+    soc: &esp32_cam_bootloader::soc::SocProfile,
+    uart_num: u8,
+) -> Option<u32> {
+    if matches!(log_level, esp32_cam_bootloader::BootLogLevel::None) || usb_jtag_enabled {
+        return None;
+    }
+    match esp32_cam_bootloader::console::uart_base_for_soc(soc, uart_num) {
+        Some(base) if base != 0 => base.checked_add(UART_STATUS_OFFSET),
+        _ => None,
+    }
+}
+
+/// Polls a UART status source up to `max_polls` times until `UART_TX_BUSY_MASK`
+/// clears, returning `true` if the TX FIFO drained or `false` on timeout.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+fn drain_uart_tx_bounded<F>(max_polls: u32, mut read_status: F) -> bool
+where
+    F: FnMut() -> u32,
+{
+    let mut polls = 0u32;
+    while polls < max_polls {
+        if (read_status() & UART_TX_BUSY_MASK) == 0 {
+            return true;
+        }
+        polls += 1;
+    }
+    false
+}
+
 // DEVIATION R8-8: Target arch gate provides bare-metal panic handler.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    // JUSTIFICATION: Mask ROM UART0 flush drains pending bytes before reset
-    // without requiring the `RomCache` singleton.
-    // SAFETY: Matches Mask ROM `STATUS uart_tx_flush(uint8_t)` in `linkall.x`.
-    extern "C" {
-        fn uart_tx_flush(uart_no: u8) -> i32;
-    }
-
     // DEVIATION R9-1: Panic reset steals TargetWdtMmio to record breadcrumb.
     // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Diverging panic handler records a forensic breadcrumb and
@@ -192,11 +232,21 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     // immediately inside `sw_reset_and_halt`.
     let mut wdt = unsafe { esp32_cam_bootloader::TargetWdtMmio::steal() };
     esp32_cam_bootloader::record_boot_stage(&mut wdt, esp32_cam_bootloader::BOOT_FAIL_PANIC);
-    // DEVIATION R9-1: Mask ROM uart_tx_flush FFI call requires unsafe.
-    // Approved by Jose Molina on 2026-12-12.
-    // JUSTIFICATION: Drain UART0 TX FIFO before reset latches.
-    // SAFETY: Valid UART ID 0; return status is ignored on panic.
-    let _ = unsafe { uart_tx_flush(0) }; // Intentionally ignore flush status.
+    if let Some(status_addr) = panic_uart_status_reg_addr(
+        esp32_cam_bootloader::ACTIVE_BOOT_LOG_LEVEL,
+        esp32_cam_bootloader::USB_JTAG_CONSOLE_ENABLED,
+        &esp32_cam_bootloader::soc::ACTIVE_SOC,
+        esp32_cam_bootloader::ACTIVE_BOOT_CONFIG.uart_num,
+    ) {
+        let status_reg = status_addr as *const u32;
+        // JUSTIFICATION: Bounded MMIO poll drains the active UART TX FIFO
+        // before reset without blocking indefinitely if UART is unclocked.
+        // SAFETY: `status_addr` is derived from `ACTIVE_SOC.uart{0,1}_base + 0x1C`
+        // (non-zero 4-byte-aligned MMIO address) with interrupts masked.
+        let _ = drain_uart_tx_bounded(PANIC_UART_TX_DRAIN_MAX_POLLS, || unsafe {
+            core::ptr::read_volatile(status_reg)
+        });
+    }
     esp32_cam_bootloader::sw_reset_and_halt(&mut wdt)
 }
 
@@ -239,13 +289,27 @@ mod tests {
             .next()
             .expect("main.rs must contain production source before #[cfg(test)]");
 
+        assert_eq!(
+            prod_src.matches("#[unsafe(naked)]").count(),
+            2,
+            "both Xtensa and RISC-V _start entrypoints must be #[unsafe(naked)]"
+        );
+        assert!(
+            !prod_src.contains("core::arch::asm!("),
+            "production _start must not use non-naked core::arch::asm!"
+        );
+        assert!(
+            !prod_src.contains("in(\"a8\")") && !prod_src.contains("in(\"a0\")"),
+            "_start must load symbols directly in naked_asm! without Rust input operands"
+        );
+
         let asm_start = prod_src
-            .find("core::arch::asm!(")
-            .expect("_start must contain inline assembly block");
+            .find("core::arch::naked_asm!(")
+            .expect("_start must contain naked assembly block");
         let asm_block = &prod_src[asm_start..];
         let asm_end = asm_block
-            .find(");")
-            .expect("inline assembly block must terminate with `);`");
+            .find(')')
+            .expect("naked assembly block must terminate with `)`");
         let asm_block = &asm_block[..asm_end];
 
         let bgeu_pos = asm_block
@@ -276,12 +340,6 @@ mod tests {
         assert!(
             !prod_src.contains("static mut _bss_"),
             "linker .bss symbols must not be declared as Rust static mut objects"
-        );
-        assert!(
-            asm_block.contains("options(noreturn)")
-                && !asm_block.contains("nomem")
-                && !asm_block.contains("readonly"),
-            "_start asm block must use options(noreturn) without nomem/readonly"
         );
     }
 
@@ -342,8 +400,66 @@ mod tests {
             .expect("panic handler must exist");
         assert!(panic_fn.contains("TargetWdtMmio::steal()"));
         assert!(panic_fn.contains("BOOT_FAIL_PANIC"));
-        assert!(panic_fn.contains("uart_tx_flush(0)"));
+        assert!(panic_fn.contains("drain_uart_tx_bounded"));
+        assert!(panic_fn.contains("PANIC_UART_TX_DRAIN_MAX_POLLS"));
+        assert!(!prod_src.contains("uart_tx_flush"));
         assert!(panic_fn.contains("sw_reset_and_halt(&mut wdt)"));
         assert!(!prod_src.contains(concat!("#", "[allow(")));
+    }
+
+    #[test]
+    fn panic_uart_status_reg_addr_respects_console_mode_and_uart_num() {
+        use esp32_cam_bootloader::{soc::ESP32_PROFILE, BootLogLevel};
+
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::None, false, &ESP32_PROFILE, 0),
+            None
+        );
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::Error, true, &ESP32_PROFILE, 0),
+            None
+        );
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::Info, false, &ESP32_PROFILE, 0),
+            Some(ESP32_PROFILE.uart0_base + super::UART_STATUS_OFFSET)
+        );
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::Info, false, &ESP32_PROFILE, 1),
+            Some(ESP32_PROFILE.uart1_base + super::UART_STATUS_OFFSET)
+        );
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::Info, false, &ESP32_PROFILE, 2),
+            None
+        );
+    }
+
+    #[test]
+    fn drain_uart_tx_bounded_terminates_on_idle_and_timeout() {
+        assert_eq!(super::PANIC_UART_TX_DRAIN_MAX_POLLS, 500_000);
+
+        let mut idle_polls = 0u32;
+        assert!(super::drain_uart_tx_bounded(8, || {
+            idle_polls += 1;
+            0
+        }));
+        assert_eq!(idle_polls, 1);
+
+        let mut drain_polls = 0u32;
+        assert!(super::drain_uart_tx_bounded(8, || {
+            drain_polls += 1;
+            if drain_polls < 3 {
+                super::UART_TX_BUSY_MASK
+            } else {
+                0
+            }
+        }));
+        assert_eq!(drain_polls, 3);
+
+        let mut stuck_polls = 0u32;
+        assert!(!super::drain_uart_tx_bounded(5, || {
+            stuck_polls += 1;
+            super::UART_TX_BUSY_MASK
+        }));
+        assert_eq!(stuck_polls, 5);
     }
 }

@@ -13,6 +13,20 @@ pub mod flash_enc;
 pub mod flash_mmap;
 pub mod flash_vendor;
 pub mod gpio16;
+#[cfg(any(
+    not(any(target_arch = "xtensa", target_arch = "riscv32")),
+    all(
+        target_arch = "xtensa",
+        not(feature = "esp32s2"),
+        not(feature = "esp32s3"),
+        not(feature = "esp32c2"),
+        not(feature = "esp32c3"),
+        not(feature = "esp32c5"),
+        not(feature = "esp32c6"),
+        not(feature = "esp32h2"),
+        not(feature = "esp32p4"),
+    )
+))]
 pub mod hal_gen1_esp32;
 pub mod hal_gen2_extmem;
 pub mod hal_gen3_pmu_lp;
@@ -43,8 +57,20 @@ pub use boot::{
 pub use boot::{run_bootloader, run_bootloader_with_hooks};
 #[cfg(target_arch = "xtensa")]
 pub use boot::{run_xtensa_boot, run_xtensa_boot_with_hooks};
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
+pub use clock_spi_psram::XtensaClockMmio;
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub use clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, XtensaClockMmio};
+pub use clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m};
 pub use clock_spi_psram::{
     bbpll_freq_for_cpu, calibrate_rtc_slow_clk_hz, clamp_target_cpu_freq, configure_system_clocks,
     configure_system_clocks_for_soc, configure_ticks, esp32_bbpll_config, estimate_xtal_mhz,
@@ -80,13 +106,24 @@ pub use flash_vendor::{
     FlashVendorError, FlashVendorInitSummary, SfdpAddrBytes, SfdpParams,
 };
 pub use gpio16::{init_gpio16_psram_cs, Gpio16ReadReg, Gpio16WriteReg, GpioMmio};
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 pub use gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 pub use hw_crypto::{
     CryptoHwError, EccPointVerifier, EcdsaCurve, HwEcc, HwSha256, HwSha256Stream,
-    Sha256Accelerator, ShaMmioOps, SoftwareSha256Accel, TargetHwSha256, TargetShaMmio,
-    MAX_SHA_BUSY_POLLS,
+    Sha256Accelerator, ShaMmioOps, SoftwareSha256Accel, MAX_SHA_BUSY_POLLS,
 };
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub use hw_crypto::{TargetHwSha256, TargetShaMmio};
 pub use image_verify::{
     parse_app_image_for_fast_wake, verify_app_image, verify_app_image_for_soc, ImageLoadMode,
     ImageVerifyError, SegmentKind, VerifiedImage, VerifiedSegment,

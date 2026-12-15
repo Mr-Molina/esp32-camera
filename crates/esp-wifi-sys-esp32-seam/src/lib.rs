@@ -3,6 +3,7 @@
 //! `libphy`.
 
 #![no_std]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 #![doc(html_logo_url = "https://avatars.githubusercontent.com/u/46717278")]
 #![allow(unnecessary_transmutes)]
 

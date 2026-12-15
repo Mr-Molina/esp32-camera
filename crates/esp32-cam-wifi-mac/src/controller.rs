@@ -1983,6 +1983,24 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         self.tx.get_ref().sta.rssi()
     }
 
+    /// Returns the active STA data TX PHY rate in units of 0.5 Mbps.
+    #[must_use]
+    pub fn sta_tx_rate_mbps_x2(&self) -> u16 {
+        self.tx.get_ref().sta.current_data_rate().to_plcp().mbps_x2
+    }
+
+    /// Returns the count of STA data frames acknowledged at the primary PHY rate.
+    #[must_use]
+    pub fn sta_tx_primary_ok(&self) -> u32 {
+        self.tx.get_ref().sta.data_tx_primary_ok()
+    }
+
+    /// Returns the count of STA data frames acknowledged after fallback retries.
+    #[must_use]
+    pub fn sta_tx_fallback_ok(&self) -> u32 {
+        self.tx.get_ref().sta.data_tx_fallback_ok()
+    }
+
     /// Returns the assigned Association Identifier (AID), or 0 if unassigned.
     #[must_use]
     pub fn aid(&self) -> u16 {

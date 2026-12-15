@@ -11,7 +11,6 @@ use crate::dma_ring::DmaRingError;
 use crate::dma_ring::WifiTxSlot;
 use crate::regs;
 use crate::regs::WifiPhyRate;
-#[cfg(any(test, not(target_os = "none")))]
 use core::fmt;
 #[cfg(target_has_atomic = "32")]
 use core::sync::atomic::AtomicBool;

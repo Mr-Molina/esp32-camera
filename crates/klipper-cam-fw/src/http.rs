@@ -1228,7 +1228,7 @@ fn write_status_u32_fields<S: JsonSink>(
         HttpError::BufferTooSmall,
     )?;
     let st = telemetry.fw_stats;
-    let u32_fields: [(&[u8], u32); 21] = [
+    let u32_fields: [(&[u8], u32); 24] = [
         (b",\"free_dram\":", telemetry.free_dram),
         (b",\"core1_stack_hwm\":", telemetry.core1_stack_hwm),
         (b",\"sensor_frame_period_us\":", st.sensor_frame_period_us),
@@ -1250,6 +1250,9 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"send_partial\":", st.send_partial),
         (b",\"ring_build_failures\":", st.ring_build_failures),
         (b",\"i2s_stop_timeouts\":", st.i2s_stop_timeouts),
+        (b",\"wifi_tx_mbps_x2\":", st.wifi_tx_mbps_x2),
+        (b",\"wifi_tx_primary_ok\":", st.wifi_tx_primary_ok),
+        (b",\"wifi_tx_fallback_ok\":", st.wifi_tx_fallback_ok),
     ];
     let mut emitted: usize = 0;
     for (key, val) in u32_fields {
@@ -4563,7 +4566,9 @@ mod tests {
             \"c0_p80_cycles\":0,\"c0_p81_cycles\":0,\"max_loop_latency_us\":0,\
             \"p81_frames_sent\":0,\"p81_frames_superseded\":0,\
             \"c0_validation_failures\":0,\"sccb_errors\":0,\"send_partial\":0,\
-            \"ring_build_failures\":0,\"i2s_stop_timeouts\":0}}\n"
+            \"ring_build_failures\":0,\"i2s_stop_timeouts\":0,\
+            \"wifi_tx_mbps_x2\":0,\"wifi_tx_primary_ok\":0,\
+            \"wifi_tx_fallback_ok\":0}}\n"
         );
         assert_eq!(body_str, expected_json);
 
@@ -4654,6 +4659,9 @@ mod tests {
                 send_partial: u32::MAX,
                 ring_build_failures: u32::MAX,
                 i2s_stop_timeouts: u32::MAX,
+                wifi_tx_mbps_x2: u32::MAX,
+                wifi_tx_primary_ok: u32::MAX,
+                wifi_tx_fallback_ok: u32::MAX,
             },
         };
 
@@ -6903,6 +6911,9 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 send_partial: u32::MAX,
                 ring_build_failures: u32::MAX,
                 i2s_stop_timeouts: u32::MAX,
+                wifi_tx_mbps_x2: u32::MAX,
+                wifi_tx_primary_ok: u32::MAX,
+                wifi_tx_fallback_ok: u32::MAX,
             },
         };
         let mut status_buf = [0u8; STATUS_JSON_BUF_LEN];
