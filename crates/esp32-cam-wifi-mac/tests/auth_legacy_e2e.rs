@@ -345,7 +345,8 @@ fn softap_rejects_msg2_rsn_downgrade_and_bad_key_info() {
 #[test]
 fn softap_10_clients_and_gtk_rotation_on_leave_and_timer() {
     let _guard = HOST_MOCK_TEST_LOCK.lock().expect("lock");
-    assert_eq!(MAX_AP_CLIENTS, 10);
+    let expected_clients = if cfg!(feature = "compact") { 4 } else { 10 };
+    assert_eq!(MAX_AP_CLIENTS, expected_clients);
 
     let ssid = b"TenClientAP";
     let pass = b"tenclients-psk";
@@ -361,8 +362,8 @@ fn softap_10_clients_and_gtk_rotation_on_leave_and_timer() {
     let mut eth_buf = [0u8; 1600];
     let mut rx_eth = Vec::new();
 
-    // Connect 10 STAs concurrently!
-    let mut stas: Vec<StaMacCore> = (1..=10u8)
+    // Connect MAX_AP_CLIENTS STAs concurrently!
+    let mut stas: Vec<StaMacCore> = (1..=(MAX_AP_CLIENTS as u8))
         .map(|i| {
             let mac = [0x02, 0x00, 0x00, 0x00, 0x10, i];
             StaMacCore::new(mac)
@@ -398,31 +399,32 @@ fn softap_10_clients_and_gtk_rotation_on_leave_and_timer() {
         }
         assert_eq!(sta.state(), StaState::Connected);
     }
-    assert_eq!(ap.associated_client_count(), 10);
+    assert_eq!(ap.associated_client_count(), MAX_AP_CLIENTS);
 
-    // Client #10 sends Deauth -> SoftAP rotates GTK and toggles gtk_key_id 1 -> 2,
-    // sending GM1 to remaining 9 clients, which reply with GM2.
+    // Last client sends Deauth -> SoftAP rotates GTK and toggles gtk_key_id 1 -> 2,
+    // sending GM1 to remaining clients, which reply with GM2.
+    let remaining = MAX_AP_CLIENTS - 1;
     let mut deauth = [0u8; 64];
-    let sta10_mac = [0x02, 0x00, 0x00, 0x00, 0x10, 10];
-    let dlen = build_deauth_frame(&mut deauth, AP_MAC, sta10_mac, AP_MAC, 3, 1).expect("deauth");
+    let last_sta_mac = [0x02, 0x00, 0x00, 0x00, 0x10, MAX_AP_CLIENTS as u8];
+    let dlen = build_deauth_frame(&mut deauth, AP_MAC, last_sta_mac, AP_MAC, 3, 1).expect("deauth");
     ap.handle_rx_mpdu(&deauth[..dlen], now_ms, &mut ap_sink, &mut eth_buf);
 
-    assert_eq!(ap.associated_client_count(), 9);
+    assert_eq!(ap.associated_client_count(), remaining);
     assert_eq!(ap.gtk_key_id(), 2);
     assert_ne!(*ap.gtk(), initial_gtk);
-    // 9 GM1 frames should have been queued.
-    assert_eq!(ap_sink.frames.len(), 9);
+    // Remaining GM1 frames should have been queued.
+    assert_eq!(ap_sink.frames.len(), remaining);
 
-    // Deliver GM1s to STA 1..=9 and pump GM2s back.
-    for sta in &mut stas[..9] {
+    // Deliver GM1s to remaining STAs and pump GM2s back.
+    for sta in &mut stas[..remaining] {
         for f in &ap_sink.frames {
             let _ = sta.handle_rx_mpdu(f, -35, now_ms, &mut sta_sink, |_| {});
         }
     }
     assert_eq!(
         sta_sink.frames.len(),
-        9,
-        "all 9 remaining STAs must emit GM2 replies after receiving GM1"
+        remaining,
+        "all remaining STAs must emit GM2 replies after receiving GM1"
     );
     ap_sink.frames.clear();
     while !sta_sink.frames.is_empty() {

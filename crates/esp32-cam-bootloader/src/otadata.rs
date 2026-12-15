@@ -274,6 +274,9 @@ pub struct PendingVerifyCommit {
     /// Updated OTADATA entry with `ota_state` set to
     /// [`OtaImgState::PendingVerify`].
     pub entry: OtaSelectEntry,
+    /// Original OTADATA entry (`New`) before arming `PendingVerify`, restored
+    /// best-effort if writing `entry` fails after erasing the sector.
+    pub original: OtaSelectEntry,
 }
 
 impl PendingVerifyCommit {
@@ -523,6 +526,21 @@ fn validated_flash_capacity<F: FlashIo>(flash: &F) -> Result<u32, OtaSelectError
 /// Flash sector size in bytes as `u32` for bounds arithmetic.
 const FLASH_SECTOR_SIZE_U32: u32 = 4096;
 
+fn write_otadata_entry<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
+    flash: &mut F,
+    offset: u32,
+    entry: &OtaSelectEntry,
+    write_mode: OtaWriteMode,
+) -> Result<(), OtaSelectError> {
+    let bytes = entry.to_bytes();
+    let write_res = if ALLOW_ENCRYPTED && matches!(write_mode, OtaWriteMode::Encrypted) {
+        flash.write_encrypted(offset, &bytes)
+    } else {
+        flash.write(offset, &bytes)
+    };
+    write_res.map_err(OtaSelectError::WriteFailed)
+}
+
 fn write_otadata_sector<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
     flash: &mut F,
     offset: u32,
@@ -533,14 +551,7 @@ fn write_otadata_sector<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
     flash
         .erase_sector(sec_idx)
         .map_err(OtaSelectError::WriteFailed)?;
-    let bytes = entry.to_bytes();
-    let write_res = if ALLOW_ENCRYPTED && matches!(write_mode, OtaWriteMode::Encrypted) {
-        flash.write_encrypted(offset, &bytes)
-    } else {
-        flash.write(offset, &bytes)
-    };
-    write_res.map_err(OtaSelectError::WriteFailed)?;
-    Ok(())
+    write_otadata_entry::<F, ALLOW_ENCRYPTED>(flash, offset, entry, write_mode)
 }
 
 /// Records a non-fatal otadata write result; returns `true` on success.
@@ -704,6 +715,7 @@ fn evaluate_alt_candidate_state(
                         slot_index: alt_slot,
                         sector_offset: alt_offset,
                         entry: alt_pv,
+                        original: *alt_entry,
                     });
                 }
                 _ => {}
@@ -814,6 +826,7 @@ fn build_pending_verify_commit(
                 slot_index,
                 sector_offset,
                 entry: pv_entry,
+                original: entry,
             }
         }))
 }
@@ -843,6 +856,7 @@ fn select_candidates_for_active<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
                     slot_index: ctx.active_slot,
                     sector_offset: ctx.active_offset,
                     entry: new_pv,
+                    original: ctx.active_entry,
                 });
             }
             build_ota_candidates(layout, ctx.active_entry.ota_seq, state.excluded_mask)
@@ -1007,12 +1021,30 @@ fn commit_pending_verify_inner<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
         .checked_add(sector_size)
         .ok_or(OtaSelectError::InvalidOtaData)?;
     crate::soc::ensure(end <= flash_capacity, OtaSelectError::InvalidOtaData)?;
-    write_otadata_sector::<F, ALLOW_ENCRYPTED>(
+    let sec_idx = commit.sector_offset / sector_size;
+    flash
+        .erase_sector(sec_idx)
+        .map_err(OtaSelectError::WriteFailed)?;
+    match write_otadata_entry::<F, ALLOW_ENCRYPTED>(
         flash,
         commit.sector_offset,
         &commit.entry,
         write_mode,
-    )
+    ) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if commit.original.is_valid() {
+                // Best-effort restore so an erased sector does not lose the New record.
+                let _ = write_otadata_entry::<F, ALLOW_ENCRYPTED>(
+                    flash,
+                    commit.sector_offset,
+                    &commit.original,
+                    write_mode,
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Commits a deferred `New -> PendingVerify` OTADATA transition, using
@@ -1768,26 +1800,31 @@ mod tests {
                 slot_index: 16,
                 sector_offset: TEST_OTADATA_OFFSET,
                 entry: valid_pv,
+                original: wrong_state,
             },
             PendingVerifyCommit {
                 slot_index: 0,
                 sector_offset: TEST_OTADATA_OFFSET,
                 entry: wrong_state,
+                original: wrong_state,
             },
             PendingVerifyCommit {
                 slot_index: 0,
                 sector_offset: TEST_OTADATA_OFFSET,
                 entry: bad_crc,
+                original: wrong_state,
             },
             PendingVerifyCommit {
                 slot_index: 0,
                 sector_offset: 0x8000,
                 entry: valid_pv,
+                original: wrong_state,
             },
             PendingVerifyCommit {
                 slot_index: 0,
                 sector_offset: TEST_OTADATA_OFFSET + 0x100,
                 entry: valid_pv,
+                original: wrong_state,
             },
         ] {
             assert_eq!(

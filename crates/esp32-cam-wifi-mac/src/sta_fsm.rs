@@ -575,8 +575,17 @@ pub trait StaTxSink {
     }
 }
 
+#[cfg(feature = "compact")]
+const MAX_SCAN_CANDIDATES: usize = 4;
+#[cfg(not(feature = "compact"))]
 const MAX_SCAN_CANDIDATES: usize = 8;
+#[cfg(feature = "compact")]
+const STA_BA_WIN: usize = 2;
+#[cfg(not(feature = "compact"))]
 const STA_BA_WIN: usize = 8;
+#[cfg(feature = "compact")]
+const STA_FRAG_SLOTS: usize = 1;
+#[cfg(not(feature = "compact"))]
 const STA_FRAG_SLOTS: usize = 4;
 const MAX_FAILED_BSSIDS: usize = 8;
 const FAILED_BSSID_PENALTY: i32 = 200;

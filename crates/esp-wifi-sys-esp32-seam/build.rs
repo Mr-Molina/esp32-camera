@@ -44,6 +44,19 @@ const COEXIST_XTENSA_ARCHIVE: (&str, &str) = (
     "ba2406f9e228b10b86a5c496dd5517a1d437b1677fd6b21e0f6588d3900b8a70",
 );
 
+/// Optional Xtensa Bluetooth dual-mode archives (`libbtdm_app.a`, `librtc.a`)
+/// enabled by `CARGO_FEATURE_BTDM`.
+const BTDM_XTENSA_ARCHIVES: [(&str, &str); 2] = [
+    (
+        "btdm_app",
+        "358899ccf9ee4ad6e212ce744aaa8f7bc96ed9bb706193b82d32d78b5bab83e2",
+    ),
+    (
+        "rtc",
+        "e3411aeeb48d1da8acd304808290196baa0d6a2397db1a0c7741abee85dade61",
+    ),
+];
+
 const SHA256_H0: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -396,6 +409,16 @@ fn link_retained_xtensa_archives(
         copy_verified_file(&src, &dst, expected_sha256)?;
         println!("cargo:rustc-link-lib=static={lib}");
     }
+    if env::var_os("CARGO_FEATURE_BTDM").is_some() {
+        for (lib, expected_sha256) in BTDM_XTENSA_ARCHIVES {
+            let archive_name = format!("lib{lib}.a");
+            let src = upstream_dir.join("libs").join(&archive_name);
+            let dst = out_dir.join(&archive_name);
+            println!("cargo:rerun-if-changed={}", src.display());
+            copy_verified_file(&src, &dst, expected_sha256)?;
+            println!("cargo:rustc-link-lib=static={lib}");
+        }
+    }
     Ok(())
 }
 
@@ -457,6 +480,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed=USERPROFILE");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_LIBCOEXIST");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BTDM");
 
     let out_dir =
         non_empty_env_path("OUT_DIR").ok_or("OUT_DIR environment variable must be set by Cargo")?;

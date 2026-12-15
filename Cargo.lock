@@ -810,8 +810,11 @@ checksum = "e42551b71261ac4221e29f5be632f04dff19acf7f435d1d54e77a25317777973"
 [[package]]
 name = "esp-wifi-sys-esp32s3"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e761129ff6192c3a1d479ae4cd3ce3785fce85e22a6eefbdaf727c19cd8f9e7c"
+dependencies = [
+ "defmt",
+ "esp32-cam-rf-clock",
+ "log",
+]
 
 [[package]]
 name = "esp32"
@@ -891,6 +894,7 @@ dependencies = [
  "embassy-net-driver",
  "esp-phy",
  "esp-wifi-sys-esp32",
+ "esp-wifi-sys-esp32s3",
  "esp32-cam-eap",
  "esp32-cam-wifi-mesh",
  "esp32-cam-wpa2",

@@ -914,6 +914,8 @@ impl XtensaPhySession {
             not(all(target_arch = "xtensa", feature = "esp32"))
         ))]
         {
+            #[cfg(all(target_arch = "xtensa", feature = "esp32s3"))]
+            let _ = core::hint::black_box(esp_wifi_sys_esp32s3::force_rf_clock_link());
             const CAL_PAYLOAD_LEN: usize = 1904;
             let clock_guard = esp_phy::enable_phy_clock();
             let mut cal_buf = [0u8; PHY_CAL_DATA_LEN];
@@ -1046,6 +1048,8 @@ impl XtensaPhySession {
         ))]
         {
             // DEVIATION R8-8: Target-conditional ESP32-S3 RF clock link anchor. Approved by Jose Molina on 2026-12-14.
+            #[cfg(all(target_arch = "xtensa", feature = "esp32s3"))]
+            let _ = core::hint::black_box(esp_wifi_sys_esp32s3::force_rf_clock_link());
             let clock_guard = esp_phy::enable_phy_clock();
             let init_guard = esp_phy::enable_phy();
             PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);

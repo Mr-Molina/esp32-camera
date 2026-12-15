@@ -54,22 +54,26 @@ cargo xtask verify-invariants
 - Nested worktree note: a worktree under `.claude/worktrees/` sits inside the main checkout, so cargo merges both `.cargo/config.toml` files and doubles the Xtensa linker flags. The firmware link then fails with `linker script file 'linkall.x' appears multiple times`. For Xtensa builds from such a worktree, set `RUSTFLAGS="-C link-arg=-nostartfiles -C link-arg=-Tlinkall.x"`, which replaces the merged value. Host gates and CI are unaffected.
 - Dependency audit: `cargo deny check` is the CI gate; `cargo audit` is also available locally. The two unmaintained-crate notices (`paste`, `unsafe-libyaml`) are upstream esp-rs build-time transitive deps and are allow-listed in `deny.toml`.
 
-## Workspace layout (13 crates)
+## Workspace layout (16 crates)
 
 - `crates/esp32-cam-types` — shared types, errors, frame sizes, pixel formats
 - `crates/esp32-cam-sccb` — SCCB (I2C-like) bus and mock
 - `crates/esp32-cam-sensors` — 18 sensor drivers plus golden tests
 - `crates/esp32-cam-conversions` — JPEG/YUV/BMP conversion, fixtures and proptests
-- `crates/esp32-cam-ll` — low-level I2S/DMA ring, drain, compile-fail UI tests
-- `crates/esp32-cam-hal` — driver layer
-- `crates/klipper-cam-fw` — firmware binary (HTTP ports 80/81, OTA, Wi-Fi, telemetry)
-- `crates/esp32-cam-bootloader` — pure-Rust second-stage bootloader at `0x1000` (GPIO16 PSRAM pull-up, OTADATA rollback, image verify, MMU jump)
+- `crates/esp32-cam-ll` — low-level I2S/LCD_CAM DMA ring, drain, compile-fail UI tests
+- `crates/esp32-cam-hal` — driver layer, dynamic frame pool, and C-parity test suite
+- `crates/klipper-cam-fw` — firmware binary (HTTP ports 80/81, OTA, Wi-Fi, SoftAP provisioning, telemetry)
+- `crates/esp32-cam-bootloader` — pure-Rust multi-SoC second-stage bootloader at `0x1000` (GPIO16 PSRAM pull-up, OTADATA rollback, Secure Boot, flash encryption, MMU jump)
 - `crates/esp32-cam-rf-clock` — RTC/RF clock, regulatory and printf-compat code replacing Espressif `librtc`/`libregulatory`/`libprintf`
-- `crates/esp32-cam-wpa2` — WPA2 supplicant (AES, CCM, EAPOL) replacing `libwpa_supplicant.a`
-- `crates/esp32-cam-wifi-mac` — 802.11 STA MAC/LMAC MMIO, DMA ring, rate control, smoltcp PHY replacing `libnet80211.a`/`libpp.a`
-- `crates/esp-wifi-sys-esp32-seam` — temporary seam over upstream `esp-wifi-sys-esp32` 0.3.0 that retains only the PHY archive (retired in Phase 3D)
-- `crates/xtask` — host tooling: `verify-invariants`, `verify-pure-rust`, `build-bootloader`, `wrap-esp-image-elf`, `ota-deploy`, `ensure-serial-passive`, `bootstrap-env`
+- `crates/esp32-cam-wpa2` — WPA2/WPA3 supplicant and authenticator (AES, CCM, GCMP, SAE, OWE, PMF, FT, EAPOL) replacing `libwpa_supplicant.a`
+- `crates/esp32-cam-eap` — WPA2/WPA3-Enterprise EAP-TLS/TTLS/PEAP/MSCHAPv2 and minimal X.509/TLS engine
+- `crates/esp32-cam-wifi-mac` — 802.11 STA/SoftAP MAC/LMAC MMIO, DMA ring (`DynamicWifiDma`/`InlineWifiDma`/`ExternalWifiDma`), rate control, smoltcp/embassy driver replacing `libnet80211.a`/`libpp.a`
+- `crates/esp32-cam-wifi-mesh` — pure-Rust 802.11 tree-mesh topology, IE encoding, and routing layer
+- `crates/esp-wifi-sys-esp32-seam` — temporary ESP32 seam over upstream `esp-wifi-sys-esp32` that retains only the PHY (and optional `coexist`/`btdm`) archives (retired in Phase 3D)
+- `crates/esp-wifi-sys-esp32s3-seam` — temporary ESP32-S3 seam over upstream `esp-wifi-sys-esp32s3` that retains only the PHY (and optional `coexist`/`btdm`) archives
+- `crates/xtask` — host tooling: `verify-invariants`, `verify-pure-rust`, `build-bootloader` (nine-SoC packer), `wrap-esp-image-elf`, `ota-deploy`, `ensure-serial-passive`, `bootstrap-env`
 - `fuzz/` — cargo-fuzz targets (standalone workspace, not part of the default build)
+- Connected standalone sibling repositories kept in source parity: `esp32-camera-rs` (6 camera crates + `fuzz/`), `esp32-wifi-mac-rs` (7 Wi-Fi/RF/seam crates), and `esp32-rust-bootloader` (`esp32-rust-bootloader` + `xtask`)
 
 ## Safety rules for this codebase
 

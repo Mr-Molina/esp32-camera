@@ -19,6 +19,7 @@ bt = []
 wifi = []
 sys-logs = ["esp32-cam-rf-clock/sys-logs"]
 libcoexist = []
+btdm = ["libcoexist", "esp32-cam-rf-clock/external-rtc"]
 defmt = ["dep:defmt"]
 log = ["dep:log"]
 

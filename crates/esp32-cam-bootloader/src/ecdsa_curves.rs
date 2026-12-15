@@ -606,9 +606,9 @@ fn compute_ecdsa_scalars<const W: usize>(
 ) -> Result<(Fe<W>, Fe<W>), SecureBootError> {
     ensure(!fe_is_zero(n), SecureBootError::SignatureInvalid)?;
     ensure(!fe_is_zero(s), SecureBootError::SignatureInvalid)?;
-    let n_dash = mont_m_dash(n.first().copied().unwrap_or(1));
+    let nd = mont_m_dash(n.first().copied().unwrap_or(1));
     let r2_n = mont_r2(n);
-    let one_n = mont_mul(one, &r2_n, n, n_dash);
+    let one_n = mont_mul(one, &r2_n, n, nd);
     let z_len = core::cmp::min(digest.len(), W * 4);
     let z_slice = digest
         .get(..z_len)
@@ -617,12 +617,12 @@ fn compute_ecdsa_scalars<const W: usize>(
     if fe_gte(&z, n) {
         z = fe_sub_raw(&z, n).0;
     }
-    let s_m = mont_mul(s, &r2_n, n, n_dash);
-    let w_m = fe_inv_mont(&s_m, &one_n, n, n_dash);
-    let z_m = mont_mul(&z, &r2_n, n, n_dash);
-    let r_m = mont_mul(r, &r2_n, n, n_dash);
-    let u1 = mont_mul(&mont_mul(&z_m, &w_m, n, n_dash), one, n, n_dash);
-    let u2 = mont_mul(&mont_mul(&r_m, &w_m, n, n_dash), one, n, n_dash);
+    let s_m = mont_mul(s, &r2_n, n, nd);
+    let w_m = fe_inv_mont(&s_m, &one_n, n, nd);
+    let z_m = mont_mul(&z, &r2_n, n, nd);
+    let r_m = mont_mul(r, &r2_n, n, nd);
+    let u1 = mont_mul(&mont_mul(&z_m, &w_m, n, nd), one, n, nd);
+    let u2 = mont_mul(&mont_mul(&r_m, &w_m, n, nd), one, n, nd);
     ensure(!fe_is_zero(&w_m), SecureBootError::SignatureInvalid)?;
     Ok((u1, u2))
 }

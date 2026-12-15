@@ -171,9 +171,12 @@ impl DiscoveredNetwork {
 /// Maximum hardware RX MPDUs processed per [`Esp32StaWifiDriver::poll`] call
 /// to prevent remote frame-flood WDT starvation, aligned with the RX DMA ring,
 /// Ethernet RX queue capacity, and `smoltcp` burst size.
+#[cfg(feature = "compact")]
+pub const MAX_RX_PER_POLL: usize = 4;
 /// Maximum hardware RX MPDUs processed per [`Esp32StaWifiDriver::poll`] call
 /// to prevent remote frame-flood WDT starvation, aligned with the 8-slot RX
 /// DMA ring, Ethernet RX queue capacity, and `smoltcp` burst size.
+#[cfg(not(feature = "compact"))]
 pub const MAX_RX_PER_POLL: usize = 8;
 
 /// Capacity of the driver's decapsulated Ethernet RX ring queue for STA,
@@ -181,7 +184,10 @@ pub const MAX_RX_PER_POLL: usize = 8;
 pub(crate) const RX_ETH_QUEUE_CAP: usize = MAX_RX_PER_POLL;
 
 /// Capacity of the SoftAP decapsulated Ethernet RX ring queue.
+#[cfg(feature = "compact")]
+pub(crate) const AP_RX_ETH_QUEUE_CAP: usize = 2;
 /// Capacity of the SoftAP decapsulated Ethernet RX ring queue.
+#[cfg(not(feature = "compact"))]
 pub(crate) const AP_RX_ETH_QUEUE_CAP: usize = MAX_RX_PER_POLL;
 
 /// Immediate per-descriptor RX DMA reload (`BATCH = 1`), matching
@@ -198,7 +204,10 @@ pub(crate) const STA_MAX_TRANSMISSION_UNIT: usize = 1514;
 pub(crate) const TX_ETH_STAGING_MAX: usize = 1536;
 
 /// Capacity of the WMM-prioritized Ethernet TX staging queue.
+#[cfg(feature = "compact")]
+const WMM_TX_QUEUE_CAP: usize = 2;
 /// Capacity of the WMM-prioritized Ethernet TX staging queue.
+#[cfg(not(feature = "compact"))]
 const WMM_TX_QUEUE_CAP: usize = 4;
 
 #[inline]
@@ -1052,7 +1061,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, DynamicWifi
         }
     }
 
-    pub(crate) fn new(bus: B) -> Self {
+    pub(crate) const fn new(bus: B) -> Self {
         Self {
             lmac: LmacHal::new_for_chip(bus),
             tx_slot: DmaBacking::new_inline(WifiTxSlot::new()),
@@ -1662,7 +1671,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> TxCell<C, B, DynamicWifiDma> {
         }
     }
 
-    pub(crate) fn new(bus: B) -> Self {
+    pub(crate) const fn new(bus: B) -> Self {
         Self {
             borrow_state: core::cell::Cell::new(0),
             inner: core::cell::UnsafeCell::new(DriverTxState::new(bus)),
@@ -1873,7 +1882,7 @@ pub struct Esp32StaWifiDriver<
 impl<B: WifiMmioBus> Esp32StaWifiDriver<crate::hal::Esp32Chip, B, DynamicWifiDma> {
     /// Creates an uninitialized Wi-Fi driver for [`Esp32Chip`](crate::hal::Esp32Chip)
     /// bound to the specified MMIO bus.
-    pub fn new(bus: B) -> Self {
+    pub const fn new(bus: B) -> Self {
         Self::new_for_chip(bus)
     }
 }
@@ -1917,7 +1926,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Esp32StaWifiDriver<C, B, Dynami
     }
 
     /// Creates an uninitialized Wi-Fi driver for chip backend `C` bound to `bus`.
-    pub fn new_for_chip(bus: B) -> Self {
+    pub const fn new_for_chip(bus: B) -> Self {
         Self {
             controller: crate::controller::WifiController::new_for_chip(bus),
         }
@@ -3857,6 +3866,7 @@ mod tests {
         }
         assert_eq!(drv.rx_queue_len(), 0);
 
+        #[cfg(not(feature = "compact"))]
         {
             // 5-frame batch -> 5 per-descriptor reloads.
             let head2 = drv.controller.rx_ring_mut().head_index();
@@ -5215,6 +5225,7 @@ mod tests {
         };
 
         // Enqueue entries in ascending priority order up to `WMM_TX_QUEUE_CAP`.
+        #[cfg(not(feature = "compact"))]
         {
             let s0 = q.next_free_slot().expect("slot 0");
             q.push_with(s0, 20, |b| make_ipv4_dscp(b, 8, b'K')); // Bk
@@ -5237,6 +5248,23 @@ mod tests {
             assert_eq!(out[16], b'E'); // Be third
             assert_eq!(q.pop_highest(&mut out), Some(20));
             assert_eq!(out[16], b'K'); // Bk fourth
+            assert!(q.is_empty());
+        }
+        #[cfg(feature = "compact")]
+        {
+            let s0 = q.next_free_slot().expect("slot 0");
+            q.push_with(s0, 20, |b| make_ipv4_dscp(b, 8, b'K')); // Bk
+            let s1 = q.next_free_slot().expect("slot 1");
+            assert_ne!(s0, s1);
+            q.push_with(s1, 20, |b| make_ipv4_dscp(b, 46, b'O')); // Vo
+            assert!(q.is_full());
+            assert!(q.next_free_slot().is_none());
+
+            let mut out = [0u8; 32];
+            assert_eq!(q.pop_highest(&mut out), Some(20));
+            assert_eq!(out[16], b'O'); // Vo first
+            assert_eq!(q.pop_highest(&mut out), Some(20));
+            assert_eq!(out[16], b'K'); // Bk second
             assert!(q.is_empty());
         }
     }
@@ -5572,7 +5600,7 @@ mod tests {
             ctrl_reg, 0xC000_0005,
             "ADDBA Request must program hardware RX BA scoreboard slot 0"
         );
-        let expected_win: u32 = 8;
+        let expected_win: u32 = if cfg!(feature = "compact") { 2 } else { 8 };
         assert_eq!(win_ssn_reg, (expected_win << 13) | 0x123);
 
         let mut delba = [0u8; 30];

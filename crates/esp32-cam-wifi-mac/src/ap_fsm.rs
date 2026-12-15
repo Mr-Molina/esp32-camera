@@ -95,7 +95,10 @@ use crate::rate_ctrl::RateController;
 use crate::regs::WifiPhyRate;
 
 /// Maximum number of concurrent SoftAP stations tracked by [`ApMacCore`].
+#[cfg(feature = "compact")]
+pub const MAX_AP_CLIENTS: usize = 4;
 /// Maximum number of concurrent SoftAP stations tracked by [`ApMacCore`].
+#[cfg(not(feature = "compact"))]
 pub const MAX_AP_CLIENTS: usize = 10;
 
 /// Beacon transmit cadence in milliseconds (100 ms / ~100 TU).
@@ -404,9 +407,21 @@ const AP_GTK_KEY_SLOT_2: u8 = 3;
 const AP_PTK_KEY_SLOT_START: u8 = 5;
 const AP_PTK_KEY_SLOT_END: u8 = 19;
 const AP_PTK_SLOT_COUNT: usize = (AP_PTK_KEY_SLOT_END - AP_PTK_KEY_SLOT_START + 1) as usize;
+#[cfg(feature = "compact")]
+const AP_PS_QUEUE_CAP: usize = 1;
+#[cfg(not(feature = "compact"))]
 const AP_PS_QUEUE_CAP: usize = 4;
+#[cfg(feature = "compact")]
+const AP_BA_WIN: usize = 1;
+#[cfg(not(feature = "compact"))]
 const AP_BA_WIN: usize = 8;
+#[cfg(feature = "compact")]
+const AP_FRAG_SLOTS: usize = 0;
+#[cfg(not(feature = "compact"))]
 const AP_FRAG_SLOTS: usize = 4;
+#[cfg(feature = "compact")]
+const SAE_ANTICLOG_THRESHOLD: usize = 2;
+#[cfg(not(feature = "compact"))]
 const SAE_ANTICLOG_THRESHOLD: usize = 5;
 const AP_PS_FRAME_MAX: usize = 1600;
 const AP_DTIM_PERIOD: u8 = 2;

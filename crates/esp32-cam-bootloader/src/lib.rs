@@ -2,7 +2,6 @@
 
 #![no_std]
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
-#![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod boot;
 pub mod clock_spi_psram;

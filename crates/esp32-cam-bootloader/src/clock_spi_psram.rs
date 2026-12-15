@@ -285,19 +285,19 @@ pub const SPI1_R_QIO_ADDR_BITSLEN: u32 = 31;
 /// (`esp32/rom/spi_flash.h`).
 pub const SPI1_R_QIO_DUMMY_CYCLELEN: u32 = 3;
 
-/// Fast/QOUT/DOUBT read mode address bit length for SPI0
+/// Fast/QOUT/DOUT read mode address bit length for SPI0
 /// (`esp32/rom/spi_flash.h`).
 pub const SPI0_R_FAST_ADDR_BITSLEN: u32 = 23;
 
-/// Fast/QOUT/DOUBT read mode hardware dummy cycle length for SPI0
+/// Fast/QOUT/DOUT read mode hardware dummy cycle length for SPI0
 /// (`esp32/rom/spi_flash.h`).
 pub const SPI0_R_FAST_DUMMY_CYCLELEN: u32 = 7;
 
-/// Fast/QOUT/DOUBT read mode address bit length for SPI1
+/// Fast/QOUT/DOUT read mode address bit length for SPI1
 /// (`esp32/rom/spi_flash.h`).
 pub const SPI1_R_FAST_ADDR_BITSLEN: u32 = 23;
 
-/// Fast/QOUT/DOUBT read mode hardware dummy cycle length for SPI1
+/// Fast/QOUT/DOUT read mode hardware dummy cycle length for SPI1
 /// (`esp32/rom/spi_flash.h`).
 pub const SPI1_R_FAST_DUMMY_CYCLELEN: u32 = 7;
 
@@ -327,7 +327,7 @@ pub const ESP_ROM_SPIFLASH_QOUT_MODE: u32 = 1;
 /// (`esp32/rom/spi_flash.h`).
 pub const ESP_ROM_SPIFLASH_DIO_MODE: u32 = 2;
 
-/// Dual Output (`DOUBT`) read mode discriminant in
+/// Dual Output (`DOUT`) read mode discriminant in
 /// `esp_rom_spiflash_read_mode_t` (`esp32/rom/spi_flash.h`).
 pub const ESP_ROM_SPIFLASH_DOUT_MODE: u32 = 3;
 
@@ -1009,7 +1009,7 @@ pub fn uart0_clkdiv_for_115200(apb_hz: u32) -> u32 {
 
 /// Polls `UART0_STATUS_REG` until the TX FIFO and transmitter FSM report idle.
 ///
-/// Bounded to [`UART0_TX_DRAIN_MAX_POLLS`] iterations to avoid infinite hangs.
+/// Bounded to `UART0_TX_DRAIN_MAX_POLLS` iterations to avoid infinite hangs.
 #[must_use]
 pub fn drain_uart0_tx_mmio<M: ClockMmio>(mmio: &M) -> bool {
     let mut i = 0;
@@ -1110,7 +1110,7 @@ pub enum SpiFlashMode {
     /// Dual I/O mode (`0x02`).
     Dio = 2,
     /// Dual Output mode (`0x03`).
-    Doubt = 3,
+    Dout = 3,
 }
 
 impl SpiFlashMode {
@@ -1121,7 +1121,7 @@ impl SpiFlashMode {
             0 => Some(Self::Qio),
             1 => Some(Self::Qout),
             2 => Some(Self::Dio),
-            3 => Some(Self::Doubt),
+            3 => Some(Self::Dout),
             _ => None,
         }
     }
@@ -1133,7 +1133,7 @@ impl SpiFlashMode {
             Self::Qio => ESP_ROM_SPIFLASH_QIO_MODE,
             Self::Qout => ESP_ROM_SPIFLASH_QOUT_MODE,
             Self::Dio => ESP_ROM_SPIFLASH_DIO_MODE,
-            Self::Doubt => ESP_ROM_SPIFLASH_DOUT_MODE,
+            Self::Dout => ESP_ROM_SPIFLASH_DOUT_MODE,
         }
     }
 
@@ -1150,7 +1150,7 @@ impl SpiFlashMode {
             Self::Qio => SPI_FREAD_QIO,
             Self::Qout => SPI_FREAD_QUAD,
             Self::Dio => SPI_FREAD_DIO,
-            Self::Doubt => SPI_FREAD_DUAL,
+            Self::Dout => SPI_FREAD_DUAL,
         };
         SPI_FASTRD_MODE | mode_bit
     }
@@ -1161,7 +1161,7 @@ impl SpiFlashMode {
         match self {
             Self::Qio => SPI0_R_QIO_ADDR_BITSLEN,
             Self::Dio => SPI0_R_DIO_ADDR_BITSLEN,
-            Self::Qout | Self::Doubt => SPI0_R_FAST_ADDR_BITSLEN,
+            Self::Qout | Self::Dout => SPI0_R_FAST_ADDR_BITSLEN,
         }
     }
 
@@ -1171,7 +1171,7 @@ impl SpiFlashMode {
         match self {
             Self::Qio => SPI0_R_QIO_DUMMY_CYCLELEN,
             Self::Dio => SPI0_R_DIO_DUMMY_CYCLELEN,
-            Self::Qout | Self::Doubt => SPI0_R_FAST_DUMMY_CYCLELEN,
+            Self::Qout | Self::Dout => SPI0_R_FAST_DUMMY_CYCLELEN,
         }
     }
 
@@ -1181,7 +1181,7 @@ impl SpiFlashMode {
         match self {
             Self::Qio => SPI1_R_QIO_ADDR_BITSLEN,
             Self::Dio => SPI1_R_DIO_ADDR_BITSLEN,
-            Self::Qout | Self::Doubt => SPI1_R_FAST_ADDR_BITSLEN,
+            Self::Qout | Self::Dout => SPI1_R_FAST_ADDR_BITSLEN,
         }
     }
 
@@ -1191,7 +1191,7 @@ impl SpiFlashMode {
         match self {
             Self::Qio => SPI1_R_QIO_DUMMY_CYCLELEN,
             Self::Dio => SPI1_R_DIO_DUMMY_CYCLELEN,
-            Self::Qout | Self::Doubt => SPI1_R_FAST_DUMMY_CYCLELEN,
+            Self::Qout | Self::Dout => SPI1_R_FAST_DUMMY_CYCLELEN,
         }
     }
 }
@@ -1263,7 +1263,7 @@ impl SpiFlashSpeed {
 /// Flash read mode and clock speed parsed from an ESP32 `0xE9` image header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpiFlashHeaderConfig {
-    /// Flash read mode (`QIO`, `QOUT`, `DIO`, `DOUBT`).
+    /// Flash read mode (`QIO`, `QOUT`, `DIO`, `DOUT`).
     pub mode: SpiFlashMode,
     /// Flash clock speed (`20`, `26.7`, `40`, `80` MHz).
     pub speed: SpiFlashSpeed,
@@ -2712,7 +2712,7 @@ mod tests {
         let initial_modes = [
             0,                                // Slow Read
             SPI_FASTRD_MODE,                  // Fast Read
-            SPI_FASTRD_MODE | SPI_FREAD_DUAL, // DOUBT
+            SPI_FASTRD_MODE | SPI_FREAD_DUAL, // DOUT
             SPI_FASTRD_MODE | SPI_FREAD_QUAD, // QOUT
             SPI_FASTRD_MODE | SPI_FREAD_QIO,  // QIO
             SPI_FASTRD_MODE | SPI_FREAD_DIO,  // DIO
@@ -3140,7 +3140,7 @@ mod tests {
         assert_eq!(
             SpiFlashHeaderConfig::from_e9_header(&dout_20),
             Some(SpiFlashHeaderConfig {
-                mode: SpiFlashMode::Doubt,
+                mode: SpiFlashMode::Dout,
                 speed: SpiFlashSpeed::Mhz20,
             })
         );
@@ -3182,7 +3182,7 @@ mod tests {
                 SPI0_R_FAST_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_80M),
             ),
             (
-                SpiFlashMode::Doubt,
+                SpiFlashMode::Dout,
                 SpiFlashSpeed::Mhz40,
                 true,
                 (1 << 12) | 1,

@@ -58,6 +58,8 @@
 //! |
 //! | `0xB007_8007` | [`BOOT_FAIL_PANIC`]              | Bootloader panic
 //! handler invoked         |
+//! | `0xB007_8n0A` | [`BOOT_FAIL_ROLLBACK_ARM`]       | Candidate `n` failed
+//! rollback arming         |
 //!
 //! `n` is the candidate's position in
 //! [`crate::otadata::OtaSelection::candidates`] placed in
@@ -228,6 +230,10 @@ pub const BOOT_FAIL_FLASH_ENCRYPTION: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUM
 
 /// Secure Boot or anti-rollback verification failed.
 pub const BOOT_FAIL_SECURE_BOOT: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x09;
+
+/// Per-candidate failure: `New -> PendingVerify` rollback arm could not be
+/// persisted (index in bits `12:8`).
+pub const BOOT_FAIL_ROLLBACK_ARM: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x0A;
 
 /// Returns `code` with the candidate `index` placed in bits `12:8`.
 ///
@@ -1006,6 +1012,7 @@ where
 enum CandidateStep {
     Boot(u32),
     Next(u32),
+    UnarmedNew(u32),
 }
 
 #[inline(never)]
@@ -1040,6 +1047,7 @@ where
                 if commit_res.is_err() {
                     state.flags |= BOOT_FLAG_OTADATA_WRITE_ERROR;
                     emit_boot_log_cstr(log, BootLogLevel::Warn, b"W: boot: ota commit\0");
+                    return Ok(CandidateStep::UnarmedNew(verified.entry_addr()));
                 }
             }
             record_boot_stage(hw.wdt, BOOT_STAGE_IMAGE_LOADED | state.flags);
@@ -1320,10 +1328,15 @@ where
     } else {
         SecureBootMode::Disabled
     };
+    let mut unarmed: Option<(&BootCandidate, u32)> = None;
+    let mut tried_after_unarmed = false;
     for (index, slot) in candidates.iter().enumerate() {
         let Some(cand) = slot else {
             continue;
         };
+        if unarmed.is_some() {
+            tried_after_unarmed = true;
+        }
         match try_boot_single_candidate::<_, _, _, _, _, _, _, _, _, _, _, _, PROFILE_MASK>(
             hw, sec, log, wake, cand, state, index,
         )? {
@@ -1331,7 +1344,39 @@ where
             CandidateStep::Next(failure) => {
                 record_boot_stage(hw.wdt, candidate_breadcrumb(failure, index) | state.flags);
             }
+            CandidateStep::UnarmedNew(entry_addr) => {
+                record_boot_stage(
+                    hw.wdt,
+                    candidate_breadcrumb(BOOT_FAIL_ROLLBACK_ARM, index) | state.flags,
+                );
+                if unarmed.is_none() {
+                    unarmed = Some((cand, entry_addr));
+                }
+            }
         }
+    }
+    if let Some((cand, entry_addr)) = unarmed {
+        if tried_after_unarmed {
+            let Ok(verified) = verify_candidate_image::<_, _, _, PROFILE_MASK>(
+                hw.flash,
+                log,
+                wake,
+                &sec.config,
+                cand,
+            ) else {
+                record_boot_stage(hw.wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | state.flags);
+                emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: no img\0");
+                return Err(BootError::NoBootableImage);
+            };
+            if load_ram_and_map_mmu(hw.flash, hw.cache, hw.ram, hw.dport, &verified).is_err() {
+                record_boot_stage(hw.wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | state.flags);
+                emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: no img\0");
+                return Err(BootError::NoBootableImage);
+            }
+        }
+        record_boot_stage(hw.wdt, BOOT_STAGE_IMAGE_LOADED | state.flags);
+        emit_boot_log_cstr(log, BootLogLevel::Info, b"I: boot: img ok\0");
+        return Ok(entry_addr);
     }
     record_boot_stage(hw.wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | state.flags);
     emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: no img\0");
@@ -3373,6 +3418,7 @@ mod tests {
             BOOT_FAIL_VERIFY,
             BOOT_FAIL_LOAD_MAP,
             BOOT_FAIL_NO_BOOTABLE_IMAGE,
+            BOOT_FAIL_ROLLBACK_ARM,
         ];
         for (i, &a) in codes.iter().enumerate() {
             assert_eq!(a & 0xFFFF_0000, BOOT_BREADCRUMB_TAG, "{a:#x}");
@@ -5614,5 +5660,225 @@ mod tests {
         let mut sentinel_after = [0u8; 4];
         flash.read(0x1000, &mut sentinel_after).unwrap();
         assert_eq!(sentinel_after, untouched_0x1000);
+    }
+
+    #[test]
+    fn unarmed_new_image_is_skipped_for_valid_alternate() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::New).to_bytes(),
+        );
+        flash.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::Valid).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        let (img1, len1) = build_app_image(0x4008_2000, 0xB2);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+        flash.fail_writes = true;
+
+        // seq=2 -> ota_1 ((2-1)%2 = 1, New, fails arm);
+        // seq=1 -> ota_0 ((1-1)%2 = 0, Valid).
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
+        let stages = m.wdt.stages();
+        assert!(stages.contains(
+            &(candidate_breadcrumb(BOOT_FAIL_ROLLBACK_ARM, 0) | BOOT_FLAG_OTADATA_WRITE_ERROR)
+        ));
+        assert_eq!(
+            m.wdt.last_stage,
+            BOOT_STAGE_IMAGE_LOADED | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
+    }
+
+    #[test]
+    fn unarmed_new_ota0_prefers_factory() {
+        let mut flash = SparseFlash::<8>::new();
+        write_factory_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img_fac, len_fac) = build_app_image(0x4008_0800, 0xF0);
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        flash.write_raw(FACTORY_OFFSET, &img_fac.bytes[..len_fac]);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.fail_writes = true;
+
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_0800));
+        let stages = m.wdt.stages();
+        assert!(stages.contains(
+            &(candidate_breadcrumb(BOOT_FAIL_ROLLBACK_ARM, 0) | BOOT_FLAG_OTADATA_WRITE_ERROR)
+        ));
+        assert_eq!(
+            m.wdt.last_stage,
+            BOOT_STAGE_IMAGE_LOADED | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
+    }
+
+    #[test]
+    fn failed_arm_write_after_erase_restores_new_record() {
+        struct FailFirstWriteAfterErase<'a> {
+            inner: &'a mut SparseFlash<8>,
+            fail_next_write: bool,
+        }
+        impl FlashIo for FailFirstWriteAfterErase<'_> {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                self.inner.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                if self.fail_next_write {
+                    self.fail_next_write = false;
+                    return Err(FlashError::WriteFailed);
+                }
+                self.inner.write(offset, data)
+            }
+            fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                if self.fail_next_write {
+                    self.fail_next_write = false;
+                    return Err(FlashError::WriteFailed);
+                }
+                self.inner.write_encrypted(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)?;
+                self.fail_next_write = true;
+                Ok(())
+            }
+        }
+
+        let mut raw_flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut raw_flash);
+        raw_flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        raw_flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+
+        let mut flash = FailFirstWriteAfterErase {
+            inner: &mut raw_flash,
+            fail_next_write: false,
+        };
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
+        assert_eq!(
+            m.wdt.last_stage,
+            BOOT_STAGE_IMAGE_LOADED | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
+
+        let mut restored = [0u8; 32];
+        raw_flash.read(OTADATA_OFFSET, &mut restored).unwrap();
+        let entry = OtaSelectEntry::from_bytes(restored);
+        assert!(entry.is_valid());
+        assert_eq!(entry.ota_seq, 1);
+        assert_eq!(entry.state(), OtaImgState::New);
+    }
+
+    #[test]
+    fn wdt_feed_immediately_precedes_each_candidates_first_read() {
+        extern crate alloc;
+        use alloc::rc::Rc;
+        use alloc::vec::Vec;
+        use core::cell::RefCell;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Ev {
+            Feed,
+            SlotRead(usize),
+        }
+
+        struct LogWdt {
+            inner: MockWdt,
+            log: Rc<RefCell<Vec<Ev>>>,
+        }
+        impl WdtMmio for LogWdt {
+            fn read_u32(&self, reg: WdtReg) -> u32 {
+                self.inner.read_u32(reg)
+            }
+            fn write_u32(&mut self, reg: WdtReg, val: u32) {
+                if matches!(reg, WdtReg::RtcCntlWdtFeed) && (val & (1 << 31)) != 0 {
+                    self.log.borrow_mut().push(Ev::Feed);
+                }
+                self.inner.write_u32(reg, val);
+            }
+        }
+
+        struct LogFlash<'a> {
+            inner: &'a mut SparseFlash<8>,
+            log: Rc<RefCell<Vec<Ev>>>,
+        }
+        impl FlashIo for LogFlash<'_> {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                if (OTA0_OFFSET..OTA0_OFFSET + OTA0_SIZE).contains(&offset) {
+                    self.log.borrow_mut().push(Ev::SlotRead(0));
+                } else if (OTA1_OFFSET..OTA1_OFFSET + OTA1_SIZE).contains(&offset) {
+                    self.log.borrow_mut().push(Ev::SlotRead(1));
+                }
+                self.inner.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write_encrypted(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+        }
+
+        let mut raw_flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut raw_flash);
+        let (mut img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        img0.bytes[40] ^= 0xFF;
+        let (img1, len1) = build_app_image(0x4008_2000, 0xB2);
+        raw_flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        raw_flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut gpio = MockGpio::new();
+        let mut wdt = LogWdt {
+            inner: MockWdt::new(),
+            log: Rc::clone(&log),
+        };
+        let mut clk = MockClock::new();
+        let mut flash = LogFlash {
+            inner: &mut raw_flash,
+            log: Rc::clone(&log),
+        };
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let entry = prepare_boot_image(
+            &mut gpio, &mut wdt, &mut clk, &mut flash, &mut cache, &mut ram, &mut dport,
+        )
+        .expect("ota_1 boots");
+        assert_eq!(entry, 0x4008_2000);
+
+        let events = log.borrow();
+        let first_read_0 = events
+            .iter()
+            .position(|e| *e == Ev::SlotRead(0))
+            .expect("slot 0 read");
+        assert!(first_read_0 > 0);
+        assert_eq!(events[first_read_0 - 1], Ev::Feed);
+
+        let first_read_1 = events
+            .iter()
+            .position(|e| *e == Ev::SlotRead(1))
+            .expect("slot 1 read");
+        assert!(first_read_1 > first_read_0);
+        assert_eq!(events[first_read_1 - 1], Ev::Feed);
     }
 }

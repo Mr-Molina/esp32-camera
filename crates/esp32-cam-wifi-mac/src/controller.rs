@@ -349,7 +349,7 @@ pub struct WifiController<
 impl<B: WifiMmioBus> WifiController<crate::hal::Esp32Chip, B, DynamicWifiDma> {
     /// Creates an uninitialized Wi-Fi controller for [`Esp32Chip`](crate::hal::Esp32Chip)
     /// bound to the specified MMIO bus.
-    pub fn new(bus: B) -> Self {
+    pub const fn new(bus: B) -> Self {
         Self::new_for_chip(bus)
     }
 }
@@ -408,7 +408,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, DynamicWif
     }
 
     /// Creates an uninitialized Wi-Fi controller for chip backend `C` bound to `bus`.
-    pub fn new_for_chip(bus: B) -> Self {
+    pub const fn new_for_chip(bus: B) -> Self {
         Self {
             rx_ring: DmaBacking::new_inline(WifiRxRing::new()),
             sta_rx_queue: RxEthQueue::new(),
@@ -3801,8 +3801,17 @@ mod tests {
         let txstate_sz =
             core::mem::size_of::<DriverTxState<Esp32Chip, HardwareWifiMmioBus<Esp32Chip>>>();
 
+        let pure_inline_ctrl_sz = core::mem::size_of::<
+            WifiController<
+                Esp32Chip,
+                HardwareWifiMmioBus<Esp32Chip>,
+                crate::dma_ring::InlineWifiDma,
+            >,
+        >();
+
         std::println!(
             "SIZES: WifiDmaBuffers={dma_sz} InlineWifiController={inline_ctrl_sz} \
+             PureInlineWifiController={pure_inline_ctrl_sz} \
              ExternalWifiController={ext_ctrl_sz} StaMacCore={sta_sz} ApMacCore={ap_sz} \
              RxEthQueue={rxq_sz} WmmTxQueue={wmm_sz} DriverTxState={txstate_sz}"
         );
@@ -3814,6 +3823,19 @@ mod tests {
         assert!(
             inline_ctrl_sz.saturating_sub(ext_ctrl_sz) >= 14_000,
             "ExternalWifiDma controller ({ext_ctrl_sz} B) must omit inline WifiDmaBuffers ({dma_sz} B) from inline controller ({inline_ctrl_sz} B)"
+        );
+
+        #[cfg(all(
+            feature = "compact",
+            not(feature = "esp-now"),
+            not(feature = "csi-ftm"),
+            not(feature = "enterprise-eap"),
+            not(feature = "wps-dpp"),
+            not(feature = "wapi")
+        ))]
+        assert!(
+            pure_inline_ctrl_sz <= 73_728 && inline_ctrl_sz <= 73_728,
+            "compact WifiController (inline={pure_inline_ctrl_sz} B, dynamic={inline_ctrl_sz} B) exceeds 72 KiB (73,728 B) budget"
         );
     }
 

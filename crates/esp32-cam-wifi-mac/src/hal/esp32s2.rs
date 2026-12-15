@@ -9,8 +9,9 @@ use core::sync::atomic::{fence, Ordering};
 use super::{is_valid_chip_mmio_addr, private, ChipLmacHal, ChipRegOffsets};
 use crate::lmac_mmio::WifiMmioBus;
 
-// Verified against `esp32s2` PAC `SYSCON` (`DR_REG_SYSCON_BASE = 0x3F42_6000`):
-// `WIFI_CLK_EN` is at offset `0x90` and `WIFI_RST_EN` is at offset `0x94`.
+// Verified against `esp32s2` PAC `SYSCON`
+// (`DR_REG_SYSCON_BASE = 0x3F42_6000`): `WIFI_CLK_EN` is at offset `0x90`
+// and `WIFI_RST_EN` is at offset `0x94`.
 const APB_CTRL_WIFI_CLK_EN_REG: u32 = 0x3F42_6090;
 const APB_CTRL_WIFI_RST_EN_REG: u32 = 0x3F42_6094;
 const APB_CTRL_WIFI_CLK_EN_M: u32 = 0x0000_07CF;

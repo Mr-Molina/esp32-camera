@@ -17,6 +17,10 @@ wapi = []
 
 [dev-dependencies]
 
+[[bench]]
+name = "crypto_bench"
+harness = false
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 static_mut_refs = "deny"

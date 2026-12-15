@@ -873,7 +873,8 @@ fn softap_client_power_save_e2e() {
     );
     assert_eq!(tim_ie[5], 0x02, "TIM PVB must set AID 1 bit (0x02)");
 
-    // First PS-Poll releases frame 1 with More Data = 1.
+    // Under `compact` (`AP_PS_QUEUE_CAP == 1`), one unicast frame is buffered
+    // (`More Data = 0`); otherwise two frames are buffered (`More Data = 1` then `0`).
     let mut ps_poll = [0u8; 16];
     let ps_len =
         esp32_cam_wifi_mac::frames_80211::build_ps_poll(&mut ps_poll, AP_BSSID, PHONE_MAC, 1)
@@ -885,23 +886,30 @@ fn softap_client_power_save_e2e() {
     let tx1 = read_tx_mpdu(ctrl);
     let hdr1 = parse_80211_header(tx1).expect("parse tx1");
     assert_eq!(hdr1.addr1, PHONE_MAC);
-    assert!(
-        hdr1.more_data,
-        "first PS-Poll frame must have More Data = 1"
-    );
+    if cfg!(feature = "compact") {
+        assert!(
+            !hdr1.more_data,
+            "compact 1-slot PS-Poll frame must have More Data = 0"
+        );
+    } else {
+        assert!(
+            hdr1.more_data,
+            "first PS-Poll frame must have More Data = 1"
+        );
 
-    // Second PS-Poll releases frame 2 with More Data = 0.
-    ctrl.push_mock_rx_mpdu(&ps_poll[..ps_len], -40)
-        .expect("push ps-poll 2");
-    now += 5;
-    ctrl.poll(now).expect("poll ps-poll 2");
-    let tx2 = read_tx_mpdu(ctrl);
-    let hdr2 = parse_80211_header(tx2).expect("parse tx2");
-    assert_eq!(hdr2.addr1, PHONE_MAC);
-    assert!(
-        !hdr2.more_data,
-        "second PS-Poll frame must have More Data = 0"
-    );
+        // Second PS-Poll releases frame 2 with More Data = 0.
+        ctrl.push_mock_rx_mpdu(&ps_poll[..ps_len], -40)
+            .expect("push ps-poll 2");
+        now += 5;
+        ctrl.poll(now).expect("poll ps-poll 2");
+        let tx2 = read_tx_mpdu(ctrl);
+        let hdr2 = parse_80211_header(tx2).expect("parse tx2");
+        assert_eq!(hdr2.addr1, PHONE_MAC);
+        assert!(
+            !hdr2.more_data,
+            "second PS-Poll frame must have More Data = 0"
+        );
+    }
 
     // DTIM (dtim_count == 0) releases the ARP broadcast right after the beacon.
     now += 100;

@@ -10,6 +10,7 @@ description = "Pure-Rust RF/clock, regulatory, NVS, and printf compatibility lay
 
 [features]
 sys-logs = []
+external-rtc = []
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
