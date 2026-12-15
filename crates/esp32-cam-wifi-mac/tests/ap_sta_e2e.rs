@@ -624,3 +624,187 @@ fn ap_sta_80211h_csa_moves_sta_and_softap_with_two_csa_beacons() {
     assert_eq!(host_mock_snapshot().channel, 11);
     ctrl.shutdown();
 }
+
+#[test]
+fn softap_setup_mode_grants_wifi_pta_coex_across_entry_scan_and_exit() {
+    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
+    WifiController::init_in_place(&mut boxed, bus);
+    // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
+    let mut ctrl_box = unsafe { boxed.assume_init() };
+    let ctrl = &mut *ctrl_box;
+    // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
+    unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init");
+
+    ctrl.enter_ap_mode(ApConfig::for_setup_mac(STA_MAC, 1))
+        .expect("enter_ap_mode");
+    assert_eq!(
+        ctrl.coex().state(),
+        esp32_cam_wifi_mac::coex::CoexState::Connect,
+        "SoftAP mode must assert Wi-Fi PTA grant so Beacons/ProbeResp do not hit TxHardwareError"
+    );
+    assert_ne!(
+        ctrl.lmac().bus().reg(regs::COEX_PTA_SLOT_REG) & regs::COEX_PTA_SLOT_WIFI_FORCE,
+        0,
+        "COEX_PTA_SLOT_WIFI_FORCE must be asserted in SoftAP mode"
+    );
+
+    let mut discovered = [esp32_cam_wifi_mac::DiscoveredNetwork::empty();
+        esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS];
+    let mut clock_ms = 1_000u64;
+    ctrl.scan_nearby_networks(
+        5,
+        || {
+            clock_ms += 6;
+            clock_ms
+        },
+        || {},
+        b"KlipperCam-Setup-D4EC",
+        &mut discovered,
+    )
+    .expect("scan while SoftAP active");
+
+    assert_eq!(
+        ctrl.coex().state(),
+        esp32_cam_wifi_mac::coex::CoexState::Connect,
+        "Post-scan restore must keep CoexState::Connect while SoftAP remains active"
+    );
+    assert_ne!(
+        ctrl.lmac().bus().reg(regs::COEX_PTA_SLOT_REG) & regs::COEX_PTA_SLOT_WIFI_FORCE,
+        0,
+        "COEX_PTA_SLOT_WIFI_FORCE must remain asserted after /scan refresh in SoftAP mode"
+    );
+
+    ctrl.exit_ap_mode();
+    assert_eq!(
+        ctrl.coex().state(),
+        esp32_cam_wifi_mac::coex::CoexState::Idle,
+        "Exiting SoftAP with STA disconnected must return CoexState to Idle"
+    );
+    ctrl.shutdown();
+}
+
+#[test]
+fn softap_programs_and_clears_vif1_sta_mac_alongside_bssid_filter() {
+    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
+    WifiController::init_in_place(&mut boxed, bus);
+    // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
+    let mut ctrl_box = unsafe { boxed.assume_init() };
+    let ctrl = &mut *ctrl_box;
+    // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
+    unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init");
+
+    ctrl.enter_ap_mode(ApConfig::for_setup_mac(AP_BSSID, 1))
+        .expect("enter_ap_mode");
+
+    let expected_low = u32::from_le_bytes([AP_BSSID[0], AP_BSSID[1], AP_BSSID[2], AP_BSSID[3]]);
+    let expected_high = u32::from(AP_BSSID[4]) | (u32::from(AP_BSSID[5]) << 8);
+    assert_eq!(
+        ctrl.lmac().bus().reg(regs::sta_mac_low_reg(1)),
+        expected_low,
+        "VIF 1 STA_MAC[1] low word must match AP_BSSID for unicast Auth/Assoc Auto-ACK and TX ACK match"
+    );
+    assert_eq!(
+        ctrl.lmac().bus().reg(regs::sta_mac_high_reg(1)) & 0xFFFF,
+        expected_high,
+        "VIF 1 STA_MAC[1] high word must match AP_BSSID"
+    );
+    assert_eq!(
+        ctrl.lmac().bus().reg(regs::sta_mac_mask_low_reg(1)),
+        0xFFFF_FFFF
+    );
+    assert_ne!(
+        ctrl.lmac().bus().reg(regs::sta_mac_mask_high_ctrl_reg(1)) & regs::STA_MAC_BIT_ENABLE,
+        0,
+        "VIF 1 STA_MAC_BIT_ENABLE must be asserted while SoftAP is active"
+    );
+    assert_eq!(
+        ctrl.lmac().bus().reg(regs::rx_policy_reg(1)) & regs::RX_POLICY_PROMISC_BYPASS,
+        0,
+        "VIF 1 RX_POLICY must clear promiscuous bypass matching wifi_set_rx_policy(AP)"
+    );
+
+    ctrl.exit_ap_mode();
+    assert_eq!(
+        ctrl.lmac().bus().reg(regs::sta_mac_mask_high_ctrl_reg(1)) & regs::STA_MAC_BIT_ENABLE,
+        0,
+        "Exiting SoftAP must disable VIF 1 STA_MAC[1]"
+    );
+    assert_eq!(
+        ctrl.lmac().bus().reg(regs::bssid_mask_high_ctrl_reg(1)) & regs::BSSID_BIT_ENABLE,
+        0,
+        "Exiting SoftAP must disable VIF 1 BSSID_FILTER[1]"
+    );
+    ctrl.shutdown();
+}
+
+#[test]
+fn softap_defaults_to_ht20_in_beacon_and_probe_response_on_20mhz_phy() {
+    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
+    WifiController::init_in_place(&mut boxed, bus);
+    // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
+    let mut ctrl_box = unsafe { boxed.assume_init() };
+    let ctrl = &mut *ctrl_box;
+    // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
+    unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init");
+
+    ctrl.enter_ap_mode(ApConfig::for_setup_mac(STA_MAC, 1))
+        .expect("enter_ap_mode");
+    ctrl.poll(100).expect("emit initial SoftAP beacon");
+    let bcn = read_tx_mpdu(ctrl);
+    let bcn_info = esp32_cam_wifi_mac::frames_80211::parse_beacon_or_probe_resp(bcn, -40)
+        .expect("parse SoftAP beacon");
+    assert!(bcn_info.ht_capable);
+    assert!(
+        !bcn_info.ht_40mhz,
+        "20 MHz SoftAP must not advertise HT40+ channel width in Beacons"
+    );
+    assert_eq!(format!("{:?}", bcn_info.ht_sec_offset), "None");
+
+    let mut probe_req = [0u8; 64];
+    let probe_len =
+        esp32_cam_wifi_mac::frames_80211::build_probe_req(&mut probe_req, AP_CLIENT_MAC, None, 1)
+            .expect("build wildcard probe req");
+    ctrl.push_mock_rx_mpdu(&probe_req[..probe_len], -45)
+        .expect("push probe req");
+    ctrl.poll(150).expect("emit SoftAP probe response");
+    let prb_resp = read_tx_mpdu(ctrl);
+    let prb_info = esp32_cam_wifi_mac::frames_80211::parse_beacon_or_probe_resp(prb_resp, -40)
+        .expect("parse SoftAP probe response");
+    assert!(prb_info.ht_capable);
+    assert!(
+        !prb_info.ht_40mhz,
+        "20 MHz SoftAP must not advertise HT40+ channel width in Probe Responses"
+    );
+    assert_eq!(format!("{:?}", prb_info.ht_sec_offset), "None");
+    ctrl.shutdown();
+}

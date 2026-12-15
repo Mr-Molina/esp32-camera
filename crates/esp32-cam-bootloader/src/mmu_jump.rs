@@ -1435,12 +1435,13 @@ impl CacheMaskControl for XtensaDportMask {
 }
 
 /// Xtensa `PS` handoff value: `PS.WOE = 1` (bit 18), `PS.UM = 1` (bit 5),
-/// `PS.INTLEVEL = 15` (bits `3:0`), with `PS.EXCM = 0`, `PS.CALLINC = 0`, and
-/// `PS.OWB = 0`.
+/// `PS.INTLEVEL = 0` (bits `3:0`, `ThreadMode` for `esp-hal`, while
+/// `INTENABLE = 0` keeps all interrupts masked), with `PS.EXCM = 0`,
+/// `PS.CALLINC = 0`, and `PS.OWB = 0`.
 // DEVIATION R8-8: Target architecture cfg gate for Xtensa PS handoff constant.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(target_arch = "xtensa")]
-const XTENSA_HANDOFF_PS: u32 = (1 << 18) | (1 << 5) | 0x0F;
+const XTENSA_HANDOFF_PS: u32 = (1 << 18) | (1 << 5);
 
 /// Hands off control to the application entry point after masking interrupts,
 /// discarding all bootloader register-window frames in `WINDOWSTART`, setting
@@ -3062,6 +3063,41 @@ mod tests {
                 &normal_zero_digest,
             ),
             Err(BootJumpError::IntegrityMismatch)
+        );
+    }
+
+    #[test]
+    fn test_xtensa_handoff_ps_enters_thread_mode_intlevel_zero_with_intenable_masked() {
+        // esp-hal 1.2.x/1.3.x (`xtensa-lx-rt` `Reset`) never clears `PS.INTLEVEL`;
+        // entering with `PS.INTLEVEL > XCHAL_EXCM_LEVEL (3)` escalates the first
+        // Windowed ABI register-window overflow into a fatal `DoubleException`
+        // reset loop (`rst:0x3 SW_RESET`). Interrupts must remain masked via
+        // `wsr.intenable = 0` while `XTENSA_HANDOFF_PS` sets `PS.WOE | PS.UM`
+        // (`0x0004_0020`, `PS.INTLEVEL = 0`).
+        let prod_src = include_str!("mmu_jump.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("mmu_jump.rs must contain production source before #[cfg(test)]");
+
+        let ps_decl = prod_src
+            .lines()
+            .find(|line| line.trim_start().starts_with("const XTENSA_HANDOFF_PS:"))
+            .expect("mmu_jump.rs must define const XTENSA_HANDOFF_PS");
+        let rhs = ps_decl
+            .split_once('=')
+            .expect("XTENSA_HANDOFF_PS must have initializer")
+            .1
+            .trim()
+            .trim_end_matches(';');
+        assert_eq!(
+            rhs, "(1 << 18) | (1 << 5)",
+            "XTENSA_HANDOFF_PS must set PS.WOE | PS.UM with PS.INTLEVEL == 0 (got `{rhs}`)"
+        );
+        let handoff_ps: u32 = (1 << 18) | (1 << 5);
+        assert_eq!(handoff_ps & 0x0F, 0, "PS.INTLEVEL must be 0 at app handoff");
+        assert!(
+            prod_src.contains("\"movi a0, 0\"") && prod_src.contains("\"wsr.intenable a0\""),
+            "jump_to_verified_addr_asm must keep CPU interrupts masked via INTENABLE = 0"
         );
     }
 }

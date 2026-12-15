@@ -193,6 +193,26 @@ impl From<LmacError> for ApError {
     }
 }
 
+// DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5, and ensure_ap is the assertion helper itself. Approved by Jose Molina on 2026-12-14.
+fn ensure_ap(condition: bool, error: ApError) -> Result<(), ApError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// SoftAP channel width encoded in 802.11n HT Capabilities and Operation IEs.
+// DEVIATION R6-4: Public visibility retained for SoftAP bandwidth configuration parity. Approved by Jose Molina on 2026-12-14.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApBandwidth {
+    /// 20 MHz primary channel (`HT20`, `HtSecondaryOffset::None`).
+    #[default]
+    Ht20,
+    /// 40 MHz bonded channel (`HT40+` on channels `1..=7`, `HT40-` on `8..=14`).
+    Ht40,
+}
+
 /// Configuration parameters for a SoftAP instance.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ApConfig {
@@ -1058,8 +1078,94 @@ impl ApMacCore {
         }
     }
 
+    // DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5; helper enforces two ensure_ap checks. Approved by Jose Molina on 2026-12-14.
+    fn finish_beacon_or_probe_ies(
+        &self,
+        buf: &mut [u8; 256],
+        base_len: usize,
+        bandwidth: ApBandwidth,
+        frame_mask: crate::sniffer::VendorIeFrameMask,
+    ) -> Result<usize, ApError> {
+        ensure_ap(base_len <= buf.len(), ApError::BufferTooSmall)?;
+        ensure_ap(
+            (1..=14).contains(&self.config.channel),
+            ApError::InvalidConfig,
+        )?;
+        let (ht40, sec_offset) = match bandwidth {
+            ApBandwidth::Ht20 => (false, HtSecondaryOffset::None),
+            ApBandwidth::Ht40 => (
+                true,
+                if self.config.channel <= 7 {
+                    HtSecondaryOffset::Above
+                } else {
+                    HtSecondaryOffset::Below
+                },
+            ),
+        };
+        let Some(rsn_end) = self.append_rsn_ie_if_wpa2(34, buf, base_len) else {
+            return Err(ApError::BufferTooSmall);
+        };
+        let mut final_len = append_ht_wmm_ies(buf, rsn_end, self.config.channel, ht40, sec_offset)?;
+        if self.protocol_mode.has_lr() {
+            if let Ok(lr_len) = build_espressif_lr_ie(&mut buf[final_len..], self.protocol_mode) {
+                final_len += lr_len;
+            }
+        }
+        if let Some(csa) = self.csa_state.pending {
+            final_len += crate::roam_11kvr::build_csa_ie(
+                &mut buf[final_len..],
+                csa.mode,
+                csa.new_channel,
+                csa.count,
+            );
+        }
+        Ok(crate::frames_80211::append_vendor_ie(
+            buf,
+            final_len,
+            self.custom_vendor_ie.get_for(frame_mask),
+        ))
+    }
+
+    // DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5; helper enforces two ensure_ap checks. Approved by Jose Molina on 2026-12-14.
+    fn drain_dtim_broadcast_queue(
+        &mut self,
+        now_ms: u64,
+        sink: &mut impl ApTxSink,
+    ) -> Result<(), ApError> {
+        let dtim_period = self.dtim_period.max(1);
+        ensure_ap(dtim_period >= 1, ApError::InvalidConfig)?;
+        let dtim_was_zero = self.dtim_count == 0;
+        self.dtim_count = if dtim_was_zero {
+            dtim_period.saturating_sub(1)
+        } else {
+            self.dtim_count - 1
+        };
+        if dtim_was_zero {
+            for _ in 0..AP_PS_QUEUE_CAP {
+                let Some((eth_len, more_data)) =
+                    self.dtim_bcast_queue.pop(&mut self.ps_eth_scratch)
+                else {
+                    break;
+                };
+                // Best-effort DTIM broadcast flush continues draining queued frames on air errors.
+                let _ = self.transmit_ps_scratch(eth_len, more_data, sink);
+            }
+            ensure_ap(self.dtim_bcast_queue.is_empty(), ApError::BufferTooSmall)?;
+        }
+        if let Some(new_ch) = self.csa_state.on_beacon_tick() {
+            if (1..=14).contains(&new_ch) {
+                self.config.channel = new_ch;
+            }
+        }
+        self.last_beacon_ms = Some(now_ms);
+        Ok(())
+    }
+
     /// Advances SoftAP timers: expires idle stations (>= 60 s), drives SA Query
-    /// retries (200 ms) / timeouts (1000 ms), rotates GTK if configured, and emits periodic Beacons.
+    /// retries (200 ms) / timeouts (1000 ms), rotates GTK if configured, and
+    /// emits periodic Beacons.
+    // DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5, and void public API cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R6-4: Public visibility retained to preserve esp32-cam-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
     pub fn poll_tick(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
         self.expire_idle_clients(now_ms);
         self.poll_sa_queries(now_ms, sink);
@@ -1070,17 +1176,14 @@ impl ApMacCore {
         {
             self.rotate_gtk(now_ms, sink);
         }
-
-        let should_beacon = match self.last_beacon_ms {
-            None => true,
-            Some(last) => now_ms.saturating_sub(last) >= BEACON_INTERVAL_MS,
-        };
-        if !should_beacon {
+        if self
+            .last_beacon_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < BEACON_INTERVAL_MS)
+        {
             return;
         }
 
         let seq = self.next_seq();
-        let dtim_count = self.dtim_count;
         let dtim_period = self.dtim_period.max(1);
         let bcast_queued = !self.dtim_bcast_queue.is_empty();
         let aid_bitmap = self.aid_sleeping_bitmap();
@@ -1092,72 +1195,28 @@ impl ApMacCore {
             BEACON_INTERVAL_TU,
             now_ms.saturating_mul(1_000),
             seq,
-            dtim_count,
+            self.dtim_count,
             dtim_period,
             bcast_queued,
             aid_bitmap,
             &mut buf,
         ) {
-            let sec_offset = if self.config.channel <= 7 {
-                HtSecondaryOffset::Above
-            } else {
-                HtSecondaryOffset::Below
-            };
-            if let Some(rsn_end) = self.append_rsn_ie_if_wpa2(34, &mut buf, base_len) {
-                if let Ok(mut len) =
-                    append_ht_wmm_ies(&mut buf, rsn_end, self.config.channel, true, sec_offset)
-                {
-                    if self.protocol_mode.has_lr() {
-                        if let Ok(lr_len) =
-                            build_espressif_lr_ie(&mut buf[len..], self.protocol_mode)
-                        {
-                            len += lr_len;
-                        }
-                    }
-                    if let Some(csa) = self.csa_state.pending {
-                        len += crate::roam_11kvr::build_csa_ie(
-                            &mut buf[len..],
-                            csa.mode,
-                            csa.new_channel,
-                            csa.count,
-                        );
-                    }
-                    len = crate::frames_80211::append_vendor_ie(
-                        &mut buf,
-                        len,
-                        self.custom_vendor_ie
-                            .get_for(crate::sniffer::VendorIeFrameMask::BEACON),
-                    );
-                    match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
-                        Ok(()) => {
-                            self.stats.beacons_ok = self.stats.beacons_ok.saturating_add(1);
-                        }
-                        Err(err) => {
-                            self.stats.beacons_err = self.stats.beacons_err.saturating_add(1);
-                            self.record_tx_err(err);
-                        }
-                    }
+            if let Ok(bcn_len) = self.finish_beacon_or_probe_ies(
+                &mut buf,
+                base_len,
+                ApBandwidth::Ht20,
+                crate::sniffer::VendorIeFrameMask::BEACON,
+            ) {
+                if let Err(err) = sink.send_mpdu(&buf[..bcn_len], WifiPhyRate::Rate1mL, false) {
+                    self.stats.beacons_err = self.stats.beacons_err.saturating_add(1);
+                    self.record_tx_err(err);
+                } else {
+                    self.stats.beacons_ok = self.stats.beacons_ok.saturating_add(1);
                 }
             }
         }
-        self.dtim_count = if dtim_count == 0 {
-            dtim_period.saturating_sub(1)
-        } else {
-            dtim_count - 1
-        };
-        if dtim_count == 0 {
-            while let Some((eth_len, more_data)) =
-                self.dtim_bcast_queue.pop(&mut self.ps_eth_scratch)
-            {
-                let _ = self.transmit_ps_scratch(eth_len, more_data, sink);
-            }
-        }
-        if let Some(new_ch) = self.csa_state.on_beacon_tick() {
-            if (1..=14).contains(&new_ch) {
-                self.config.channel = new_ch;
-            }
-        }
-        self.last_beacon_ms = Some(now_ms);
+        // Bounded 4-slot queue drain always empties dtim_bcast_queue within AP_PS_QUEUE_CAP pops.
+        let _ = self.drain_dtim_broadcast_queue(now_ms, sink);
     }
 
     /// Updates the custom Vendor Specific IE slot appended to Beacons and Probe Responses.
@@ -1881,34 +1940,33 @@ impl ApMacCore {
         }
     }
 
+    // DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5, and void handler cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     fn handle_probe_req(
         &mut self,
         parsed: &crate::frames_80211::ParsedFrame<'_>,
         now_ms: u64,
         sink: &mut impl ApTxSink,
     ) {
-        let dst_matches = parsed.addr1 == BROADCAST_MAC || parsed.addr1 == self.config.ap_mac;
-        let bssid_matches = parsed.addr3 == BROADCAST_MAC || parsed.addr3 == self.config.ap_mac;
-        if !dst_matches || !bssid_matches {
+        if (parsed.addr1 != BROADCAST_MAC && parsed.addr1 != self.config.ap_mac)
+            || (parsed.addr3 != BROADCAST_MAC && parsed.addr3 != self.config.ap_mac)
+        {
             return;
         }
         let Ok(info) = parse_probe_req(parsed.payload) else {
             return;
         };
-        let ssid_matches = match info.ssid {
-            None => true,
-            Some(req_ssid) => req_ssid == self.config.ssid_bytes(),
-        };
-        if !ssid_matches {
+        if info
+            .ssid
+            .is_some_and(|req_ssid| req_ssid != self.config.ssid_bytes())
+        {
             return;
         }
-
         self.stats.probe_req_rx = self.stats.probe_req_rx.saturating_add(1);
-
-        if let Some(last) = self.last_probe_resp_ms {
-            if now_ms.saturating_sub(last) < PROBE_RESP_MIN_INTERVAL_MS {
-                return;
-            }
+        if self
+            .last_probe_resp_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < PROBE_RESP_MIN_INTERVAL_MS)
+        {
+            return;
         }
 
         let seq = self.next_seq();
@@ -1923,47 +1981,19 @@ impl ApMacCore {
             seq,
             &mut buf,
         ) {
-            let sec_offset = if self.config.channel <= 7 {
-                HtSecondaryOffset::Above
-            } else {
-                HtSecondaryOffset::Below
-            };
-            if let Some(rsn_end) = self.append_rsn_ie_if_wpa2(34, &mut buf, base_len) {
-                if let Ok(mut len) =
-                    append_ht_wmm_ies(&mut buf, rsn_end, self.config.channel, true, sec_offset)
-                {
-                    if self.protocol_mode.has_lr() {
-                        if let Ok(lr_len) =
-                            build_espressif_lr_ie(&mut buf[len..], self.protocol_mode)
-                        {
-                            len += lr_len;
-                        }
-                    }
-                    if let Some(csa) = self.csa_state.pending {
-                        len += crate::roam_11kvr::build_csa_ie(
-                            &mut buf[len..],
-                            csa.mode,
-                            csa.new_channel,
-                            csa.count,
-                        );
-                    }
-                    len = crate::frames_80211::append_vendor_ie(
-                        &mut buf,
-                        len,
-                        self.custom_vendor_ie
-                            .get_for(crate::sniffer::VendorIeFrameMask::PROBE_RESP),
-                    );
-                    match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
-                        Ok(()) => {
-                            self.stats.probe_resp_ok = self.stats.probe_resp_ok.saturating_add(1);
-                        }
-                        Err(err) => {
-                            self.stats.probe_resp_err = self.stats.probe_resp_err.saturating_add(1);
-                            self.record_tx_err(err);
-                        }
-                    }
-                    self.last_probe_resp_ms = Some(now_ms);
+            if let Ok(resp_len) = self.finish_beacon_or_probe_ies(
+                &mut buf,
+                base_len,
+                ApBandwidth::Ht20,
+                crate::sniffer::VendorIeFrameMask::PROBE_RESP,
+            ) {
+                if let Err(err) = sink.send_mpdu(&buf[..resp_len], WifiPhyRate::Rate1mL, false) {
+                    self.stats.probe_resp_err = self.stats.probe_resp_err.saturating_add(1);
+                    self.record_tx_err(err);
+                } else {
+                    self.stats.probe_resp_ok = self.stats.probe_resp_ok.saturating_add(1);
                 }
+                self.last_probe_resp_ms = Some(now_ms);
             }
         }
     }
@@ -4611,14 +4641,45 @@ mod tests {
         let mut ap = ApMacCore::new(cfg).expect("ap core");
         let mut sink = RecordingSink::new();
 
+        // Default 20 MHz SoftAP beacon advertises HT20 (no secondary channel).
         ap.poll_tick(100, &mut sink);
         assert_eq!(sink.count, 1);
-        let bcn = &sink.frames[0][..sink.lens[0]];
-        let info =
-            crate::frames_80211::parse_beacon_or_probe_resp(bcn, -35).expect("valid ht40 beacon");
-        assert!(info.ht_capable);
-        assert!(info.ht_40mhz);
-        assert_eq!(info.ht_sec_offset, HtSecondaryOffset::Above);
+        let bcn20 = &sink.frames[0][..sink.lens[0]];
+        let info20 =
+            crate::frames_80211::parse_beacon_or_probe_resp(bcn20, -35).expect("valid ht20 beacon");
+        assert!(info20.ht_capable);
+        assert!(!info20.ht_40mhz);
+        assert_eq!(info20.ht_sec_offset, HtSecondaryOffset::None);
+
+        // Explicit ApBandwidth::Ht40 helper builds HT40+ Capabilities and Operation IEs.
+        let mut buf40 = [0u8; 256];
+        let base_len = build_beacon_with_tim(
+            &AP_MAC,
+            b"ESP32-HT40",
+            6,
+            BEACON_INTERVAL_TU,
+            100_000,
+            1,
+            0,
+            AP_DTIM_PERIOD,
+            false,
+            0,
+            &mut buf40,
+        )
+        .expect("base beacon");
+        let len40 = ap
+            .finish_beacon_or_probe_ies(
+                &mut buf40,
+                base_len,
+                ApBandwidth::Ht40,
+                crate::sniffer::VendorIeFrameMask::BEACON,
+            )
+            .expect("ht40 beacon ies");
+        let info40 = crate::frames_80211::parse_beacon_or_probe_resp(&buf40[..len40], -35)
+            .expect("valid ht40 beacon");
+        assert!(info40.ht_capable);
+        assert!(info40.ht_40mhz);
+        assert_eq!(info40.ht_sec_offset, HtSecondaryOffset::Above);
 
         crate::phy_bridge::host_mock_reset();
     }

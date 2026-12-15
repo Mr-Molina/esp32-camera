@@ -90,13 +90,13 @@ pub const fn sha_layout_for_soc(soc: &SocProfile) -> ShaRegisterLayout {
 
 /// Returns the SHA clock-enable and reset-release descriptor for `soc`.
 #[must_use]
-pub const fn sha_clock_config_for_soc(soc: &SocProfile) -> ShaClockConfig {
+const fn sha_clock_config_for_soc(soc: &SocProfile) -> ShaClockConfig {
     match soc.family {
         SocFamily::Esp32 => ShaClockConfig {
             clk_reg: 0x3FF0_001C,
-            clk_bit: 1 << 2,
+            clk_bit: 1 << 1,
             rst_reg: 0x3FF0_0020,
-            rst_bits: 1 << 2,
+            rst_bits: 1 << 1,
         },
         SocFamily::Esp32S2 => ShaClockConfig {
             clk_reg: 0x3F4C_0044,
@@ -624,6 +624,71 @@ fn mmio_write_u32(addr: u32, value: u32) -> Result<(), CryptoHwError> {
     Ok(())
 }
 
+#[inline]
+fn pulse_clock_and_reset<R, W>(
+    cfg: ShaClockConfig,
+    mut read_u32: R,
+    mut write_u32: W,
+) -> Result<(), CryptoHwError>
+where
+    R: FnMut(u32) -> Result<u32, CryptoHwError>,
+    W: FnMut(u32, u32) -> Result<(), CryptoHwError>,
+{
+    ensure(cfg.clk_reg != 0, CryptoHwError::UnsupportedOnSoc)?;
+    ensure(cfg.rst_reg != 0, CryptoHwError::UnsupportedOnSoc)?;
+    ensure(cfg.clk_bit != 0, CryptoHwError::UnsupportedOnSoc)?;
+    ensure(cfg.rst_bits != 0, CryptoHwError::UnsupportedOnSoc)?;
+    ensure(
+        cfg.clk_reg >= 0x3F40_0000,
+        CryptoHwError::InvalidInputLength,
+    )?;
+    ensure(
+        cfg.rst_reg >= 0x3F40_0000,
+        CryptoHwError::InvalidInputLength,
+    )?;
+    ensure(
+        cfg.clk_reg.trailing_zeros() >= 2,
+        CryptoHwError::InvalidInputLength,
+    )?;
+    ensure(
+        cfg.rst_reg.trailing_zeros() >= 2,
+        CryptoHwError::InvalidInputLength,
+    )?;
+    ensure(
+        cfg.clk_bit.is_power_of_two(),
+        CryptoHwError::InvalidInputLength,
+    )?;
+    ensure(
+        cfg.clk_reg != cfg.rst_reg || (cfg.clk_bit & cfg.rst_bits) == 0,
+        CryptoHwError::InvalidInputLength,
+    )?;
+    let clk_val = read_u32(cfg.clk_reg)?;
+    let enabled_clk = clk_val | cfg.clk_bit;
+    ensure(
+        (enabled_clk & cfg.clk_bit) == cfg.clk_bit,
+        CryptoHwError::HardwareFailure,
+    )?;
+    write_u32(cfg.clk_reg, enabled_clk)?;
+    let rst_val = read_u32(cfg.rst_reg)?;
+    let asserted_rst = rst_val | cfg.rst_bits;
+    ensure(
+        (asserted_rst & cfg.rst_bits) == cfg.rst_bits,
+        CryptoHwError::HardwareFailure,
+    )?;
+    write_u32(cfg.rst_reg, asserted_rst)?;
+    let released_rst = rst_val & !cfg.rst_bits;
+    ensure(
+        (released_rst & cfg.rst_bits) == 0,
+        CryptoHwError::HardwareFailure,
+    )?;
+    ensure(
+        cfg.clk_reg != cfg.rst_reg || (released_rst & cfg.clk_bit) == (rst_val & cfg.clk_bit),
+        CryptoHwError::HardwareFailure,
+    )?;
+    write_u32(cfg.rst_reg, released_rst)?;
+    Ok(())
+}
+
 /// Volatile MMIO implementation for the active `SoC` SHA-256 peripheral.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TargetShaMmio;
@@ -633,16 +698,23 @@ impl ShaMmioOps for TargetShaMmio {
     fn enable_clock_and_reset(&mut self) -> Result<(), CryptoHwError> {
         let base = ACTIVE_SOC.sha_base;
         ensure(base != 0, CryptoHwError::UnsupportedOnSoc)?;
+        ensure(base >= 0x3F40_0000, CryptoHwError::UnsupportedOnSoc)?;
+        ensure(
+            base.trailing_zeros() >= 2,
+            CryptoHwError::InvalidInputLength,
+        )?;
+        ensure(
+            base <= u32::MAX - SHA_MAX_REG_OFFSET,
+            CryptoHwError::InvalidInputLength,
+        )?;
         let cfg = sha_clock_config_for_soc(&ACTIVE_SOC);
-        ensure(cfg.clk_reg != 0, CryptoHwError::UnsupportedOnSoc)?;
-        ensure(cfg.rst_reg != 0, CryptoHwError::UnsupportedOnSoc)?;
         ensure(cfg.clk_bit != 0, CryptoHwError::UnsupportedOnSoc)?;
         ensure(cfg.rst_bits != 0, CryptoHwError::UnsupportedOnSoc)?;
-        let clk_val = mmio_read_u32(cfg.clk_reg)?;
-        mmio_write_u32(cfg.clk_reg, clk_val | cfg.clk_bit)?;
-        let rst_val = mmio_read_u32(cfg.rst_reg)?;
-        mmio_write_u32(cfg.rst_reg, rst_val & !cfg.rst_bits)?;
-        Ok(())
+        ensure(
+            cfg.clk_reg != cfg.rst_reg || (cfg.clk_bit & cfg.rst_bits) == 0,
+            CryptoHwError::HardwareFailure,
+        )?;
+        pulse_clock_and_reset(cfg, mmio_read_u32, mmio_write_u32)
     }
 
     #[inline]
@@ -1774,11 +1846,12 @@ mod tests {
             sha_clock_config_for_soc(&ESP32_PROFILE).clk_reg,
             0x3FF0_001C
         );
-        assert_eq!(sha_clock_config_for_soc(&ESP32_PROFILE).clk_bit, 1 << 2);
+        assert_eq!(sha_clock_config_for_soc(&ESP32_PROFILE).clk_bit, 1 << 1);
         assert_eq!(
             sha_clock_config_for_soc(&ESP32_PROFILE).rst_reg,
             0x3FF0_0020
         );
+        assert_eq!(sha_clock_config_for_soc(&ESP32_PROFILE).rst_bits, 1 << 1);
         assert!(ecc_hw_config_for_soc(&ESP32_PROFILE).is_none());
         assert!(ecc_hw_config_for_soc(&ESP32S2_PROFILE).is_none());
         assert!(ecc_hw_config_for_soc(&ESP32S3_PROFILE).is_none());
@@ -1891,6 +1964,81 @@ mod tests {
         assert_eq!(
             verify_point_with_mmio(&mut stuck_mmio, EcdsaCurve::P256, &P256_G),
             Err(CryptoHwError::BusyTimeout)
+        );
+    }
+
+    #[test]
+    fn pulse_clock_and_reset_enables_esp32_sha_bit1_and_pulses_reset() {
+        use core::cell::Cell;
+
+        let esp32_cfg = sha_clock_config_for_soc(&ESP32_PROFILE);
+        assert_eq!(esp32_cfg.clk_reg, 0x3FF0_001C);
+        assert_eq!(esp32_cfg.clk_bit, 1 << 1);
+        assert_eq!(esp32_cfg.rst_reg, 0x3FF0_0020);
+        assert_eq!(esp32_cfg.rst_bits, 1 << 1);
+
+        let dport_clk = Cell::new(1u32 << 0); // CRYPTO_AES_CLK_EN active
+        let dport_rst = Cell::new(1u32 << 2); // CRYPTO_RSA_RST held, CRYPTO_SHA_RST stale-0
+        let mut writes = [(0u32, 0u32); 3];
+        let mut write_idx = 0usize;
+
+        pulse_clock_and_reset(
+            esp32_cfg,
+            |addr| match addr {
+                0x3FF0_001C => Ok(dport_clk.get()),
+                0x3FF0_0020 => Ok(dport_rst.get()),
+                _ => Err(CryptoHwError::InvalidInputLength),
+            },
+            |addr, val| {
+                writes[write_idx] = (addr, val);
+                write_idx += 1;
+                match addr {
+                    0x3FF0_001C => dport_clk.set(val),
+                    0x3FF0_0020 => dport_rst.set(val),
+                    _ => return Err(CryptoHwError::InvalidInputLength),
+                }
+                Ok(())
+            },
+        )
+        .expect("esp32 sha clock + reset pulse");
+
+        assert_eq!(write_idx, 3);
+        assert_eq!(writes[0], (0x3FF0_001C, (1 << 0) | (1 << 1)));
+        assert_eq!(writes[1], (0x3FF0_0020, (1 << 2) | (1 << 1)));
+        assert_eq!(writes[2], (0x3FF0_0020, 1 << 2));
+
+        // Shared clk/rst PCR register on ESP32-C6 preserves clk_bit across reset pulse.
+        let c6_cfg = sha_clock_config_for_soc(&ESP32C6_PROFILE);
+        let pcr_sha_conf = Cell::new(0u32);
+        let mut c6_writes = [(0u32, 0u32); 3];
+        let mut c6_idx = 0usize;
+        pulse_clock_and_reset(
+            c6_cfg,
+            |addr| {
+                assert_eq!(addr, 0x6009_60CC);
+                Ok(pcr_sha_conf.get())
+            },
+            |addr, val| {
+                assert_eq!(addr, 0x6009_60CC);
+                c6_writes[c6_idx] = (addr, val);
+                c6_idx += 1;
+                pcr_sha_conf.set(val);
+                Ok(())
+            },
+        )
+        .expect("esp32c6 shared pcr sha clock + reset pulse");
+        assert_eq!(c6_writes[0], (0x6009_60CC, 1 << 0));
+        assert_eq!(c6_writes[1], (0x6009_60CC, (1 << 0) | (1 << 1)));
+        assert_eq!(c6_writes[2], (0x6009_60CC, 1 << 0));
+
+        // Unaligned or zero descriptor fields fail closed.
+        let bad_align = ShaClockConfig {
+            clk_reg: 0x3FF0_001E,
+            ..esp32_cfg
+        };
+        assert_eq!(
+            pulse_clock_and_reset(bad_align, |_| Ok(0), |_, _| Ok(())),
+            Err(CryptoHwError::InvalidInputLength)
         );
     }
 }

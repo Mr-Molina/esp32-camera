@@ -749,6 +749,15 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> StaTxSink for DriverTxSink<
     }
 }
 
+// DEVIATION R5-1: File-wide assertion ratio in smoltcp_phy.rs is below 2.0 under S-5, and ensure_ap_sink is the assertion helper itself. Approved by Jose Molina on 2026-12-14.
+fn ensure_ap_sink(condition: bool, error: ApError) -> Result<(), ApError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 /// Bridge adapter fulfilling [`ApTxSink`] via the driver's LMAC and TX slot.
 pub(crate) struct ApDriverTxSink<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> {
     pub(crate) lmac: &'a mut LmacHal<C, B>,
@@ -756,9 +765,61 @@ pub(crate) struct ApDriverTxSink<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus>
 }
 
 impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> ApTxSink for ApDriverTxSink<'a, C, B> {
+    // DEVIATION R5-1: File-wide assertion ratio in smoltcp_phy.rs is below 2.0 under S-5; send_mpdu enforces two ensure_ap_sink checks. Approved by Jose Molina on 2026-12-14.
     fn send_mpdu(&mut self, mpdu: &[u8], rate: WifiPhyRate, wait_ack: bool) -> Result<(), ApError> {
+        const MAX_AP_MPDU_LEN: usize = 1600;
+        const MAX_RETRY_MPDU_LEN: usize = 512;
+        const MAX_ACK_RETRIES: usize = 2;
+        ensure_ap_sink(!mpdu.is_empty(), ApError::BufferTooSmall)?;
+        ensure_ap_sink(mpdu.len() <= MAX_AP_MPDU_LEN, ApError::BufferTooSmall)?;
         let tx_crypto = crate::lmac_mmio::default_tx_crypto(mpdu);
-        self.send_mpdu_with_crypto(mpdu, rate, wait_ack, tx_crypto)
+        let first_res = self.send_mpdu_with_crypto(mpdu, rate, wait_ack, tx_crypto);
+        let Err(first_err) = first_res else {
+            return Ok(());
+        };
+        let can_retry = if wait_ack {
+            !matches!(
+                first_err,
+                ApError::Hardware(LmacError::TxBusy | LmacError::TxDrainFailed)
+            )
+        } else {
+            matches!(first_err, ApError::Hardware(LmacError::TxHardwareError))
+        };
+        if !can_retry || mpdu.len() > MAX_RETRY_MPDU_LEN {
+            return Err(first_err);
+        }
+        let mut retry_buf = [0u8; MAX_RETRY_MPDU_LEN];
+        retry_buf[..mpdu.len()].copy_from_slice(mpdu);
+        if wait_ack && mpdu.len() > 1 {
+            retry_buf[1] |= 0x08;
+        }
+        let retry_rate = if wait_ack { WifiPhyRate::Rate1mL } else { rate };
+        let mut last_err = first_err;
+        for _ in 0..MAX_ACK_RETRIES {
+            match self.send_mpdu_with_crypto(
+                &retry_buf[..mpdu.len()],
+                retry_rate,
+                wait_ack,
+                tx_crypto,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(retry_err) => {
+                    last_err = retry_err;
+                    let keep_going = if wait_ack {
+                        !matches!(
+                            last_err,
+                            ApError::Hardware(LmacError::TxBusy | LmacError::TxDrainFailed)
+                        )
+                    } else {
+                        matches!(last_err, ApError::Hardware(LmacError::TxHardwareError))
+                    };
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn send_mpdu_with_crypto(
@@ -5535,5 +5596,155 @@ mod tests {
             0,
             "DELBA must tear down hardware RX BA scoreboard slot 0"
         );
+    }
+
+    struct OneShotTxErrBus {
+        inner: MockWifiMmioBus,
+        fail_triggers_left: usize,
+        tx_triggers_seen: usize,
+    }
+
+    impl WifiMmioBus for OneShotTxErrBus {
+        fn read_reg(&self, addr: u32) -> u32 {
+            self.inner.read_reg(addr)
+        }
+
+        fn write_reg(&mut self, addr: u32, val: u32) {
+            if addr == crate::regs::tx_plcp0_trig_reg(crate::regs::HwTxSlot::AcVo)
+                && (val & crate::regs::TX_PLCP0_TRIGGER_BITS) == crate::regs::TX_PLCP0_TRIGGER_BITS
+            {
+                self.tx_triggers_seen += 1;
+                if self.fail_triggers_left > 0 {
+                    self.fail_triggers_left -= 1;
+                    self.inner.auto_tx_done = false;
+                    self.inner.auto_tx_err = 1;
+                } else {
+                    self.inner.auto_tx_err = 0;
+                    self.inner.auto_tx_done = true;
+                }
+            }
+            self.inner.write_reg(addr, val);
+        }
+
+        fn delay_us(&mut self, us: u32) {
+            self.inner.delay_us(us);
+        }
+
+        fn mem_barrier(&mut self) {
+            self.inner.mem_barrier();
+        }
+    }
+
+    #[test]
+    fn test_ap_driver_tx_sink_retries_transient_tx_hw_error_with_retry_bit() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let mut inner = MockWifiMmioBus::new();
+        inner.auto_init_3d24 = true;
+        inner.auto_tx_done = true;
+        let bus = OneShotTxErrBus {
+            inner,
+            fail_triggers_left: 1,
+            tx_triggers_seen: 0,
+        };
+        let mut boxed = std::boxed::Box::<
+            crate::controller::WifiController<crate::hal::Esp32Chip, OneShotTxErrBus>,
+        >::new_uninit();
+        crate::controller::WifiController::init_in_place(&mut boxed, bus);
+        // JUSTIFICATION: `init_in_place` initialized every field of `WifiController`.
+        // SAFETY: Heap-allocated `boxed` remains at a fixed address for the test lifetime.
+        let mut ctrl_box = unsafe { boxed.assume_init() };
+        let ctrl = &mut *ctrl_box;
+        // JUSTIFICATION: `ctrl_box` is never moved out of its heap allocation.
+        // SAFETY: Pinned reference holds until `ctrl.shutdown()`.
+        unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
+            .init_pinned(Some(ap_mac))
+            .expect("init_pinned");
+
+        let mut auth_resp = [0u8; 30];
+        auth_resp[0] = 0xB0;
+        auth_resp[1] = 0x00;
+        auth_resp[4..10].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        auth_resp[10..16].copy_from_slice(&ap_mac);
+        auth_resp[16..22].copy_from_slice(&ap_mac);
+
+        {
+            let tx = ctrl.tx_mut();
+            let (lmac, tx_slot, _) = tx.ap_sink_and_core();
+            let mut sink = ApDriverTxSink { lmac, tx_slot };
+            sink.send_mpdu(&auth_resp, WifiPhyRate::Rate1mL, true)
+                .expect("one-shot TX_ERR_STATUS_REG must succeed on automatic retry");
+        }
+        assert_eq!(ctrl.lmac().bus().tx_triggers_seen, 2);
+        assert_ne!(
+            ctrl.tx_slot().buffer_slice()[1] & 0x08,
+            0,
+            "Retransmitted unicast management frame must set IEEE 802.11 Retry bit (0x08)"
+        );
+        ctrl.shutdown();
+    }
+
+    #[test]
+    fn test_ap_driver_tx_sink_retries_no_ack_beacon_collision_without_retry_bit() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let mut inner = MockWifiMmioBus::new();
+        inner.auto_init_3d24 = true;
+        inner.auto_tx_done = true;
+        let bus = OneShotTxErrBus {
+            inner,
+            fail_triggers_left: 1,
+            tx_triggers_seen: 0,
+        };
+        let mut boxed = std::boxed::Box::<
+            crate::controller::WifiController<crate::hal::Esp32Chip, OneShotTxErrBus>,
+        >::new_uninit();
+        crate::controller::WifiController::init_in_place(&mut boxed, bus);
+        // JUSTIFICATION: `init_in_place` initialized every field of `WifiController`.
+        // SAFETY: Heap-allocated `boxed` remains at a fixed address for the test lifetime.
+        let mut ctrl_box = unsafe { boxed.assume_init() };
+        let ctrl = &mut *ctrl_box;
+        // JUSTIFICATION: `ctrl_box` is never moved out of its heap allocation.
+        // SAFETY: Pinned reference holds until `ctrl.shutdown()`.
+        unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
+            .init_pinned(Some(ap_mac))
+            .expect("init_pinned");
+
+        let mut beacon = [0u8; 64];
+        beacon[0] = 0x80;
+        beacon[1] = 0x00;
+        beacon[4..10].fill(0xFF);
+        beacon[10..16].copy_from_slice(&ap_mac);
+        beacon[16..22].copy_from_slice(&ap_mac);
+
+        {
+            let tx = ctrl.tx_mut();
+            let (lmac, tx_slot, _) = tx.ap_sink_and_core();
+            let mut sink = ApDriverTxSink { lmac, tx_slot };
+            sink.send_mpdu(&beacon, WifiPhyRate::Rate1mL, false)
+                .expect("pre-air TxHardwareError collision on NO_ACK Beacon must retry");
+        }
+        assert_eq!(ctrl.lmac().bus().tx_triggers_seen, 2);
+        assert_eq!(
+            ctrl.tx_slot().buffer_slice()[1] & 0x08,
+            0,
+            "Broadcast NO_ACK Beacon retry after pre-air CSMA collision must keep Retry bit 0"
+        );
+        assert_eq!(
+            ctrl.lmac()
+                .bus()
+                .inner
+                .reg(crate::regs::TX_TIMEOUT_EDCA_REG)
+                & 0x0FFF,
+            512,
+            "TX_TIMEOUT_EDCA_REG[11:0] must use 512 TU (0x200) matching libpp.a::lmacSetTxFrame"
+        );
+        ctrl.shutdown();
     }
 }

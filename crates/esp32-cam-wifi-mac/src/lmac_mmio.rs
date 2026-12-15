@@ -1702,12 +1702,54 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             .write_reg(pol_reg, pol & !regs::RX_POLICY_PROMISC_BYPASS);
     }
 
+    // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 under S-5; helper enforces two ensure_lmac checks. Approved by Jose Molina on 2026-12-14.
+    fn sync_ap_vif_mac_and_policy(
+        &mut self,
+        vif: VifId,
+        bssid: Option<[u8; 6]>,
+    ) -> Result<(), LmacError> {
+        let slot = vif as usize;
+        ensure_lmac(vif == VifId::Ap, LmacError::InvalidParam)?;
+        ensure_lmac(slot < regs::STA_MAC_SLOT_COUNT, LmacError::InvalidParam)?;
+        let ctrl_reg = regs::sta_mac_mask_high_ctrl_reg(slot);
+        let ctrl = self.bus.read_reg(ctrl_reg);
+        self.bus
+            .write_reg(ctrl_reg, ctrl & !regs::STA_MAC_BIT_ENABLE);
+        match bssid {
+            Some(addr) => {
+                let low = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
+                let high_cur = self.bus.read_reg(regs::sta_mac_high_reg(slot));
+                let high =
+                    (high_cur & 0xFFFF_0000) | u32::from(addr[4]) | (u32::from(addr[5]) << 8);
+                self.bus.write_reg(regs::sta_mac_low_reg(slot), low);
+                self.bus.write_reg(regs::sta_mac_high_reg(slot), high);
+                self.bus
+                    .write_reg(regs::sta_mac_mask_low_reg(slot), 0xFFFF_FFFF);
+                self.bus.write_reg(ctrl_reg, 0x0001_FFFF);
+            }
+            None => {
+                self.bus.write_reg(regs::sta_mac_low_reg(slot), 0);
+                let high_cur = self.bus.read_reg(regs::sta_mac_high_reg(slot));
+                self.bus
+                    .write_reg(regs::sta_mac_high_reg(slot), high_cur & 0xFFFF_0000);
+                self.bus.write_reg(regs::sta_mac_mask_low_reg(slot), 0);
+                self.bus.write_reg(ctrl_reg, 0);
+            }
+        }
+        let pol_reg = regs::rx_policy_reg(slot);
+        let pol = self.bus.read_reg(pol_reg);
+        self.bus
+            .write_reg(pol_reg, pol & !regs::RX_POLICY_PROMISC_BYPASS);
+        Ok(())
+    }
+
     /// Sets or clears the hardware BSSID filter for `vif` (`slot 0` for
     /// [`VifId::Sta`], `slot 1` for [`VifId::Ap`]).
     ///
     /// When `bssid` is `Some`, programs the corresponding BSSID filter slot,
     /// enables `BSSID_BIT_ENABLE`, and clears `RX_POLICY_PROMISC_BYPASS` when
-    /// programming `VifId::Sta`. When `None`, disables and zeroes that slot.
+    /// programming `VifId::Sta`. For `VifId::Ap`, also programs or clears
+    /// `STA_MAC` slot 1 and `RX_POLICY` slot 1 matching `wifi_set_rx_policy`.
     // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 and non-Result public return type precludes ? assertions. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R6-4: Public visibility retained to preserve esp32-cam-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
     pub fn set_vif_bssid(&mut self, vif: VifId, bssid: Option<[u8; 6]>) {
@@ -1750,6 +1792,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                     self.bus.write_reg(regs::bssid_mask_low_reg(slot), 0);
                     self.bus.write_reg(ctrl_reg, 0);
                 }
+            }
+            if vif == VifId::Ap {
+                // Precondition vif == VifId::Ap guarantees slot 1 is within STA_MAC and RX_POLICY bounds.
+                let _ = self.sync_ap_vif_mac_and_policy(vif, bssid);
             }
             self.bus.mem_barrier();
         });
@@ -2410,10 +2456,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     }
 
     /// Programs default IEEE 802.11 Table 9-137 WMM EDCA parameters across all 5
-    /// hardware TX slots (`0..=4`).
+    /// hardware TX slots (`0..=4`) with the `512` TU (`0x200`) MSDU lifetime
+    /// verified from `libpp.a::lmacSetTxFrame`.
+    // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 under S-5, and void public API cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R6-4: Public visibility retained to preserve esp32-cam-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
     pub fn configure_default_edca_slots(&mut self) {
         for slot in regs::HwTxSlot::ALL {
-            self.configure_edca_slot(slot, regs::EdcaParams::for_slot(slot), 10);
+            self.configure_edca_slot(slot, regs::EdcaParams::for_slot(slot), 512);
         }
         self.bus.mem_barrier();
     }
@@ -2563,8 +2612,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         )?;
 
         crate::phy_bridge::with_mmio_rmw_lock(|| {
-            // 1. Program EDCA transmission timeout & WMM parameters for `slot`.
-            self.configure_edca_slot(slot, regs::EdcaParams::for_slot(slot), 10);
+            // 1. Program EDCA 512 TU lifetime (`libpp.a::lmacSetTxFrame`) and
+            // randomized backoff slot count (`libpp.a::lmacTxFrame` `hal_random() & cw`).
+            let mut edca = regs::EdcaParams::for_slot(slot);
+            if C::REG_MAP.coex_pta_prio == regs::COEX_PTA_PRIO_REG {
+                let rnd = (self.bus.read_reg(regs::WDEV_RND_REG) & 0xFFFF) as u16;
+                let cw_mask = edca.cw_min.max(15);
+                edca.cw_min = rnd & cw_mask;
+            }
+            self.configure_edca_slot(slot, edca, 512);
 
             // 2. Program PLCP1 parameters.
             self.bus.write_reg(regs::tx_plcp1_reg(slot), plcp1);
@@ -3247,8 +3303,10 @@ mod tests {
             bus.reg(regs::TX_PLCP1_REG) & regs::TX_PLCP1_BANDWIDTH_BIT,
             0
         );
-        // Upper nibble 0xA preserved | AcVo WMM EDCA (AIFSN=2, CWmin=3, timeout=10).
-        assert_eq!(bus.reg(regs::TX_TIMEOUT_EDCA_REG), 0xA200_300A);
+        // Upper nibble 0xA preserved | AcVo AIFSN=2, randomized backoff 0..=15, timeout=512 (0x200).
+        let edca_reg = bus.reg(regs::TX_TIMEOUT_EDCA_REG);
+        assert_eq!(edca_reg & 0xFF00_0FFF, 0xA200_0200);
+        assert!(((edca_reg >> 12) & 0x03FF) <= 15);
         assert_eq!(bus.reg(regs::TX_PLCP0_TRIG_REG), 0);
         assert_eq!(
             (bus.reg(regs::TX_HTSIG1_REG) >> 8) & 0xFFFF,
