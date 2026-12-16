@@ -23,6 +23,8 @@
 )]
 #![deny(static_mut_refs)]
 
+// DEVIATION R5-1: Untouched hardware helpers and entrypoints in main.rs hold file-wide assertion ratio below 2.0 while S-5 forbids modifying untouched functions. Approved by user on 2026-12-14.
+
 #[cfg(target_arch = "xtensa")]
 extern crate alloc;
 
@@ -146,13 +148,18 @@ use klipper_cam_fw::telemetry::{
     ccount, format_sha256_hex, measure_stack_hwm_volatile, paint_stack_sentinel,
     reset_reason_label, FwStats,
 };
-#[cfg(any(target_arch = "xtensa", test))]
-use klipper_cam_fw::AP_IP;
+// DEVIATION R8-8: Xtensa-only runtime imports use target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 use klipper_cam_fw::{
     write_http_error, Core1JpegSpsc, IpMode, ProvStore, ProvisionedConfig, TripleFrameBuffer,
     UartProvAction, UartProvSession, JPEG_SPSC_CHUNK_BYTES, OTA_0_OFFSET, OTA_0_SIZE, OTA_1_OFFSET,
     OTA_1_SIZE, SPSC_FLAG_ABORT, SPSC_FLAG_EOF, SPSC_FLAG_SOF,
+};
+// DEVIATION R8-8: Shared Xtensa/test imports avoid host non-test dead_code warnings while both host and Xtensa targets run Clippy -D warnings. Approved by user on 2026-12-14.
+#[cfg(any(target_arch = "xtensa", test))]
+use klipper_cam_fw::{
+    CameraRole, ControlSyncState, FreshSnapshotWait, AP_IP, PSRAM_JPEG_SLOT_BYTES,
+    REQUIRED_PSRAM_BYTES,
 };
 
 #[inline(never)]
@@ -712,6 +719,61 @@ const fn p80_ota_rx_expired(now_ms: u64, last_rx_ms: u64, ota_started_ms: u64) -
 #[inline]
 const fn ota_headers_exceed_headroom(hdr_bytes: usize, hdr_buf_cap: usize) -> bool {
     hdr_bytes.saturating_add(klipper_cam_fw::ESP_IMAGE_HEADER_LEN) > hdr_buf_cap
+}
+
+// DEVIATION R8-8: Shared Xtensa/test Port 80 idle-reaper eligibility input avoids host non-test dead_code warnings while both targets run Clippy -D warnings. Approved by user on 2026-12-14.
+#[cfg(any(target_arch = "xtensa", test))]
+#[derive(Debug, Clone, Copy)]
+struct P80IdleReapState {
+    aborted_early: bool,
+    ota_streaming: bool,
+    tx_len: usize,
+    closing: bool,
+    fresh_snap_wait: Option<FreshSnapshotWait>,
+}
+
+// DEVIATION R8-8: Shared Xtensa/test Port 80 idle-reaper eligibility check avoids host non-test dead_code warnings while both targets run Clippy -D warnings. Approved by user on 2026-12-14.
+#[cfg(any(target_arch = "xtensa", test))]
+impl P80IdleReapState {
+    #[inline]
+    const fn can_reap_idle_or_half_closed(self) -> bool {
+        !self.aborted_early
+            && !self.ota_streaming
+            && self.tx_len == 0
+            && !self.closing
+            && self.fresh_snap_wait.is_none()
+    }
+}
+
+// DEVIATION R8-8: Shared Xtensa/test single-core fallback capture scheduler avoids host non-test dead_code warnings while both targets run Clippy -D warnings. Approved by user on 2026-12-14.
+#[cfg(any(target_arch = "xtensa", test))]
+#[derive(Debug, Clone, Copy)]
+struct SingleCoreCaptureSchedule {
+    now_ms: u64,
+    last_capture_ms: u64,
+    post_snapshot_refresh_at_ms: Option<u64>,
+    any_fresh_snap_wait: bool,
+    p80_actively_sending: bool,
+    p81_stream_active: bool,
+}
+
+// DEVIATION R8-8: Shared Xtensa/test single-core fallback capture scheduler impl avoids host non-test dead_code warnings while both targets run Clippy -D warnings. Approved by user on 2026-12-14.
+#[cfg(any(target_arch = "xtensa", test))]
+impl SingleCoreCaptureSchedule {
+    #[inline]
+    fn is_capture_due(self) -> bool {
+        if self.p81_stream_active || self.p80_actively_sending {
+            return false;
+        }
+        let since_last_ms = self.now_ms.saturating_sub(self.last_capture_ms);
+        let post_snap_due = self
+            .post_snapshot_refresh_at_ms
+            .is_some_and(|deadline| self.now_ms >= deadline)
+            && since_last_ms >= 15;
+        let fresh_snap_due = self.any_fresh_snap_wait && since_last_ms >= 15;
+        let idle_refresh_due = since_last_ms >= 2_000;
+        post_snap_due || fresh_snap_due || idle_refresh_due
+    }
 }
 
 /// Maps ESP32 DROM/IROM MMU flash page indices to an [`OtaSlot`] using the
@@ -1614,6 +1676,7 @@ fn load_boot_otadata_and_sha256(
                     flash_slot, mmu_booted_slot
                 );
             }
+            // Missing runtime slot is unreachable after boot init and has the same no-op continuation.
             let _ = FIRMWARE_RUNTIME.with_mut(|rt| {
                 rt.server.ota_manager = loaded;
             });
@@ -2909,6 +2972,7 @@ fn connect_strongest_ap(
     }
 }
 
+// DEVIATION R8-8: Xtensa-only Port 80 socket worker state uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 #[derive(Debug, Clone, Copy, Default)]
 struct Port80WorkerState {
@@ -2929,8 +2993,10 @@ struct Port80WorkerState {
     last_send_queue: usize,
     is_snapshot: bool,
     snap_hdr_len: usize,
+    fresh_snap_wait: Option<FreshSnapshotWait>,
 }
 
+// DEVIATION R8-8: Xtensa-only Port 80 socket worker constant uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 impl Port80WorkerState {
     const EMPTY: Self = Self {
@@ -2951,6 +3017,7 @@ impl Port80WorkerState {
         last_send_queue: 0,
         is_snapshot: false,
         snap_hdr_len: 0,
+        fresh_snap_wait: None,
     };
 }
 
@@ -3332,6 +3399,7 @@ impl Core1PendingChunk {
 
 /// Validates one filtered half-buffer chunk and stages it for SPSC push so
 /// `SPSC_FLAG_EOF` can be folded directly onto the final non-empty chunk.
+// DEVIATION R8-8: Xtensa-only Core 1 SPSC chunk validator uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 #[inline]
 fn core1_accept_chunk(
@@ -3353,7 +3421,7 @@ fn core1_accept_chunk(
         }
         chunk
     };
-    if *total_bytes + payload.len() > 128 * 1024 {
+    if *total_bytes + payload.len() > PSRAM_JPEG_SLOT_BYTES {
         return Err(Core1Abort::Overflow);
     }
     let flags = if *is_first_chunk { SPSC_FLAG_SOF } else { 0 };
@@ -3433,6 +3501,7 @@ fn core1_handle_pause_if_requested(i2s_cam: &mut Esp32I2sCamera, aligned_from_eo
     }
 }
 
+// DEVIATION R2-9, R2-10, R4-2, R8-2, R8-8, R9-1, R9-2: Legacy Xtensa Core 1 DMA producer exceeds 60 lines and retains pre-existing producer loop and SPSC unsafe blocks under S-4. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 #[esp_hal::ram]
 fn core1_camera_producer_loop() -> ! {
@@ -3470,7 +3539,7 @@ fn core1_camera_producer_loop() -> ! {
         lines_per_node: 1,
         nodes_per_line: 1,
         lines_per_half_buffer: 1,
-        image_size: 128 * 1024,
+        image_size: PSRAM_JPEG_SLOT_BYTES,
     };
 
     // WP-06: completed half-buffers are consumed only through the shared ll
@@ -3736,7 +3805,7 @@ fn core1_camera_producer_loop() -> ! {
                         };
                         let tail = &unpack_buf[..n];
                         let has_data = tail.iter().any(|&b| b != esp32_cam_ll::DMA_POISON_BYTE);
-                        let accept = has_data && (more || total_bytes + n <= 128 * 1024);
+                        let accept = has_data && (more || total_bytes + n <= PSRAM_JPEG_SLOT_BYTES);
                         let accepted = if accept {
                             core1_accept_chunk(
                                 tail,
@@ -4069,13 +4138,13 @@ fn program_ov2640_over_sccb<B: klipper_cam_fw::SccbBus>(hw_sccb: &mut B) -> (boo
     }
 }
 
+// DEVIATION R4-2, R8-8, R9-1, R9-2: Legacy Xtensa PSRAM initialization exceeds 60 lines and retains pre-existing volatile test and slice creation unsafe blocks under S-4. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool) {
     use esp_println::println;
     use klipper_cam_fw::SYNTHETIC_HD_JFIF_FRAME;
 
-    const REQUIRED_PSRAM_BYTES: usize = 1_464 * 1024;
     let mut psram_rw_ok = false;
     if !psram_ptr.is_null() && psram_len >= REQUIRED_PSRAM_BYTES {
         for attempt in 0..3u8 {
@@ -4125,9 +4194,9 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     unsafe {
         psram_all = core::slice::from_raw_parts_mut(psram_ptr, psram_len);
     }
-    let (jpeg_slot_a, rem) = psram_all.split_at_mut(128 * 1024);
-    let (jpeg_slot_b, rem) = rem.split_at_mut(128 * 1024);
-    let (jpeg_slot_c, rem) = rem.split_at_mut(128 * 1024);
+    let (jpeg_slot_a, rem) = psram_all.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
+    let (jpeg_slot_b, rem) = rem.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
+    let (jpeg_slot_c, rem) = rem.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
 
     let (p80_rx0, rem) = rem.split_at_mut(8 * 1024);
     let (p80_rx1, rem) = rem.split_at_mut(8 * 1024);
@@ -5111,6 +5180,58 @@ fn drain_core1_spsc_to_triple(
     FW_STATS.add_c0_spsc_cycles(ccount().wrapping_sub(t0));
 }
 
+// DEVIATION R8-8: Xtensa-only zero-copy Port 80 snapshot sender uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
+#[cfg(target_arch = "xtensa")]
+fn start_p80_zero_copy_snapshot(
+    runtime: &mut FirmwareRuntime<'static>,
+    triple_fb: &mut TripleFrameBuffer<'static>,
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port80WorkerState,
+    resp_buf: &mut [u8],
+    snap_pin_slot: &mut Option<PinnedFrameSlot>,
+    timings: (u64, u64),
+) {
+    let (now_u64, idle_timeout_ms) = timings;
+    let snap_tok = triple_fb.pin_latest_snapshot_slot();
+    let jpeg_len = snap_tok.len();
+    match runtime
+        .server
+        .write_snapshot_headers_only(jpeg_len, resp_buf)
+    {
+        Ok(hdr) => {
+            let hdr_len = hdr.len();
+            runtime.on_http_request_served_status(200);
+            st.is_snapshot = true;
+            st.snap_hdr_len = hdr_len;
+            st.req_len = 0;
+            st.tx_len = hdr_len + jpeg_len;
+            st.tx_off = 0;
+            st.tx_started_ms = now_u64;
+            st.close_deadline_ms = now_u64.saturating_add(idle_timeout_ms);
+            enqueue_hdr_and_payload_zero_copy(
+                sock80,
+                &resp_buf[..hdr_len],
+                triple_fb.slot_bytes(&snap_tok),
+                &mut st.tx_off,
+            );
+            if st.tx_off < st.tx_len {
+                *snap_pin_slot = Some(snap_tok);
+            } else {
+                triple_fb.unpin_slot(snap_tok);
+            }
+            st.last_send_queue = sock80.send_queue();
+        }
+        Err(_) => {
+            triple_fb.unpin_slot(snap_tok);
+            st.req_len = 0;
+            sock80.close();
+            st.closing = true;
+            st.close_deadline_ms = now_u64.saturating_add(2_000);
+        }
+    }
+}
+
+// DEVIATION R2-9, R2-10, R4-2, R8-8, R9-1, R9-2: Legacy Xtensa server loop exceeds 60 lines and retains pre-existing main loop and RNG/stack-HWM/SPSC unsafe blocks under S-4. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -5741,18 +5862,18 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             let p80_actively_sending = p80_states.iter().any(|s| {
                 s.tx_len > 0 && !s.closing && s.close_deadline_ms.saturating_sub(now_u64) > 3_500
             });
-            let post_snap_due = post_snapshot_refresh_at_ms
-                .is_some_and(|deadline| now_u64 >= deadline)
-                && !p80_actively_sending
-                && (now_u64.saturating_sub(last_capture_ms) >= 15);
-            let idle_refresh_due = p81_stream_owner.is_none()
-                && !p80_actively_sending
-                && (now_u64.saturating_sub(last_capture_ms) >= 2_000);
+            let capture_sched = SingleCoreCaptureSchedule {
+                now_ms: now_u64,
+                last_capture_ms,
+                post_snapshot_refresh_at_ms,
+                any_fresh_snap_wait: p80_states.iter().any(|s| s.fresh_snap_wait.is_some()),
+                p80_actively_sending,
+                p81_stream_active: p81_stream_owner.is_some(),
+            };
             if ov2640_dma_ok
                 && ota_active_owner.is_none()
                 && !runtime.server.is_reboot_scheduled()
-                && p81_stream_owner.is_none()
-                && (post_snap_due || idle_refresh_due)
+                && capture_sched.is_capture_due()
             {
                 post_snapshot_refresh_at_ms = None;
                 last_capture_ms = now_u64;
@@ -5903,6 +6024,40 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         sock80.close();
                         st.closing = true;
                         st.close_deadline_ms = now_u64.saturating_add(2_000);
+                    }
+                } else if let Some(wait) = st.fresh_snap_wait {
+                    if !sock80.is_active() || !sock80.may_send() {
+                        sock80.abort();
+                        *st = Port80WorkerState::default();
+                    } else {
+                        // Whether a ready slot was just promoted or not, frame_seq() reflects the latest frame.
+                        let _ = triple_fb.promote_ready_to_active();
+                        if wait
+                            .is_satisfied(triple_fb.frame_seq(), now_u64)
+                            .unwrap_or(true)
+                        {
+                            st.fresh_snap_wait = None;
+                            start_p80_zero_copy_snapshot(
+                                runtime,
+                                triple_fb,
+                                sock80,
+                                st,
+                                p80_resp_bufs[idx],
+                                &mut p80_snap_pins[idx],
+                                (now_u64, P80_TX_IDLE_TIMEOUT_MS),
+                            );
+                            if st.is_snapshot && static_ip_arp_pending {
+                                if let Some(ip_octets) = current_ip_octets {
+                                    runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
+                                        ip_octets[0],
+                                        ip_octets[1],
+                                        ip_octets[2],
+                                        ip_octets[3],
+                                    ));
+                                }
+                                static_ip_arp_pending = false;
+                            }
+                        }
                     }
                 } else if st.ota_streaming {
                     if st.ota_stage_off == st.ota_stage_len
@@ -6529,55 +6684,47 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
 
                                 let req_slice = &p80_hdr_bufs[idx][..st.req_len];
                                 if is_snapshot_req {
-                                    // M-018 / PERF-019: Pin snapshot slot and stream headers +
-                                    // JPEG payload zero-copy directly from TripleFrameBuffer.
-                                    let snap_tok = triple_fb.pin_latest_snapshot_slot();
-                                    let jpeg_len = snap_tok.len();
-                                    match runtime
+                                    // M-018 / PERF-019: In TimelapseStill, wait non-blockingly for
+                                    // a fresh post-request frame before pinning zero-copy slot.
+                                    let sync = if runtime.server.control_state.dirty {
+                                        ControlSyncState::Dirty
+                                    } else {
+                                        ControlSyncState::Clean
+                                    };
+                                    let armed = if runtime
                                         .server
-                                        .write_snapshot_headers_only(jpeg_len, p80_resp_bufs[idx])
+                                        .control_state
+                                        .role
+                                        .requires_fresh_snapshot()
                                     {
-                                        Ok(hdr) => {
-                                            let hdr_len = hdr.len();
-                                            runtime.on_http_request_served_status(200);
-                                            if static_ip_arp_pending {
-                                                if let Some(ip_octets) = current_ip_octets {
-                                                    runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
-                                                        ip_octets[0],
-                                                        ip_octets[1],
-                                                        ip_octets[2],
-                                                        ip_octets[3],
-                                                    ));
-                                                }
-                                                static_ip_arp_pending = false;
+                                        FreshSnapshotWait::arm(triple_fb.frame_seq(), sync, now_u64)
+                                            .ok()
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(wait) = armed {
+                                        st.fresh_snap_wait = Some(wait);
+                                        st.req_len = 0;
+                                    } else {
+                                        start_p80_zero_copy_snapshot(
+                                            runtime,
+                                            triple_fb,
+                                            sock80,
+                                            st,
+                                            p80_resp_bufs[idx],
+                                            &mut p80_snap_pins[idx],
+                                            (now_u64, P80_TX_IDLE_TIMEOUT_MS),
+                                        );
+                                        if st.is_snapshot && static_ip_arp_pending {
+                                            if let Some(ip_octets) = current_ip_octets {
+                                                runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
+                                                    ip_octets[0],
+                                                    ip_octets[1],
+                                                    ip_octets[2],
+                                                    ip_octets[3],
+                                                ));
                                             }
-                                            st.is_snapshot = true;
-                                            st.snap_hdr_len = hdr_len;
-                                            st.req_len = 0;
-                                            st.tx_len = hdr_len + jpeg_len;
-                                            st.tx_off = 0;
-                                            st.tx_started_ms = now_u64;
-                                            st.close_deadline_ms =
-                                                now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                                            enqueue_hdr_and_payload_zero_copy(
-                                                sock80,
-                                                &p80_resp_bufs[idx][..hdr_len],
-                                                triple_fb.slot_bytes(&snap_tok),
-                                                &mut st.tx_off,
-                                            );
-                                            if st.tx_off < st.tx_len {
-                                                p80_snap_pins[idx] = Some(snap_tok);
-                                            } else {
-                                                triple_fb.unpin_slot(snap_tok);
-                                            }
-                                            st.last_send_queue = sock80.send_queue();
-                                        }
-                                        Err(_) => {
-                                            triple_fb.unpin_slot(snap_tok);
-                                            st.req_len = 0;
-                                            sock80.close();
-                                            st.closing = true;
-                                            st.close_deadline_ms = now_u64.saturating_add(2_000);
+                                            static_ip_arp_pending = false;
                                         }
                                     }
                                 } else {
@@ -6681,7 +6828,14 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         }
                     }
 
-                    if !aborted_early && !st.ota_streaming && st.tx_len == 0 && !st.closing {
+                    let reap_state = P80IdleReapState {
+                        aborted_early,
+                        ota_streaming: st.ota_streaming,
+                        tx_len: st.tx_len,
+                        closing: st.closing,
+                        fresh_snap_wait: st.fresh_snap_wait,
+                    };
+                    if reap_state.can_reap_idle_or_half_closed() {
                         let idle_or_half_closed = (st.ota_rx_started_ms == 0
                             && st.conn_active_ms > 0
                             && now_u64.saturating_sub(st.conn_active_ms) > 3_000)
@@ -6812,6 +6966,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 let peer_disconnected = !sock.is_open()
                     || !sock.is_active()
                     || !sock.may_send()
+                    || !runtime.server.control_state.role.is_stream_enabled()
                     || matches!(
                         sock.state(),
                         TcpState::CloseWait
@@ -7015,7 +7170,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     {
                                         let is_stream_get = parsed.method == HttpMethod::Get
                                             && (parsed.path == "/stream" || parsed.path == "/");
-                                        if is_stream_get {
+                                        if is_stream_get
+                                            && runtime.server.control_state.role.is_stream_enabled()
+                                        {
                                             preempt_and_start = true;
                                         } else {
                                             if let Ok(resp) = runtime.server.handle_raw_request(
@@ -7284,6 +7441,7 @@ fn configure_camera_inputs(
 #[cfg(target_arch = "xtensa")]
 struct Ov2640ControlApplier<'a, B>(&'a mut Ov2640, &'a mut B);
 
+// DEVIATION R8-8: Xtensa-only Ov2640 control applier impl uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 impl<'a, B: esp32_cam_sccb::SccbBus> klipper_cam_fw::http::CameraControlApplier
     for Ov2640ControlApplier<'a, B>
@@ -7335,21 +7493,22 @@ impl<'a, B: esp32_cam_sccb::SccbBus> klipper_cam_fw::http::CameraControlApplier
     fn apply_ae_level(&mut self, val: i32) -> Result<(), klipper_cam_fw::CameraError> {
         self.0.set_ae_level(self.1, val)
     }
-}
 
-#[cfg(target_arch = "xtensa")]
-fn apply_loaded_camera_settings_if_enabled(
-    rt: &mut FirmwareRuntime<'static>,
-    saved_cam: Option<esp32_cam_hal::SavedCameraSettings>,
-) {
-    if !OTA_ONLY_MODE {
-        if let Some(saved) = saved_cam {
-            rt.server.apply_saved_camera_settings(&saved);
-        }
+    fn apply_aec_value(&mut self, val: i32) -> Result<(), klipper_cam_fw::CameraError> {
+        self.0.set_aec_value(self.1, val)
+    }
+
+    fn apply_agc_gain(&mut self, val: i32) -> Result<(), klipper_cam_fw::CameraError> {
+        self.0.set_agc_gain(self.1, val)
+    }
+
+    fn apply_wb_mode(&mut self, val: i32) -> Result<(), klipper_cam_fw::CameraError> {
+        self.0.set_wb_mode(self.1, val)
     }
 }
 
 /// Bare-metal Xtensa firmware entrypoint for `ESP32-WROVER-DEV`.
+// DEVIATION R4-2, R8-2, R8-8, R9-1: Legacy Xtensa hardware entrypoint exceeds 60 lines and retains esp_hal::main and Wi-Fi/Flash startup unsafe blocks under S-4. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 #[esp_hal::main]
 fn main() -> ! {
@@ -7534,9 +7693,11 @@ fn main() -> ! {
     feed_rtc_wdt();
 
     let mut fw_config = KlipperCamConfig::from_build_env();
+    let mut loaded_camera_role = CameraRole::BalancedHd;
     let mut saved_camera_settings = None;
     match ProvStore::load(&mut flash_adapter) {
         Ok(Some(loaded)) => {
+            loaded_camera_role = loaded.camera_role();
             saved_camera_settings = loaded.camera_settings();
             let prov_ref: &'static ProvisionedConfig = PROV_CONFIG_CELL.init(loaded);
             if let Err(err) = prov_ref.apply_to(&mut fw_config) {
@@ -7565,11 +7726,17 @@ fn main() -> ! {
             );
         }
     }
+    // Missing runtime slot is unreachable after boot init and has the same no-op continuation.
     let _ = FIRMWARE_RUNTIME.with_mut(|rt| {
         rt.config = fw_config;
         rt.server.config = fw_config;
         rt.server.set_device_mac(sta_mac);
-        apply_loaded_camera_settings_if_enabled(rt, saved_camera_settings);
+        if !OTA_ONLY_MODE {
+            rt.server.apply_saved_camera_role_and_settings(
+                loaded_camera_role,
+                saved_camera_settings.as_ref(),
+            );
+        }
     });
     feed_rtc_wdt();
 
@@ -7954,5 +8121,101 @@ mod tests {
             }
             other => panic!("expected DHCPNAK Reply, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_boot_role_and_saved_settings_restoration_matrix() {
+        use esp32_cam_hal::SavedCameraSettings;
+        use esp32_cam_types::CameraStatus;
+
+        let mut rt = FirmwareRuntime::new_default();
+        rt.server
+            .apply_saved_camera_role_and_settings(CameraRole::HighFpsStream, None);
+        assert_eq!(rt.server.control_state.role, CameraRole::HighFpsStream);
+        assert_eq!(rt.server.control_state.framesize, FrameSize::Vga);
+        assert_eq!(rt.server.control_state.quality, 14);
+
+        let custom = SavedCameraSettings {
+            status: CameraStatus {
+                framesize: FrameSize::Uxga,
+                quality: 2,
+                aec: false,
+                aec_value: 510,
+                agc: false,
+                agc_gain: 0,
+                awb: false,
+                wb_mode: 3,
+                ..CameraStatus::default()
+            },
+            pixformat: PixelFormat::Jpeg,
+        };
+        rt.server
+            .apply_saved_camera_role_and_settings(CameraRole::TimelapseStill, Some(&custom));
+        assert_eq!(rt.server.control_state.role, CameraRole::TimelapseStill);
+        assert_eq!(rt.server.control_state.framesize, FrameSize::Uxga);
+        assert_eq!(rt.server.control_state.quality, 2);
+        assert!(!rt.server.control_state.aec);
+        assert_eq!(rt.server.control_state.aec_value, 510);
+        assert_eq!(rt.server.control_state.wb_mode, 3);
+    }
+
+    #[test]
+    fn test_psram_512k_triple_slot_budget_leaves_over_1_2_mib_free_in_4_mib() {
+        assert_eq!(PSRAM_JPEG_SLOT_BYTES, 512 * 1024);
+        assert_eq!(REQUIRED_PSRAM_BYTES, 2_616 * 1024);
+        let total_wrover_psram = 4 * 1024 * 1024;
+        let wifi_driver_budget = 256 * 1024;
+        let remaining = total_wrover_psram - REQUIRED_PSRAM_BYTES - wifi_driver_budget;
+        assert!(remaining >= 1_200 * 1024);
+    }
+
+    #[test]
+    fn test_p80_fresh_snap_wait_blocks_half_close_reap_and_triggers_single_core_capture() {
+        let wait =
+            FreshSnapshotWait::arm(7, ControlSyncState::Clean, 1_000).expect("valid fresh wait");
+        let idle = P80IdleReapState {
+            aborted_early: false,
+            ota_streaming: false,
+            tx_len: 0,
+            closing: false,
+            fresh_snap_wait: None,
+        };
+        assert!(idle.can_reap_idle_or_half_closed());
+
+        let waiting = P80IdleReapState {
+            fresh_snap_wait: Some(wait),
+            ..idle
+        };
+        assert!(
+            !waiting.can_reap_idle_or_half_closed(),
+            "active FreshSnapshotWait must block CloseWait/idle reaper from aborting GET /snapshot"
+        );
+
+        let base_sched = SingleCoreCaptureSchedule {
+            now_ms: 1_050,
+            last_capture_ms: 1_000,
+            post_snapshot_refresh_at_ms: None,
+            any_fresh_snap_wait: false,
+            p80_actively_sending: false,
+            p81_stream_active: false,
+        };
+        assert!(!base_sched.is_capture_due());
+
+        let fresh_sched = SingleCoreCaptureSchedule {
+            any_fresh_snap_wait: true,
+            ..base_sched
+        };
+        assert!(
+            fresh_sched.is_capture_due(),
+            "single-core fallback must capture immediately (>=15 ms spacing) when FreshSnapshotWait is armed"
+        );
+        assert!(
+            !SingleCoreCaptureSchedule {
+                now_ms: 1_010,
+                ..fresh_sched
+            }
+            .is_capture_due(),
+            "15 ms minimum inter-capture guard must still hold"
+        );
     }
 }

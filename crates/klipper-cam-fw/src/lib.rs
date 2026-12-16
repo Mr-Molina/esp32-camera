@@ -20,6 +20,7 @@
 extern crate alloc;
 
 pub mod ap_select;
+pub mod camera_role;
 pub mod captive_net;
 pub mod config;
 pub mod frame_buffer;
@@ -41,6 +42,12 @@ pub use ap_select::{
     ROAM_WEAK_DURATION_MS, SCAN_ACTIVE_MAX_MS, SCAN_ACTIVE_MIN_MS, SCAN_PASSES,
 };
 
+pub use camera_role::{
+    validate_jpeg_quality, validate_manual_aec_value, validate_manual_agc_gain, validate_wb_mode,
+    CameraRole, ControlSyncState, FreshSnapshotWait, MAX_JPEG_QUALITY, MAX_MANUAL_AEC_VALUE,
+    MAX_MANUAL_AGC_GAIN, MAX_WB_MODE, MIN_JPEG_QUALITY, PSRAM_JPEG_SLOT_BYTES,
+    PSRAM_NON_FRAME_FIXED_BYTES, REQUIRED_PSRAM_BYTES, SNAPSHOT_FRESH_WAIT_MAX_MS,
+};
 pub use captive_net::{
     handle_captive_dns_query, DhcpServer, AP_IP, AP_SUBNET_MASK, CAPTIVE_PORTAL_URI,
     DHCP_CLIENT_PORT, DHCP_LEASE_SECS, DHCP_POOL_SIZE, DHCP_POOL_START_HOST, DHCP_SERVER_PORT,
@@ -80,13 +87,14 @@ pub use esp32_cam_types::{
 };
 pub use frame_buffer::{PingPongFrameBuffer, TripleFrameBuffer};
 pub use http::{
-    format_control_json, format_mjpeg_part_header, format_ota_minimal_root, format_status_json,
-    framesize_control_code, framesize_label, parse_framesize_val, parse_http_request,
-    write_http_error, write_mjpeg_part_header, CameraControlState, CameraDriver, FrameGuard,
-    HttpError, HttpMethod, HttpRequest, HttpResponseView, KlipperCamServer, ServerPort,
-    SliceWriter, StreamSessionGuard, TelemetrySnapshot, CONTROL_JSON_BUF_LEN,
-    KLIPPER_CONTROL_PANEL_HTML, KLIPPER_ROOT_STATUS_PAGE, MJPEG_BOUNDARY, MJPEG_CONTENT_TYPE,
-    STATUS_JSON_BUF_LEN, SYNTHETIC_HD_JFIF_FRAME,
+    apply_camera_control_diff, format_control_json, format_mjpeg_part_header,
+    format_ota_minimal_root, format_status_json, framesize_control_code, framesize_label,
+    parse_framesize_val, parse_http_request, write_http_error, write_mjpeg_part_header,
+    CameraControlApplier, CameraControlState, CameraDriver, FrameGuard, HttpError, HttpMethod,
+    HttpRequest, HttpResponseView, KlipperCamServer, ServerPort, SliceWriter, StreamSessionGuard,
+    TelemetrySnapshot, CONTROL_JSON_BUF_LEN, KLIPPER_CONTROL_PANEL_HTML, KLIPPER_ROOT_STATUS_PAGE,
+    MJPEG_BOUNDARY, MJPEG_CONTENT_TYPE, STATUS_JSON_BUF_LEN, STREAM_DISABLED_503_BODY,
+    SYNTHETIC_HD_JFIF_FRAME,
 };
 pub use ota::{
     crc32_ieee, find_partition_by_label, validate_ota_image_header, verify_ota_token,
@@ -102,7 +110,8 @@ pub use ota::{
 pub use prov_store::{
     ProvStore, ProvStoreError, ProvisionedConfig, FLAG_PROVISIONED, FLAG_STATIC_IP,
     MAX_OTA_TOKEN_LEN, MAX_PASS_LEN, MAX_SSID_LEN, MAX_STATIC_PREFIX_LEN, MIN_STATIC_PREFIX_LEN,
-    PROV_MAGIC, PROV_RECORD_LEN, PROV_SECTOR_A_OFFSET, PROV_SECTOR_B_OFFSET, PROV_VERSION,
+    OFF_CAMERA_ROLE, PROV_MAGIC, PROV_RECORD_LEN, PROV_SECTOR_A_OFFSET, PROV_SECTOR_B_OFFSET,
+    PROV_VERSION,
 };
 pub use prov_uart::{UartProvAction, UartProvSession, UartReply};
 pub use runtime::{

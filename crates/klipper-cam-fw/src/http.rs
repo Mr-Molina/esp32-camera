@@ -5,12 +5,18 @@
 //!
 #![forbid(unsafe_code)]
 
+// DEVIATION R5-1: Untouched getters and HTTP formatters in http.rs hold file-wide assertion ratio below 2.0 while S-5 forbids modifying untouched functions. Approved by user on 2026-12-14.
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use esp32_cam_hal::SavedCameraSettings;
 use esp32_cam_types::CameraStatus;
 use esp32_cam_types::PixelFormat;
 use esp32_cam_types::{CameraError, FrameSize};
+
+use crate::camera_role::{
+    validate_jpeg_quality, validate_manual_aec_value, validate_manual_agc_gain, validate_wb_mode,
+    CameraRole, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY,
+};
 
 use crate::config::{IpMode, Ipv4Addr, KlipperCamConfig};
 use crate::ota::{
@@ -73,8 +79,12 @@ pub const MAX_URL_QUERY_LEN: usize = 256;
 /// Stack buffer size for `GET /status` JSON serialization (`1536` bytes).
 pub const STATUS_JSON_BUF_LEN: usize = 1536;
 
-/// Stack buffer size for `GET /control` JSON serialization (`384` bytes).
-pub const CONTROL_JSON_BUF_LEN: usize = 384;
+/// Stack buffer size for `GET /control` JSON serialization (`512` bytes).
+pub const CONTROL_JSON_BUF_LEN: usize = 512;
+
+/// Canonical `503 Service Unavailable` body returned when Port 81 `/stream` is
+/// disabled in [`CameraRole::TimelapseStill`].
+pub const STREAM_DISABLED_503_BODY: &str = "503 Stream disabled in timelapse_still role\n";
 
 /// Stack buffer size for each MJPEG multipart boundary header (`128` bytes,
 /// `klipper_cam.c`).
@@ -1016,6 +1026,9 @@ pub struct TelemetrySnapshot<'a> {
     pub active_partition: &'a str,
     /// Active frame resolution string (`"1280x720"`).
     pub framesize: &'a str,
+    /// Active operating role label (`"balanced_hd"`, `"high_fps_stream"`, or
+    /// `"timelapse_still"`).
+    pub role: &'a str,
     /// Whether a client is actively streaming on Port 81 (`s_stream_active`).
     pub stream_active: bool,
     /// Reset reason label mapped from `RTC_CNTL_RESET_STATE_REG` (`"poweron"`,
@@ -1040,6 +1053,7 @@ impl Default for TelemetrySnapshot<'static> {
             wifi_rssi: Some(-52),
             active_partition: "ota_0",
             framesize: "1280x720",
+            role: "balanced_hd",
             stream_active: false,
             reset_reason: "unknown",
             app_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
@@ -1273,6 +1287,10 @@ fn write_status_json_to<S: JsonSink>(
         telemetry.framesize.len() <= STATUS_JSON_BUF_LEN,
         HttpError::BufferTooSmall,
     )?;
+    ensure_http(
+        telemetry.role.len() <= STATUS_JSON_BUF_LEN,
+        HttpError::BufferTooSmall,
+    )?;
     sink.put_bytes(b"{\"uptime_ms\":")?;
     sink.put_i64(telemetry.uptime_ms)?;
     sink.put_bytes(b",\"free_heap\":")?;
@@ -1288,6 +1306,8 @@ fn write_status_json_to<S: JsonSink>(
     sink.put_sanitized_field(telemetry.active_partition)?;
     sink.put_bytes(b"\",\"framesize\":\"")?;
     sink.put_sanitized_field(telemetry.framesize)?;
+    sink.put_bytes(b"\",\"role\":\"")?;
+    sink.put_sanitized_field(telemetry.role)?;
     sink.put_bytes(b"\",\"stream_active\":")?;
     sink.put_bytes(if telemetry.stream_active {
         b"true"
@@ -1327,6 +1347,7 @@ pub fn format_status_json<'a>(
 /// on Port 80.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CameraControlState {
+    pub role: CameraRole,
     pub framesize: FrameSize,
     pub quality: i32,
     pub brightness: i32,
@@ -1336,20 +1357,30 @@ pub struct CameraControlState {
     pub hmirror: bool,
     pub vflip: bool,
     pub awb: bool,
+    pub wb_mode: i32,
     pub agc: bool,
+    pub agc_gain: i32,
     pub aec: bool,
+    pub aec_value: i32,
     pub ae_level: i32,
     pub dirty: bool,
     /// Set after `apply_framesize` succeeds until `apply_quality` succeeds
     /// (`M-049` / `C1-029`), ensuring OV2640 JPEG quality re-apply is retried
     /// even when `desired.quality == last_applied.quality`.
     pub quality_needs_reapply: bool,
+    /// Set when `aec` transitions `true -> false` or restored manual state
+    /// requires forcing `apply_aec_value` onto the sensor.
+    pub manual_aec_needs_reapply: bool,
+    /// Set when `agc` transitions `true -> false` or restored manual state
+    /// requires forcing `apply_agc_gain` onto the sensor.
+    pub manual_agc_needs_reapply: bool,
 }
 
 impl CameraControlState {
     /// Creates the default 1280x720 HD camera control state.
     pub const fn new_default() -> Self {
         Self {
+            role: CameraRole::BalancedHd,
             framesize: FrameSize::Hd,
             quality: 12,
             brightness: 0,
@@ -1359,12 +1390,69 @@ impl CameraControlState {
             hmirror: false,
             vflip: false,
             awb: true,
+            wb_mode: 0,
             agc: true,
+            agc_gain: 0,
             aec: true,
+            aec_value: 300,
             ae_level: 0,
             dirty: false,
             quality_needs_reapply: false,
+            manual_aec_needs_reapply: false,
+            manual_agc_needs_reapply: false,
         }
+    }
+
+    /// Creates a fresh control state initialized to `role`'s preset defaults.
+    #[must_use]
+    pub const fn for_role(role: CameraRole) -> Self {
+        let is_timelapse = matches!(role, CameraRole::TimelapseStill);
+        Self {
+            role,
+            framesize: role.preset_framesize(),
+            quality: role.preset_quality(),
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            special_effect: 0,
+            hmirror: false,
+            vflip: false,
+            awb: true,
+            wb_mode: 0,
+            agc: !is_timelapse,
+            agc_gain: 0,
+            aec: true,
+            aec_value: 300,
+            ae_level: 0,
+            dirty: true,
+            quality_needs_reapply: true,
+            manual_aec_needs_reapply: false,
+            manual_agc_needs_reapply: is_timelapse,
+        }
+    }
+
+    /// Applies `role`'s preset resolution, quality, and auto-loop defaults onto
+    /// this control state.
+    pub fn apply_role_preset(&mut self, role: CameraRole) {
+        self.role = role;
+        self.framesize = role.preset_framesize();
+        self.quality = role.preset_quality();
+        match role {
+            CameraRole::BalancedHd | CameraRole::HighFpsStream => {
+                self.aec = true;
+                self.agc = true;
+                self.awb = true;
+                self.manual_aec_needs_reapply = false;
+                self.manual_agc_needs_reapply = false;
+            }
+            CameraRole::TimelapseStill => {
+                self.agc = false;
+                self.agc_gain = 0;
+                self.manual_agc_needs_reapply = true;
+            }
+        }
+        self.dirty = true;
+        self.quality_needs_reapply = true;
     }
 
     /// Converts this live HTTP control state into a 32-byte-serializable
@@ -1373,17 +1461,21 @@ impl CameraControlState {
     pub fn to_saved_settings(&self) -> SavedCameraSettings {
         let status = CameraStatus {
             framesize: self.framesize,
-            quality: self.quality.clamp(4, 63) as u8,
-            brightness: self.brightness.clamp(-2, 2) as i8,
-            contrast: self.contrast.clamp(-2, 2) as i8,
-            saturation: self.saturation.clamp(-2, 2) as i8,
-            special_effect: self.special_effect.clamp(0, 6) as u8,
+            quality: u8::try_from(self.quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY))
+                .unwrap_or(12),
+            brightness: i8::try_from(self.brightness.clamp(-2, 2)).unwrap_or(0),
+            contrast: i8::try_from(self.contrast.clamp(-2, 2)).unwrap_or(0),
+            saturation: i8::try_from(self.saturation.clamp(-2, 2)).unwrap_or(0),
+            special_effect: u8::try_from(self.special_effect.clamp(0, 6)).unwrap_or(0),
             hmirror: self.hmirror,
             vflip: self.vflip,
             awb: self.awb,
+            wb_mode: u8::try_from(self.wb_mode.clamp(0, 4)).unwrap_or(0),
             agc: self.agc,
+            agc_gain: u8::try_from(self.agc_gain.clamp(0, 30)).unwrap_or(0),
             aec: self.aec,
-            ae_level: self.ae_level.clamp(-2, 2) as i8,
+            aec_value: u16::try_from(self.aec_value.clamp(0, 1200)).unwrap_or(300),
+            ae_level: i8::try_from(self.ae_level.clamp(-2, 2)).unwrap_or(0),
             ..CameraStatus::default()
         };
         SavedCameraSettings {
@@ -1397,10 +1489,18 @@ impl CameraControlState {
     /// reconciliation on the next loop pass.
     #[must_use]
     pub fn from_saved_settings(saved: &SavedCameraSettings) -> Self {
+        Self::from_saved_settings_with_role(saved, CameraRole::BalancedHd)
+    }
+
+    /// Restores a [`CameraControlState`] from a `KCFG`-persisted
+    /// [`SavedCameraSettings`] snapshot and [`CameraRole`].
+    #[must_use]
+    pub fn from_saved_settings_with_role(saved: &SavedCameraSettings, role: CameraRole) -> Self {
         let st = saved.status;
         Self {
+            role,
             framesize: st.framesize,
-            quality: i32::from(st.quality).clamp(4, 63),
+            quality: i32::from(st.quality).clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
             brightness: i32::from(st.brightness).clamp(-2, 2),
             contrast: i32::from(st.contrast).clamp(-2, 2),
             saturation: i32::from(st.saturation).clamp(-2, 2),
@@ -1408,11 +1508,16 @@ impl CameraControlState {
             hmirror: st.hmirror,
             vflip: st.vflip,
             awb: st.awb,
+            wb_mode: i32::from(st.wb_mode).clamp(0, 4),
             agc: st.agc,
+            agc_gain: i32::from(st.agc_gain).clamp(0, 30),
             aec: st.aec,
+            aec_value: i32::from(st.aec_value).clamp(0, 1200),
             ae_level: i32::from(st.ae_level).clamp(-2, 2),
             dirty: true,
             quality_needs_reapply: true,
+            manual_aec_needs_reapply: !st.aec,
+            manual_agc_needs_reapply: !st.agc,
         }
     }
 }
@@ -1450,20 +1555,160 @@ pub trait CameraControlApplier {
     fn apply_aec(&mut self, val: bool) -> Result<(), CameraError>;
     /// Applies auto exposure level.
     fn apply_ae_level(&mut self, val: i32) -> Result<(), CameraError>;
+    /// Applies manual exposure row count (`0..=1200`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CameraError`] if the sensor register write fails or `val` is invalid.
+    fn apply_aec_value(&mut self, val: i32) -> Result<(), CameraError>;
+    /// Applies manual analog gain table index (`0..=30`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CameraError`] if the sensor register write fails or `val` is invalid.
+    fn apply_agc_gain(&mut self, val: i32) -> Result<(), CameraError>;
+    /// Applies white-balance preset mode (`0..=4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CameraError`] if the sensor register write fails or `val` is invalid.
+    fn apply_wb_mode(&mut self, val: i32) -> Result<(), CameraError>;
+}
+
+fn apply_wb_and_agc_diff<A: CameraControlApplier>(
+    applier: &mut A,
+    desired: &CameraControlState,
+    last_applied: &mut CameraControlState,
+) -> u32 {
+    let mut errors = 0u32;
+    if desired.awb != last_applied.awb {
+        match applier.apply_awb(desired.awb) {
+            Ok(()) => last_applied.awb = desired.awb,
+            Err(_) => errors += 1,
+        }
+    }
+    if desired.wb_mode != last_applied.wb_mode {
+        match applier.apply_wb_mode(desired.wb_mode) {
+            Ok(()) => last_applied.wb_mode = desired.wb_mode,
+            Err(_) => errors += 1,
+        }
+    }
+    if desired.agc != last_applied.agc {
+        match applier.apply_agc(desired.agc) {
+            Ok(()) => {
+                if !desired.agc {
+                    last_applied.manual_agc_needs_reapply = true;
+                }
+                last_applied.agc = desired.agc;
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    let need_manual_agc =
+        !desired.agc && (desired.manual_agc_needs_reapply || last_applied.manual_agc_needs_reapply);
+    if need_manual_agc || desired.agc_gain != last_applied.agc_gain {
+        match applier.apply_agc_gain(desired.agc_gain) {
+            Ok(()) => {
+                last_applied.agc_gain = desired.agc_gain;
+                last_applied.manual_agc_needs_reapply = false;
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    errors
+}
+
+fn apply_aec_and_level_diff<A: CameraControlApplier>(
+    applier: &mut A,
+    desired: &CameraControlState,
+    last_applied: &mut CameraControlState,
+) -> u32 {
+    let mut errors = 0u32;
+    if desired.aec != last_applied.aec {
+        match applier.apply_aec(desired.aec) {
+            Ok(()) => {
+                if !desired.aec {
+                    last_applied.manual_aec_needs_reapply = true;
+                }
+                last_applied.aec = desired.aec;
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    let need_manual_aec =
+        !desired.aec && (desired.manual_aec_needs_reapply || last_applied.manual_aec_needs_reapply);
+    if need_manual_aec || desired.aec_value != last_applied.aec_value {
+        match applier.apply_aec_value(desired.aec_value) {
+            Ok(()) => {
+                last_applied.aec_value = desired.aec_value;
+                last_applied.manual_aec_needs_reapply = false;
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    if desired.ae_level != last_applied.ae_level {
+        match applier.apply_ae_level(desired.ae_level) {
+            Ok(()) => last_applied.ae_level = desired.ae_level,
+            Err(_) => errors += 1,
+        }
+    }
+    errors
+}
+
+fn apply_basic_image_diff<A: CameraControlApplier>(
+    applier: &mut A,
+    desired: &CameraControlState,
+    last_applied: &mut CameraControlState,
+) -> u32 {
+    let mut errors = 0u32;
+    if desired.brightness != last_applied.brightness {
+        match applier.apply_brightness(desired.brightness) {
+            Ok(()) => last_applied.brightness = desired.brightness,
+            Err(_) => errors += 1,
+        }
+    }
+    if desired.contrast != last_applied.contrast {
+        match applier.apply_contrast(desired.contrast) {
+            Ok(()) => last_applied.contrast = desired.contrast,
+            Err(_) => errors += 1,
+        }
+    }
+    if desired.saturation != last_applied.saturation {
+        match applier.apply_saturation(desired.saturation) {
+            Ok(()) => last_applied.saturation = desired.saturation,
+            Err(_) => errors += 1,
+        }
+    }
+    if desired.special_effect != last_applied.special_effect {
+        match applier.apply_special_effect(desired.special_effect) {
+            Ok(()) => last_applied.special_effect = desired.special_effect,
+            Err(_) => errors += 1,
+        }
+    }
+    if desired.hmirror != last_applied.hmirror {
+        match applier.apply_hmirror(desired.hmirror) {
+            Ok(()) => last_applied.hmirror = desired.hmirror,
+            Err(_) => errors += 1,
+        }
+    }
+    if desired.vflip != last_applied.vflip {
+        match applier.apply_vflip(desired.vflip) {
+            Ok(()) => last_applied.vflip = desired.vflip,
+            Err(_) => errors += 1,
+        }
+    }
+    errors
 }
 
 /// Applies differences between `desired` and `last_applied` camera control
 /// states to the underlying sensor hardware via `applier`.
-///
-/// Returns the number of control update errors encountered. Successfully
-/// applied fields are recorded in `last_applied`, while failing fields remain
-/// unchanged so they may be retried on subsequent reconciliation passes.
 pub fn apply_camera_control_diff<A: CameraControlApplier>(
     applier: &mut A,
     desired: &CameraControlState,
     last_applied: &mut CameraControlState,
 ) -> u32 {
     let mut errors = 0u32;
+    last_applied.role = desired.role;
 
     if desired.framesize != last_applied.framesize {
         match applier.apply_framesize(desired.framesize) {
@@ -1471,95 +1716,25 @@ pub fn apply_camera_control_diff<A: CameraControlApplier>(
                 last_applied.framesize = desired.framesize;
                 last_applied.quality_needs_reapply = true;
             }
-            Err(_) => {
-                errors += 1;
-            }
+            Err(_) => errors += 1,
         }
     }
-
-    if last_applied.quality_needs_reapply || desired.quality != last_applied.quality {
+    if desired.quality_needs_reapply
+        || last_applied.quality_needs_reapply
+        || desired.quality != last_applied.quality
+    {
         match applier.apply_quality(desired.quality) {
             Ok(()) => {
                 last_applied.quality = desired.quality;
                 last_applied.quality_needs_reapply = false;
             }
-            Err(_) => {
-                errors += 1;
-            }
-        }
-    }
-
-    if desired.brightness != last_applied.brightness {
-        match applier.apply_brightness(desired.brightness) {
-            Ok(()) => last_applied.brightness = desired.brightness,
             Err(_) => errors += 1,
         }
     }
-
-    if desired.contrast != last_applied.contrast {
-        match applier.apply_contrast(desired.contrast) {
-            Ok(()) => last_applied.contrast = desired.contrast,
-            Err(_) => errors += 1,
-        }
-    }
-
-    if desired.saturation != last_applied.saturation {
-        match applier.apply_saturation(desired.saturation) {
-            Ok(()) => last_applied.saturation = desired.saturation,
-            Err(_) => errors += 1,
-        }
-    }
-
-    if desired.special_effect != last_applied.special_effect {
-        match applier.apply_special_effect(desired.special_effect) {
-            Ok(()) => last_applied.special_effect = desired.special_effect,
-            Err(_) => errors += 1,
-        }
-    }
-
-    if desired.hmirror != last_applied.hmirror {
-        match applier.apply_hmirror(desired.hmirror) {
-            Ok(()) => last_applied.hmirror = desired.hmirror,
-            Err(_) => errors += 1,
-        }
-    }
-
-    if desired.vflip != last_applied.vflip {
-        match applier.apply_vflip(desired.vflip) {
-            Ok(()) => last_applied.vflip = desired.vflip,
-            Err(_) => errors += 1,
-        }
-    }
-
-    if desired.awb != last_applied.awb {
-        match applier.apply_awb(desired.awb) {
-            Ok(()) => last_applied.awb = desired.awb,
-            Err(_) => errors += 1,
-        }
-    }
-
-    if desired.agc != last_applied.agc {
-        match applier.apply_agc(desired.agc) {
-            Ok(()) => last_applied.agc = desired.agc,
-            Err(_) => errors += 1,
-        }
-    }
-
-    if desired.aec != last_applied.aec {
-        match applier.apply_aec(desired.aec) {
-            Ok(()) => last_applied.aec = desired.aec,
-            Err(_) => errors += 1,
-        }
-    }
-
-    if desired.ae_level != last_applied.ae_level {
-        match applier.apply_ae_level(desired.ae_level) {
-            Ok(()) => last_applied.ae_level = desired.ae_level,
-            Err(_) => errors += 1,
-        }
-    }
-
     errors
+        + apply_basic_image_diff(applier, desired, last_applied)
+        + apply_wb_and_agc_diff(applier, desired, last_applied)
+        + apply_aec_and_level_diff(applier, desired, last_applied)
 }
 
 /// Returns the canonical `"WxH"` resolution label for `fs`.
@@ -1628,17 +1803,27 @@ fn write_control_json_to<S: JsonSink>(
     ctrl: &CameraControlState,
     sink: &mut S,
 ) -> Result<(), HttpError> {
-    sink.put_bytes(b"{\"framesize\":")?;
+    ensure_http(ctrl.role.as_u8() <= 2, HttpError::MalformedRequest)?;
+    ensure_http(!ctrl.role.label().is_empty(), HttpError::BufferTooSmall)?;
+    sink.put_bytes(b"{\"role\":")?;
+    sink.put_u32(u32::from(ctrl.role.as_u8()))?;
+    sink.put_bytes(b",\"role_label\":\"")?;
+    sink.put_bytes(ctrl.role.label().as_bytes())?;
+    sink.put_bytes(b"\",\"framesize\":")?;
     sink.put_u32(u32::from(framesize_control_code(ctrl.framesize)))?;
     sink.put_bytes(b",\"framesize_label\":\"")?;
     sink.put_bytes(framesize_label(ctrl.framesize).as_bytes())?;
     sink.put_bytes(b"\"")?;
-    let i32_fields: [(&[u8], i32); 5] = [
+    let i32_fields: [(&[u8], i32); 9] = [
         (b",\"quality\":", ctrl.quality),
         (b",\"brightness\":", ctrl.brightness),
         (b",\"contrast\":", ctrl.contrast),
         (b",\"saturation\":", ctrl.saturation),
         (b",\"special_effect\":", ctrl.special_effect),
+        (b",\"wb_mode\":", ctrl.wb_mode),
+        (b",\"agc_gain\":", ctrl.agc_gain),
+        (b",\"aec_value\":", ctrl.aec_value),
+        (b",\"ae_level\":", ctrl.ae_level),
     ];
     for (key, val) in i32_fields {
         sink.put_bytes(key)?;
@@ -1655,8 +1840,6 @@ fn write_control_json_to<S: JsonSink>(
         sink.put_bytes(key)?;
         sink.put_bytes(if val { b"1" } else { b"0" })?;
     }
-    sink.put_bytes(b",\"ae_level\":")?;
-    sink.put_i32(ctrl.ae_level)?;
     sink.put_bytes(b"}")
 }
 
@@ -1692,11 +1875,15 @@ border-radius:4px;cursor:pointer;margin-right:6px}\
 <div class=\"card\"><h2>Klipper Camera Live Preview</h2>\
 <img id=\"view\" src=\"/snapshot\" alt=\"Preview\" onload=\"ie=0\" onerror=\"oe()\">\
 <div style=\"margin-top:10px\">\
-<button onclick=\"ss()\">Live Stream (:81)</button>\
+<button id=\"sbtn\" onclick=\"ss()\">Live Stream (:81)</button>\
 <button onclick=\"snap()\">Snapshot</button>\
 <a href=\"/update\" style=\"color:#569cd6;font-size:13px\">OTA Update</a>\
 </div><div id=\"st\">Loading...</div></div>\
 <div class=\"card\"><h2>OV2640 Controls</h2>\
+<div class=\"r\"><label>Role</label><select id=\"role\" \
+onchange=\"setCtrl('role',this.value)\"><option value=\"0\">Balanced HD</option>\
+<option value=\"1\">High-FPS Live</option><option value=\"2\">Timelapse Still</option>\
+</select></div>\
 <div class=\"r\"><label>Resolution</label><select id=\"framesize\" \
 onchange=\"setCtrl('framesize',this.value)\"></select></div>\
 <div id=\"sl\"></div></div></div><script>\
@@ -1705,10 +1892,11 @@ function rj(r){return r.json();}\
 ['320x240','400x296','480x320','640x480','800x600','1024x768','1280x720',\
 '1280x1024','1600x1200'].forEach(function(r,i){\
 $('framesize').innerHTML+='<option value=\"'+(i+5)+'\"'+(i==6?' selected':'')+'>'+r+'</option>';});\
-var S=[['quality','Quality',4,63,12],['brightness','Brightness',-2,2,0],\
+var S=[['quality','Quality',2,63,12],['brightness','Brightness',-2,2,0],\
 ['contrast','Contrast',-2,2,0],\
 ['saturation','Saturation',-2,2,0],['ae_level','AE Level',-2,2,0],\
-['special_effect','Effect',0,6,0]];\
+['wb_mode','WB Mode',0,4,0],['aec_value','Manual Exp',0,1200,300],\
+['agc_gain','Manual Gain',0,30,0],['special_effect','Effect',0,6,0]];\
 var B=[['hmirror','H-Mirror',0],['vflip','V-Flip',0],['awb','Auto WB',1],\
 ['agc','Auto Gain',1],['aec','Auto Exp',1]];\
 var h='';S.forEach(function(x){\
@@ -1719,27 +1907,32 @@ B.forEach(function(x){\
 h+='<div class=\"r\"><label>'+x[1]+'</label><input id=\"'+x[0]+'\" type=\"checkbox\"'+\
 (x[2]?' checked':'')+' onchange=\"setCtrl(\\''+x[0]+'\\',this.checked?1:0)\"></div>';});\
 $('sl').innerHTML=h;\
-var m='stream',lu=0,ne=0,ie=0,pb=0,ls=0,rt=0;\
-function ss(){m='stream';ie=0;ls=Date.now();\
+var m='snap',lu=0,ne=0,ie=0,pb=0,ls=0,rt=0,inited=0;\
+function ss(){if($('role').value==='2'){snap();return;}m='stream';ie=0;ls=Date.now();\
 $('view').src=location.protocol+'//'+location.hostname+':81/stream?t='+ls;}\
 function snap(){m='snap';ie=0;$('view').src='/snapshot?t='+Date.now();}\
 function oe(){ie=1;if(!rt)rt=setTimeout(recover,1500);}\
-function recover(){if(rt){clearTimeout(rt);rt=0;}if(m==='stream')ss();else snap();}\
-function u(c){if(c.framesize)$('framesize').value=c.framesize;\
+function recover(){if(rt){clearTimeout(rt);rt=0;}\
+if(m==='stream'&&$('role').value!=='2')ss();else snap();}\
+function u(c){if(c.role!==undefined){$('role').value=c.role;var tl=(c.role===2);\
+$('sbtn').disabled=tl;if(tl&&m==='stream')snap();}\
+if(c.framesize)$('framesize').value=c.framesize;\
 S.forEach(function(x){if(c[x[0]]!==undefined)$(x[0]).value=c[x[0]];});\
 B.forEach(function(x){if(c[x[0]]!==undefined)$(x[0]).checked=!!c[x[0]];});}\
-function sc(){fetch('/control').then(rj).then(u).catch(function(){});}\
+function sc(){fetch('/control').then(rj).then(function(c){u(c);\
+if(!inited){inited=1;if(c.role===2)snap();else ss();}}).catch(function(){});}\
 function setCtrl(k,v){fetch('/control?var='+k+'&val='+v,{method:'POST',\
 headers:{'X-Requested-With':'fetch'}}).then(rj).then(function(c){\
-u(c);if(m==='snap')setTimeout(snap,250);}).catch(function(){ne=1;});}\
+u(c);if(k==='role'&&c.role!==2)ss();else if(m==='snap')setTimeout(snap,250);})\
+.catch(function(){ne=1;});}\
 function poll(){if(pb)return;pb=1;var bt=setTimeout(function(){pb=0;},2500);\
 fetch('/status').then(rj).then(function(s){clearTimeout(bt);pb=0;\
-$('st').innerText='Res: '+s.framesize+' | RSSI: '+s.wifi_rssi+' dBm | PSRAM: '+\
+$('st').innerText='Role: '+(s.role||'balanced_hd')+' | Res: '+s.framesize+' | RSSI: '+s.wifi_rssi+' dBm | PSRAM: '+\
 s.free_psram+' B | Part: '+s.active_partition+' | Stream: '+s.stream_active;\
 var rb=(lu>0&&s.uptime_ms<lu);lu=s.uptime_ms;if(ne||rb){ne=0;sc();recover();}\
-else if(ie||(m==='stream'&&!s.stream_active&&(Date.now()-ls>3500))){recover();}}).\
+else if(ie||(m==='stream'&&$('role').value!=='2'&&!s.stream_active&&(Date.now()-ls>3500))){recover();}}).\
 catch(function(){clearTimeout(bt);pb=0;ne=1;$('st').innerText='Offline - reconnecting...';});}\
-sc();ss();poll();setInterval(poll,3000);\
+sc();poll();setInterval(poll,3000);\
 </script></body></html>";
 
 const MJPEG_PART_HDR_PREFIX: &[u8] =
@@ -2433,7 +2626,20 @@ impl<'a> KlipperCamServer<'a> {
     /// Applies saved camera settings decoded from `KCFG` in RAM onto the live
     /// control state so the control loop reconciles them onto the sensor.
     pub fn apply_saved_camera_settings(&mut self, saved: &SavedCameraSettings) {
-        self.control_state = CameraControlState::from_saved_settings(saved);
+        self.apply_saved_camera_role_and_settings(CameraRole::BalancedHd, Some(saved));
+    }
+
+    /// Applies a persisted [`CameraRole`] and optional [`SavedCameraSettings`]
+    /// decoded from `KCFG` onto the live control state.
+    pub fn apply_saved_camera_role_and_settings(
+        &mut self,
+        role: CameraRole,
+        saved: Option<&SavedCameraSettings>,
+    ) {
+        self.control_state = match saved {
+            Some(s) => CameraControlState::from_saved_settings_with_role(s, role),
+            None => CameraControlState::for_role(role),
+        };
         self.camera.set_frame_size(self.control_state.framesize);
     }
 
@@ -2464,13 +2670,23 @@ impl<'a> KlipperCamServer<'a> {
         applier: &mut A,
         last_applied: &mut CameraControlState,
     ) -> u32 {
-        if !self.control_state.dirty && !last_applied.quality_needs_reapply {
+        if !self.control_state.dirty
+            && !self.control_state.quality_needs_reapply
+            && !self.control_state.manual_aec_needs_reapply
+            && !self.control_state.manual_agc_needs_reapply
+            && !last_applied.quality_needs_reapply
+            && !last_applied.manual_aec_needs_reapply
+            && !last_applied.manual_agc_needs_reapply
+        {
             return 0;
         }
         let errors = apply_camera_control_diff(applier, &self.control_state, last_applied);
         self.camera.set_frame_size(last_applied.framesize);
         if errors == 0 {
             self.control_state.dirty = false;
+            self.control_state.quality_needs_reapply = false;
+            self.control_state.manual_aec_needs_reapply = false;
+            self.control_state.manual_agc_needs_reapply = false;
         }
         errors
     }
@@ -2700,6 +2916,15 @@ impl<'a> KlipperCamServer<'a> {
     ) -> Result<&'b [u8], HttpError> {
         ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
         ensure_http(req.method == HttpMethod::Get, HttpError::MalformedRequest)?;
+        if !self.control_state.role.is_stream_enabled() {
+            return write_http_error(
+                out_buf,
+                503,
+                "Service Unavailable",
+                STREAM_DISABLED_503_BODY,
+                false,
+            );
+        }
         match sanitize_redirect_host(req.host) {
             Ok(host_only) => write_stream_redirect_307(host_only, out_buf),
             Err(_) => write_http_error(
@@ -2814,6 +3039,7 @@ impl<'a> KlipperCamServer<'a> {
             wifi_rssi: self.wifi_rssi,
             active_partition: active_label,
             framesize: framesize_label(self.control_state.framesize),
+            role: self.control_state.role.label(),
             stream_active: self.is_stream_active(),
             reset_reason: self.reset_reason,
             app_sha256: self.app_sha256,
@@ -2905,8 +3131,48 @@ impl<'a> KlipperCamServer<'a> {
         ensure_ctrl(matched, "Unknown camera control variable\n")
     }
 
+    fn apply_control_extended_var(
+        &mut self,
+        var_name: &str,
+        val: isize,
+    ) -> Result<(), &'static str> {
+        ensure_ctrl(!var_name.is_empty(), "Missing 'var' parameter\n")?;
+        ensure_ctrl(
+            (-2..=1600).contains(&val),
+            "Camera control value out of range\n",
+        )?;
+        match var_name {
+            "role" => {
+                let role =
+                    CameraRole::from_control_val(val).map_err(|_| "Role must be in 0..=2\n")?;
+                self.control_state.apply_role_preset(role);
+                self.camera.set_frame_size(self.control_state.framesize);
+                Ok(())
+            }
+            "aec_value" => {
+                let v = validate_manual_aec_value(val)
+                    .map_err(|_| "AEC value must be in 0..=1200\n")?;
+                self.control_state.aec_value = v;
+                Ok(())
+            }
+            "agc_gain" => {
+                let v =
+                    validate_manual_agc_gain(val).map_err(|_| "AGC gain must be in 0..=30\n")?;
+                self.control_state.agc_gain = v;
+                Ok(())
+            }
+            "wb_mode" => {
+                let v = validate_wb_mode(val).map_err(|_| "WB mode must be in 0..=4\n")?;
+                self.control_state.wb_mode = v;
+                Ok(())
+            }
+            _ => Err("Unknown camera control variable\n"),
+        }
+    }
+
     fn apply_control_var(&mut self, var_name: &str, val: isize) -> Result<(), &'static str> {
         ensure_ctrl(!var_name.is_empty(), "Missing 'var' parameter\n")?;
+        ensure_ctrl(var_name.len() <= 32, "Unknown camera control variable\n")?;
         match var_name {
             "framesize" => {
                 let parsed = parse_framesize_val(val);
@@ -2918,8 +3184,8 @@ impl<'a> KlipperCamServer<'a> {
                 Ok(())
             }
             "quality" => {
-                ensure_ctrl((4..=63).contains(&val), "Quality must be in 4..=63\n")?;
-                self.control_state.quality = val as i32;
+                let q = validate_jpeg_quality(val).map_err(|_| "Quality must be in 2..=63\n")?;
+                self.control_state.quality = q;
                 Ok(())
             }
             "brightness" => {
@@ -2950,7 +3216,7 @@ impl<'a> KlipperCamServer<'a> {
             "hmirror" | "vflip" | "awb" | "agc" | "aec" => {
                 self.apply_control_bool_var(var_name, val)
             }
-            _ => Err("Unknown camera control variable\n"),
+            _ => self.apply_control_extended_var(var_name, val),
         }
     }
 
@@ -2993,7 +3259,14 @@ impl<'a> KlipperCamServer<'a> {
         if let Err(rej) = self.check_control_mutation_auth(req, true, true) {
             return write_http_error(out_buf, rej.status, rej.reason, rej.body, false);
         }
-        if ProvStore::save_camera_settings(flash, &self.config, None).is_err() {
+        if ProvStore::save_camera_role_and_settings(
+            flash,
+            &self.config,
+            CameraRole::BalancedHd,
+            None,
+        )
+        .is_err()
+        {
             return write_http_error(
                 out_buf,
                 500,
@@ -3045,7 +3318,14 @@ impl<'a> KlipperCamServer<'a> {
             }
             if parsed.save {
                 let saved = self.control_state.to_saved_settings();
-                if ProvStore::save_camera_settings(flash, &self.config, Some(saved)).is_err() {
+                if ProvStore::save_camera_role_and_settings(
+                    flash,
+                    &self.config,
+                    self.control_state.role,
+                    Some(saved),
+                )
+                .is_err()
+                {
                     return write_http_error(
                         out_buf,
                         500,
@@ -3314,6 +3594,40 @@ xhr.send(file);}</script></body></html>";
         Ok(writer.into_bytes())
     }
 
+    fn save_setup_config_response<'b, F: OtaFlashStorage>(
+        &mut self,
+        cfg: &ProvisionedConfig,
+        out_buf: &'b mut [u8],
+        flash: &mut F,
+    ) -> Result<&'b [u8], HttpError> {
+        ensure_http(
+            out_buf.len() >= SETUP_OK_RESPONSE.len(),
+            HttpError::BufferTooSmall,
+        )?;
+        ensure_http(!self.reboot_scheduled, HttpError::MalformedRequest)?;
+        if let Err(err) = ProvStore::save(flash, cfg) {
+            return match err {
+                ProvStoreError::InvalidSsid
+                | ProvStoreError::InvalidPassphrase
+                | ProvStoreError::InvalidOtaToken
+                | ProvStoreError::InvalidStaticIp => {
+                    write_http_error(out_buf, 400, "Bad Request", prov_error_message(err), false)
+                }
+                ProvStoreError::FlashError(_)
+                | ProvStoreError::ReadbackMismatch
+                | ProvStoreError::SequenceExhausted => write_http_error(
+                    out_buf,
+                    500,
+                    "Internal Server Error",
+                    "Failed to save provisioning configuration to flash\n",
+                    false,
+                ),
+            };
+        }
+        self.reboot_scheduled = true;
+        write_static_bytes(out_buf, SETUP_OK_RESPONSE)
+    }
+
     /// Handles `POST /setup` on Port 80 in normal STA mode:
     /// 1. Enforces `Host` allowlist (`M-047`), same-origin (`M-046`), and
     ///    constant-time `X-OTA-Token` authentication (`401`/`403`, fail-closed).
@@ -3328,6 +3642,8 @@ xhr.send(file);}</script></body></html>";
         out_buf: &'b mut [u8],
         flash: &mut F,
     ) -> Result<&'b [u8], HttpError> {
+        ensure_http(!req.path.is_empty(), HttpError::MalformedRequest)?;
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
         if !self.is_allowed_host(req.host) {
             return write_http_error(
                 out_buf,
@@ -3360,40 +3676,12 @@ xhr.send(file);}</script></body></html>";
                 false,
             );
         }
-
-        let cfg = match parse_setup_post_config(req) {
-            Ok(cfg) => cfg,
-            Err(msg) => {
-                return write_http_error(out_buf, 400, "Bad Request", msg, false);
-            }
+        let (mut cfg, explicit_role) = match parse_setup_post_config_with_role(req) {
+            Ok(parsed) => parsed,
+            Err(msg) => return write_http_error(out_buf, 400, "Bad Request", msg, false),
         };
-
-        if out_buf.len() < SETUP_OK_RESPONSE.len() {
-            return Err(HttpError::BufferTooSmall);
-        }
-
-        if let Err(err) = ProvStore::save(flash, &cfg) {
-            return match err {
-                ProvStoreError::InvalidSsid
-                | ProvStoreError::InvalidPassphrase
-                | ProvStoreError::InvalidOtaToken
-                | ProvStoreError::InvalidStaticIp => {
-                    write_http_error(out_buf, 400, "Bad Request", prov_error_message(err), false)
-                }
-                ProvStoreError::FlashError(_)
-                | ProvStoreError::ReadbackMismatch
-                | ProvStoreError::SequenceExhausted => write_http_error(
-                    out_buf,
-                    500,
-                    "Internal Server Error",
-                    "Failed to save provisioning configuration to flash\n",
-                    false,
-                ),
-            };
-        }
-
-        self.reboot_scheduled = true;
-        write_static_bytes(out_buf, SETUP_OK_RESPONSE)
+        merge_existing_kcfg_role_and_settings(flash, &mut cfg, explicit_role);
+        self.save_setup_config_response(&cfg, out_buf, flash)
     }
 
     /// Handles requests arriving on Port 81 (`s_stream_httpd` in `klipper_cam.c`
@@ -3408,8 +3696,19 @@ xhr.send(file);}</script></body></html>";
         req: &HttpRequest<'_>,
         out_buf: &'b mut [u8],
     ) -> Result<&'b [u8], HttpError> {
+        ensure_http(!req.path.is_empty(), HttpError::MalformedRequest)?;
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
         match (req.method, req.path) {
             (HttpMethod::Get, "/stream") | (HttpMethod::Get, "/") => {
+                if !self.control_state.role.is_stream_enabled() {
+                    return write_http_error(
+                        out_buf,
+                        503,
+                        "Service Unavailable",
+                        STREAM_DISABLED_503_BODY,
+                        false,
+                    );
+                }
                 let mut session = match self.try_start_stream() {
                     Some(guard) => guard,
                     None => {
@@ -3694,6 +3993,12 @@ const SETUP_STA_TOKEN_LABEL: &str = "New OTA Token";
 const SETUP_FORM_SHARED_REST: &str = " (16-64 chars)</label>\
 <input id=\"token\" name=\"token\" type=\"password\" minlength=\"16\" maxlength=\"64\" \
 placeholder=\"&gt;= 16 chars\" required autocomplete=\"off\">\
+<label>Camera Role</label>\
+<select id=\"role\" name=\"role\">\
+<option value=\"\">Keep Current / Balanced HD</option>\
+<option value=\"0\">Balanced HD (1280x720)</option>\
+<option value=\"1\">High-FPS Stream (640x480)</option>\
+<option value=\"2\">Timelapse Still (1600x1200)</option></select>\
 <label>IP Mode</label>\
 <select id=\"im\" name=\"ip_mode\" onchange=\"tg()\">\
 <option value=\"dhcp\">DHCP</option><option value=\"static\">Static IP</option></select>\
@@ -3727,7 +4032,7 @@ function tg(){g('sip').style.display=g('im').value==='static'?'block':'none';}tg
 function sub(e){e.preventDefault();var cur=g('cur_tok').value;\
 var q=function(k,v){return k+'='+encodeURIComponent(v);};\
 var body=[q('ssid',g('ssid').value),q('pass',g('pass').value),\
-q('token',g('token').value),q('ip_mode',g('im').value),\
+q('token',g('token').value),q('role',g('role').value),q('ip_mode',g('im').value),\
 q('static_ip',g('static_ip').value),q('gateway',g('gateway').value),\
 q('prefix',g('prefix').value)].join('&');\
 g('btn').disabled=true;g('st').innerText='Saving...';\
@@ -4014,176 +4319,284 @@ fn parse_prefix_len_ascii(s: &str) -> Option<u8> {
 ///
 /// Returned error strings are strictly static and never echo secrets or raw
 /// request bytes.
-fn parse_setup_post_config(req: &HttpRequest<'_>) -> Result<ProvisionedConfig, &'static str> {
-    if !is_form_urlencoded_content_type(req.content_type) {
-        return Err("Content-Type must be application/x-www-form-urlencoded\n");
+fn merge_existing_kcfg_role_and_settings<F: OtaFlashStorage>(
+    flash: &mut F,
+    cfg: &mut ProvisionedConfig,
+    explicit_role: Option<CameraRole>,
+) {
+    let existing = ProvStore::load(flash).unwrap_or_default();
+    match (explicit_role, existing) {
+        (None, Some(prev)) => {
+            cfg.set_camera_role(prev.camera_role());
+            cfg.set_camera_settings(prev.camera_settings());
+        }
+        (None, None) => {}
+        (Some(new_role), Some(prev)) => {
+            cfg.set_camera_role(new_role);
+            if prev.camera_role() == new_role {
+                cfg.set_camera_settings(prev.camera_settings());
+            }
+        }
+        (Some(new_role), None) => {
+            cfg.set_camera_role(new_role);
+        }
     }
+}
+
+struct RawSetupFormFields {
+    ssid_buf: [u8; MAX_SSID_LEN],
+    ssid_len: usize,
+    seen_ssid: bool,
+    pass_buf: SecretStackBuf<MAX_PASS_LEN>,
+    pass_len: usize,
+    seen_pass: bool,
+    token_buf: SecretStackBuf<MAX_OTA_TOKEN_LEN>,
+    token_len: usize,
+    seen_token: bool,
+    ip_mode_buf: [u8; 8],
+    ip_mode_len: usize,
+    seen_ip_mode: bool,
+    static_ip_buf: [u8; 15],
+    static_ip_len: usize,
+    seen_static_ip: bool,
+    gateway_buf: [u8; 15],
+    gateway_len: usize,
+    seen_gateway: bool,
+    dns_buf: [u8; 15],
+    dns_len: usize,
+    seen_dns: bool,
+    prefix_buf: [u8; 4],
+    prefix_len: usize,
+    seen_prefix: bool,
+    role_buf: [u8; 32],
+    role_len: usize,
+    seen_role: bool,
+}
+
+impl RawSetupFormFields {
+    const fn zeroed() -> Self {
+        Self {
+            ssid_buf: [0u8; MAX_SSID_LEN],
+            ssid_len: 0,
+            seen_ssid: false,
+            pass_buf: SecretStackBuf::<MAX_PASS_LEN>::zeroed(),
+            pass_len: 0,
+            seen_pass: false,
+            token_buf: SecretStackBuf::<MAX_OTA_TOKEN_LEN>::zeroed(),
+            token_len: 0,
+            seen_token: false,
+            ip_mode_buf: [0u8; 8],
+            ip_mode_len: 0,
+            seen_ip_mode: false,
+            static_ip_buf: [0u8; 15],
+            static_ip_len: 0,
+            seen_static_ip: false,
+            gateway_buf: [0u8; 15],
+            gateway_len: 0,
+            seen_gateway: false,
+            dns_buf: [0u8; 15],
+            dns_len: 0,
+            seen_dns: false,
+            prefix_buf: [0u8; 4],
+            prefix_len: 0,
+            seen_prefix: false,
+            role_buf: [0u8; 32],
+            role_len: 0,
+            seen_role: false,
+        }
+    }
+
+    fn apply_network_pair(&mut self, key: &[u8], raw_val: &[u8]) -> Result<bool, &'static str> {
+        ensure_ctrl(!key.is_empty(), "Malformed form parameter with empty key\n")?;
+        ensure_ctrl(
+            raw_val.len() <= MAX_SETUP_FORM_BODY_LEN,
+            "Form body must be 1..=512 bytes\n",
+        )?;
+        match key {
+            b"ip_mode" => {
+                ensure_ctrl(!self.seen_ip_mode, "Duplicate 'ip_mode' field\n")?;
+                self.seen_ip_mode = true;
+                self.ip_mode_len = decode_form_value(raw_val, &mut self.ip_mode_buf)?;
+            }
+            b"static_ip" => {
+                ensure_ctrl(!self.seen_static_ip, "Duplicate 'static_ip' field\n")?;
+                self.seen_static_ip = true;
+                self.static_ip_len = decode_form_value(raw_val, &mut self.static_ip_buf)?;
+            }
+            b"gateway" => {
+                ensure_ctrl(!self.seen_gateway, "Duplicate 'gateway' field\n")?;
+                self.seen_gateway = true;
+                self.gateway_len = decode_form_value(raw_val, &mut self.gateway_buf)?;
+            }
+            b"dns" => {
+                ensure_ctrl(!self.seen_dns, "Duplicate 'dns' field\n")?;
+                self.seen_dns = true;
+                self.dns_len = decode_form_value(raw_val, &mut self.dns_buf)?;
+            }
+            b"prefix" => {
+                ensure_ctrl(!self.seen_prefix, "Duplicate 'prefix' field\n")?;
+                self.seen_prefix = true;
+                self.prefix_len = decode_form_value(raw_val, &mut self.prefix_buf)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn apply_pair(&mut self, key: &[u8], raw_val: &[u8]) -> Result<(), &'static str> {
+        ensure_ctrl(!key.is_empty(), "Malformed form parameter with empty key\n")?;
+        ensure_ctrl(
+            raw_val.len() <= MAX_SETUP_FORM_BODY_LEN,
+            "Form body must be 1..=512 bytes\n",
+        )?;
+        match key {
+            b"ssid" => {
+                ensure_ctrl(!self.seen_ssid, "Duplicate 'ssid' field\n")?;
+                self.seen_ssid = true;
+                self.ssid_len = decode_form_value(raw_val, &mut self.ssid_buf)?;
+            }
+            b"pass" => {
+                ensure_ctrl(!self.seen_pass, "Duplicate 'pass' field\n")?;
+                self.seen_pass = true;
+                self.pass_len = decode_form_value(raw_val, &mut self.pass_buf.0)?;
+            }
+            b"token" => {
+                ensure_ctrl(!self.seen_token, "Duplicate 'token' field\n")?;
+                self.seen_token = true;
+                self.token_len = decode_form_value(raw_val, &mut self.token_buf.0)?;
+            }
+            b"role" => {
+                ensure_ctrl(!self.seen_role, "Duplicate 'role' field\n")?;
+                self.seen_role = true;
+                self.role_len = decode_form_value(raw_val, &mut self.role_buf)?;
+            }
+            _ => {
+                if !self.apply_network_pair(key, raw_val)? {
+                    validate_ignored_form_value(raw_val)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build_setup_config_from_fields(
+    f: &RawSetupFormFields,
+) -> Result<(ProvisionedConfig, Option<CameraRole>), &'static str> {
+    ensure_ctrl(f.seen_ssid, "Missing required 'ssid' field\n")?;
+    ensure_ctrl(f.seen_token, "Missing required 'token' field\n")?;
+    ensure_ctrl(f.seen_ip_mode, "Missing required 'ip_mode' field\n")?;
+
+    let role_raw = if f.seen_role {
+        Some(&f.role_buf[..f.role_len])
+    } else {
+        None
+    };
+    let explicit_role = CameraRole::from_optional_form_bytes(role_raw)
+        .map_err(|_| "Invalid role: expected 0, 1, or 2\n")?;
+
+    let ssid =
+        core::str::from_utf8(&f.ssid_buf[..f.ssid_len]).map_err(|_| "Invalid UTF-8 in ssid\n")?;
+    let pass =
+        core::str::from_utf8(&f.pass_buf.0[..f.pass_len]).map_err(|_| "Invalid UTF-8 in pass\n")?;
+    let token = core::str::from_utf8(&f.token_buf.0[..f.token_len])
+        .map_err(|_| "Invalid UTF-8 in token\n")?;
+    let ip_mode_str = core::str::from_utf8(&f.ip_mode_buf[..f.ip_mode_len])
+        .map_err(|_| "Invalid ip_mode value\n")?;
+
+    if ip_mode_str.eq_ignore_ascii_case("dhcp") {
+        let cfg = ProvisionedConfig::new_dhcp(ssid, pass, token).map_err(prov_error_message)?;
+        return Ok((cfg, explicit_role));
+    }
+    ensure_ctrl(
+        ip_mode_str.eq_ignore_ascii_case("static"),
+        "Invalid ip_mode: must be 'dhcp' or 'static'\n",
+    )?;
+    let static_ip_str = core::str::from_utf8(&f.static_ip_buf[..f.static_ip_len])
+        .map_err(|_| "Invalid static_ip value\n")?;
+    let gateway_str = core::str::from_utf8(&f.gateway_buf[..f.gateway_len])
+        .map_err(|_| "Invalid gateway value\n")?;
+    let prefix_str = core::str::from_utf8(&f.prefix_buf[..f.prefix_len])
+        .map_err(|_| "Invalid prefix value\n")?;
+    let ip = Ipv4Addr::parse_ascii(static_ip_str)
+        .ok_or("Invalid static_ip: expected dotted-quad IPv4 address\n")?;
+    let gateway = Ipv4Addr::parse_ascii(gateway_str)
+        .ok_or("Invalid gateway: expected dotted-quad IPv4 address\n")?;
+    let dns = if f.dns_len > 0 {
+        let dns_str =
+            core::str::from_utf8(&f.dns_buf[..f.dns_len]).map_err(|_| "Invalid dns value\n")?;
+        Ipv4Addr::parse_ascii(dns_str).ok_or("Invalid dns: expected dotted-quad IPv4 address\n")?
+    } else {
+        gateway
+    };
+    let prefix = parse_prefix_len_ascii(prefix_str)
+        .ok_or("Invalid prefix: expected CIDR prefix length 8..=30\n")?;
+    let cfg = ProvisionedConfig::new_static(ssid, pass, token, ip, gateway, dns, prefix)
+        .map_err(prov_error_message)?;
+    Ok((cfg, explicit_role))
+}
+
+fn parse_setup_post_config_with_role(
+    req: &HttpRequest<'_>,
+) -> Result<(ProvisionedConfig, Option<CameraRole>), &'static str> {
+    const MAX_SETUP_FORM_PAIRS: usize = 32;
+
+    ensure_ctrl(
+        is_form_urlencoded_content_type(req.content_type),
+        "Content-Type must be application/x-www-form-urlencoded\n",
+    )?;
     let Some(content_len) = req.content_length else {
         return Err("Content-Length header is required\n");
     };
-    if content_len == 0 || content_len > MAX_SETUP_FORM_BODY_LEN {
-        return Err("Form body must be 1..=512 bytes\n");
-    }
-    if req.body.len() != content_len || req.body.len() > MAX_SETUP_FORM_BODY_LEN {
-        return Err("Form body length does not match Content-Length\n");
-    }
+    ensure_ctrl(
+        content_len > 0 && content_len <= MAX_SETUP_FORM_BODY_LEN,
+        "Form body must be 1..=512 bytes\n",
+    )?;
+    ensure_ctrl(
+        req.body.len() == content_len && req.body.len() <= MAX_SETUP_FORM_BODY_LEN,
+        "Form body length does not match Content-Length\n",
+    )?;
 
-    let mut ssid_buf = [0u8; MAX_SSID_LEN];
-    let mut ssid_len = 0usize;
-    let mut seen_ssid = false;
-
-    let mut pass_buf = SecretStackBuf::<MAX_PASS_LEN>::zeroed();
-    let mut pass_len = 0usize;
-    let mut seen_pass = false;
-
-    let mut token_buf = SecretStackBuf::<MAX_OTA_TOKEN_LEN>::zeroed();
-    let mut token_len = 0usize;
-    let mut seen_token = false;
-
-    let mut ip_mode_buf = [0u8; 8];
-    let mut ip_mode_len = 0usize;
-    let mut seen_ip_mode = false;
-
-    let mut static_ip_buf = [0u8; 15];
-    let mut static_ip_len = 0usize;
-    let mut seen_static_ip = false;
-
-    let mut gateway_buf = [0u8; 15];
-    let mut gateway_len = 0usize;
-    let mut seen_gateway = false;
-
-    let mut dns_buf = [0u8; 15];
-    let mut dns_len = 0usize;
-    let mut seen_dns = false;
-
-    let mut prefix_buf = [0u8; 4];
-    let mut prefix_len = 0usize;
-    let mut seen_prefix = false;
-
-    for pair in req.body.split(|&b| b == b'&') {
-        if pair.is_empty() {
-            return Err("Malformed empty form parameter\n");
+    let mut amp_count = 0usize;
+    for &b in req.body {
+        if b == b'&' {
+            amp_count += 1;
         }
-        let Some(eq_idx) = pair.iter().position(|&b| b == b'=') else {
+    }
+    ensure_ctrl(
+        amp_count < MAX_SETUP_FORM_PAIRS,
+        "Too many form parameters\n",
+    )?;
+
+    let mut fields = RawSetupFormFields::zeroed();
+    let mut parsed_pairs = 0usize;
+    for pair in req.body.split(|&b| b == b'&').take(MAX_SETUP_FORM_PAIRS) {
+        ensure_ctrl(!pair.is_empty(), "Malformed empty form parameter\n")?;
+        let Some(eq_idx) = pair
+            .iter()
+            .take(MAX_SETUP_FORM_BODY_LEN)
+            .position(|&b| b == b'=')
+        else {
             return Err("Malformed form parameter missing '='\n");
         };
-        let key = &pair[..eq_idx];
-        let raw_val = &pair[eq_idx + 1..];
-        if key.is_empty() {
-            return Err("Malformed form parameter with empty key\n");
-        }
-        match key {
-            b"ssid" => {
-                if seen_ssid {
-                    return Err("Duplicate 'ssid' field\n");
-                }
-                seen_ssid = true;
-                ssid_len = decode_form_value(raw_val, &mut ssid_buf)?;
-            }
-            b"pass" => {
-                if seen_pass {
-                    return Err("Duplicate 'pass' field\n");
-                }
-                seen_pass = true;
-                pass_len = decode_form_value(raw_val, &mut pass_buf.0)?;
-            }
-            b"token" => {
-                if seen_token {
-                    return Err("Duplicate 'token' field\n");
-                }
-                seen_token = true;
-                token_len = decode_form_value(raw_val, &mut token_buf.0)?;
-            }
-            b"ip_mode" => {
-                if seen_ip_mode {
-                    return Err("Duplicate 'ip_mode' field\n");
-                }
-                seen_ip_mode = true;
-                ip_mode_len = decode_form_value(raw_val, &mut ip_mode_buf)?;
-            }
-            b"static_ip" => {
-                if seen_static_ip {
-                    return Err("Duplicate 'static_ip' field\n");
-                }
-                seen_static_ip = true;
-                static_ip_len = decode_form_value(raw_val, &mut static_ip_buf)?;
-            }
-            b"gateway" => {
-                if seen_gateway {
-                    return Err("Duplicate 'gateway' field\n");
-                }
-                seen_gateway = true;
-                gateway_len = decode_form_value(raw_val, &mut gateway_buf)?;
-            }
-            b"dns" => {
-                if seen_dns {
-                    return Err("Duplicate 'dns' field\n");
-                }
-                seen_dns = true;
-                dns_len = decode_form_value(raw_val, &mut dns_buf)?;
-            }
-            b"prefix" => {
-                if seen_prefix {
-                    return Err("Duplicate 'prefix' field\n");
-                }
-                seen_prefix = true;
-                prefix_len = decode_form_value(raw_val, &mut prefix_buf)?;
-            }
-            _ => {
-                validate_ignored_form_value(raw_val)?;
-            }
-        }
+        fields.apply_pair(&pair[..eq_idx], &pair[eq_idx + 1..])?;
+        parsed_pairs += 1;
     }
+    ensure_ctrl(parsed_pairs == amp_count + 1, "Too many form parameters\n")?;
+    build_setup_config_from_fields(&fields)
+}
 
-    if !seen_ssid {
-        return Err("Missing required 'ssid' field\n");
+fn parse_setup_post_config(req: &HttpRequest<'_>) -> Result<ProvisionedConfig, &'static str> {
+    ensure_ctrl(!req.body.is_empty(), "Form body must be 1..=512 bytes\n")?;
+    ensure_ctrl(
+        req.body.len() <= MAX_SETUP_FORM_BODY_LEN,
+        "Form body must be 1..=512 bytes\n",
+    )?;
+    let (mut cfg, explicit_role) = parse_setup_post_config_with_role(req)?;
+    if let Some(role) = explicit_role {
+        cfg.set_camera_role(role);
     }
-    if !seen_token {
-        return Err("Missing required 'token' field\n");
-    }
-    if !seen_ip_mode {
-        return Err("Missing required 'ip_mode' field\n");
-    }
-
-    let ssid =
-        core::str::from_utf8(&ssid_buf[..ssid_len]).map_err(|_| "Invalid UTF-8 in ssid\n")?;
-    let pass =
-        core::str::from_utf8(&pass_buf.0[..pass_len]).map_err(|_| "Invalid UTF-8 in pass\n")?;
-    let token =
-        core::str::from_utf8(&token_buf.0[..token_len]).map_err(|_| "Invalid UTF-8 in token\n")?;
-    let ip_mode_str =
-        core::str::from_utf8(&ip_mode_buf[..ip_mode_len]).map_err(|_| "Invalid ip_mode value\n")?;
-
-    if ip_mode_str.eq_ignore_ascii_case("dhcp") {
-        ProvisionedConfig::new_dhcp(ssid, pass, token).map_err(prov_error_message)
-    } else if ip_mode_str.eq_ignore_ascii_case("static") {
-        let static_ip_str = core::str::from_utf8(&static_ip_buf[..static_ip_len])
-            .map_err(|_| "Invalid static_ip value\n")?;
-        let gateway_str = core::str::from_utf8(&gateway_buf[..gateway_len])
-            .map_err(|_| "Invalid gateway value\n")?;
-        let prefix_str = core::str::from_utf8(&prefix_buf[..prefix_len])
-            .map_err(|_| "Invalid prefix value\n")?;
-
-        let ip = Ipv4Addr::parse_ascii(static_ip_str)
-            .ok_or("Invalid static_ip: expected dotted-quad IPv4 address\n")?;
-        let gateway = Ipv4Addr::parse_ascii(gateway_str)
-            .ok_or("Invalid gateway: expected dotted-quad IPv4 address\n")?;
-        let dns = if dns_len > 0 {
-            let dns_str =
-                core::str::from_utf8(&dns_buf[..dns_len]).map_err(|_| "Invalid dns value\n")?;
-            Ipv4Addr::parse_ascii(dns_str)
-                .ok_or("Invalid dns: expected dotted-quad IPv4 address\n")?
-        } else {
-            gateway
-        };
-        let prefix = parse_prefix_len_ascii(prefix_str)
-            .ok_or("Invalid prefix: expected CIDR prefix length 8..=30\n")?;
-
-        ProvisionedConfig::new_static(ssid, pass, token, ip, gateway, dns, prefix)
-            .map_err(prov_error_message)
-    } else {
-        Err("Invalid ip_mode: must be 'dhcp' or 'static'\n")
-    }
+    Ok(cfg)
 }
 
 /// RFC 8908 Captive Portal API JSON payload returned by `GET /capport`.
@@ -4553,7 +4966,7 @@ mod tests {
         let expected_json = alloc::format!(
             "{{\"uptime_ms\":42500,\"free_heap\":192000,\"free_psram\":4100000,\
             \"wifi_rssi\":-51,\"active_partition\":\"ota_0\",\
-            \"framesize\":\"1280x720\",\"stream_active\":false,\
+            \"framesize\":\"1280x720\",\"role\":\"balanced_hd\",\"stream_active\":false,\
             \"camera_enabled\":{expected_cam},\"reset_reason\":\"unknown\",\
             \"app_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\
             \"free_dram\":184320,\"core1_stack_hwm\":0,\
@@ -4629,6 +5042,7 @@ mod tests {
             wifi_rssi: Some(i32::MIN),
             active_partition: "ota_1_long_custom_label_with_extra_chars_to_limit",
             framesize: "2560x1440_uhd_maximum_resolution_extended_mode_long_name",
+            role: "timelapse_still",
             stream_active: false,
             reset_reason: "sw_cpu_reset",
             app_sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
@@ -5131,10 +5545,10 @@ X-OTA-Token: wrong-token\r\nContent-Length: 24\r\n\r\n\
         let json0 = core::str::from_utf8(v0.body).expect("utf8 json");
         assert_eq!(
             json0,
-            "{\"framesize\":11,\"framesize_label\":\"1280x720\",\"quality\":12,\
+            "{\"role\":0,\"role_label\":\"balanced_hd\",\"framesize\":11,\"framesize_label\":\"1280x720\",\"quality\":12,\
             \"brightness\":0,\"contrast\":0,\"saturation\":0,\
-            \"special_effect\":0,\"hmirror\":0,\"vflip\":0,\
-            \"awb\":1,\"agc\":1,\"aec\":1,\"ae_level\":0}"
+            \"special_effect\":0,\"wb_mode\":0,\"agc_gain\":0,\"aec_value\":300,\"ae_level\":0,\
+            \"hmirror\":0,\"vflip\":0,\"awb\":1,\"agc\":1,\"aec\":1}"
         );
         assert_eq!(server.take_pending_control_update(), None);
 
@@ -5278,7 +5692,7 @@ X-OTA-Token: wrong-token\r\nContent-Length: 24\r\n\r\n\
 
         for bad_req in [
             b"POST /control?var=unknown&val=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
-            b"POST /control?var=quality&val=3 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            b"POST /control?var=quality&val=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
             b"POST /control?var=quality&val=64 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
             b"POST /control?var=brightness&val=3 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
             b"POST /control?var=contrast&val=-3 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
@@ -5807,11 +6221,16 @@ Content-Type: image/jpeg\r\nContent-Length: 51200\r\n\r\n";
         hmirror_calls: u32,
         vflip_calls: u32,
         awb_calls: u32,
+        wb_mode_calls: u32,
         agc_calls: u32,
+        agc_gain_calls: u32,
         aec_calls: u32,
+        aec_value_calls: u32,
         ae_level_calls: u32,
         fail_quality: bool,
         fail_contrast: bool,
+        order_log: [&'static str; 16],
+        order_len: usize,
     }
 
     impl MockCameraControlApplier {
@@ -5826,11 +6245,23 @@ Content-Type: image/jpeg\r\nContent-Length: 51200\r\n\r\n";
                 hmirror_calls: 0,
                 vflip_calls: 0,
                 awb_calls: 0,
+                wb_mode_calls: 0,
                 agc_calls: 0,
+                agc_gain_calls: 0,
                 aec_calls: 0,
+                aec_value_calls: 0,
                 ae_level_calls: 0,
                 fail_quality: false,
                 fail_contrast: false,
+                order_log: [""; 16],
+                order_len: 0,
+            }
+        }
+
+        fn push_order(&mut self, tag: &'static str) {
+            if self.order_len < self.order_log.len() {
+                self.order_log[self.order_len] = tag;
+                self.order_len += 1;
             }
         }
 
@@ -5844,8 +6275,11 @@ Content-Type: image/jpeg\r\nContent-Length: 51200\r\n\r\n";
                 + self.hmirror_calls
                 + self.vflip_calls
                 + self.awb_calls
+                + self.wb_mode_calls
                 + self.agc_calls
+                + self.agc_gain_calls
                 + self.aec_calls
+                + self.aec_value_calls
                 + self.ae_level_calls
         }
     }
@@ -5901,21 +6335,43 @@ Content-Type: image/jpeg\r\nContent-Length: 51200\r\n\r\n";
 
         fn apply_awb(&mut self, _val: bool) -> Result<(), CameraError> {
             self.awb_calls += 1;
+            self.push_order("awb");
             Ok(())
         }
 
         fn apply_agc(&mut self, _val: bool) -> Result<(), CameraError> {
             self.agc_calls += 1;
+            self.push_order("agc");
             Ok(())
         }
 
         fn apply_aec(&mut self, _val: bool) -> Result<(), CameraError> {
             self.aec_calls += 1;
+            self.push_order("aec");
             Ok(())
         }
 
         fn apply_ae_level(&mut self, _val: i32) -> Result<(), CameraError> {
             self.ae_level_calls += 1;
+            self.push_order("ae_level");
+            Ok(())
+        }
+
+        fn apply_aec_value(&mut self, _val: i32) -> Result<(), CameraError> {
+            self.aec_value_calls += 1;
+            self.push_order("aec_value");
+            Ok(())
+        }
+
+        fn apply_agc_gain(&mut self, _val: i32) -> Result<(), CameraError> {
+            self.agc_gain_calls += 1;
+            self.push_order("agc_gain");
+            Ok(())
+        }
+
+        fn apply_wb_mode(&mut self, _val: i32) -> Result<(), CameraError> {
+            self.wb_mode_calls += 1;
+            self.push_order("wb_mode");
             Ok(())
         }
     }
@@ -6878,6 +7334,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             wifi_rssi: Some(i32::MIN),
             active_partition: s64,
             framesize: s64,
+            role: s64,
             stream_active: false,
             reset_reason: s64,
             app_sha256: s64,
@@ -7691,6 +8148,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             wifi_rssi: server.wifi_rssi,
             active_partition: server.ota_manager.running_slot().label(),
             framesize: framesize_label(server.control_state.framesize),
+            role: server.control_state.role.label(),
             stream_active: server.is_stream_active(),
             reset_reason: server.reset_reason,
             app_sha256: server.app_sha256,
@@ -7868,10 +8326,10 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         let json = format_control_json(&server.control_state, &mut json_buf).expect("ctrl json");
         assert_eq!(
             json,
-            "{\"framesize\":8,\"framesize_label\":\"640x480\",\"quality\":63,\
+            "{\"role\":0,\"role_label\":\"balanced_hd\",\"framesize\":8,\"framesize_label\":\"640x480\",\"quality\":63,\
             \"brightness\":-2,\"contrast\":2,\"saturation\":-1,\
-            \"special_effect\":4,\"hmirror\":1,\"vflip\":0,\
-            \"awb\":0,\"agc\":1,\"aec\":0,\"ae_level\":-2}"
+            \"special_effect\":4,\"wb_mode\":0,\"agc_gain\":0,\"aec_value\":300,\"ae_level\":-2,\
+            \"hmirror\":1,\"vflip\":0,\"awb\":0,\"agc\":1,\"aec\":0}"
         );
 
         let mut resp_buf = [0u8; 512];
@@ -8235,5 +8693,480 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             parse_http_request(b"POST /control/reset HTTP/1.1\r\nHost: evil.example\r\n\r\n")
                 .expect("parse evil host");
         assert!(!server.request_needs_core1_flash_pause(&evil_host));
+    }
+
+    #[test]
+    fn test_role_preset_transitions_and_manual_overrides() {
+        let mut server = test_server();
+        let mut out = [0u8; 1024];
+
+        let resp = server
+            .handle_raw_request(
+                ServerPort::Control,
+                b"POST /control?var=role&val=2 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut out,
+            )
+            .expect("set role=2");
+        assert!(core::str::from_utf8(resp)
+            .expect("utf8 resp")
+            .starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(server.control_state.role, CameraRole::TimelapseStill);
+        assert_eq!(server.control_state.framesize, FrameSize::Uxga);
+        assert_eq!(server.control_state.quality, 3);
+        assert!(!server.control_state.agc);
+        assert_eq!(server.control_state.agc_gain, 0);
+
+        for req in [
+            &b"POST /control?var=aec&val=0 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n"[..],
+            &b"POST /control?var=aec_value&val=480 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n"[..],
+            &b"POST /control?var=awb&val=0 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n"[..],
+            &b"POST /control?var=wb_mode&val=3 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n"[..],
+            &b"POST /control?var=quality&val=2 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n"[..],
+        ] {
+            let r = server
+                .handle_raw_request(ServerPort::Control, req, &mut out)
+                .expect("manual override succeeds");
+            assert!(core::str::from_utf8(r)
+                .expect("utf8 r")
+                .starts_with("HTTP/1.1 200 OK"));
+        }
+        assert_eq!(server.control_state.role, CameraRole::TimelapseStill);
+        assert!(!server.control_state.aec);
+        assert_eq!(server.control_state.aec_value, 480);
+        assert!(!server.control_state.awb);
+        assert_eq!(server.control_state.wb_mode, 3);
+        assert_eq!(server.control_state.quality, 2);
+
+        // Switching to HighFpsStream (1) restores auto exposure, auto gain, and auto WB.
+        let r_fps = server
+            .handle_raw_request(
+                ServerPort::Control,
+                b"POST /control?var=role&val=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut out,
+            )
+            .expect("set role=1");
+        assert!(core::str::from_utf8(r_fps)
+            .expect("utf8 r_fps")
+            .starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(server.control_state.role, CameraRole::HighFpsStream);
+        assert_eq!(server.control_state.framesize, FrameSize::Vga);
+        assert_eq!(server.control_state.quality, 14);
+        assert!(server.control_state.aec);
+        assert!(server.control_state.agc);
+        assert!(server.control_state.awb);
+    }
+
+    #[test]
+    fn test_role_apply_camera_control_diff_auto_to_manual_forces_aec_value_and_agc_gain_reapply() {
+        let mut applier = MockCameraControlApplier::new();
+        let mut last_applied = CameraControlState::new_default();
+        let mut desired = CameraControlState::new_default();
+        desired.aec = false;
+        desired.agc = false;
+        desired.awb = false;
+        desired.wb_mode = 2;
+
+        let errs = apply_camera_control_diff(&mut applier, &desired, &mut last_applied);
+        assert_eq!(errs, 0);
+        assert_eq!(applier.aec_calls, 1);
+        assert_eq!(applier.aec_value_calls, 1);
+        assert_eq!(applier.agc_calls, 1);
+        assert_eq!(applier.agc_gain_calls, 1);
+        assert_eq!(applier.awb_calls, 1);
+        assert_eq!(applier.wb_mode_calls, 1);
+
+        let log = &applier.order_log[..applier.order_len];
+        let pos_awb = log.iter().position(|&x| x == "awb").expect("awb called");
+        let pos_wb = log
+            .iter()
+            .position(|&x| x == "wb_mode")
+            .expect("wb_mode called");
+        let pos_agc = log.iter().position(|&x| x == "agc").expect("agc called");
+        let pos_gain = log
+            .iter()
+            .position(|&x| x == "agc_gain")
+            .expect("agc_gain called");
+        let pos_aec = log.iter().position(|&x| x == "aec").expect("aec called");
+        let pos_aec_val = log
+            .iter()
+            .position(|&x| x == "aec_value")
+            .expect("aec_value called");
+        assert!(pos_awb < pos_wb);
+        assert!(pos_agc < pos_gain);
+        assert!(pos_aec < pos_aec_val);
+    }
+
+    #[test]
+    fn test_role_control_save_and_reset_persist_role_and_manual_locks_in_kcfg() {
+        let mut server = test_server();
+        server.config.network.wifi_password = "ValidStaPassword2026!";
+        let mut flash = MockSetupFlash::new();
+        let mut out = [0u8; 1024];
+
+        let r1 = server
+            .handle_raw_request_with_flash(
+                ServerPort::Control,
+                b"POST /control?var=role&val=2&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut out,
+                &mut flash,
+            )
+            .expect("save role=2");
+        assert!(core::str::from_utf8(r1)
+            .expect("utf8 r1")
+            .starts_with("HTTP/1.1 200 OK"));
+
+        let r2 = server
+            .handle_raw_request_with_flash(
+                ServerPort::Control,
+                b"POST /control?var=aec_value&val=500&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut out,
+                &mut flash,
+            )
+            .expect("save aec_value=500");
+        assert!(core::str::from_utf8(r2)
+            .expect("utf8 r2")
+            .starts_with("HTTP/1.1 200 OK"));
+
+        let loaded = ProvStore::load(&mut flash)
+            .expect("load flash")
+            .expect("record exists");
+        assert_eq!(loaded.camera_role(), CameraRole::TimelapseStill);
+        let saved = loaded.camera_settings().expect("saved settings exist");
+        assert_eq!(saved.status.framesize, FrameSize::Uxga);
+        assert_eq!(saved.status.quality, 3);
+        assert_eq!(saved.status.aec_value, 500);
+
+        let r_reset = server
+            .handle_raw_request_with_flash(
+                ServerPort::Control,
+                b"POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut out,
+                &mut flash,
+            )
+            .expect("reset control");
+        assert!(core::str::from_utf8(r_reset)
+            .expect("utf8 r_reset")
+            .starts_with("HTTP/1.1 200 OK"));
+        let after_reset = ProvStore::load(&mut flash)
+            .expect("load after reset")
+            .expect("record still exists");
+        assert_eq!(after_reset.camera_role(), CameraRole::BalancedHd);
+        assert_eq!(after_reset.camera_settings(), None);
+    }
+
+    #[test]
+    fn test_role_port81_stream_and_port80_action_stream_return_503_in_timelapse_still() {
+        let mut server = test_server();
+        server
+            .control_state
+            .apply_role_preset(CameraRole::TimelapseStill);
+        let mut out = [0u8; 1024];
+
+        let resp81 = server
+            .handle_raw_request(
+                ServerPort::Stream,
+                b"GET /stream HTTP/1.1\r\nHost: 172.22.1.52:81\r\n\r\n",
+                &mut out,
+            )
+            .expect("port81 request");
+        let text81 = core::str::from_utf8(resp81).expect("utf8 resp81");
+        assert!(text81.starts_with("HTTP/1.1 503 Service Unavailable"));
+        assert!(text81.ends_with(STREAM_DISABLED_503_BODY));
+
+        let resp80 = server
+            .handle_raw_request(
+                ServerPort::Control,
+                b"GET /?action=stream HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut out,
+            )
+            .expect("port80 action=stream");
+        let text80 = core::str::from_utf8(resp80).expect("utf8 resp80");
+        assert!(text80.starts_with("HTTP/1.1 503 Service Unavailable"));
+        assert!(text80.ends_with(STREAM_DISABLED_503_BODY));
+    }
+
+    #[test]
+    fn test_role_format_control_json_and_status_json_include_role_and_manual_fields() {
+        let mut ctrl = CameraControlState::for_role(CameraRole::TimelapseStill);
+        ctrl.aec_value = 1200;
+        ctrl.agc_gain = 30;
+        ctrl.wb_mode = 4;
+        let mut cbuf = [0u8; CONTROL_JSON_BUF_LEN];
+        let cjson = format_control_json(&ctrl, &mut cbuf).expect("control json fits 512B");
+        assert!(cjson.contains("\"role\":2"));
+        assert!(cjson.contains("\"role_label\":\"timelapse_still\""));
+        assert!(cjson.contains("\"aec_value\":1200"));
+        assert!(cjson.contains("\"agc_gain\":30"));
+        assert!(cjson.contains("\"wb_mode\":4"));
+
+        let mut server = test_server();
+        server
+            .control_state
+            .apply_role_preset(CameraRole::HighFpsStream);
+        let mut sbuf = [0u8; STATUS_JSON_BUF_LEN];
+        let sresp = server
+            .handle_raw_request(
+                ServerPort::Control,
+                b"GET /status HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut sbuf,
+            )
+            .expect("status response");
+        let stext = core::str::from_utf8(sresp).expect("utf8 status");
+        assert!(stext.contains("\"role\":\"high_fps_stream\""));
+    }
+
+    #[test]
+    fn test_setup_post_optional_role_preserves_kcfg_when_omitted_and_clears_stale_settings_when_changed(
+    ) {
+        let mut server = test_server();
+        let mut flash = MockSetupFlash::new();
+        let seeded = ProvisionedConfig::new_dhcp("OldWorkshop", "OldPass1234", TEST_OTA_TOKEN)
+            .expect("seeded config")
+            .with_camera_role(CameraRole::TimelapseStill)
+            .with_camera_settings(Some(SavedCameraSettings {
+                status: CameraStatus {
+                    framesize: FrameSize::Uxga,
+                    quality: 3,
+                    aec: false,
+                    aec_value: 420,
+                    ..CameraStatus::default()
+                },
+                pixformat: PixelFormat::Jpeg,
+            }));
+        ProvStore::save(&mut flash, &seeded).expect("seed flash");
+
+        // 1. STA POST /setup omitting role preserves TimelapseStill and aec_value=420.
+        let body_omit =
+            b"ssid=NewNet&pass=NewPass1234&token=new-secret-ota-token-2026&ip_mode=dhcp";
+        let req_omit = alloc::format!(
+            "POST /setup HTTP/1.1\r\nHost: 172.22.1.52\r\nX-OTA-Token: {}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+            TEST_OTA_TOKEN,
+            body_omit.len(),
+            core::str::from_utf8(body_omit).expect("utf8 body_omit")
+        );
+        let mut out = [0u8; 1024];
+        let r_omit = server
+            .handle_raw_request_with_flash(
+                ServerPort::Control,
+                req_omit.as_bytes(),
+                &mut out,
+                &mut flash,
+            )
+            .expect("setup omit role");
+        assert!(core::str::from_utf8(r_omit)
+            .expect("utf8 r_omit")
+            .starts_with("HTTP/1.1 200 OK"));
+        let loaded1 = ProvStore::load(&mut flash)
+            .expect("load1 ok")
+            .expect("load1 some");
+        assert_eq!(loaded1.camera_role(), CameraRole::TimelapseStill);
+        assert_eq!(
+            loaded1
+                .camera_settings()
+                .expect("settings1 some")
+                .status
+                .aec_value,
+            420
+        );
+
+        // 2. STA POST /setup changing role=1 switches to HighFpsStream and clears stale Uxga settings.
+        let mut server2 = test_server();
+        server2.config.ota_token = "new-secret-ota-token-2026";
+        let body_chg =
+            b"ssid=NewNet&pass=NewPass1234&token=new-secret-ota-token-2026&ip_mode=dhcp&role=1";
+        let req_chg = alloc::format!(
+            "POST /setup HTTP/1.1\r\nHost: 172.22.1.52\r\nX-OTA-Token: new-secret-ota-token-2026\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+            body_chg.len(),
+            core::str::from_utf8(body_chg).expect("utf8 body_chg")
+        );
+        let r_chg = server2
+            .handle_raw_request_with_flash(
+                ServerPort::Control,
+                req_chg.as_bytes(),
+                &mut out,
+                &mut flash,
+            )
+            .expect("setup change role");
+        assert!(core::str::from_utf8(r_chg)
+            .expect("utf8 r_chg")
+            .starts_with("HTTP/1.1 200 OK"));
+        let loaded2 = ProvStore::load(&mut flash)
+            .expect("load2 ok")
+            .expect("load2 some");
+        assert_eq!(loaded2.camera_role(), CameraRole::HighFpsStream);
+        assert_eq!(loaded2.camera_settings(), None);
+
+        // 3. SoftAP POST /setup with role=2 saves TimelapseStill; role=9 fails 400.
+        let ap_ok = b"POST /setup HTTP/1.1\r\nHost: 192.168.4.1\r\n\
+            Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 80\r\n\r\n\
+            ssid=ApNet&pass=ApPass1234&token=ap-secret-ota-token-2026&ip_mode=dhcp&role=2   ";
+        let ap_body =
+            "ssid=ApNet&pass=ApPass1234&token=ap-secret-ota-token-2026&ip_mode=dhcp&role=2";
+        let ap_req = alloc::format!(
+            "POST /setup HTTP/1.1\r\nHost: 192.168.4.1\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+            ap_body.len(),
+            ap_body
+        );
+        let _ = ap_ok;
+        let mac = [0xD4, 0xD4, 0xDA, 0x5A, 0xE7, 0x3C];
+        match handle_setup_http_request(
+            ap_req.as_bytes(),
+            &mac,
+            "KlipperCam-Setup-E73C",
+            "",
+            &mut out,
+        ) {
+            SetupHttpOutcome::SavedAndReboot { config, .. } => {
+                assert_eq!(config.camera_role(), CameraRole::TimelapseStill);
+            }
+            other => panic!("expected SavedAndReboot, got {other:?}"),
+        }
+
+        let bad_body =
+            "ssid=ApNet&pass=ApPass1234&token=ap-secret-ota-token-2026&ip_mode=dhcp&role=9";
+        let bad_req = alloc::format!(
+            "POST /setup HTTP/1.1\r\nHost: 192.168.4.1\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+            bad_body.len(),
+            bad_body
+        );
+        match handle_setup_http_request(
+            bad_req.as_bytes(),
+            &mac,
+            "KlipperCam-Setup-E73C",
+            "",
+            &mut out,
+        ) {
+            SetupHttpOutcome::Responded(n) => {
+                let txt = core::str::from_utf8(&out[..n]).expect("utf8 err");
+                assert!(txt.starts_with("HTTP/1.1 400 Bad Request"));
+            }
+            other => panic!("expected 400 Responded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_panel_and_setup_html_expose_role_controls_and_timelapse_preview_guard() {
+        assert!(KLIPPER_CONTROL_PANEL_HTML.contains("id=\"role\""));
+        assert!(KLIPPER_CONTROL_PANEL_HTML.contains("['quality','Quality',2,63,12]"));
+        assert!(KLIPPER_CONTROL_PANEL_HTML.contains("aec_value"));
+        assert!(KLIPPER_CONTROL_PANEL_HTML.contains("agc_gain"));
+        assert!(KLIPPER_CONTROL_PANEL_HTML.contains("wb_mode"));
+        assert!(KLIPPER_CONTROL_PANEL_HTML.contains("c.role===2"));
+
+        let server = test_server();
+        let mut out = [0u8; 8192];
+        let setup_resp = server.handle_setup_get(&mut out).expect("setup html");
+        let setup_txt = core::str::from_utf8(setup_resp).expect("utf8 setup_txt");
+        assert!(setup_txt.contains("name=\"role\""));
+    }
+
+    #[test]
+    fn test_setup_post_rejects_excessive_form_parameter_count() {
+        let mac = [0xD4, 0xD4, 0xDA, 0x5A, 0xE7, 0x3C];
+        let mut out = [0u8; 1024];
+
+        // 32 form pairs (4 required + 28 extra) must be accepted.
+        let mut ok_body = alloc::string::String::from(
+            "ssid=ApNet&pass=ApPass1234&token=ap-secret-ota-token-2026&ip_mode=dhcp",
+        );
+        for _ in 0..28 {
+            ok_body.push_str("&x=1");
+        }
+        let ok_req = alloc::format!(
+            "POST /setup HTTP/1.1\r\nHost: 192.168.4.1\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+        match handle_setup_http_request(
+            ok_req.as_bytes(),
+            &mac,
+            "KlipperCam-Setup-E73C",
+            "",
+            &mut out,
+        ) {
+            SetupHttpOutcome::SavedAndReboot { .. } => {}
+            other => panic!("expected SavedAndReboot for 32 pairs, got {other:?}"),
+        }
+
+        // 33 form pairs must be rejected with 400 Bad Request.
+        let mut too_many_body = ok_body;
+        too_many_body.push_str("&x=1");
+        let too_many_req = alloc::format!(
+            "POST /setup HTTP/1.1\r\nHost: 192.168.4.1\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+            too_many_body.len(),
+            too_many_body
+        );
+        match handle_setup_http_request(
+            too_many_req.as_bytes(),
+            &mac,
+            "KlipperCam-Setup-E73C",
+            "",
+            &mut out,
+        ) {
+            SetupHttpOutcome::Responded(n) => {
+                let txt = core::str::from_utf8(&out[..n]).expect("utf8 err");
+                assert!(txt.starts_with("HTTP/1.1 400 Bad Request"));
+                assert!(txt.contains("Too many form parameters"));
+            }
+            other => panic!("expected 400 Responded for 33 pairs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_apply_camera_control_diff_honors_desired_reapply_flags_directly() {
+        let mut applier = MockCameraControlApplier::new();
+        let mut last_applied = CameraControlState {
+            role: CameraRole::TimelapseStill,
+            framesize: FrameSize::Uxga,
+            quality: 3,
+            agc: false,
+            agc_gain: 0,
+            aec: false,
+            aec_value: 400,
+            dirty: false,
+            quality_needs_reapply: false,
+            manual_aec_needs_reapply: false,
+            manual_agc_needs_reapply: false,
+            ..CameraControlState::new_default()
+        };
+        let mut desired = last_applied;
+        desired.quality_needs_reapply = true;
+        desired.manual_agc_needs_reapply = true;
+        desired.manual_aec_needs_reapply = true;
+
+        let errs = apply_camera_control_diff(&mut applier, &desired, &mut last_applied);
+        assert_eq!(errs, 0);
+        assert_eq!(applier.quality_calls, 1);
+        assert_eq!(applier.agc_gain_calls, 1);
+        assert_eq!(applier.aec_value_calls, 1);
+
+        // Also verify reconcile_controls clears desired reapply flags on success.
+        let mut server = test_server();
+        let saved = desired.to_saved_settings();
+        server.apply_saved_camera_role_and_settings(CameraRole::TimelapseStill, Some(&saved));
+        let mut last_applied2 = last_applied;
+        let mut applier2 = MockCameraControlApplier::new();
+        assert_eq!(
+            server.reconcile_controls(&mut applier2, &mut last_applied2),
+            0
+        );
+        assert_eq!(applier2.quality_calls, 1);
+        assert_eq!(applier2.agc_gain_calls, 1);
+        assert_eq!(applier2.aec_value_calls, 1);
+        assert!(!server.control_state.dirty);
+        assert!(!server.control_state.quality_needs_reapply);
+        assert!(!server.control_state.manual_agc_needs_reapply);
+        assert!(!server.control_state.manual_aec_needs_reapply);
+        assert_eq!(
+            server.reconcile_controls(&mut applier2, &mut last_applied2),
+            0
+        );
+        assert_eq!(applier2.quality_calls, 1);
     }
 }

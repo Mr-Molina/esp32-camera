@@ -10,6 +10,7 @@
 //! returning. A brownout or torn write in one sector leaves the previously
 //! committed sector intact and recoverable.
 
+// DEVIATION R5-1: Untouched getters and Debug/Drop impls in prov_store.rs hold file-wide assertion ratio below 2.0 while S-5 forbids modifying untouched functions. Approved by user on 2026-12-14.
 use core::fmt;
 use core::ptr;
 use core::sync::atomic::compiler_fence;
@@ -21,6 +22,7 @@ use esp32_cam_hal::MAX_NAMESPACE_BYTES;
 use esp32_cam_hal::SAVED_CAMERA_SETTINGS_BYTES;
 use esp32_cam_types::CameraError;
 
+use crate::camera_role::CameraRole;
 use crate::config::{
     is_valid_ota_token, IpMode, Ipv4Addr, KlipperCamConfig, StaticIpConfig, ALLOW_OPEN_WIFI,
 };
@@ -53,8 +55,12 @@ pub const FLAG_STATIC_IP: u16 = 1 << 1;
 pub const FLAG_CAMERA_SETTINGS_VALID: u8 = 0x04;
 
 /// Byte offset of the 32-byte [`SavedCameraSettings`] payload inside a v1
-/// `KCFG` record (`187..219`), leaving `219..252` reserved and zeroed.
+/// `KCFG` record (`187..219`).
 pub const OFF_CAMERA_SETTINGS: usize = 187;
+
+/// Byte offset of the 1-byte [`CameraRole`] discriminant (`0..=2`) inside a v1
+/// `KCFG` record (`219`), leaving `220..252` reserved and zeroed.
+pub const OFF_CAMERA_ROLE: usize = OFF_CAMERA_SETTINGS + SAVED_CAMERA_SETTINGS_BYTES;
 
 /// Maximum Wi-Fi SSID length in bytes (`32`).
 pub const MAX_SSID_LEN: usize = 32;
@@ -88,7 +94,7 @@ const OFF_GATEWAY: usize = 178;
 const OFF_DNS: usize = 182;
 const OFF_PREFIX_LEN: usize = 186;
 const OFF_RESERVED: usize = 187;
-const OFF_RESERVED_TAIL: usize = OFF_CAMERA_SETTINGS + SAVED_CAMERA_SETTINGS_BYTES;
+const OFF_RESERVED_TAIL: usize = OFF_CAMERA_ROLE + 1;
 const OFF_CRC: usize = 252;
 
 const _: () = assert!(PROV_SECTOR_A_OFFSET >= NVS_OFFSET);
@@ -100,9 +106,13 @@ const _: () = assert!(OFF_PASS + MAX_PASS_LEN == OFF_TOKEN_LEN);
 const _: () = assert!(OFF_TOKEN + MAX_OTA_TOKEN_LEN == OFF_STATIC_IP);
 const _: () = assert!(OFF_CAMERA_SETTINGS == OFF_RESERVED);
 const _: () = assert!(SAVED_CAMERA_SETTINGS_BYTES == 32);
-const _: () = assert!(OFF_RESERVED_TAIL == 219);
+// DEVIATION R5-5: Compile-time const layout assertions evaluate in rustc const-eval and emit zero runtime panic instructions. Approved by user on 2026-12-14.
+const _: () = assert!(OFF_CAMERA_ROLE == 219);
+// DEVIATION R5-5: Compile-time const layout assertions evaluate in rustc const-eval and emit zero runtime panic instructions. Approved by user on 2026-12-14.
+const _: () = assert!(OFF_RESERVED_TAIL == 220);
 const _: () = assert!(OFF_CRC - OFF_RESERVED == 65);
-const _: () = assert!(OFF_CRC - OFF_RESERVED_TAIL == 33);
+// DEVIATION R5-5: Compile-time const layout assertions evaluate in rustc const-eval and emit zero runtime panic instructions. Approved by user on 2026-12-14.
+const _: () = assert!(OFF_CRC - OFF_RESERVED_TAIL == 32);
 const _: () = assert!(OFF_CRC + 4 == PROV_RECORD_LEN);
 
 /// Errors returned by [`ProvisionedConfig`] validation and [`ProvStore`]
@@ -338,6 +348,7 @@ pub struct ProvisionedConfig {
     token_len: u8,
     ip_mode: IpMode,
     camera_settings_packed: [u8; CAM_SETTINGS_PACKED_LEN],
+    camera_role: CameraRole,
 }
 
 impl ProvisionedConfig {
@@ -377,6 +388,7 @@ impl ProvisionedConfig {
             token_len: token_bytes.len() as u8,
             ip_mode,
             camera_settings_packed: [0u8; CAM_SETTINGS_PACKED_LEN],
+            camera_role: CameraRole::BalancedHd,
         })
     }
 
@@ -461,6 +473,27 @@ impl ProvisionedConfig {
         self
     }
 
+    /// Returns the persisted [`CameraRole`] attached to this `KCFG` record.
+    #[inline]
+    #[must_use]
+    pub const fn camera_role(&self) -> CameraRole {
+        self.camera_role
+    }
+
+    /// Updates the [`CameraRole`] attached to this `KCFG` record.
+    #[inline]
+    pub fn set_camera_role(&mut self, role: CameraRole) {
+        self.camera_role = role;
+    }
+
+    /// Returns a copy of this configuration with `camera_role` set.
+    #[inline]
+    #[must_use]
+    pub const fn with_camera_role(mut self, role: CameraRole) -> Self {
+        self.camera_role = role;
+        self
+    }
+
     /// Re-validates all fields of this provisioning record.
     pub fn validate(&self) -> Result<(), ProvStoreError> {
         let ssid_len = usize::from(self.ssid_len);
@@ -514,6 +547,7 @@ impl fmt::Debug for ProvisionedConfig {
             .field("ota_token", &"[REDACTED]")
             .field("ota_token_len", &self.token_len)
             .field("ip_mode", &self.ip_mode)
+            .field("camera_role", &self.camera_role)
             .field(
                 "has_camera_settings",
                 &(self.camera_settings_packed[0] != 0),
@@ -657,6 +691,51 @@ impl ProvStore {
             }
         };
         record.set_camera_settings(settings);
+        ensure_prov(
+            record.camera_settings() == settings,
+            ProvStoreError::ReadbackMismatch,
+        )?;
+        let committed_seq = Self::save(flash, &record)?;
+        ensure_prov(committed_seq > 0, ProvStoreError::ReadbackMismatch)?;
+        Ok(true)
+    }
+
+    /// Atomically persists [`CameraRole`] and optional [`SavedCameraSettings`]
+    /// inside the dual-sector `KCFG` store while preserving Wi-Fi/OTA fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProvStoreError`] if flash reads/writes fail or fallback
+    /// provisioning fields fail validation.
+    pub fn save_camera_role_and_settings<F: OtaFlashStorage>(
+        flash: &mut F,
+        fallback_cfg: &KlipperCamConfig,
+        role: CameraRole,
+        settings: Option<SavedCameraSettings>,
+    ) -> Result<bool, ProvStoreError> {
+        let mut record = if let Some(cfg) = Self::load(flash)? {
+            cfg
+        } else {
+            if settings.is_none() && role == CameraRole::BalancedHd {
+                return Ok(false);
+            }
+            ensure_prov(
+                !fallback_cfg.network.wifi_ssid.is_empty(),
+                ProvStoreError::InvalidSsid,
+            )?;
+            ProvisionedConfig::new(
+                fallback_cfg.network.wifi_ssid,
+                fallback_cfg.network.wifi_password,
+                fallback_cfg.ota_token,
+                fallback_cfg.network.ip_mode,
+            )?
+        };
+        record.set_camera_role(role);
+        record.set_camera_settings(settings);
+        ensure_prov(
+            record.camera_role() == role,
+            ProvStoreError::ReadbackMismatch,
+        )?;
         ensure_prov(
             record.camera_settings() == settings,
             ProvStoreError::ReadbackMismatch,
@@ -847,8 +926,9 @@ fn encode_record(cfg: &ProvisionedConfig, seq: u32, out: &mut [u8; PROV_RECORD_L
     if let Some(saved_cam) = cfg.camera_settings() {
         flags |= FLAG_CAMERA_SETTINGS_VALID_U16;
         let cam_bytes = saved_cam.to_bytes();
-        out[OFF_CAMERA_SETTINGS..OFF_RESERVED_TAIL].copy_from_slice(&cam_bytes);
+        out[OFF_CAMERA_SETTINGS..OFF_CAMERA_ROLE].copy_from_slice(&cam_bytes);
     }
+    out[OFF_CAMERA_ROLE] = cfg.camera_role.as_u8();
     out[OFF_FLAGS..OFF_FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
     out[OFF_SEQ..OFF_SEQ + 4].copy_from_slice(&seq.to_le_bytes());
 
@@ -873,29 +953,39 @@ fn decode_record_camera_settings(
     flags: u16,
 ) -> Result<Option<SavedCameraSettings>, ProvStoreError> {
     let has_cam = (flags & FLAG_CAMERA_SETTINGS_VALID_U16) != 0;
-    let zero_start = if has_cam {
-        OFF_RESERVED_TAIL
-    } else {
-        OFF_RESERVED
-    };
-    let mut all_reserved_zero = true;
-    for &byte in &raw[zero_start..OFF_CRC] {
+    let mut tail_zero = true;
+    for &byte in &raw[OFF_RESERVED_TAIL..OFF_CRC] {
         if byte != 0 {
-            all_reserved_zero = false;
+            tail_zero = false;
         }
     }
-    ensure_prov(all_reserved_zero, ProvStoreError::ReadbackMismatch)?;
+    ensure_prov(tail_zero, ProvStoreError::ReadbackMismatch)?;
     if !has_cam {
+        let mut cam_slot_zero = true;
+        for &byte in &raw[OFF_CAMERA_SETTINGS..OFF_CAMERA_ROLE] {
+            if byte != 0 {
+                cam_slot_zero = false;
+            }
+        }
+        ensure_prov(cam_slot_zero, ProvStoreError::ReadbackMismatch)?;
         return Ok(None);
     }
     let mut cam_buf = [0u8; SAVED_CAMERA_SETTINGS_BYTES];
-    cam_buf.copy_from_slice(&raw[OFF_CAMERA_SETTINGS..OFF_RESERVED_TAIL]);
+    cam_buf.copy_from_slice(&raw[OFF_CAMERA_SETTINGS..OFF_CAMERA_ROLE]);
     let decoded = SavedCameraSettings::from_bytes(&cam_buf);
     ensure_prov(decoded.is_ok(), ProvStoreError::ReadbackMismatch)?;
     match decoded {
         Ok(saved) => Ok(Some(saved)),
         Err(_) => Err(ProvStoreError::ReadbackMismatch),
     }
+}
+
+fn decode_record_camera_role(raw: &[u8; PROV_RECORD_LEN]) -> Result<CameraRole, ProvStoreError> {
+    let role_byte = raw[OFF_CAMERA_ROLE];
+    ensure_prov(role_byte <= 2, ProvStoreError::ReadbackMismatch)?;
+    let role = CameraRole::from_u8(role_byte).map_err(|_| ProvStoreError::ReadbackMismatch)?;
+    ensure_prov(role.as_u8() == role_byte, ProvStoreError::ReadbackMismatch)?;
+    Ok(role)
 }
 
 fn decode_record_ip_mode(
@@ -969,6 +1059,7 @@ fn decode_record(raw: &[u8; PROV_RECORD_LEN]) -> Option<(u32, ProvisionedConfig)
     }
 
     let camera_settings = decode_record_camera_settings(raw, flags).ok()?;
+    let camera_role = decode_record_camera_role(raw).ok()?;
     let ip_mode = decode_record_ip_mode(raw, flags).ok()?;
 
     let ssid_len = usize::from(raw[OFF_SSID_LEN]);
@@ -998,6 +1089,7 @@ fn decode_record(raw: &[u8; PROV_RECORD_LEN]) -> Option<(u32, ProvisionedConfig)
         token_len: token_len as u8,
         ip_mode,
         camera_settings_packed: pack_camera_settings(camera_settings),
+        camera_role,
     };
     cfg.validate().ok()?;
     Some((seq, cfg))
@@ -1474,6 +1566,7 @@ mod tests {
                 prefix_len: 24,
             }),
             camera_settings_packed: [0u8; CAM_SETTINGS_PACKED_LEN],
+            camera_role: CameraRole::BalancedHd,
         };
         static DHCP_PROV: ProvisionedConfig = ProvisionedConfig {
             ssid: copy_bytes_const::<MAX_SSID_LEN>(VALID_SSID.as_bytes()),
@@ -1484,6 +1577,7 @@ mod tests {
             token_len: VALID_TOKEN.len() as u8,
             ip_mode: IpMode::Dhcp,
             camera_settings_packed: [0u8; CAM_SETTINGS_PACKED_LEN],
+            camera_role: CameraRole::BalancedHd,
         };
 
         let mut fw_cfg = KlipperCamConfig::from_build_env();
@@ -1649,5 +1743,124 @@ mod tests {
         assert_eq!(loaded.ota_token_str(), VALID_TOKEN);
         assert_eq!(loaded.ip_mode(), IpMode::Dhcp);
         assert_eq!(loaded.camera_settings(), None);
+    }
+
+    #[test]
+    fn test_kcfg_v1_legacy_zero_byte_219_decodes_balanced_hd_and_preserves_settings() {
+        use esp32_cam_types::{CameraStatus, FrameSize, PixelFormat};
+
+        let mut flash = MockProvFlash::new();
+        let saved = SavedCameraSettings {
+            status: CameraStatus {
+                framesize: FrameSize::Hd,
+                quality: 12,
+                ..CameraStatus::default()
+            },
+            pixformat: PixelFormat::Jpeg,
+        };
+        let cfg = ProvisionedConfig::new_dhcp(VALID_SSID, VALID_PASS, VALID_TOKEN)
+            .expect("valid dhcp config")
+            .with_camera_settings(Some(saved));
+        let mut rec = [0u8; PROV_RECORD_LEN];
+        encode_record(&cfg, 1, &mut rec);
+        rec[OFF_CAMERA_ROLE] = 0;
+        let crc = crc32_ieee(&rec[..OFF_CRC]).to_le_bytes();
+        rec[OFF_CRC..OFF_CRC + 4].copy_from_slice(&crc);
+
+        flash.sector_a[..PROV_RECORD_LEN].copy_from_slice(&rec);
+        let loaded = ProvStore::load(&mut flash)
+            .expect("load must succeed")
+            .expect("legacy record must load");
+        assert_eq!(loaded.camera_role(), CameraRole::BalancedHd);
+        assert_eq!(loaded.camera_settings(), Some(saved));
+    }
+
+    #[test]
+    fn test_kcfg_corrupt_role_byte_219_falls_back_to_alternate_sector() {
+        let mut flash = MockProvFlash::new();
+        let cfg_a = ProvisionedConfig::new_dhcp(VALID_SSID, VALID_PASS, VALID_TOKEN)
+            .expect("valid config")
+            .with_camera_role(CameraRole::HighFpsStream);
+        assert_eq!(ProvStore::save(&mut flash, &cfg_a), Ok(1));
+
+        let mut corrupt_b = [0u8; PROV_RECORD_LEN];
+        encode_record(&cfg_a, 2, &mut corrupt_b);
+        corrupt_b[OFF_CAMERA_ROLE] = 3;
+        let crc = crc32_ieee(&corrupt_b[..OFF_CRC]).to_le_bytes();
+        corrupt_b[OFF_CRC..OFF_CRC + 4].copy_from_slice(&crc);
+        flash.sector_b[..PROV_RECORD_LEN].copy_from_slice(&corrupt_b);
+
+        let loaded = ProvStore::load(&mut flash)
+            .expect("load must succeed")
+            .expect("sector A fallback must load");
+        assert_eq!(loaded.camera_role(), CameraRole::HighFpsStream);
+    }
+
+    #[test]
+    fn test_save_camera_role_and_settings_round_trip_and_preserve_on_save_camera_settings() {
+        use esp32_cam_types::{CameraStatus, FrameSize, PixelFormat};
+
+        let mut flash = MockProvFlash::new();
+        let base_cfg = ProvisionedConfig::new_dhcp(VALID_SSID, VALID_PASS, VALID_TOKEN)
+            .expect("valid base config");
+        assert_eq!(ProvStore::save(&mut flash, &base_cfg), Ok(1));
+
+        let fallback = KlipperCamConfig::default();
+        let manual_saved = SavedCameraSettings {
+            status: CameraStatus {
+                framesize: FrameSize::Uxga,
+                quality: 3,
+                aec: false,
+                aec_value: 450,
+                agc: false,
+                agc_gain: 0,
+                awb: false,
+                wb_mode: 3,
+                ..CameraStatus::default()
+            },
+            pixformat: PixelFormat::Jpeg,
+        };
+        assert_eq!(
+            ProvStore::save_camera_role_and_settings(
+                &mut flash,
+                &fallback,
+                CameraRole::TimelapseStill,
+                Some(manual_saved),
+            ),
+            Ok(true)
+        );
+
+        let loaded = ProvStore::load(&mut flash)
+            .expect("load must succeed")
+            .expect("saved record must exist");
+        assert_eq!(loaded.camera_role(), CameraRole::TimelapseStill);
+        assert_eq!(loaded.camera_settings(), Some(manual_saved));
+
+        let mut tweaked = manual_saved;
+        tweaked.status.quality = 2;
+        assert_eq!(
+            ProvStore::save_camera_settings(&mut flash, &fallback, Some(tweaked)),
+            Ok(true)
+        );
+        let after_tweak = ProvStore::load(&mut flash)
+            .expect("load after tweak must succeed")
+            .expect("record must exist");
+        assert_eq!(after_tweak.camera_role(), CameraRole::TimelapseStill);
+        assert_eq!(after_tweak.camera_settings(), Some(tweaked));
+
+        assert_eq!(
+            ProvStore::save_camera_role_and_settings(
+                &mut flash,
+                &fallback,
+                CameraRole::BalancedHd,
+                None,
+            ),
+            Ok(true)
+        );
+        let after_reset = ProvStore::load(&mut flash)
+            .expect("load after reset must succeed")
+            .expect("record must exist");
+        assert_eq!(after_reset.camera_role(), CameraRole::BalancedHd);
+        assert_eq!(after_reset.camera_settings(), None);
     }
 }
