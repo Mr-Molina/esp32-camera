@@ -1675,6 +1675,122 @@ pub const fn encode_lockout_words_for_soc(
     [w0, w1, w2, w3, w4, w5]
 }
 
+/// Packs a Gen2+ eFuse block into the 11 little-endian programming words
+/// (`EFUSE_PGM_DATA0..7` followed by `EFUSE_PGM_CHECK_VALUE0..2`), matching
+/// ESP-IDF `efuse_hal_rs_calculate` and `espefuse.py`
+/// (`struct.unpack("<11I", rs.encode(data))`).
+///
+/// Block 0 uses repeat coding rather than `RS(44, 32)`, so its check-value
+/// words (`words[8..11]`) remain zero.
+///
+/// # Errors
+/// Returns [`FlashError::WriteFailed`] if `blk_num_mask` is zero or `blk_num`
+/// exceeds `blk_num_mask`.
+pub fn pack_gen2_efuse_program_words(
+    blk_num: u32,
+    blk_num_mask: u32,
+    data_32b: &[u8; 32],
+) -> Result<[u32; 11], FlashError> {
+    crate::soc::ensure(blk_num_mask != 0, FlashError::WriteFailed)?;
+    crate::soc::ensure(blk_num <= blk_num_mask, FlashError::WriteFailed)?;
+    let mut codeword = [0u8; 44];
+    codeword[..32].copy_from_slice(data_32b);
+    if blk_num != 0 {
+        let mut parity = [0u8; 12];
+        crate::efuse_ecc::encode_efuse_rs_44_32(data_32b, &mut parity);
+        codeword[32..44].copy_from_slice(&parity);
+    }
+    let mut words = [0u32; 11];
+    for (idx, chunk) in codeword.as_chunks::<4>().0.iter().enumerate() {
+        if let Some(slot) = words.get_mut(idx) {
+            *slot = u32::from_le_bytes(*chunk);
+        }
+    }
+    Ok(words)
+}
+
+/// Validates an ESP32 (Gen 1) eFuse `WDATA` bank base offset and word count
+/// against the four hardware write banks (`BLK0`: `0x1C`, `<= 7` words;
+/// `BLK1`: `0x98`, `<= 8` words; `BLK2`: `0xB8`, `<= 8` words;
+/// `BLK3`: `0xD8`, `<= 8` words).
+///
+/// # Errors
+/// Returns [`FlashError::WriteFailed`] if `wdata_off` is not one of the four
+/// valid ESP32 `WDATA` bank base offsets or `word_count` is `0` or exceeds the
+/// bank width.
+pub fn validate_esp32_wdata_bank(wdata_off: u32, word_count: usize) -> Result<(), FlashError> {
+    let max_words = match wdata_off {
+        0x1C => 7,
+        0x98 | 0xB8 | 0xD8 => 8,
+        _ => 0,
+    };
+    crate::soc::ensure(max_words != 0, FlashError::WriteFailed)?;
+    crate::soc::ensure(word_count > 0, FlashError::WriteFailed)?;
+    crate::soc::ensure(word_count <= max_words, FlashError::WriteFailed)?;
+    Ok(())
+}
+
+/// Zeroes all 31 ESP32 (Gen 1) eFuse `WDATA` registers across all four write
+/// banks (`BLK0_WDATA0..6` at `0x1C..=0x34`, `BLK1_WDATA0..7` at
+/// `0x98..=0xB4`, `BLK2_WDATA0..7` at `0xB8..=0xD4`, and `BLK3_WDATA0..7` at
+/// `0xD8..=0xF4`).
+pub fn zero_esp32_efuse_wdata_banks<FWrite>(mut write_reg: FWrite)
+where
+    FWrite: FnMut(u32, u32),
+{
+    const ESP32_EFUSE_WDATA_OFFSETS: [u32; 31] = [
+        0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x98, 0x9C, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xB4,
+        0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8, 0xDC, 0xE0, 0xE4, 0xE8, 0xEC, 0xF0,
+        0xF4,
+    ];
+    for offset in ESP32_EFUSE_WDATA_OFFSETS {
+        write_reg(offset, 0);
+    }
+}
+
+/// Programs an ESP32 (Gen 1) eFuse `WDATA` bank with pre- and post-burn
+/// clearing of all 31 `WDATA` registers across `BLK0..BLK3`.
+///
+/// Validates `(wdata_off, words.len())` before any register write, zeroes all
+/// four `WDATA` banks prior to loading `words` so `EFUSE_PGM_CMD` cannot
+/// re-burn stale bits in other blocks, invokes `trigger_program`, and zeroes
+/// all four `WDATA` banks again on both `Ok` and `Err` paths so secret key
+/// words never remain in MMIO registers.
+///
+/// # Errors
+/// Returns [`FlashError::WriteFailed`] if `(wdata_off, words.len())` is
+/// invalid, or propagates any error returned by `trigger_program`.
+pub fn burn_esp32_efuse_block_words_with<FWrite, FTrigger>(
+    wdata_off: u32,
+    words: &[u32],
+    mut write_reg: FWrite,
+    mut trigger_program: FTrigger,
+) -> Result<(), FlashError>
+where
+    FWrite: FnMut(u32, u32),
+    FTrigger: FnMut() -> Result<(), FlashError>,
+{
+    crate::soc::ensure(!words.is_empty(), FlashError::WriteFailed)?;
+    crate::soc::ensure(words.len() <= 8, FlashError::WriteFailed)?;
+    crate::soc::ensure(wdata_off.trailing_zeros() >= 2, FlashError::WriteFailed)?;
+    validate_esp32_wdata_bank(wdata_off, words.len())?;
+    zero_esp32_efuse_wdata_banks(&mut write_reg);
+    for (idx, &val) in words.iter().enumerate() {
+        let reg_off = u32::try_from(idx)
+            .ok()
+            .and_then(|word_idx| word_idx.checked_mul(4))
+            .and_then(|delta| wdata_off.checked_add(delta));
+        let Some(addr_off) = reg_off else {
+            zero_esp32_efuse_wdata_banks(&mut write_reg);
+            return Err(FlashError::WriteFailed);
+        };
+        write_reg(addr_off, val);
+    }
+    let prog_res = trigger_program();
+    zero_esp32_efuse_wdata_banks(&mut write_reg);
+    prog_res
+}
+
 const fn soc_mmu_aperture_end(vaddr: u32, soc: &crate::soc::SocProfile) -> Result<u64, FlashError> {
     let (d_start, d_end, i_start, i_end) = if matches!(soc.family, crate::soc::SocFamily::Esp32) {
         (
@@ -1825,6 +1941,32 @@ pub const DPORT_CACHE_ENABLE: u32 = 1 << 3;
 /// Clearing this bit unmasks `DROM0` (`0x3F40_0000..0x3F80_0000`) so
 /// `BootMmapScratch` hardware-decrypted flash reads succeed on ESP32.
 pub const DPORT_PRO_CACHE_MASK_DROM0: u32 = 1 << 4;
+
+/// ESP32-P4 L1 Core 0 instruction cache bit (`CACHE_MAP_L1_ICACHE_0` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L1_ICACHE_0: u32 = 1 << 0;
+
+/// ESP32-P4 L1 Core 1 instruction cache bit (`CACHE_MAP_L1_ICACHE_1` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L1_ICACHE_1: u32 = 1 << 1;
+
+/// ESP32-P4 combined L1 instruction cache mask (`CACHE_MAP_L1_ICACHE_MASK` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L1_ICACHE_MASK: u32 =
+    ESP32P4_CACHE_MAP_L1_ICACHE_0 | ESP32P4_CACHE_MAP_L1_ICACHE_1;
+
+/// ESP32-P4 L1 data cache bit (`CACHE_MAP_L1_DCACHE` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L1_DCACHE: u32 = 1 << 4;
+
+/// ESP32-P4 unified L2 cache bit (`CACHE_MAP_L2_CACHE` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L2_CACHE: u32 = 1 << 5;
+
+/// ESP32-P4 full cache invalidation bitmask covering L1 instruction cache,
+/// L1 data cache, and L2 cache (`CACHE_MAP_MASK` in `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_MASK: u32 =
+    ESP32P4_CACHE_MAP_L1_ICACHE_MASK | ESP32P4_CACHE_MAP_L1_DCACHE | ESP32P4_CACHE_MAP_L2_CACHE;
 
 /// Busy-waits for `us` microseconds via Mask ROM `ets_delay_us` (no-op on
 /// host).
@@ -3823,6 +3965,7 @@ mod rom_chip {
     // Approved by Jose Molina on 2026-12-13.
     #[cfg(feature = "esp32p4")]
     mod imp {
+        use super::super::ESP32P4_CACHE_MAP_MASK;
         use super::legacy_data_flashchip_ptr;
         use super::read_legacy_data_chip_size;
         use super::read_legacy_data_device_id;
@@ -3836,7 +3979,7 @@ mod rom_chip {
         // JUSTIFICATION: ESP32-P4 Mask ROM symbols require extern "C" FFI.
         // SAFETY: Addresses match `esp32p4.rom.ld` emitted by `build.rs`.
         extern "C" {
-            fn Cache_Invalidate_All();
+            fn Cache_Invalidate_All(map: u32) -> i32;
             fn Cache_Disable_L1_CORE0_ICache() -> u32;
             fn Cache_Enable_L1_CORE0_ICache(autoload: u32);
             fn Cache_Disable_L1_DCache() -> u32;
@@ -3897,10 +4040,11 @@ mod rom_chip {
             }
             // DEVIATION R9-1: Mask ROM FFI requires unsafe.
             // Approved by Jose Molina on 2026-12-13.
-            // JUSTIFICATION: Invalidating ESP32-P4 L1/L2 caches via ROM.
-            // SAFETY: Executed under `RomCacheLock`.
+            // JUSTIFICATION: Invalidating ESP32-P4 L1 I/D and L2 caches via ROM.
+            // SAFETY: Executed under `RomCacheLock` with the valid `<esp32p4/rom/cache.h>` cache map bitmask.
             unsafe {
-                Cache_Invalidate_All();
+                // Return value (`0` = ok, `1` = invalid map) is unused because `ESP32P4_CACHE_MAP_MASK` is a valid constant bitmask.
+                let _ = Cache_Invalidate_All(ESP32P4_CACHE_MAP_MASK);
             }
         }
 
@@ -4785,17 +4929,14 @@ impl RomEfuse {
 
     fn burn_esp32_block_words(wdata_off: u32, words: &[u32]) -> Result<(), FlashError> {
         crate::soc::ensure(
-            !words.is_empty() && words.len() <= 8,
-            FlashError::WriteFailed,
-        )?;
-        crate::soc::ensure(
             matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32),
             FlashError::WriteFailed,
         )?;
-        for (idx, &val) in words.iter().enumerate() {
-            Self::write_reg(wdata_off + (idx as u32) * 4, val);
-        }
-        Self::trigger_program_and_refresh(0)
+        crate::soc::ensure(!words.is_empty(), FlashError::WriteFailed)?;
+        validate_esp32_wdata_bank(wdata_off, words.len())?;
+        burn_esp32_efuse_block_words_with(wdata_off, words, Self::write_reg, || {
+            Self::trigger_program_and_refresh(0)
+        })
     }
 
     fn burn_esp32_single_word(
@@ -4805,6 +4946,7 @@ impl RomEfuse {
         value: u32,
     ) -> Result<(), FlashError> {
         crate::soc::ensure(num_words <= 8, FlashError::WriteFailed)?;
+        validate_esp32_wdata_bank(wdata_off, num_words)?;
         crate::soc::ensure(word_idx < num_words, FlashError::WriteFailed)?;
         let mut buf = [0u32; 8];
         if let Some(slot) = buf.get_mut(word_idx) {
@@ -4816,20 +4958,11 @@ impl RomEfuse {
 
     fn program_gen2_block(blk_num: u32, data_32b: &[u8; 32]) -> Result<(), FlashError> {
         let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
-        crate::soc::ensure(layout.blk_num_mask != 0, FlashError::WriteFailed)?;
-        crate::soc::ensure(blk_num <= layout.blk_num_mask, FlashError::WriteFailed)?;
-        let mut parity = [0u8; 12];
-        crate::efuse_ecc::encode_efuse_rs_44_32(data_32b, &mut parity);
-        for (idx, chunk) in data_32b.as_chunks::<4>().0.iter().enumerate() {
-            Self::write_reg((idx as u32) * 4, u32::from_le_bytes(*chunk));
-        }
-        for (idx, chunk) in parity.as_chunks::<4>().0.iter().enumerate() {
-            let val = if blk_num == 0 {
-                0
-            } else {
-                u32::from_le_bytes(*chunk)
-            };
-            Self::write_reg(0x20 + (idx as u32) * 4, val);
+        let words = pack_gen2_efuse_program_words(blk_num, layout.blk_num_mask, data_32b)?;
+        crate::soc::ensure(layout.cmd_off > 0, FlashError::WriteFailed)?;
+        crate::soc::ensure(layout.conf_off > 0, FlashError::WriteFailed)?;
+        for (idx, &val) in words.iter().enumerate() {
+            Self::write_reg((idx as u32) * 4, val);
         }
         Self::trigger_program_and_refresh(blk_num)
     }
@@ -5804,6 +5937,23 @@ mod tests {
     }
 
     #[test]
+    fn test_esp32p4_cache_map_constants() {
+        assert_eq!(ESP32P4_CACHE_MAP_L1_ICACHE_0, 1 << 0);
+        assert_eq!(ESP32P4_CACHE_MAP_L1_ICACHE_1, 1 << 1);
+        assert_eq!(ESP32P4_CACHE_MAP_L1_ICACHE_MASK, 0x03);
+        assert_eq!(ESP32P4_CACHE_MAP_L1_DCACHE, 1 << 4);
+        assert_eq!(ESP32P4_CACHE_MAP_L2_CACHE, 1 << 5);
+        assert_eq!(
+            ESP32P4_CACHE_MAP_MASK,
+            ESP32P4_CACHE_MAP_L1_ICACHE_MASK
+                | ESP32P4_CACHE_MAP_L1_DCACHE
+                | ESP32P4_CACHE_MAP_L2_CACHE
+        );
+        assert_eq!(ESP32P4_CACHE_MAP_MASK, 0x33);
+        assert_ne!(ESP32P4_CACHE_MAP_MASK, 0);
+    }
+
+    #[test]
     fn test_rom_mmu_map_pages_validation() {
         const CHIP_4M: u32 = 4 * 1024 * 1024;
         const CHIP_32M: u32 = 32 * 1024 * 1024;
@@ -6390,5 +6540,291 @@ mod tests {
             validate_rom_write_bounds_with_floor(0, 192, 4 * 1024 * 1024, 0, 3),
             Ok(())
         );
+    }
+
+    #[test]
+    fn gen2_efuse_program_words_match_espefuse_rs_register_order() {
+        use crate::soc::SocFamily;
+
+        let s3 = efuse_layout_for_soc(SocFamily::Esp32S3);
+        let esp32 = efuse_layout_for_soc(SocFamily::Esp32);
+
+        let mut iota = [0u8; 32];
+        for (idx, slot) in iota.iter_mut().enumerate() {
+            *slot = idx as u8;
+        }
+
+        // Non-zero block (e.g. KEY0 = BLK4) packs data in PGM_DATA0..7 and
+        // RS(44, 32) parity in PGM_CHECK_VALUE0..2 in little-endian u32 order.
+        let words = pack_gen2_efuse_program_words(4, s3.blk_num_mask, &iota).unwrap();
+        assert_eq!(
+            words,
+            [
+                0x0302_0100,
+                0x0706_0504,
+                0x0B0A_0908,
+                0x0F0E_0D0C,
+                0x1312_1110,
+                0x1716_1514,
+                0x1B1A_1918,
+                0x1F1E_1D1C,
+                0x0D47_4CA0,
+                0x03B2_FC3F,
+                0x13F4_E9DA,
+            ]
+        );
+
+        // Re-serializing the 11 programmed register words back to 44 LE bytes
+        // must evaluate to zero at all 12 RS roots (2^0..2^11) in GF(2^8, 0x11D).
+        let mut codeword = [0u8; 44];
+        for (idx, word) in words.iter().enumerate() {
+            codeword[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let gf_mul = |mut a: u8, mut b: u8| -> u8 {
+            let mut prod = 0u8;
+            for _ in 0..8 {
+                if (b & 1) != 0 {
+                    prod ^= a;
+                }
+                let hi = a & 0x80;
+                a <<= 1;
+                if hi != 0 {
+                    a ^= 0x1D;
+                }
+                b >>= 1;
+            }
+            prod
+        };
+        let mut root = 1u8;
+        for _ in 0..12 {
+            let mut acc = 0u8;
+            for &byte in &codeword {
+                acc = gf_mul(acc, root) ^ byte;
+            }
+            assert_eq!(acc, 0);
+            root = gf_mul(root, 2);
+        }
+
+        // Block 0 uses repeat coding and must zero PGM_CHECK_VALUE0..2.
+        let blk0 = pack_gen2_efuse_program_words(0, s3.blk_num_mask, &iota).unwrap();
+        assert_eq!(&blk0[..8], &words[..8]);
+        assert_eq!(&blk0[8..11], &[0u32; 3]);
+
+        // Reject Gen1 (blk_num_mask == 0) and out-of-range block numbers.
+        assert_eq!(
+            pack_gen2_efuse_program_words(1, esp32.blk_num_mask, &iota),
+            Err(FlashError::WriteFailed)
+        );
+        assert_eq!(
+            pack_gen2_efuse_program_words(s3.blk_num_mask + 1, s3.blk_num_mask, &iota),
+            Err(FlashError::WriteFailed)
+        );
+    }
+
+    #[test]
+    fn esp32_wdata_bank_validation_accepts_exact_banks_and_rejects_spills() {
+        for count in 1..=7 {
+            assert_eq!(validate_esp32_wdata_bank(0x1C, count), Ok(()));
+        }
+        for base in [0x98u32, 0xB8, 0xD8] {
+            for count in 1..=8 {
+                assert_eq!(validate_esp32_wdata_bank(base, count), Ok(()));
+            }
+        }
+
+        // Zero-length writes and bank width overflows (including BLK0 8th word
+        // spilling into BLK1_RDATA0 at 0x38) must be rejected.
+        assert_eq!(
+            validate_esp32_wdata_bank(0x1C, 0),
+            Err(FlashError::WriteFailed)
+        );
+        assert_eq!(
+            validate_esp32_wdata_bank(0x1C, 8),
+            Err(FlashError::WriteFailed)
+        );
+        for base in [0x98u32, 0xB8, 0xD8] {
+            assert_eq!(
+                validate_esp32_wdata_bank(base, 0),
+                Err(FlashError::WriteFailed)
+            );
+            assert_eq!(
+                validate_esp32_wdata_bank(base, 9),
+                Err(FlashError::WriteFailed)
+            );
+        }
+
+        // Non-bank, mid-bank, RDATA, control, and unaligned offsets must fail.
+        for bad_off in [0x00u32, 0x1D, 0x20, 0x38, 0x58, 0x94, 0xF8, 0xFC, 0x104] {
+            assert_eq!(
+                validate_esp32_wdata_bank(bad_off, 1),
+                Err(FlashError::WriteFailed)
+            );
+        }
+
+        // Invalid calls must neither write MMIO nor trigger PGM_CMD.
+        let mut writes = 0usize;
+        let mut triggers = 0usize;
+        let eight_words = [0xAA55_AA55u32; 8];
+        assert_eq!(
+            burn_esp32_efuse_block_words_with(
+                0x1C,
+                &eight_words,
+                |_, _| writes += 1,
+                || {
+                    triggers += 1;
+                    Ok(())
+                }
+            ),
+            Err(FlashError::WriteFailed)
+        );
+        assert_eq!(
+            burn_esp32_efuse_block_words_with(
+                0x38,
+                &[1u32],
+                |_, _| writes += 1,
+                || {
+                    triggers += 1;
+                    Ok(())
+                }
+            ),
+            Err(FlashError::WriteFailed)
+        );
+        assert_eq!(writes, 0);
+        assert_eq!(triggers, 0);
+    }
+
+    #[test]
+    fn esp32_wdata_burn_zeroes_all_31_regs_before_and_after_pgm_cmd() {
+        use core::cell::RefCell;
+
+        const SENTINEL: u32 = 0xDEAD_BEEF;
+        const ALL_WDATA_OFFSETS: [u32; 31] = [
+            0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x98, 0x9C, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0,
+            0xB4, 0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8, 0xDC, 0xE0, 0xE4, 0xE8,
+            0xEC, 0xF0, 0xF4,
+        ];
+        const ADJACENT_NON_WDATA: [u32; 4] = [0x18, 0x38, 0x94, 0xF8];
+
+        let regs = RefCell::new([SENTINEL; 64]);
+        let secret_key = [
+            0x1111_2222u32,
+            0x3333_4444,
+            0x5555_6666,
+            0x7777_8888,
+            0x9999_AAAA,
+            0xBBBB_CCCC,
+            0xDDDD_EEEE,
+            0xF00D_CAFE,
+        ];
+
+        // 1. Burn SBv1 secret key into BLK2 (0xB8) while all 31 WDATA regs
+        // start dirty.
+        let mut pgm_snapshot = [0u32; 64];
+        let res = burn_esp32_efuse_block_words_with(
+            0xB8,
+            &secret_key,
+            |off, val| {
+                regs.borrow_mut()[(off / 4) as usize] = val;
+            },
+            || {
+                pgm_snapshot = *regs.borrow();
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+
+        // At PGM_CMD time: only BLK2_WDATA0..7 holds the key; all other 23
+        // WDATA regs are 0.
+        for &off in &ALL_WDATA_OFFSETS {
+            let word = pgm_snapshot[(off / 4) as usize];
+            if (0xB8..=0xD4).contains(&off) {
+                let idx = ((off - 0xB8) / 4) as usize;
+                assert_eq!(word, secret_key[idx]);
+            } else {
+                assert_eq!(word, 0, "stale non-target WDATA at 0x{off:02X}");
+            }
+        }
+        // After completion: all 31 WDATA regs (including BLK2 key) are zeroed;
+        // adjacent RDATA/control registers remain untouched.
+        for &off in &ALL_WDATA_OFFSETS {
+            assert_eq!(
+                regs.borrow()[(off / 4) as usize],
+                0,
+                "WDATA not cleared after burn at 0x{off:02X}"
+            );
+        }
+        for &off in &ADJACENT_NON_WDATA {
+            assert_eq!(regs.borrow()[(off / 4) as usize], SENTINEL);
+        }
+
+        // 2. Follow immediately with BLK0 protection burn (0x1C, 7 words), even if
+        // external code dirtied BLK1/BLK2/BLK3 WDATA before the call.
+        regs.borrow_mut()[(0x98 / 4) as usize] = 0x1234_5678;
+        regs.borrow_mut()[(0xB8 / 4) as usize] = 0xCAFE_BABE;
+        regs.borrow_mut()[(0xD8 / 4) as usize] = 0x8765_4321;
+
+        let blk0_prot = [(1u32 << 8) | (1u32 << 17), 0, 0, 0, 0, 0, 0];
+        let res2 = burn_esp32_efuse_block_words_with(
+            0x1C,
+            &blk0_prot,
+            |off, val| {
+                regs.borrow_mut()[(off / 4) as usize] = val;
+            },
+            || {
+                pgm_snapshot = *regs.borrow();
+                Ok(())
+            },
+        );
+        assert_eq!(res2, Ok(()));
+
+        for &off in &ALL_WDATA_OFFSETS {
+            let word = pgm_snapshot[(off / 4) as usize];
+            if off == 0x1C {
+                assert_eq!(word, blk0_prot[0]);
+            } else {
+                assert_eq!(
+                    word, 0,
+                    "cross-block WDATA leaked into PGM_CMD at 0x{off:02X}"
+                );
+            }
+        }
+        for &off in &ALL_WDATA_OFFSETS {
+            assert_eq!(regs.borrow()[(off / 4) as usize], 0);
+        }
+        for &off in &ADJACENT_NON_WDATA {
+            assert_eq!(regs.borrow()[(off / 4) as usize], SENTINEL);
+        }
+    }
+
+    #[test]
+    fn esp32_wdata_burn_zeroes_all_31_regs_on_trigger_error() {
+        use core::cell::RefCell;
+
+        const ALL_WDATA_OFFSETS: [u32; 31] = [
+            0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x98, 0x9C, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0,
+            0xB4, 0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8, 0xDC, 0xE0, 0xE4, 0xE8,
+            0xEC, 0xF0, 0xF4,
+        ];
+
+        for expected_err in [FlashError::WriteFailed, FlashError::ReadFailed] {
+            let regs = RefCell::new([0xA5A5_A5A5u32; 64]);
+            let key = [0xFEED_FACEu32; 8];
+            let res = burn_esp32_efuse_block_words_with(
+                0xB8,
+                &key,
+                |off, val| {
+                    regs.borrow_mut()[(off / 4) as usize] = val;
+                },
+                || Err(expected_err),
+            );
+            assert_eq!(res, Err(expected_err));
+            for &off in &ALL_WDATA_OFFSETS {
+                assert_eq!(
+                    regs.borrow()[(off / 4) as usize],
+                    0,
+                    "WDATA leaked on error path at 0x{off:02X}"
+                );
+            }
+        }
     }
 }

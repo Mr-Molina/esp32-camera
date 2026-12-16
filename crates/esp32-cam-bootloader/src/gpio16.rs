@@ -222,13 +222,10 @@ pub const fn io_mux_reg_for_pin(pin: u8) -> Option<u32> {
     Some(BASE + off)
 }
 
-/// Returns the `IO_MUX` register address for `pin` on any of the nine `SoCs`.
-#[must_use]
-pub const fn io_mux_reg_for_soc_pin(soc: &SocProfile, pin: u8) -> Option<u32> {
-    if matches!(soc.family, SocFamily::Esp32) {
-        return io_mux_reg_for_pin(pin);
-    }
-    let max_pin: u8 = match soc.family {
+/// Returns the highest valid GPIO pin index for `family`.
+const fn max_gpio_pin(family: SocFamily) -> u8 {
+    match family {
+        SocFamily::Esp32 => 39,
         SocFamily::Esp32S2 => 46,
         SocFamily::Esp32S3 => 48,
         SocFamily::Esp32C2 => 20,
@@ -237,9 +234,97 @@ pub const fn io_mux_reg_for_soc_pin(soc: &SocProfile, pin: u8) -> Option<u32> {
         SocFamily::Esp32C6 => 30,
         SocFamily::Esp32H2 => 27,
         SocFamily::Esp32P4 => 54,
-        SocFamily::Esp32 => 39,
-    };
-    if pin > max_pin {
+    }
+}
+
+/// Returns the bitmask of SPI flash / `VDD_SPI` bus pins reserved on `family`.
+const fn spi_flash_gpio_mask(family: SocFamily) -> u64 {
+    match family {
+        SocFamily::Esp32 => 0x3Fu64 << 6,
+        SocFamily::Esp32S2 | SocFamily::Esp32S3 => 0x7Fu64 << 26,
+        SocFamily::Esp32C2 => 0x7Fu64 << 11,
+        SocFamily::Esp32C3 => 0x3Fu64 << 12,
+        SocFamily::Esp32C5 => 0x7Fu64 << 16,
+        SocFamily::Esp32C6 => 0x7Fu64 << 24,
+        SocFamily::Esp32H2 => 0x7Fu64 << 15,
+        SocFamily::Esp32P4 => 0,
+    }
+}
+
+/// Returns the bitmask of unbonded GPIO numbers absent from `family` packages.
+const fn unbonded_gpio_mask(family: SocFamily) -> u64 {
+    match family {
+        SocFamily::Esp32 => (1u64 << 20) | (1u64 << 24) | (0xFu64 << 28),
+        SocFamily::Esp32S2 | SocFamily::Esp32S3 => 0xFu64 << 22,
+        SocFamily::Esp32C2
+        | SocFamily::Esp32C3
+        | SocFamily::Esp32C5
+        | SocFamily::Esp32C6
+        | SocFamily::Esp32H2
+        | SocFamily::Esp32P4 => 0,
+    }
+}
+
+/// Returns the bitmask of input-only GPIO pads incapable of output drive.
+const fn input_only_gpio_mask(family: SocFamily) -> u64 {
+    match family {
+        SocFamily::Esp32 => 0x3Fu64 << 34,
+        SocFamily::Esp32S2 => 1u64 << 46,
+        SocFamily::Esp32S3
+        | SocFamily::Esp32C2
+        | SocFamily::Esp32C3
+        | SocFamily::Esp32C5
+        | SocFamily::Esp32C6
+        | SocFamily::Esp32H2
+        | SocFamily::Esp32P4 => 0,
+    }
+}
+
+/// Returns extra pins reserved against custom `SPIWP` routing (ESP32 PSRAM
+/// CS#/CLK and embedded flash pins 16 and 17).
+const fn spi_wp_reserved_mask(family: SocFamily) -> u64 {
+    match family {
+        SocFamily::Esp32 => (1u64 << 16) | (1u64 << 17),
+        SocFamily::Esp32S2
+        | SocFamily::Esp32S3
+        | SocFamily::Esp32C2
+        | SocFamily::Esp32C3
+        | SocFamily::Esp32C5
+        | SocFamily::Esp32C6
+        | SocFamily::Esp32H2
+        | SocFamily::Esp32P4 => 0,
+    }
+}
+
+/// Returns `true` if `pin` has a valid non-flash, bonded `IO_MUX` pad on `family`.
+const fn is_valid_soc_io_mux_pin(family: SocFamily, pin: u8) -> bool {
+    if pin > max_gpio_pin(family) {
+        return false;
+    }
+    let pin_bit = 1u64 << pin;
+    (pin_bit & (spi_flash_gpio_mask(family) | unbonded_gpio_mask(family))) == 0
+}
+
+/// Returns `true` if `pin` can safely drive custom SPI flash `WP` output on `family`.
+const fn is_valid_spi_wp_pin(family: SocFamily, pin: u8) -> bool {
+    if !is_valid_soc_io_mux_pin(family, pin) {
+        return false;
+    }
+    let pin_bit = 1u64 << pin;
+    (pin_bit & (input_only_gpio_mask(family) | spi_wp_reserved_mask(family))) == 0
+}
+
+/// Returns the `IO_MUX` register address for `pin` on any of the nine `SoCs`,
+/// rejecting out-of-range, unbonded, and SPI flash bus pins.
+#[must_use]
+pub const fn io_mux_reg_for_soc_pin(soc: &SocProfile, pin: u8) -> Option<u32> {
+    if soc.io_mux_base == 0 || soc.io_mux_base.trailing_zeros() < 2 {
+        return None;
+    }
+    if matches!(soc.family, SocFamily::Esp32) {
+        return io_mux_reg_for_pin(pin);
+    }
+    if !is_valid_soc_io_mux_pin(soc.family, pin) {
         return None;
     }
     Some(soc.io_mux_base + 0x04 + 4 * (pin as u32))
@@ -344,9 +429,16 @@ pub struct SpiWpPinRegs {
 }
 
 /// Computes the `IO_MUX` and GPIO matrix register writes to route SPI flash
-/// `WP` onto `pin` for `soc`, or `None` if unsupported/out-of-range.
+/// `WP` onto `pin` for `soc`, or `None` if unsupported, out-of-range, reserved
+/// for SPI flash/PSRAM, unbonded, or input-only.
 #[must_use]
 pub const fn spi_wp_pin_regs_for_soc(soc: &SocProfile, pin: u8) -> Option<SpiWpPinRegs> {
+    if soc.gpio_base == 0 || soc.gpio_base.trailing_zeros() < 2 {
+        return None;
+    }
+    if !is_valid_spi_wp_pin(soc.family, pin) {
+        return None;
+    }
     let Some(io_mux_reg) = io_mux_reg_for_soc_pin(soc, pin) else {
         return None;
     };
@@ -392,6 +484,10 @@ pub fn gpio_input_pull_regs_for_soc(
     pin: u8,
     pull: crate::strap::StrapPullMode,
 ) -> Result<GpioInputPullRegs, crate::strap::StrapError> {
+    crate::soc::ensure(
+        soc.gpio_base != 0 && soc.gpio_base.trailing_zeros() >= 2,
+        crate::strap::StrapError::InvalidPin,
+    )?;
     let io_mux_reg =
         io_mux_reg_for_soc_pin(soc, pin).ok_or(crate::strap::StrapError::InvalidPin)?;
     let layout = gpio_matrix_layout_for_soc(soc);
@@ -428,11 +524,34 @@ pub fn gpio_input_pull_regs_for_soc(
 /// matrix for `soc` using volatile MMIO.
 // DEVIATION R8-8: Target MMIO helpers are target-arch gated.
 // Approved by Jose Molina on 2026-12-13.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 pub(crate) fn configure_spi_wp_pin_mmio(soc: &SocProfile, pin: u8) {
     let Some(regs) = spi_wp_pin_regs_for_soc(soc, pin) else {
         return;
     };
+    if crate::soc::ensure(
+        regs.io_mux_reg != 0
+            && regs.io_mux_reg.trailing_zeros() >= 2
+            && regs.func_in_sel_reg != 0
+            && regs.func_in_sel_reg.trailing_zeros() >= 2
+            && regs.func_out_sel_reg != 0
+            && regs.func_out_sel_reg.trailing_zeros() >= 2,
+        (),
+    )
+    .is_err()
+    {
+        return;
+    }
     // DEVIATION R9-1: Volatile IO_MUX and GPIO matrix writes for SPI WP.
     // Approved by Jose Molina on 2026-12-13.
     // DEVIATION R9-2: Raw pointer casts to verified IO_MUX/GPIO registers.
@@ -455,7 +574,17 @@ pub(crate) fn configure_spi_wp_pin_mmio(soc: &SocProfile, pin: u8) {
 /// `IO_MUX` pad on `soc`.
 // DEVIATION R8-8: Target MMIO helpers are target-arch gated.
 // Approved by Jose Molina on 2026-12-13.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 pub(crate) fn configure_gpio_input_pull_mmio(
     soc: &SocProfile,
     pin: u8,
@@ -477,20 +606,19 @@ pub(crate) fn configure_gpio_input_pull_mmio(
 }
 
 /// Returns `true` if `pin` is a safe ESP32 user GPIO for boot strap sampling
-/// on the given chip package version (`pkg_ver`).
+/// on the given 4-bit chip package version (`pkg_ver`).
 ///
-/// Rejects out-of-range pins (`>= 40`), SPI flash pins (`6..=11`), unbonded
-/// ESP32 pin numbers (`20`, `24`, `28..=31`), and GPIO 16 when it serves as
-/// PSRAM CS# (`gpio16_is_psram_cs(pkg_ver)`).
+/// Rejects out-of-range pins (`>= 40`), out-of-range 4-bit eFuse package
+/// encodings (`pkg_ver > 15`), SPI flash pins (`6..=11`), GPIO `16` and `17`
+/// (PSRAM CS#/CLK on `0 | 1 | 7`, in-package SPI flash bus on `2 | 4 | 5 | 6`,
+/// and fail-closed on undefined package encodings), and unbonded ESP32 pin
+/// numbers (`20`, `24`, `28..=31`).
 #[must_use]
 pub const fn is_valid_strap_gpio(pin: u8, pkg_ver: u32) -> bool {
-    if pin > 39 {
+    if pin > 39 || pkg_ver > 15 {
         return false;
     }
-    if matches!(pin, 6..=11 | 20 | 24 | 28..=31) {
-        return false;
-    }
-    if pin == 16 && gpio16_is_psram_cs(pkg_ver) {
+    if matches!(pin, 6..=11 | 16 | 17 | 20 | 24 | 28..=31) {
         return false;
     }
     true
@@ -581,21 +709,61 @@ pub fn init_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) -> bool {
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 use core::marker::PhantomData;
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 use core::sync::atomic::AtomicBool;
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 static XTENSA_GPIO_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 /// Real hardware MMIO singleton accessor for target GPIO 16 registers
 /// (`!Send + !Sync`).
 #[derive(Debug)]
@@ -606,7 +774,17 @@ pub struct XtensaGpioMmio {
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO impl.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 impl XtensaGpioMmio {
     /// Claims exclusive ownership of the Xtensa GPIO 16 MMIO singleton.
     ///
@@ -637,7 +815,17 @@ impl XtensaGpioMmio {
 
 // DEVIATION R8-8: Target arch gate for bare-metal GpioMmio trait impl.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 impl GpioMmio for XtensaGpioMmio {
     #[inline]
     fn read_u32(&self, reg: Gpio16ReadReg) -> u32 {
@@ -701,13 +889,17 @@ impl GpioMmio for XtensaGpioMmio {
         pin: u8,
         pull: crate::strap::StrapPullMode,
     ) -> Result<(), crate::strap::StrapError> {
+        crate::soc::ensure(
+            matches!(crate::soc::ACTIVE_SOC.family, SocFamily::Esp32),
+            crate::strap::StrapError::InvalidPin,
+        )?;
         let rdata3 = self.read_u32(Gpio16ReadReg::EfuseBlk0Rdata3);
         let pkg_ver = crate::clock_spi_psram::decode_efuse_pkg_ver(rdata3);
         crate::soc::ensure(
             is_valid_strap_gpio(pin, pkg_ver),
             crate::strap::StrapError::InvalidPin,
         )?;
-        configure_gpio_input_pull_mmio(&crate::soc::ACTIVE_SOC, pin, pull)
+        configure_gpio_input_pull_mmio(&crate::soc::ESP32_PROFILE, pin, pull)
     }
 
     fn configure_spi_wp_pin(&mut self, pin: u8) {
@@ -758,7 +950,17 @@ impl GpioMmio for XtensaGpioMmio {
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO16 init wrapper.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 /// Initializes GPIO 16 on physical target hardware using the exclusive
 /// [`XtensaGpioMmio`] singleton. Self-guarding: reads the eFuse package version
 /// first and leaves GPIO16 untouched on packages where it is not PSRAM CS# (see
@@ -1062,6 +1264,54 @@ mod tests {
         assert!(!prod_src.contains("RtcCntlHoldForce"));
         assert!(prod_src.contains("pub fn init_gpio16_xtensa(mmio: &mut XtensaGpioMmio)"));
         assert!(prod_src.contains("configure_spi_wp_pin_mmio(&crate::soc::ACTIVE_SOC, pin)"));
+        assert!(prod_src
+            .contains("configure_gpio_input_pull_mmio(&crate::soc::ESP32_PROFILE, pin, pull)"));
+    }
+
+    #[test]
+    fn test_xtensa_gpio_mmio_is_gated_to_gen1_esp32_only() {
+        let gpio_prod = include_str!("gpio16.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("gpio16.rs production source");
+        let xtensa_section = gpio_prod
+            .split("static XTENSA_GPIO_MMIO_TAKEN")
+            .nth(1)
+            .expect("XtensaGpioMmio section");
+        assert!(!xtensa_section.contains("target_arch = \"riscv32\""));
+        let non_gen1_gates = [
+            "not(feature = \"esp32s2\")",
+            "not(feature = \"esp32s3\")",
+            "not(feature = \"esp32c2\")",
+            "not(feature = \"esp32c3\")",
+            "not(feature = \"esp32c5\")",
+            "not(feature = \"esp32c6\")",
+            "not(feature = \"esp32h2\")",
+            "not(feature = \"esp32p4\")",
+        ];
+        for needle in non_gen1_gates {
+            assert!(
+                xtensa_section.contains(needle),
+                "gpio16.rs missing {needle} gate"
+            );
+        }
+
+        let lib_src = include_str!("lib.rs");
+        let reexport_start = lib_src
+            .find("pub use gpio16::{init_gpio16_psram_cs")
+            .expect("lib.rs gpio16 re-export");
+        let reexport_idx = lib_src
+            .find("pub use gpio16::{init_gpio16_xtensa, XtensaGpioMmio};")
+            .expect("lib.rs XtensaGpioMmio re-export");
+        let reexport_gate = &lib_src[reexport_start..reexport_idx];
+        assert!(reexport_gate.contains("target_arch = \"xtensa\""));
+        assert!(!reexport_gate.contains("target_arch = \"riscv32\""));
+        for needle in non_gen1_gates {
+            assert!(
+                reexport_gate.contains(needle),
+                "lib.rs re-export missing {needle} gate"
+            );
+        }
     }
 
     #[test]
@@ -1078,12 +1328,16 @@ mod tests {
             assert!(!is_valid_strap_gpio(pin, 0));
             assert!(!is_valid_strap_gpio(pin, 5));
         }
-        // GPIO 16 is rejected on PSRAM CS# packages (0, 1, 7) and allowed on
-        // packages where it is not PSRAM CS# (e.g. 5).
-        assert!(!is_valid_strap_gpio(16, 0));
-        assert!(!is_valid_strap_gpio(16, 1));
-        assert!(!is_valid_strap_gpio(16, 7));
-        assert!(is_valid_strap_gpio(16, 5));
+        // GPIO 16 and GPIO 17 are rejected unconditionally across PSRAM-capable
+        // packages (0, 1, 7), embedded-flash packages (2, 4, 5, 6), undefined
+        // 4-bit eFuse encodings (3, 8..=15), and out-of-range pkg_ver (> 15).
+        for pkg in [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, u32::MAX] {
+            assert!(!is_valid_strap_gpio(16, pkg), "gpio16 pkg {pkg}");
+            assert!(!is_valid_strap_gpio(17, pkg), "gpio17 pkg {pkg}");
+        }
+        // Out-of-range pkg_ver (> 15) fails closed even for valid strap pins.
+        assert!(!is_valid_strap_gpio(0, 16));
+        assert!(!is_valid_strap_gpio(5, u32::MAX));
     }
 
     #[test]
@@ -1117,7 +1371,7 @@ mod tests {
         let c6_wp = spi_wp_pin_regs_for_soc(&ESP32C6_PROFILE, 15).expect("c6 wp");
         assert_eq!(c6_wp.func_in_sel_reg, 0x6009_1154 + 124 * 4);
         assert_eq!(c6_wp.func_out_sel_val, 124);
-        let h2_wp = spi_wp_pin_regs_for_soc(&ESP32H2_PROFILE, 15).expect("h2 wp");
+        let h2_wp = spi_wp_pin_regs_for_soc(&ESP32H2_PROFILE, 10).expect("h2 wp");
         assert_eq!(h2_wp.func_out_sel_val, 124);
 
         // ESP32-P4 uses dedicated IOMUX_MSPI pads, not GPIO matrix routing.
@@ -1139,5 +1393,95 @@ mod tests {
             ),
             Err(crate::strap::StrapError::InvalidPin)
         );
+    }
+
+    #[test]
+    fn test_sec020_wp_and_io_mux_reject_flash_psram_input_only_and_unbonded_pins() {
+        // ESP32: reject SPI flash (6..=11), PSRAM/embedded-flash (16..=17),
+        // unbonded (20, 24, 28..=31), input-only (34..=39), and out-of-range.
+        for pin in [6u8, 11, 16, 17, 20, 24, 28, 31, 34, 35, 39, 40, 255] {
+            assert!(
+                spi_wp_pin_regs_for_soc(&ESP32_PROFILE, pin).is_none(),
+                "esp32 spi_wp must reject pin {pin}"
+            );
+        }
+        // ESP32: io_mux_reg_for_soc_pin excludes SPI flash and unbonded pins
+        // while keeping input-only pins (for strap/UART RX) and valid pins.
+        for pin in [6u8, 11, 20, 24, 28, 31, 40] {
+            assert!(io_mux_reg_for_soc_pin(&ESP32_PROFILE, pin).is_none());
+        }
+        assert!(io_mux_reg_for_soc_pin(&ESP32_PROFILE, 34).is_some());
+
+        // ESP32-S2: reject unbonded (22..=25), SPI flash (26..=32), input-only (46).
+        for pin in [22u8, 25, 26, 32, 46, 47] {
+            assert!(
+                spi_wp_pin_regs_for_soc(&ESP32S2_PROFILE, pin).is_none(),
+                "s2 spi_wp must reject pin {pin}"
+            );
+        }
+        for pin in [22u8, 25, 26, 32, 47] {
+            assert!(io_mux_reg_for_soc_pin(&ESP32S2_PROFILE, pin).is_none());
+            assert_eq!(
+                gpio_input_pull_regs_for_soc(
+                    &ESP32S2_PROFILE,
+                    pin,
+                    crate::strap::StrapPullMode::PullUp
+                ),
+                Err(crate::strap::StrapError::InvalidPin)
+            );
+        }
+        assert!(io_mux_reg_for_soc_pin(&ESP32S2_PROFILE, 46).is_some());
+
+        // ESP32-S3: reject unbonded (22..=25) and SPI flash (26..=32).
+        for pin in [22u8, 25, 26, 32, 49] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32S3_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32S3_PROFILE, pin).is_none());
+            assert_eq!(
+                gpio_input_pull_regs_for_soc(
+                    &ESP32S3_PROFILE,
+                    pin,
+                    crate::strap::StrapPullMode::PullUp
+                ),
+                Err(crate::strap::StrapError::InvalidPin)
+            );
+        }
+
+        // ESP32-C2: reject VDD_SPI/SPI flash (11..=17) and > 20.
+        for pin in 11u8..=17 {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32C2_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32C2_PROFILE, pin).is_none());
+            assert_eq!(
+                gpio_input_pull_regs_for_soc(
+                    &ESP32C2_PROFILE,
+                    pin,
+                    crate::strap::StrapPullMode::PullDown
+                ),
+                Err(crate::strap::StrapError::InvalidPin)
+            );
+        }
+
+        // ESP32-C3: reject SPI flash (12..=17) and > 21.
+        for pin in [12u8, 13, 17, 22] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32C3_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32C3_PROFILE, pin).is_none());
+        }
+
+        // ESP32-C5: reject SPI flash (16..=22) and > 28.
+        for pin in [16u8, 19, 22, 29] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32C5_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32C5_PROFILE, pin).is_none());
+        }
+
+        // ESP32-C6: reject SPI flash (24..=30) and > 30.
+        for pin in [24u8, 27, 30, 31] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32C6_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32C6_PROFILE, pin).is_none());
+        }
+
+        // ESP32-H2: reject SPI flash (15..=21) and > 27.
+        for pin in [15u8, 18, 21, 28] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32H2_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32H2_PROFILE, pin).is_none());
+        }
     }
 }

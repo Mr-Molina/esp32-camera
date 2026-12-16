@@ -7,8 +7,8 @@
 //! protection + `ABS_DONE_0` burn.
 
 use crate::rng::{BootloaderRng, RngMmio};
-use crate::rom_boundary::{EfuseControl, FlashIo, SecureBootMode};
-use crate::secure_boot::SecureBootError;
+use crate::rom_boundary::{EfuseControl, FlashError, FlashIo, SecureBootMode};
+use crate::secure_boot::{ct_eq_32, SecureBootError};
 use crate::soc::ensure;
 use crate::wdt::{rtc_wdt_feed, WdtMmio};
 
@@ -21,8 +21,28 @@ const MAX_SBV1_BOOTLOADER_BYTES: u32 = 0xF000;
 /// Maximum 16-byte AES blocks processed during digest generation.
 const MAX_AES_BLOCKS: usize = (MAX_SBV1_BOOTLOADER_BYTES as usize) / 16;
 
-/// AES-256 round key schedule (`15` round keys of `4` `u32` words).
-type Aes256RoundKeys = [[u32; 4]; 15];
+/// Fixed-size array scrubbed with `T::default()` on drop via an optimization
+/// barrier and `SeqCst` compiler fence so key material does not linger.
+struct ZeroizingArray<T: Copy + Default, const N: usize>([T; N]);
+
+impl<T: Copy + Default, const N: usize> ZeroizingArray<T, N> {
+    fn scrub(&mut self) {
+        self.0.fill(T::default());
+        // Barrier return value is ignored; it only stops dead-store elimination.
+        let _ = core::hint::black_box(&self.0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl<T: Copy + Default, const N: usize> Drop for ZeroizingArray<T, N> {
+    fn drop(&mut self) {
+        self.scrub();
+    }
+}
+
+/// AES-256 round key schedule (`15` round keys of `4` `u32` words), scrubbed
+/// on drop.
+type Aes256RoundKeys = ZeroizingArray<[u32; 4], 15>;
 
 /// Standard FIPS 197 AES S-Box.
 const AES_SBOX: [u8; 256] = [
@@ -167,8 +187,8 @@ const SHA512_K: [u64; 80] = [
 /// Streaming `#![no_std]` FIPS 180-4 SHA-512 / SHA-384 hasher (`128`-byte
 /// blocks, zero heap allocation).
 pub(crate) struct Sha512Hasher {
-    state: [u64; 8],
-    buf: [u8; 128],
+    state: ZeroizingArray<u64, 8>,
+    buf: ZeroizingArray<u8, 128>,
     buf_len: usize,
     total_bytes: u64,
 }
@@ -178,8 +198,8 @@ impl Sha512Hasher {
     #[must_use]
     pub(crate) const fn new_sha512() -> Self {
         Self {
-            state: SHA512_H0,
-            buf: [0u8; 128],
+            state: ZeroizingArray(SHA512_H0),
+            buf: ZeroizingArray([0u8; 128]),
             buf_len: 0,
             total_bytes: 0,
         }
@@ -189,8 +209,8 @@ impl Sha512Hasher {
     #[must_use]
     pub(crate) const fn new_sha384() -> Self {
         Self {
-            state: SHA384_H0,
-            buf: [0u8; 128],
+            state: ZeroizingArray(SHA384_H0),
+            buf: ZeroizingArray([0u8; 128]),
             buf_len: 0,
             total_bytes: 0,
         }
@@ -198,35 +218,38 @@ impl Sha512Hasher {
 
     fn compress(&mut self) -> Result<(), SecureBootError> {
         ensure(self.buf_len == 128, SecureBootError::OutOfBounds)?;
-        let mut sched = [0u64; 16];
-        let (chunks, rem) = self.buf.as_chunks::<8>();
+        let mut sched = ZeroizingArray([0u64; 16]);
+        let (chunks, rem) = self.buf.0.as_chunks::<8>();
         ensure(
             chunks.len() == 16 && rem.is_empty(),
             SecureBootError::OutOfBounds,
         )?;
-        ensure(self.state.len() == 8, SecureBootError::OutOfBounds)?;
-        for (dst, chunk) in sched.iter_mut().zip(chunks.iter()) {
+        ensure(self.state.0.len() == 8, SecureBootError::OutOfBounds)?;
+        for (dst, chunk) in sched.0.iter_mut().zip(chunks.iter()) {
             *dst = u64::from_be_bytes(*chunk);
         }
-        let [mut st0, mut st1, mut st2, mut st3, mut st4, mut st5, mut st6, mut st7] = self.state;
+        let [mut st0, mut st1, mut st2, mut st3, mut st4, mut st5, mut st6, mut st7] = self.state.0;
         for (round, &k_val) in SHA512_K.iter().enumerate() {
             let idx = round & 15;
             if round >= 16 {
                 let w1 = *sched
+                    .0
                     .get((idx + 1) & 15)
                     .ok_or(SecureBootError::OutOfBounds)?;
                 let w9 = *sched
+                    .0
                     .get((idx + 9) & 15)
                     .ok_or(SecureBootError::OutOfBounds)?;
                 let w14 = *sched
+                    .0
                     .get((idx + 14) & 15)
                     .ok_or(SecureBootError::OutOfBounds)?;
                 let s0 = w1.rotate_right(1) ^ w1.rotate_right(8) ^ (w1 >> 7);
                 let s1 = w14.rotate_right(19) ^ w14.rotate_right(61) ^ (w14 >> 6);
-                let slot = sched.get_mut(idx).ok_or(SecureBootError::OutOfBounds)?;
+                let slot = sched.0.get_mut(idx).ok_or(SecureBootError::OutOfBounds)?;
                 *slot = slot.wrapping_add(s0).wrapping_add(w9).wrapping_add(s1);
             }
-            let w_val = *sched.get(idx).ok_or(SecureBootError::OutOfBounds)?;
+            let w_val = *sched.0.get(idx).ok_or(SecureBootError::OutOfBounds)?;
             let big_s1 = st4.rotate_right(14) ^ st4.rotate_right(18) ^ st4.rotate_right(41);
             let ch = (st4 & st5) ^ ((!st4) & st6);
             let t1 = st7
@@ -246,8 +269,8 @@ impl Sha512Hasher {
             st1 = st0;
             st0 = t1.wrapping_add(t2);
         }
-        let delta = [st0, st1, st2, st3, st4, st5, st6, st7];
-        for (word, dv) in self.state.iter_mut().zip(delta.iter()) {
+        let delta = ZeroizingArray([st0, st1, st2, st3, st4, st5, st6, st7]);
+        for (word, dv) in self.state.0.iter_mut().zip(delta.0.iter()) {
             *word = word.wrapping_add(*dv);
         }
         self.buf_len = 0;
@@ -266,6 +289,7 @@ impl Sha512Hasher {
         for &byte in data {
             let slot = self
                 .buf
+                .0
                 .get_mut(self.buf_len)
                 .ok_or(SecureBootError::OutOfBounds)?;
             *slot = byte;
@@ -283,6 +307,7 @@ impl Sha512Hasher {
         let bit_len = u128::from(self.total_bytes) << 3;
         let marker = self
             .buf
+            .0
             .get_mut(self.buf_len)
             .ok_or(SecureBootError::OutOfBounds)?;
         *marker = 0x80;
@@ -290,6 +315,7 @@ impl Sha512Hasher {
         if self.buf_len > 112 {
             let tail = self
                 .buf
+                .0
                 .get_mut(self.buf_len..128)
                 .ok_or(SecureBootError::OutOfBounds)?;
             tail.fill(0);
@@ -299,11 +325,13 @@ impl Sha512Hasher {
         ensure(self.buf_len <= 112, SecureBootError::OutOfBounds)?;
         let pad = self
             .buf
+            .0
             .get_mut(self.buf_len..112)
             .ok_or(SecureBootError::OutOfBounds)?;
         pad.fill(0);
         let len_dst = self
             .buf
+            .0
             .get_mut(112..128)
             .ok_or(SecureBootError::OutOfBounds)?;
         len_dst.copy_from_slice(&bit_len.to_be_bytes());
@@ -318,7 +346,7 @@ impl Sha512Hasher {
         ensure(self.buf_len < 128, SecureBootError::OutOfBounds)?;
         self.pad_and_finish()?;
         let mut out = [0u8; 64];
-        for (idx, &word) in self.state.iter().enumerate() {
+        for (idx, &word) in self.state.0.iter().enumerate() {
             let dst = out
                 .get_mut(idx * 8..idx * 8 + 8)
                 .ok_or(SecureBootError::OutOfBounds)?;
@@ -333,7 +361,7 @@ impl Sha512Hasher {
         ensure(self.buf_len < 128, SecureBootError::OutOfBounds)?;
         self.pad_and_finish()?;
         let mut out = [0u8; 48];
-        for (idx, &word) in self.state.iter().take(6).enumerate() {
+        for (idx, &word) in self.state.0.iter().take(6).enumerate() {
             let dst = out
                 .get_mut(idx * 8..idx * 8 + 8)
                 .ok_or(SecureBootError::OutOfBounds)?;
@@ -406,18 +434,22 @@ fn sub_word(w: u32) -> Result<u32, SecureBootError> {
     Ok(u32::from_be_bytes([b0, b1, b2, b3]))
 }
 
-fn aes256_expand_key(key: &[u8; 32]) -> Result<Aes256RoundKeys, SecureBootError> {
+fn aes256_expand_key(key: &[u8; 32], rks: &mut Aes256RoundKeys) -> Result<(), SecureBootError> {
     ensure(key.len() == 32, SecureBootError::OutOfBounds)?;
-    let mut words = [0u32; 60];
-    let (chunks, _) = key.as_chunks::<4>();
+    let mut words = ZeroizingArray([0u32; 60]);
+    let (chunks, rem) = key.as_chunks::<4>();
+    ensure(
+        chunks.len() == 8 && rem.is_empty(),
+        SecureBootError::OutOfBounds,
+    )?;
     for idx in 0..8 {
         let c = chunks.get(idx).ok_or(SecureBootError::OutOfBounds)?;
-        let slot = words.get_mut(idx).ok_or(SecureBootError::OutOfBounds)?;
+        let slot = words.0.get_mut(idx).ok_or(SecureBootError::OutOfBounds)?;
         *slot = u32::from_be_bytes(*c);
     }
     for idx in 8..60 {
-        let prev = *words.get(idx - 1).ok_or(SecureBootError::OutOfBounds)?;
-        let base = *words.get(idx - 8).ok_or(SecureBootError::OutOfBounds)?;
+        let prev = *words.0.get(idx - 1).ok_or(SecureBootError::OutOfBounds)?;
+        let base = *words.0.get(idx - 8).ok_or(SecureBootError::OutOfBounds)?;
         let temp = if idx % 8 == 0 {
             let r = *RCON.get(idx / 8).ok_or(SecureBootError::OutOfBounds)?;
             sub_word(prev.rotate_left(8))? ^ r
@@ -426,18 +458,18 @@ fn aes256_expand_key(key: &[u8; 32]) -> Result<Aes256RoundKeys, SecureBootError>
         } else {
             prev
         };
-        let slot = words.get_mut(idx).ok_or(SecureBootError::OutOfBounds)?;
+        let slot = words.0.get_mut(idx).ok_or(SecureBootError::OutOfBounds)?;
         *slot = base ^ temp;
     }
-    let mut rks = [[0u32; 4]; 15];
-    for (rk_idx, rk) in rks.iter_mut().enumerate() {
+    for (rk_idx, rk) in rks.0.iter_mut().enumerate() {
         let slice = words
+            .0
             .get(rk_idx * 4..rk_idx * 4 + 4)
             .ok_or(SecureBootError::OutOfBounds)?;
         rk.copy_from_slice(slice);
     }
-    ensure(rks.len() == 15, SecureBootError::OutOfBounds)?;
-    Ok(rks)
+    ensure(rks.0.len() == 15, SecureBootError::OutOfBounds)?;
+    Ok(())
 }
 
 const fn xtime(b: u8) -> u8 {
@@ -463,10 +495,10 @@ fn aes_round_transform(
             .get(usize::from(*b))
             .ok_or(SecureBootError::OutOfBounds)?;
     }
-    let tmp = *state;
+    let tmp = ZeroizingArray(*state);
     let perm: [usize; 16] = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11];
     for (dst_idx, &src_idx) in perm.iter().enumerate() {
-        let src = *tmp.get(src_idx).ok_or(SecureBootError::OutOfBounds)?;
+        let src = *tmp.0.get(src_idx).ok_or(SecureBootError::OutOfBounds)?;
         let dst = state.get_mut(dst_idx).ok_or(SecureBootError::OutOfBounds)?;
         *dst = src;
     }
@@ -492,45 +524,50 @@ fn aes_round_transform(
         }
     }
     for (col, &word) in rk.iter().enumerate() {
-        let kb = word.to_be_bytes();
+        let kb = ZeroizingArray(word.to_be_bytes());
         let dst = state
             .get_mut(col * 4..col * 4 + 4)
             .ok_or(SecureBootError::OutOfBounds)?;
         for idx in 0..4 {
             let d = dst.get_mut(idx).ok_or(SecureBootError::OutOfBounds)?;
-            let k = *kb.get(idx).ok_or(SecureBootError::OutOfBounds)?;
+            let k = *kb.0.get(idx).ok_or(SecureBootError::OutOfBounds)?;
             *d ^= k;
         }
     }
+    ensure(state.len() == 16, SecureBootError::OutOfBounds)?;
     Ok(())
 }
 
 fn aes256_encrypt_block(
     rks: &Aes256RoundKeys,
     block: &[u8; 16],
-) -> Result<[u8; 16], SecureBootError> {
-    ensure(rks.len() == 15, SecureBootError::OutOfBounds)?;
-    let mut state = *block;
-    let rk0 = rks.first().ok_or(SecureBootError::OutOfBounds)?;
+    out: &mut ZeroizingArray<u8, 16>,
+) -> Result<(), SecureBootError> {
+    ensure(rks.0.len() == 15, SecureBootError::OutOfBounds)?;
+    ensure(out.0.len() == 16, SecureBootError::OutOfBounds)?;
+    let mut state = ZeroizingArray(*block);
+    let rk0 = rks.0.first().ok_or(SecureBootError::OutOfBounds)?;
     for (col, &word) in rk0.iter().enumerate() {
-        let kb = word.to_be_bytes();
+        let kb = ZeroizingArray(word.to_be_bytes());
         let dst = state
+            .0
             .get_mut(col * 4..col * 4 + 4)
             .ok_or(SecureBootError::OutOfBounds)?;
         for idx in 0..4 {
             let d = dst.get_mut(idx).ok_or(SecureBootError::OutOfBounds)?;
-            let k = *kb.get(idx).ok_or(SecureBootError::OutOfBounds)?;
+            let k = *kb.0.get(idx).ok_or(SecureBootError::OutOfBounds)?;
             *d ^= k;
         }
     }
     for round in 1..14 {
-        let rk = rks.get(round).ok_or(SecureBootError::OutOfBounds)?;
-        aes_round_transform(&mut state, rk, true)?;
+        let rk = rks.0.get(round).ok_or(SecureBootError::OutOfBounds)?;
+        aes_round_transform(&mut state.0, rk, true)?;
     }
-    let rk14 = rks.get(14).ok_or(SecureBootError::OutOfBounds)?;
-    aes_round_transform(&mut state, rk14, false)?;
-    ensure(state.len() == 16, SecureBootError::OutOfBounds)?;
-    Ok(state)
+    let rk14 = rks.0.get(14).ok_or(SecureBootError::OutOfBounds)?;
+    aes_round_transform(&mut state.0, rk14, false)?;
+    ensure(state.0.len() == 16, SecureBootError::OutOfBounds)?;
+    out.0 = state.0;
+    Ok(())
 }
 
 fn sbv1_feed_block(
@@ -539,24 +576,28 @@ fn sbv1_feed_block(
     hasher: &mut Sha512Hasher,
 ) -> Result<(), SecureBootError> {
     ensure(hasher.buf_len < 128, SecureBootError::OutOfBounds)?;
-    let mut reversed = *block;
-    reversed.reverse();
-    let cipher = aes256_encrypt_block(rks, &reversed)?;
+    ensure(rks.0.len() == 15, SecureBootError::OutOfBounds)?;
+    let mut reversed = ZeroizingArray(*block);
+    reversed.0.reverse();
+    let mut cipher = ZeroizingArray([0u8; 16]);
+    aes256_encrypt_block(rks, &reversed.0, &mut cipher)?;
     // Reverse 16-byte ciphertext then byte-swap each 4-byte word: equivalent
     // to feeding the four 4-byte words of `cipher` in reverse word order.
-    let mut sha_in = [0u8; 16];
+    let mut sha_in = ZeroizingArray([0u8; 16]);
     for word_idx in 0..4 {
         let src_off = (3 - word_idx) * 4;
         let dst_off = word_idx * 4;
         let src = cipher
+            .0
             .get(src_off..src_off + 4)
             .ok_or(SecureBootError::OutOfBounds)?;
         let dst = sha_in
+            .0
             .get_mut(dst_off..dst_off + 4)
             .ok_or(SecureBootError::OutOfBounds)?;
         dst.copy_from_slice(src);
     }
-    hasher.update(&sha_in)?;
+    hasher.update(&sha_in.0)?;
     ensure(hasher.buf_len < 128, SecureBootError::OutOfBounds)?;
     Ok(())
 }
@@ -628,7 +669,9 @@ fn compute_sbv1_digest<F: FlashIo, W: WdtMmio>(
         (8..=MAX_AES_BLOCKS).contains(&padded_blocks) && padded_blocks.is_multiple_of(8),
         SecureBootError::OutOfBounds,
     )?;
-    let rks = aes256_expand_key(key)?;
+    let mut rks = ZeroizingArray([[0u32; 4]; 15]);
+    aes256_expand_key(key, &mut rks)?;
+    ensure(rks.0.len() == 15, SecureBootError::OutOfBounds)?;
     let mut hasher = Sha512Hasher::new_sha512();
     let (iv_chunks, iv_rem) = iv.as_chunks::<16>();
     ensure(
@@ -646,23 +689,77 @@ fn compute_sbv1_digest<F: FlashIo, W: WdtMmio>(
         if block_idx.is_multiple_of(16) {
             rtc_wdt_feed(wdt);
         }
-        let mut blk = [0xFFu8; 16];
+        let mut blk = ZeroizingArray([0xFFu8; 16]);
         let byte_off = block_idx * 16;
         if byte_off < (effective_len as usize) {
             let off = BOOTLOADER_FLASH_OFFSET
                 + u32::try_from(byte_off).map_err(|_| SecureBootError::OutOfBounds)?;
             let read_len = core::cmp::min(16, (effective_len as usize) - byte_off);
             let dst = blk
+                .0
                 .get_mut(..read_len)
                 .ok_or(SecureBootError::OutOfBounds)?;
             flash.read(off, dst)?;
         }
-        sbv1_feed_block(&rks, &blk, &mut hasher)?;
+        sbv1_feed_block(&rks, &blk.0, &mut hasher)?;
         processed += 1;
     }
     ensure(processed == padded_blocks, SecureBootError::OutOfBounds)?;
     let raw_digest = hasher.finalize_sha512()?;
     swap_digest_words(&raw_digest)
+}
+
+fn provision_or_read_sbv1_key<E: EfuseControl, R: RngMmio, W: WdtMmio>(
+    efuse: &mut E,
+    rng: &mut BootloaderRng<'_, R>,
+    wdt: &mut W,
+    key: &mut ZeroizingArray<u8, 32>,
+) -> Result<(), SecureBootError> {
+    let key_len = key.0.len();
+    ensure(key_len == 32, SecureBootError::OutOfBounds)?;
+    if efuse.is_secure_boot_v1_key_burned() {
+        rtc_wdt_feed(wdt);
+        efuse.read_secure_boot_v1_key(&mut key.0)?;
+        rtc_wdt_feed(wdt);
+    } else {
+        rng.fill_random(&mut key.0, |_| {
+            rtc_wdt_feed(wdt);
+        })
+        .map_err(|_| SecureBootError::SignatureInvalid)?;
+        rtc_wdt_feed(wdt);
+        efuse.burn_secure_boot_v1_key(&key.0)?;
+        rtc_wdt_feed(wdt);
+        let mut readback = ZeroizingArray([0u8; 32]);
+        efuse.read_secure_boot_v1_key(&mut readback.0)?;
+        rtc_wdt_feed(wdt);
+        let key_matches = ct_eq_32(&key.0, &readback.0);
+        readback.scrub();
+        drop(readback);
+        ensure(key_matches, SecureBootError::SignatureInvalid)?;
+    }
+    let burned = efuse.is_secure_boot_v1_key_burned();
+    ensure(burned, SecureBootError::SignatureInvalid)?;
+    Ok(())
+}
+
+fn write_and_verify_sbv1_sector0<F: FlashIo, W: WdtMmio>(
+    flash: &mut F,
+    wdt: &mut W,
+    sector0: &[u8; 192],
+) -> Result<(), SecureBootError> {
+    let flash_cap = flash.capacity_bytes();
+    ensure(flash_cap >= 4096, SecureBootError::OutOfBounds)?;
+    rtc_wdt_feed(wdt);
+    flash.write_secboot_v1_digest_sector0(sector0)?;
+    rtc_wdt_feed(wdt);
+    let mut readback = [0u8; 192];
+    flash.read_raw_ciphertext(0, &mut readback)?;
+    rtc_wdt_feed(wdt);
+    ensure(
+        readback == *sector0,
+        SecureBootError::Flash(FlashError::WriteFailed),
+    )?;
+    Ok(())
 }
 
 /// Ensures ESP32 Secure Boot v1 is provisioned in flash sector `0x0` and eFuse.
@@ -673,8 +770,10 @@ fn compute_sbv1_digest<F: FlashIo, W: WdtMmio>(
 ///
 /// # Errors
 ///
-/// Returns [`SecureBootError`] if `bootloader_len` is invalid, RNG/flash/eFuse
-/// operations fail, or sector-0 write fails.
+/// Returns [`SecureBootError::UnsupportedVersion`] if Secure Boot v2 is already
+/// active in eFuse, or another [`SecureBootError`] variant if `bootloader_len`
+/// is invalid, RNG/flash/eFuse operations fail, read-back verification fails,
+/// or sector-0 write fails.
 pub fn ensure_secure_boot_v1_provisioned<F: FlashIo, E: EfuseControl, R: RngMmio, W: WdtMmio>(
     flash: &mut F,
     efuse: &mut E,
@@ -686,39 +785,34 @@ pub fn ensure_secure_boot_v1_provisioned<F: FlashIo, E: EfuseControl, R: RngMmio
         (32..=MAX_SBV1_BOOTLOADER_BYTES).contains(&bootloader_len),
         SecureBootError::OutOfBounds,
     )?;
+    let flash_cap = flash.capacity_bytes();
     ensure(
-        BOOTLOADER_FLASH_OFFSET + bootloader_len <= flash.capacity_bytes(),
+        BOOTLOADER_FLASH_OFFSET + bootloader_len <= flash_cap,
         SecureBootError::OutOfBounds,
     )?;
-    if efuse.read_secure_boot_mode() == SecureBootMode::V1 {
-        return Ok(());
+    match efuse.read_secure_boot_mode() {
+        SecureBootMode::V1 => return Ok(()),
+        SecureBootMode::V2 => return Err(SecureBootError::UnsupportedVersion),
+        SecureBootMode::Disabled => {}
     }
-    let mut key = [0u8; 32];
-    if efuse.is_secure_boot_v1_key_burned() {
-        efuse.read_secure_boot_v1_key(&mut key)?;
-    } else {
-        rng.fill_random(&mut key, |_| {
-            rtc_wdt_feed(wdt);
-        })
-        .map_err(|_| SecureBootError::SignatureInvalid)?;
-        efuse.burn_secure_boot_v1_key(&key)?;
-    }
-    ensure(
-        efuse.is_secure_boot_v1_key_burned(),
-        SecureBootError::SignatureInvalid,
-    )?;
+    let mut key = ZeroizingArray([0u8; 32]);
+    provision_or_read_sbv1_key(efuse, rng, wdt, &mut key)?;
     let mut iv = [0u8; 128];
     rng.fill_random(&mut iv, |_| {
         rtc_wdt_feed(wdt);
     })
     .map_err(|_| SecureBootError::SignatureInvalid)?;
-    let digest = compute_sbv1_digest(flash, wdt, &key, &iv, bootloader_len)?;
+    let digest = compute_sbv1_digest(flash, wdt, &key.0, &iv, bootloader_len)?;
+    drop(key);
     let record = SecureBootV1IvDigest { iv, digest };
     let sector0 = record.to_bytes()?;
-    flash.write_secboot_v1_digest_sector0(&sector0)?;
+    write_and_verify_sbv1_sector0(flash, wdt, &sector0)?;
+    rtc_wdt_feed(wdt);
     efuse.protect_and_enable_secure_boot_v1()?;
+    rtc_wdt_feed(wdt);
+    let final_mode = efuse.read_secure_boot_mode();
     ensure(
-        efuse.read_secure_boot_mode() == SecureBootMode::V1,
+        final_mode == SecureBootMode::V1,
         SecureBootError::SignatureInvalid,
     )?;
     Ok(())
@@ -835,9 +929,125 @@ mod tests {
             0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49,
             0x60, 0x89,
         ];
-        let rks = aes256_expand_key(&key).unwrap();
-        let ct = aes256_encrypt_block(&rks, &pt).unwrap();
-        assert_eq!(ct, expected);
+        let mut rks = ZeroizingArray([[0u32; 4]; 15]);
+        aes256_expand_key(&key, &mut rks).unwrap();
+        let mut ct = ZeroizingArray([0u8; 16]);
+        aes256_encrypt_block(&rks, &pt, &mut ct).unwrap();
+        assert_eq!(ct.0, expected);
+    }
+
+    #[test]
+    fn zeroizing_array_needs_drop_and_scrubs_secrets() {
+        assert!(core::mem::needs_drop::<ZeroizingArray<u8, 32>>());
+        assert!(core::mem::needs_drop::<ZeroizingArray<u32, 60>>());
+        assert!(core::mem::needs_drop::<Aes256RoundKeys>());
+        assert!(core::mem::needs_drop::<ZeroizingArray<u8, 16>>());
+        assert!(core::mem::needs_drop::<Sha512Hasher>());
+
+        let mut key_buf = ZeroizingArray([0xA5u8; 32]);
+        key_buf.scrub();
+        assert_eq!(key_buf.0, [0u8; 32]);
+
+        let mut words_buf = ZeroizingArray([0xDEAD_BEEFu32; 60]);
+        words_buf.scrub();
+        assert_eq!(words_buf.0, [0u32; 60]);
+
+        let mut rks_buf = ZeroizingArray([[0xCAFE_BABEu32; 4]; 15]);
+        rks_buf.scrub();
+        assert_eq!(rks_buf.0, [[0u32; 4]; 15]);
+
+        let mut state_buf = ZeroizingArray([0x5Au8; 16]);
+        state_buf.scrub();
+        assert_eq!(state_buf.0, [0u8; 16]);
+
+        let mut hasher = Sha512Hasher::new_sha512();
+        hasher.update(b"sensitive-sbv1-block").unwrap();
+        hasher.state.scrub();
+        hasher.buf.scrub();
+        assert_eq!(hasher.state.0, [0u64; 8]);
+        assert_eq!(hasher.buf.0, [0u8; 128]);
+    }
+
+    #[test]
+    fn sbv1_provisioning_propagates_early_return_errors_cleanly() {
+        struct FailingEfuse {
+            inner: MockSbv1Efuse,
+            fail_burn: bool,
+            fail_protect: bool,
+        }
+
+        impl EfuseControl for FailingEfuse {
+            fn read_flash_crypt_cnt(&mut self) -> u8 {
+                self.inner.read_flash_crypt_cnt()
+            }
+            fn read_flash_crypt_config(&mut self) -> u8 {
+                self.inner.read_flash_crypt_config()
+            }
+            fn burn_flash_crypt_config(&mut self, config: u8) -> Result<(), FlashError> {
+                self.inner.burn_flash_crypt_config(config)
+            }
+            fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError> {
+                self.inner.burn_flash_crypt_cnt_bit(bit_mask)
+            }
+            fn read_secure_boot_mode(&mut self) -> SecureBootMode {
+                self.inner.read_secure_boot_mode()
+            }
+            fn is_secure_boot_v1_key_burned(&self) -> bool {
+                self.inner.is_secure_boot_v1_key_burned()
+            }
+            fn read_secure_boot_v1_key(&mut self, out: &mut [u8; 32]) -> Result<(), FlashError> {
+                self.inner.read_secure_boot_v1_key(out)
+            }
+            fn burn_secure_boot_v1_key(&mut self, key: &[u8; 32]) -> Result<(), FlashError> {
+                if self.fail_burn {
+                    return Err(FlashError::WriteFailed);
+                }
+                self.inner.burn_secure_boot_v1_key(key)
+            }
+            fn protect_and_enable_secure_boot_v1(&mut self) -> Result<(), FlashError> {
+                if self.fail_protect {
+                    return Err(FlashError::WriteFailed);
+                }
+                self.inner.protect_and_enable_secure_boot_v1()
+            }
+        }
+
+        let mut flash = MockFlash::<16>::new();
+        flash.write_raw(0x1000, &[0xA5; 256]).unwrap();
+        let mut rng_mmio = MockRngMmio::new();
+        let mut rng = BootloaderRng::enable(&mut rng_mmio);
+        let mut wdt = MockWdt;
+
+        let mut efuse_burn_err = FailingEfuse {
+            inner: MockSbv1Efuse::new(),
+            fail_burn: true,
+            fail_protect: false,
+        };
+        assert!(ensure_secure_boot_v1_provisioned(
+            &mut flash,
+            &mut efuse_burn_err,
+            &mut rng,
+            &mut wdt,
+            256
+        )
+        .is_err());
+        assert!(!efuse_burn_err.inner.abs_done_0_burned);
+
+        let mut efuse_protect_err = FailingEfuse {
+            inner: MockSbv1Efuse::new(),
+            fail_burn: false,
+            fail_protect: true,
+        };
+        assert!(ensure_secure_boot_v1_provisioned(
+            &mut flash,
+            &mut efuse_protect_err,
+            &mut rng,
+            &mut wdt,
+            256
+        )
+        .is_err());
+        assert!(!efuse_protect_err.inner.abs_done_0_burned);
+        assert_eq!(efuse_protect_err.inner.mode, SecureBootMode::Disabled);
     }
 
     #[test]
@@ -869,6 +1079,57 @@ mod tests {
         assert_eq!(efuse.blk2_burn_count, 1);
         assert_eq!(efuse.blk2_key, saved_key);
         assert!(efuse.abs_done_0_burned);
+    }
+
+    #[test]
+    fn sbv1_rejects_active_sbv2_without_mutating_flash_or_efuse() {
+        let mut flash = MockFlash::<16>::new();
+        let sentinel_sector0 = [0x5Au8; 192];
+        flash.write_raw(0, &sentinel_sector0).unwrap();
+        flash.write_raw(0x1000, &[0xA5; 256]).unwrap();
+
+        let v2_digest = [0xEEu8; 32];
+        let mut efuse = MockSbv1Efuse {
+            mode: SecureBootMode::V2,
+            blk2_key: v2_digest,
+            blk2_burned: true,
+            blk2_burn_count: 0,
+            abs_done_0_burned: false,
+        };
+        let mut rng_mmio = MockRngMmio::new();
+        let mut rng = BootloaderRng::enable(&mut rng_mmio);
+        let mut wdt = MockWdt;
+
+        let err =
+            ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256)
+                .unwrap_err();
+        assert_eq!(err, SecureBootError::UnsupportedVersion);
+        assert_eq!(efuse.mode, SecureBootMode::V2);
+        assert_eq!(efuse.blk2_key, v2_digest);
+        assert_eq!(efuse.blk2_burn_count, 0);
+        assert!(!efuse.abs_done_0_burned);
+
+        let mut sector0_after = [0u8; 192];
+        flash.read(0, &mut sector0_after).unwrap();
+        assert_eq!(sector0_after, sentinel_sector0);
+
+        // Also reject V2 when BLK2 is not marked burned so no key burn occurs.
+        efuse.blk2_burned = false;
+        let err_unburned =
+            ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256)
+                .unwrap_err();
+        assert_eq!(err_unburned, SecureBootError::UnsupportedVersion);
+        assert!(!efuse.blk2_burned);
+        assert_eq!(efuse.blk2_burn_count, 0);
+        assert!(!efuse.abs_done_0_burned);
+
+        // Existing V1 mode returns Ok without mutating flash or eFuse.
+        efuse.mode = SecureBootMode::V1;
+        ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256).unwrap();
+        assert_eq!(efuse.blk2_burn_count, 0);
+        assert!(!efuse.abs_done_0_burned);
+        flash.read(0, &mut sector0_after).unwrap();
+        assert_eq!(sector0_after, sentinel_sector0);
     }
 
     #[test]
@@ -932,5 +1193,140 @@ mod tests {
         let stripped = compute_sbv1_digest(&mut flash, &mut wdt, &key, &iv, 160).unwrap();
         let exact = compute_sbv1_digest(&mut flash, &mut wdt, &key, &iv, 128).unwrap();
         assert_eq!(stripped, exact);
+    }
+
+    #[test]
+    fn sbv1_rejects_partial_blk2_burn_before_sector0_or_abs_done_0() {
+        struct PartialBlk2Efuse {
+            inner: MockSbv1Efuse,
+        }
+
+        impl EfuseControl for PartialBlk2Efuse {
+            fn read_flash_crypt_cnt(&mut self) -> u8 {
+                self.inner.read_flash_crypt_cnt()
+            }
+            fn read_flash_crypt_config(&mut self) -> u8 {
+                self.inner.read_flash_crypt_config()
+            }
+            fn burn_flash_crypt_config(&mut self, config: u8) -> Result<(), FlashError> {
+                self.inner.burn_flash_crypt_config(config)
+            }
+            fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError> {
+                self.inner.burn_flash_crypt_cnt_bit(bit_mask)
+            }
+            fn read_secure_boot_mode(&mut self) -> SecureBootMode {
+                self.inner.read_secure_boot_mode()
+            }
+            fn is_secure_boot_v1_key_burned(&self) -> bool {
+                self.inner.is_secure_boot_v1_key_burned()
+            }
+            fn read_secure_boot_v1_key(&mut self, out: &mut [u8; 32]) -> Result<(), FlashError> {
+                self.inner.read_secure_boot_v1_key(out)
+            }
+            fn burn_secure_boot_v1_key(&mut self, key: &[u8; 32]) -> Result<(), FlashError> {
+                // Simulate partial BLK2 burn: only first word burned, rest remain 0.
+                self.inner.blk2_key[..4].copy_from_slice(&key[..4]);
+                self.inner.blk2_key[31] ^= 0x01;
+                self.inner.blk2_burned = true;
+                self.inner.blk2_burn_count += 1;
+                Ok(())
+            }
+            fn protect_and_enable_secure_boot_v1(&mut self) -> Result<(), FlashError> {
+                self.inner.protect_and_enable_secure_boot_v1()
+            }
+        }
+
+        let mut flash = MockFlash::<16>::new();
+        let sentinel_sector0 = [0xAAu8; 192];
+        flash.write_raw(0, &sentinel_sector0).unwrap();
+        flash.write_raw(0x1000, &[0xA5; 256]).unwrap();
+
+        let mut efuse = PartialBlk2Efuse {
+            inner: MockSbv1Efuse::new(),
+        };
+        let mut rng_mmio = MockRngMmio::new();
+        let mut rng = BootloaderRng::enable(&mut rng_mmio);
+        let mut wdt = MockWdt;
+
+        let err =
+            ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256)
+                .unwrap_err();
+        assert_eq!(err, SecureBootError::SignatureInvalid);
+        assert!(!efuse.inner.abs_done_0_burned);
+        assert_eq!(efuse.inner.mode, SecureBootMode::Disabled);
+
+        let mut sector0_after = [0u8; 192];
+        flash.read(0, &mut sector0_after).unwrap();
+        assert_eq!(sector0_after, sentinel_sector0);
+    }
+
+    #[test]
+    fn sbv1_rejects_corrupted_sector0_readback_without_burning_abs_done_0() {
+        struct CorruptingSector0Flash {
+            inner: MockFlash<16>,
+        }
+
+        impl FlashIo for CorruptingSector0Flash {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                self.inner.read(offset, buf)
+            }
+            fn read_raw_ciphertext(
+                &mut self,
+                offset: u32,
+                buf: &mut [u8],
+            ) -> Result<(), FlashError> {
+                self.inner.read_raw_ciphertext(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+            fn write_secboot_v1_digest_sector0(
+                &mut self,
+                data: &[u8; 192],
+            ) -> Result<(), FlashError> {
+                let mut corrupted = *data;
+                corrupted[191] ^= 0xFF;
+                self.inner.write_secboot_v1_digest_sector0(&corrupted)
+            }
+        }
+
+        struct CountingWdt {
+            feeds: usize,
+        }
+
+        impl WdtMmio for CountingWdt {
+            fn read_u32(&self, _reg: WdtReg) -> u32 {
+                0
+            }
+            fn write_u32(&mut self, reg: WdtReg, _val: u32) {
+                if reg == WdtReg::RtcCntlWdtFeed {
+                    self.feeds += 1;
+                }
+            }
+        }
+
+        let mut flash = CorruptingSector0Flash {
+            inner: MockFlash::<16>::new(),
+        };
+        flash.inner.write_raw(0x1000, &[0xA5; 256]).unwrap();
+
+        let mut efuse = MockSbv1Efuse::new();
+        let mut rng_mmio = MockRngMmio::new();
+        let mut rng = BootloaderRng::enable(&mut rng_mmio);
+        let mut wdt = CountingWdt { feeds: 0 };
+
+        let err =
+            ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256)
+                .unwrap_err();
+        assert_eq!(err, SecureBootError::Flash(FlashError::WriteFailed));
+        assert!(!efuse.abs_done_0_burned);
+        assert_eq!(efuse.mode, SecureBootMode::Disabled);
+        assert!(wdt.feeds >= 5);
     }
 }

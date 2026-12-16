@@ -47,7 +47,9 @@ fn read_tx_mpdu(ctrl: &WifiController<Esp32Chip, MockWifiMmioBus>) -> &[u8] {
     let frame_len = ctrl.tx_slot().desc().payload_len() as usize;
     assert!(frame_len >= 4, "TX DMA frame must include 4-byte FCS");
     let mpdu_len = frame_len - 4;
-    &ctrl.tx_slot().buffer_slice()[..mpdu_len]
+    let buf = ctrl.tx_slot().try_buffer_slice();
+    assert!(buf.is_some(), "tx slot reclaimed");
+    &buf.unwrap_or(&[])[..mpdu_len]
 }
 
 fn build_beacon_with_tim(
@@ -166,7 +168,8 @@ fn build_eapol_m3(
     kde_off += 24;
     plain[kde_off] = 0xDD;
     let mut wrapped = [0u8; 56];
-    aes_wrap(&ptk.kek, &plain, &mut wrapped).expect("AES key wrap");
+    let res = aes_wrap(&ptk.kek, &plain, &mut wrapped);
+    assert!(res.is_ok(), "AES key wrap: {res:?}");
 
     let total = 99 + wrapped.len();
     let mut eapol = [0u8; 160];
@@ -210,8 +213,9 @@ fn wrap_fromds_ccmp_more_data(
     llc[8..pt_len].copy_from_slice(ip_payload);
 
     let mut out = [0u8; 256];
-    let len =
-        ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out).expect("CCMP encrypt");
+    let len_res = ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out);
+    assert!(len_res.is_ok(), "CCMP encrypt: {len_res:?}");
+    let len = len_res.unwrap_or(0);
     (out, len)
 }
 
@@ -220,10 +224,11 @@ fn associate_wpa2_sta(
     now: &mut u64,
 ) -> (Ptk, [u8; 16], [u8; 32], usize) {
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac_sha1(b"supersecretpsk", SSID, 4096, &mut pmk).expect("PMK");
+    let pmk_res = pbkdf2_hmac_sha1(b"supersecretpsk", SSID, 4096, &mut pmk);
+    assert!(pmk_res.is_ok(), "PMK: {pmk_res:?}");
 
     let mut ap_rsn = [0u8; 32];
-    let ap_rsn_len = gen_wpa_ie(
+    let ap_rsn_res = gen_wpa_ie(
         WPA_PROTO_RSN,
         WPA_CIPHER_CCMP,
         WPA_CIPHER_CCMP,
@@ -231,48 +236,74 @@ fn associate_wpa2_sta(
         0,
         0,
         &mut ap_rsn,
-    )
-    .expect("RSN IE");
+    );
+    assert!(ap_rsn_res.is_ok(), "RSN IE: {ap_rsn_res:?}");
+    let ap_rsn_len = ap_rsn_res.unwrap_or(0);
 
-    let cfg = StaConnectConfig::from_slices(SSID, b"supersecretpsk", None, -90).expect("cfg");
-    ctrl.connect(cfg, *now).expect("start connect");
+    let cfg = match StaConnectConfig::from_slices(SSID, b"supersecretpsk", None, -90) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let msg = format!("cfg: {e:?}");
+            assert!(msg.is_empty(), "{msg}");
+            loop {
+                std::thread::yield_now();
+            }
+        }
+    };
+    let conn_res = ctrl.connect(cfg, *now);
+    assert!(conn_res.is_ok(), "start connect: {conn_res:?}");
 
     let (bcn, bcn_len) =
         build_beacon_with_tim(AP_BSSID, SSID, 1, &ap_rsn[..ap_rsn_len], 0, 100, None);
     for step in 0..15 {
         if step == 0 {
-            ctrl.push_mock_rx_mpdu(&bcn[..bcn_len], -50)
-                .expect("beacon");
+            let bcn_res = ctrl.push_mock_rx_mpdu(&bcn[..bcn_len], -50);
+            assert!(bcn_res.is_ok(), "beacon: {bcn_res:?}");
         }
         *now += 150;
-        ctrl.poll(*now).expect("scan poll");
+        let scan_res = ctrl.poll(*now);
+        assert!(scan_res.is_ok(), "scan poll: {scan_res:?}");
         if ctrl.state() == StaState::AuthWait {
             break;
         }
     }
     assert_eq!(ctrl.state(), StaState::AuthWait);
 
-    ctrl.push_mock_rx_mpdu(&build_auth_resp(AP_BSSID, STA_MAC), -50)
-        .expect("auth resp");
-    ctrl.poll(*now).expect("poll auth");
+    let auth_rx_res = ctrl.push_mock_rx_mpdu(&build_auth_resp(AP_BSSID, STA_MAC), -50);
+    assert!(auth_rx_res.is_ok(), "auth resp: {auth_rx_res:?}");
+    let auth_poll_res = ctrl.poll(*now);
+    assert!(auth_poll_res.is_ok(), "poll auth: {auth_poll_res:?}");
     assert_eq!(ctrl.state(), StaState::AssocWait);
 
-    ctrl.push_mock_rx_mpdu(&build_assoc_resp(AP_BSSID, STA_MAC, 1), -50)
-        .expect("assoc resp");
-    ctrl.poll(*now).expect("poll assoc");
+    let assoc_rx_res = ctrl.push_mock_rx_mpdu(&build_assoc_resp(AP_BSSID, STA_MAC, 1), -50);
+    assert!(assoc_rx_res.is_ok(), "assoc resp: {assoc_rx_res:?}");
+    let assoc_poll_res = ctrl.poll(*now);
+    assert!(assoc_poll_res.is_ok(), "poll assoc: {assoc_poll_res:?}");
     assert_eq!(ctrl.state(), StaState::FourWayWait);
 
     let anonce = [0xAAu8; 32];
     let (m1, m1_len) = build_eapol_m1(&anonce, 1);
     let (m1_mpdu, m1_mpdu_len) = wrap_fromds_eapol(AP_BSSID, STA_MAC, 1, &m1[..m1_len]);
-    ctrl.push_mock_rx_mpdu(&m1_mpdu[..m1_mpdu_len], -50)
-        .expect("M1");
+    let m1_rx_res = ctrl.push_mock_rx_mpdu(&m1_mpdu[..m1_mpdu_len], -50);
+    assert!(m1_rx_res.is_ok(), "M1: {m1_rx_res:?}");
     *now += 10;
-    ctrl.poll(*now).expect("poll M1");
+    let m1_poll_res = ctrl.poll(*now);
+    assert!(m1_poll_res.is_ok(), "poll M1: {m1_poll_res:?}");
 
     let m2_mpdu = read_tx_mpdu(ctrl);
-    let m2_parsed = parse_80211_header(m2_mpdu).expect("parse M2");
-    let snonce: [u8; 32] = m2_parsed.payload[25..57].try_into().expect("snonce");
+    let m2_parsed = match parse_80211_header(m2_mpdu) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = format!("parse M2: {e:?}");
+            assert!(msg.is_empty(), "{msg}");
+            loop {
+                std::thread::yield_now();
+            }
+        }
+    };
+    let snonce_res: Result<[u8; 32], _> = m2_parsed.payload[25..57].try_into();
+    assert!(snonce_res.is_ok(), "snonce: {snonce_res:?}");
+    let snonce = snonce_res.unwrap_or([0u8; 32]);
     let ptk = wpa_pmk_to_ptk(
         &pmk,
         b"Pairwise key expansion",
@@ -286,10 +317,11 @@ fn associate_wpa2_sta(
     let gtk = [0x55u8; 16];
     let (m3, m3_len) = build_eapol_m3(&anonce, 2, &ap_rsn[..ap_rsn_len], &gtk, 1, &ptk);
     let (m3_mpdu, m3_mpdu_len) = wrap_fromds_eapol(AP_BSSID, STA_MAC, 2, &m3[..m3_len]);
-    ctrl.push_mock_rx_mpdu(&m3_mpdu[..m3_mpdu_len], -50)
-        .expect("M3");
+    let m3_rx_res = ctrl.push_mock_rx_mpdu(&m3_mpdu[..m3_mpdu_len], -50);
+    assert!(m3_rx_res.is_ok(), "M3: {m3_rx_res:?}");
     *now += 10;
-    ctrl.poll(*now).expect("poll M3");
+    let m3_poll_res = ctrl.poll(*now);
+    assert!(m3_poll_res.is_ok(), "poll M3: {m3_poll_res:?}");
     assert_eq!(ctrl.state(), StaState::Connected);
 
     (ptk, gtk, ap_rsn, ap_rsn_len)
@@ -297,7 +329,9 @@ fn associate_wpa2_sta(
 
 #[test]
 fn modem_sleep_minimum_null_data_pm1_tbtt_wake_dtim_bcast_and_ps_poll() {
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("lock host phy");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 
@@ -307,12 +341,12 @@ fn modem_sleep_minimum_null_data_pm1_tbtt_wake_dtim_bcast_and_ps_poll() {
     bus.auto_tx_status = 0;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
     let ctrl = &mut *ctrl_box;
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
 
@@ -514,7 +548,9 @@ fn modem_sleep_minimum_null_data_pm1_tbtt_wake_dtim_bcast_and_ps_poll() {
 
 #[test]
 fn modem_sleep_maximum_listen_interval_and_uapsd_trigger() {
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("lock host phy");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 
@@ -524,12 +560,12 @@ fn modem_sleep_maximum_listen_interval_and_uapsd_trigger() {
     bus.auto_tx_status = 0;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
     let ctrl = &mut *ctrl_box;
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
 
@@ -635,6 +671,11 @@ fn build_ap_assoc_req_rsn(
     buf[24..26].copy_from_slice(&0x0411u16.to_le_bytes());
     buf[26..28].copy_from_slice(&10u16.to_le_bytes());
     let mut pos = 28;
+    assert!(ssid.len() <= 32, "SSID exceeds 32-byte 802.11 maximum");
+    assert!(
+        pos + 2 + ssid.len() + rsn_ie.len() <= buf.len(),
+        "assoc req frame exceeds buffer"
+    );
     buf[pos] = 0x00;
     buf[pos + 1] = ssid.len() as u8;
     buf[pos + 2..pos + 2 + ssid.len()].copy_from_slice(ssid);
@@ -653,6 +694,10 @@ fn build_tods_eapol(bssid: [u8; 6], sta: [u8; 6], seq: u16, eapol: &[u8]) -> ([u
     buf[16..22].copy_from_slice(&bssid);
     buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
     buf[24..32].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]);
+    assert!(
+        32 + eapol.len() <= buf.len(),
+        "EAPOL frame exceeds 256-byte buffer"
+    );
     let total = 32 + eapol.len();
     buf[32..total].copy_from_slice(eapol);
     (buf, total)
@@ -667,6 +712,23 @@ fn build_null_data_pm(bssid: [u8; 6], sta: [u8; 6], seq: u16, pm: bool) -> [u8; 
     buf[16..22].copy_from_slice(&bssid);
     buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
     buf
+}
+
+fn build_ccmp_null_data_pm(
+    bssid: [u8; 6],
+    sta: [u8; 6],
+    seq: u16,
+    pm: bool,
+    tk: &[u8; 16],
+    pn: u64,
+) -> ([u8; 64], usize) {
+    let mut hdr = build_null_data_pm(bssid, sta, seq, pm);
+    hdr[1] |= 0x40;
+    let mut out = [0u8; 64];
+    let len_res = ccmp_encrypt_mpdu(tk, 0, pn, &hdr, &[], &mut out);
+    assert!(len_res.is_ok(), "CCMP encrypt null data: {len_res:?}");
+    let len = len_res.unwrap_or(0);
+    (out, len)
 }
 
 fn build_eth_frame_bytes(
@@ -698,7 +760,8 @@ fn build_phone_eapol_m2_and_ptk(
     let snonce = [0x33u8; 32];
 
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac_sha1(SOFTAP_PASS, SSID, 4096, &mut pmk).expect("PMK");
+    let pmk_res = pbkdf2_hmac_sha1(SOFTAP_PASS, SSID, 4096, &mut pmk);
+    assert!(pmk_res.is_ok(), "PMK: {pmk_res:?}");
     let ptk = wpa_pmk_to_ptk(
         &pmk,
         b"Pairwise key expansion",
@@ -773,7 +836,7 @@ fn softap_client_power_save_e2e() {
     let mut ctrl_storage = Box::new(WifiController::new(bus));
     let ctrl = &mut *ctrl_storage;
     // SAFETY: `ctrl` lives inside `ctrl_storage` on the heap for the entire test and is not moved.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
 
@@ -824,9 +887,10 @@ fn softap_client_power_save_e2e() {
     now += 5;
     ctrl.poll(now).expect("poll m4");
 
-    // Phone enters power-save sleep via Null-Data (PM=1).
-    let null_pm1 = build_null_data_pm(AP_BSSID, PHONE_MAC, 5, true);
-    ctrl.push_mock_rx_mpdu(&null_pm1, -40)
+    // Phone enters power-save sleep via CCMP-encrypted Null-Data (PM=1).
+    let (null_pm1, null_pm1_len) =
+        build_ccmp_null_data_pm(AP_BSSID, PHONE_MAC, 5, true, &ptk.tk, 1);
+    ctrl.push_mock_rx_mpdu(&null_pm1[..null_pm1_len], -40)
         .expect("push null pm=1");
     now += 5;
     ctrl.poll(now).expect("poll null pm=1");
@@ -873,7 +937,8 @@ fn softap_client_power_save_e2e() {
     );
     assert_eq!(tim_ie[5], 0x02, "TIM PVB must set AID 1 bit (0x02)");
 
-    // First PS-Poll releases frame 1 with More Data = 1.
+    // Under `compact` (`AP_PS_QUEUE_CAP == 1`), one unicast frame is buffered
+    // (`More Data = 0`); otherwise two frames are buffered (`More Data = 1` then `0`).
     let mut ps_poll = [0u8; 16];
     let ps_len =
         esp32_cam_wifi_mac::frames_80211::build_ps_poll(&mut ps_poll, AP_BSSID, PHONE_MAC, 1)
@@ -885,23 +950,30 @@ fn softap_client_power_save_e2e() {
     let tx1 = read_tx_mpdu(ctrl);
     let hdr1 = parse_80211_header(tx1).expect("parse tx1");
     assert_eq!(hdr1.addr1, PHONE_MAC);
-    assert!(
-        hdr1.more_data,
-        "first PS-Poll frame must have More Data = 1"
-    );
+    if cfg!(feature = "compact") {
+        assert!(
+            !hdr1.more_data,
+            "compact 1-slot PS-Poll frame must have More Data = 0"
+        );
+    } else {
+        assert!(
+            hdr1.more_data,
+            "first PS-Poll frame must have More Data = 1"
+        );
 
-    // Second PS-Poll releases frame 2 with More Data = 0.
-    ctrl.push_mock_rx_mpdu(&ps_poll[..ps_len], -40)
-        .expect("push ps-poll 2");
-    now += 5;
-    ctrl.poll(now).expect("poll ps-poll 2");
-    let tx2 = read_tx_mpdu(ctrl);
-    let hdr2 = parse_80211_header(tx2).expect("parse tx2");
-    assert_eq!(hdr2.addr1, PHONE_MAC);
-    assert!(
-        !hdr2.more_data,
-        "second PS-Poll frame must have More Data = 0"
-    );
+        // Second PS-Poll releases frame 2 with More Data = 0.
+        ctrl.push_mock_rx_mpdu(&ps_poll[..ps_len], -40)
+            .expect("push ps-poll 2");
+        now += 5;
+        ctrl.poll(now).expect("poll ps-poll 2");
+        let tx2 = read_tx_mpdu(ctrl);
+        let hdr2 = parse_80211_header(tx2).expect("parse tx2");
+        assert_eq!(hdr2.addr1, PHONE_MAC);
+        assert!(
+            !hdr2.more_data,
+            "second PS-Poll frame must have More Data = 0"
+        );
+    }
 
     // DTIM (dtim_count == 0) releases the ARP broadcast right after the beacon.
     now += 100;
@@ -941,11 +1013,12 @@ fn softap_client_power_save_dtim_beacon_and_arp_sequence() {
     let mut ap = esp32_cam_wifi_mac::ApMacCore::new(cfg).expect("ApMacCore::new");
     let mut sink = RecordingSink { frames: Vec::new() };
     ap.poll_tick(0, &mut sink);
-    ap.install_authorized_client_for_test(PHONE_MAC, [0x11u8; 16], &mut sink);
+    let tk = [0x11u8; 16];
+    let _ = ap.install_authorized_client_for_test(PHONE_MAC, tk, &mut sink);
 
     let mut discard = [0u8; 128];
-    let null_pm1 = build_null_data_pm(AP_BSSID, PHONE_MAC, 1, true);
-    ap.handle_rx_mpdu(&null_pm1, 20, &mut sink, &mut discard);
+    let (null_pm1, null_pm1_len) = build_ccmp_null_data_pm(AP_BSSID, PHONE_MAC, 1, true, &tk, 1);
+    let _ = ap.handle_rx_mpdu(&null_pm1[..null_pm1_len], 20, &mut sink, &mut discard);
 
     let (arp, arp_len) = build_eth_frame_bytes([0xFF; 6], AP_BSSID, 0x0806, b"arp-bcast");
     sink.frames.clear();
@@ -973,7 +1046,9 @@ fn softap_client_power_save_dtim_beacon_and_arp_sequence() {
 
 #[test]
 fn roam_80211d_country_ie_jp_adopts_ch_1_to_14() {
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 
@@ -983,12 +1058,12 @@ fn roam_80211d_country_ie_jp_adopts_ch_1_to_14() {
     bus.auto_tx_status = 0;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
     let ctrl = &mut *ctrl_box;
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
 
@@ -1022,7 +1097,9 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     use esp32_cam_wpa2::ft::{derive_pmk_r0, derive_pmk_r1, derive_ptk_ft};
     use esp32_cam_wpa2::ie::{WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE};
 
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 
@@ -1032,12 +1109,12 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     bus.auto_tx_status = 0;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
     let ctrl = &mut *ctrl_box;
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
 
@@ -1141,7 +1218,7 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     assert_eq!(ctrl.state(), StaState::Connected);
 
     // Seed FT R0KH-ID for mobility domain, then inject 802.11v BTM Request -> AP2 (ch 6).
-    ctrl.set_ft_r0kh_id(r0kh_id);
+    ctrl.set_ft_r0kh_id(r0kh_id).expect("set_ft_r0kh_id");
     let mut btm_req = [0u8; 64];
     btm_req[0] = 0xD0;
     btm_req[4..10].copy_from_slice(&STA_MAC);
@@ -1432,7 +1509,9 @@ fn roam_80211r_ft_rejects_unauthenticated_reassoc_resp() {
     use esp32_cam_wpa2::crypto::aes::omac1_aes_128;
     use esp32_cam_wpa2::ie::WPA_KEY_MGMT_FT_PSK;
 
-    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     host_mock_reset();
     host_mock_set_phy_enabled(true);
 
@@ -1442,12 +1521,12 @@ fn roam_80211r_ft_rejects_unauthenticated_reassoc_resp() {
     bus.auto_tx_status = 0;
 
     let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
-    WifiController::init_in_place(&mut boxed, bus);
+    let _ = WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
     let ctrl = &mut *ctrl_box;
     // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
-    unsafe { Pin::new_unchecked(&mut *ctrl) }
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
 
@@ -1534,7 +1613,7 @@ fn roam_80211r_ft_rejects_unauthenticated_reassoc_resp() {
     ctrl.poll(now).expect("poll M3");
     assert_eq!(ctrl.state(), StaState::Connected);
 
-    ctrl.set_ft_r0kh_id(r0kh_id);
+    ctrl.set_ft_r0kh_id(r0kh_id).expect("set_ft_r0kh_id");
     let mut btm_req = [0u8; 46];
     btm_req[0] = 0xD0;
     btm_req[4..10].copy_from_slice(&STA_MAC);

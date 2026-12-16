@@ -9,8 +9,11 @@ use crate::crypto::aes::{aes_wrap, omac1_aes_128};
 use crate::crypto::hash::{
     ct_eq, hmac_sha1_vector, hmac_sha256_vector, sha256_vector, zeroize_bytes,
 };
+#[cfg(test)]
+use crate::ie::WPA_CIPHER_CCMP;
 use crate::ie::{
-    parse_rsn_ie, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
+    parse_rsn_ie, WPA_CIPHER_AES_128_CMAC, WPA_CIPHER_AES_GMAC_128, WPA_CIPHER_AES_GMAC_256,
+    WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
 };
 
 /// ESP32 hardware TRNG data register address (`RNG_DATA_REG`).
@@ -175,6 +178,11 @@ impl CsprngSource for HardwareTrng {
             out[idx..idx + take].copy_from_slice(&block.0[..take]);
             idx += take;
         }
+        assert_eq!(
+            idx,
+            out.len(),
+            "HardwareTrng::fill_bytes exceeds 4096-byte maximum"
+        );
     }
 }
 
@@ -218,6 +226,11 @@ impl CsprngSource for DeterministicCsprng {
             out[idx..idx + take].copy_from_slice(&block.0[..take]);
             idx += take;
         }
+        assert_eq!(
+            idx,
+            out.len(),
+            "HardwareTrng::fill_bytes exceeds 4096-byte maximum"
+        );
     }
 }
 
@@ -320,13 +333,13 @@ pub fn validate_msg2_rsn_ie(
     if parsed.key_mgmt != expected_akm {
         return Err(AuthRejectReason::RsnDowngrade);
     }
-    if (parsed.pairwise_cipher & expected_pairwise) == 0 {
+    if (parsed.pairwise_cipher & expected_pairwise) == 0
+        || (parsed.pairwise_cipher & !expected_pairwise) != 0
+        || parsed.pairwise_cipher.count_ones() != 1
+    {
         return Err(AuthRejectReason::RsnDowngrade);
     }
     if parsed.group_cipher != expected_group {
-        return Err(AuthRejectReason::RsnDowngrade);
-    }
-    if expected_pairwise == WPA_CIPHER_CCMP && parsed.pairwise_cipher != WPA_CIPHER_CCMP {
         return Err(AuthRejectReason::RsnDowngrade);
     }
     let mfpc = (parsed.capabilities & RSN_CAP_MFPC) != 0;
@@ -335,38 +348,68 @@ pub fn validate_msg2_rsn_ie(
     if mfpr && !mfpc {
         return Err(AuthRejectReason::RsnDowngrade);
     }
-    if require_pmf && !mfpc {
-        return Err(AuthRejectReason::RsnDowngrade);
+    if require_pmf {
+        if !mfpc {
+            return Err(AuthRejectReason::RsnDowngrade);
+        }
+        if parsed.mgmt_group_cipher != 0
+            && !matches!(
+                parsed.mgmt_group_cipher,
+                WPA_CIPHER_AES_128_CMAC | WPA_CIPHER_AES_GMAC_128 | WPA_CIPHER_AES_GMAC_256
+            )
+        {
+            return Err(AuthRejectReason::RsnDowngrade);
+        }
     }
     Ok(())
 }
 
+/// Key material and optional IGTK parameters for building a Group Key M1 frame.
+pub struct GroupM1Params<'a> {
+    pub gtk_key_id: u8,
+    pub gtk: &'a [u8; 16],
+    pub key_rsc: [u8; 8],
+    pub igtk: Option<(u16, [u8; 6], &'a [u8; 16])>,
+    pub kck: &'a [u8; 16],
+    pub kek: &'a [u8; 16],
+}
+
 /// Builds an EAPOL-Key Group Key Handshake Message 1 (`GM1`) frame into `out`
-/// using AKM-aware MIC selection for `kver == 0` (AES-128-CMAC for SAE,
-/// HMAC-SHA256-128 for OWE).
-#[allow(clippy::too_many_arguments)]
-pub fn build_group_m1_for_akm(
+/// with explicit AKM, Key RSC, and optional IGTK KDE `(igtk_key_id, ipn, igtk)`.
+pub fn build_group_m1_for_akm_with_rsc_igtk(
     kver: u16,
     key_mgmt: u32,
     replay_counter: u64,
-    gtk_key_id: u8,
-    gtk: &[u8; 16],
-    kck: &[u8; 16],
-    kek: &[u8; 16],
+    params: &GroupM1Params<'_>,
     out: &mut [u8],
 ) -> Result<usize, AuthRejectReason> {
+    let gtk_key_id = params.gtk_key_id;
+    let gtk = params.gtk;
+    let key_rsc = params.key_rsc;
+    let igtk = params.igtk;
+    let kck = params.kck;
+    let kek = params.kek;
     if !matches!(kver, 0 | 2 | 3) || !matches!(gtk_key_id, 1 | 2) {
         return Err(AuthRejectReason::InvalidKeyInfo);
     }
+    if let Some((igtk_key_id, _, _)) = igtk {
+        if !matches!(igtk_key_id, 4 | 5) {
+            return Err(AuthRejectReason::InvalidKeyInfo);
+        }
+    }
 
-    let wrapped_len = 32usize;
+    let (plain_len, wrapped_len) = if igtk.is_some() {
+        (56usize, 64usize)
+    } else {
+        (24usize, 32usize)
+    };
     let total_eapol = 99 + wrapped_len;
     if out.len() < total_eapol {
         return Err(AuthRejectReason::BufferTooSmall);
     }
 
     // GTK KDE: 0xDD, len=22, OUI=00:0F:AC, type=0x01, key_id|tx=0, res=0, GTK(16).
-    let mut kd_plain = ZeroizeBuf::<24>::new();
+    let mut kd_plain = ZeroizeBuf::<56>::new();
     kd_plain.0[0] = 0xDD;
     kd_plain.0[1] = 22;
     kd_plain.0[2..6].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x01]);
@@ -374,8 +417,27 @@ pub fn build_group_m1_for_akm(
     kd_plain.0[7] = 0x00;
     kd_plain.0[8..24].copy_from_slice(gtk);
 
-    let mut kd_wrapped = [0u8; 32];
-    if aes_wrap(kek, &kd_plain.0, &mut kd_wrapped).is_err() {
+    if let Some((igtk_key_id, ipn, igtk_key)) = igtk {
+        // IGTK KDE: 0xDD, len=28, OUI=00:0F:AC, type=0x09, key_id(2 LE), IPN(6), IGTK(16).
+        kd_plain.0[24] = 0xDD;
+        kd_plain.0[25] = 28;
+        kd_plain.0[26..30].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x09]);
+        kd_plain.0[30..32].copy_from_slice(&igtk_key_id.to_le_bytes());
+        kd_plain.0[32..38].copy_from_slice(&ipn);
+        kd_plain.0[38..54].copy_from_slice(igtk_key);
+        // IEEE 802.11 Key Data padding to 8-octet boundary.
+        kd_plain.0[54] = 0xDD;
+        kd_plain.0[55] = 0x00;
+    }
+
+    let mut kd_wrapped = [0u8; 64];
+    if aes_wrap(
+        kek,
+        &kd_plain.0[..plain_len],
+        &mut kd_wrapped[..wrapped_len],
+    )
+    .is_err()
+    {
         return Err(AuthRejectReason::KeyWrapFailed);
     }
 
@@ -388,8 +450,9 @@ pub fn build_group_m1_for_akm(
     out[5..7].copy_from_slice(&ki.to_be_bytes());
     out[7..9].copy_from_slice(&16u16.to_be_bytes());
     out[9..17].copy_from_slice(&replay_counter.to_be_bytes());
+    out[65..73].copy_from_slice(&key_rsc);
     out[97..99].copy_from_slice(&(wrapped_len as u16).to_be_bytes());
-    out[99..total_eapol].copy_from_slice(&kd_wrapped);
+    out[99..total_eapol].copy_from_slice(&kd_wrapped[..wrapped_len]);
 
     let mic = match kver {
         0 => {
@@ -417,26 +480,30 @@ pub fn build_group_m1_for_akm(
     Ok(total_eapol)
 }
 
-/// Builds an EAPOL-Key Group Key Handshake Message 1 (`GM1`) frame into `out`.
-///
-/// Returns the total EAPOL frame length in bytes (`99 + wrapped_kd_len`).
-pub fn build_group_m1(
+/// Builds an EAPOL-Key Group Key Handshake Message 1 (`GM1`) frame into `out`
+/// using AKM-aware MIC selection for `kver == 0` (AES-128-CMAC for SAE,
+/// HMAC-SHA256-128 for OWE).
+pub fn build_group_m1_for_akm(
     kver: u16,
+    key_mgmt: u32,
     replay_counter: u64,
     gtk_key_id: u8,
     gtk: &[u8; 16],
-    kck: &[u8; 16],
-    kek: &[u8; 16],
+    (kck, kek): (&[u8; 16], &[u8; 16]),
     out: &mut [u8],
 ) -> Result<usize, AuthRejectReason> {
-    build_group_m1_for_akm(
+    build_group_m1_for_akm_with_rsc_igtk(
         kver,
-        WPA_KEY_MGMT_SAE,
+        key_mgmt,
         replay_counter,
-        gtk_key_id,
-        gtk,
-        kck,
-        kek,
+        &GroupM1Params {
+            gtk_key_id,
+            gtk,
+            key_rsc: [0u8; 8],
+            igtk: None,
+            kck,
+            kek,
+        },
         out,
     )
 }
@@ -530,25 +597,48 @@ mod tests {
         let gtk = [0xAAu8; 16];
         let kck = [0x11u8; 16];
         let kek = [0x22u8; 16];
-        let len = build_group_m1(2, 5, 2, &gtk, &kck, &kek, &mut out).expect("gm1");
+        let len = build_group_m1_for_akm(2, WPA_KEY_MGMT_PSK, 5, 2, &gtk, (&kck, &kek), &mut out)
+            .expect("gm1");
         assert_eq!(len, 131);
         let ki = u16::from_be_bytes([out[5], out[6]]);
         assert_eq!(ki, 0x1382);
 
-        // Supported kver values 0 and 3 must succeed.
-        assert_eq!(build_group_m1(0, 6, 1, &gtk, &kck, &kek, &mut out), Ok(131));
-        assert_eq!(build_group_m1(3, 7, 2, &gtk, &kck, &kek, &mut out), Ok(131));
+        // Supported kver values 0 and 3 must succeed with explicit AKM.
+        assert_eq!(
+            build_group_m1_for_akm(0, WPA_KEY_MGMT_SAE, 6, 1, &gtk, (&kck, &kek), &mut out),
+            Ok(131)
+        );
+        assert_eq!(
+            build_group_m1_for_akm(3, WPA_KEY_MGMT_PSK, 7, 2, &gtk, (&kck, &kek), &mut out),
+            Ok(131)
+        );
 
         // Unsupported kver values (1, 4..=7, upper bits) and invalid gtk_key_id (0, 3) fail.
         for bad_kver in [1u16, 4, 5, 6, 7, 0x000A] {
             assert_eq!(
-                build_group_m1(bad_kver, 8, 1, &gtk, &kck, &kek, &mut out),
+                build_group_m1_for_akm(
+                    bad_kver,
+                    WPA_KEY_MGMT_PSK,
+                    8,
+                    1,
+                    &gtk,
+                    (&kck, &kek),
+                    &mut out
+                ),
                 Err(AuthRejectReason::InvalidKeyInfo)
             );
         }
         for bad_key_id in [0u8, 3, 4, 255] {
             assert_eq!(
-                build_group_m1(2, 8, bad_key_id, &gtk, &kck, &kek, &mut out),
+                build_group_m1_for_akm(
+                    2,
+                    WPA_KEY_MGMT_PSK,
+                    8,
+                    bad_key_id,
+                    &gtk,
+                    (&kck, &kek),
+                    &mut out
+                ),
                 Err(AuthRejectReason::InvalidKeyInfo)
             );
         }
@@ -556,8 +646,114 @@ mod tests {
         // Small output buffer returns BufferTooSmall without leaking GTK.
         let mut tiny = [0u8; 64];
         assert_eq!(
-            build_group_m1(2, 9, 1, &gtk, &kck, &kek, &mut tiny),
+            build_group_m1_for_akm(2, WPA_KEY_MGMT_PSK, 9, 1, &gtk, (&kck, &kek), &mut tiny),
             Err(AuthRejectReason::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn test_build_group_m1_with_rsc_and_igtk() {
+        use crate::crypto::aes::aes_unwrap;
+        use crate::ie::parse_key_data_kdes;
+        let mut out = [0u8; 200];
+        let gtk = [0xAAu8; 16];
+        let igtk = [0xBBu8; 16];
+        let kck = [0x11u8; 16];
+        let kek = [0x22u8; 16];
+        let rsc = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x00, 0x00];
+        let ipn = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+
+        let len = build_group_m1_for_akm_with_rsc_igtk(
+            0,
+            WPA_KEY_MGMT_SAE,
+            12,
+            &GroupM1Params {
+                gtk_key_id: 1,
+                gtk: &gtk,
+                key_rsc: rsc,
+                igtk: Some((4, ipn, &igtk)),
+                kck: &kck,
+                kek: &kek,
+            },
+            &mut out,
+        )
+        .expect("gm1 with rsc and igtk");
+        assert_eq!(len, 163);
+        assert_eq!(&out[65..73], &rsc);
+
+        let mut plain = [0u8; 56];
+        aes_unwrap(&kek, &out[99..163], &mut plain).expect("unwrap");
+        let parsed = parse_key_data_kdes(&plain).expect("parse kdes");
+        assert_eq!(parsed.gtk, Some(&gtk[..]));
+        assert_eq!(parsed.gtk_key_id, 1);
+        assert_eq!(parsed.igtk, Some(&igtk[..]));
+        assert_eq!(parsed.igtk_key_id, 4);
+        assert_eq!(parsed.igtk_ipn, ipn);
+
+        // Invalid IGTK key ID must be rejected.
+        assert_eq!(
+            build_group_m1_for_akm_with_rsc_igtk(
+                0,
+                WPA_KEY_MGMT_SAE,
+                13,
+                &GroupM1Params {
+                    gtk_key_id: 1,
+                    gtk: &gtk,
+                    key_rsc: rsc,
+                    igtk: Some((6, ipn, &igtk)),
+                    kck: &kck,
+                    kek: &kek,
+                },
+                &mut out,
+            ),
+            Err(AuthRejectReason::InvalidKeyInfo)
+        );
+    }
+
+    #[test]
+    fn test_validate_msg2_rsn_ie_rejects_invalid_mgmt_group_cipher_when_pmf_active() {
+        let mut bad_mgmt_ie = [0u8; 64];
+        let bad_len = gen_rsn_ie_multi_akm(
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            &[WPA_KEY_MGMT_SAE],
+            RSN_CAP_MFPC | RSN_CAP_MFPR,
+            WPA_CIPHER_TKIP,
+            &mut bad_mgmt_ie,
+        )
+        .expect("bad mgmt cipher ie");
+        assert_eq!(
+            validate_msg2_rsn_ie(
+                &bad_mgmt_ie[..bad_len],
+                WPA_KEY_MGMT_SAE,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                true,
+                None,
+            ),
+            Err(AuthRejectReason::RsnDowngrade)
+        );
+
+        let mut valid_mgmt_ie = [0u8; 64];
+        let valid_len = gen_rsn_ie_multi_akm(
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            &[WPA_KEY_MGMT_SAE],
+            RSN_CAP_MFPC | RSN_CAP_MFPR,
+            WPA_CIPHER_AES_128_CMAC,
+            &mut valid_mgmt_ie,
+        )
+        .expect("valid mgmt cipher ie");
+        assert_eq!(
+            validate_msg2_rsn_ie(
+                &valid_mgmt_ie[..valid_len],
+                WPA_KEY_MGMT_SAE,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                true,
+                None,
+            ),
+            Ok(())
         );
     }
 
@@ -673,10 +869,10 @@ mod tests {
         let mut sae_out = [0u8; 160];
         let mut owe_out = [0u8; 160];
         let sae_len =
-            build_group_m1_for_akm(0, WPA_KEY_MGMT_SAE, 1, 1, &gtk, &kck, &kek, &mut sae_out)
+            build_group_m1_for_akm(0, WPA_KEY_MGMT_SAE, 1, 1, &gtk, (&kck, &kek), &mut sae_out)
                 .expect("sae gm1");
         let owe_len =
-            build_group_m1_for_akm(0, WPA_KEY_MGMT_OWE, 1, 1, &gtk, &kck, &kek, &mut owe_out)
+            build_group_m1_for_akm(0, WPA_KEY_MGMT_OWE, 1, 1, &gtk, (&kck, &kek), &mut owe_out)
                 .expect("owe gm1");
         assert_eq!(sae_len, 131);
         assert_eq!(owe_len, 131);

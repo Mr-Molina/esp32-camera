@@ -98,6 +98,46 @@ pub(crate) const fn systimer_ticks_to_us(hi: u32, lo: u32, ticks_per_us: u32) ->
     ticks / divisor
 }
 
+/// Interrupt-disabled guard for RISC-V `SYSTIMER` latch/read sequences.
+#[cfg(target_arch = "riscv32")]
+struct RiscvIrqGuard {
+    prev_mstatus: u32,
+}
+
+#[cfg(target_arch = "riscv32")]
+impl RiscvIrqGuard {
+    #[inline]
+    fn enter() -> Self {
+        let prev_mstatus: u32;
+        // JUSTIFICATION: Masking RISC-V machine interrupts (`mstatus.MIE`, bit 3)
+        // keeps the `UNIT0_UPDATE` latch, validity poll, and `hi`/`lo` reads
+        // atomic against ISR preemption.
+        // SAFETY: `csrrci` atomically reads `mstatus` and clears `MIE` (mask `8`);
+        // `Drop` restores `MIE` if it was previously set.
+        unsafe {
+            core::arch::asm!("csrrci {0}, mstatus, 8", out(reg) prev_mstatus, options(nostack));
+        }
+        Self { prev_mstatus }
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+impl Drop for RiscvIrqGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if (self.prev_mstatus & (1 << 3)) != 0 {
+            // JUSTIFICATION: Restores `mstatus.MIE` only when it was set prior to
+            // entering `RiscvIrqGuard`; omitting `nomem` prevents LLVM from
+            // hoisting unmasking above the guarded SYSTIMER reads.
+            // SAFETY: `self.prev_mstatus` was captured from `mstatus` on this
+            // core and bit 3 (`MIE`) was set prior to `enter`.
+            unsafe {
+                core::arch::asm!("csrsi mstatus, 8", options(nostack));
+            }
+        }
+    }
+}
+
 /// Reads a monotonic 52-bit microsecond timestamp from RISC-V `SYSTIMER` unit0
 /// (`UNIT0_OP` latch + `UNIT0_VALUE_HI` / `UNIT0_VALUE_LO`) without falling back
 /// to `mcycle` when `lo` wraps through `0`.
@@ -111,22 +151,34 @@ pub(crate) fn riscv_read_cycle_us(systimer_base: u32, ticks_per_us: u32) -> u64 
     const UNIT0_VALUE_VALID_BIT: u32 = 1 << 29;
     const MAX_SYSTIMER_SYNC_POLLS: u32 = 128;
 
+    // Validate against known 4-byte aligned ESP32-C2/C3/C6 SYSTIMER base addresses.
+    if !matches!(systimer_base, 0x6002_3000 | 0x6000_A000) || (systimer_base & 0x3) != 0 {
+        return 0;
+    }
+
     let op_reg = systimer_base.wrapping_add(UNIT0_OP_OFFSET) as *mut u32;
     let hi_reg = systimer_base.wrapping_add(UNIT0_VALUE_HI_OFFSET) as *const u32;
     let lo_reg = systimer_base.wrapping_add(UNIT0_VALUE_LO_OFFSET) as *const u32;
 
+    let _irq_guard = RiscvIrqGuard::enter();
+
     // JUSTIFICATION: Triggering `UNIT0_UPDATE` latches a coherent 52-bit
     // snapshot into `UNIT0_VALUE_HI`/`UNIT0_VALUE_LO` on ESP32-C2/C3/C6.
-    // SAFETY: `systimer_base` is a verified 4-byte aligned chip SYSTIMER base.
+    // SAFETY: `systimer_base` is validated above against known 4-byte aligned chip SYSTIMER bases.
     unsafe {
         core::ptr::write_volatile(op_reg, UNIT0_UPDATE_BIT);
         let mut polls = 0u32;
+        let mut valid = false;
         while polls < MAX_SYSTIMER_SYNC_POLLS {
             if (core::ptr::read_volatile(op_reg as *const u32) & UNIT0_VALUE_VALID_BIT) != 0 {
+                valid = true;
                 break;
             }
             core::hint::spin_loop();
             polls += 1;
+        }
+        if !valid {
+            return 0;
         }
         let hi = core::ptr::read_volatile(hi_reg);
         let lo = core::ptr::read_volatile(lo_reg);
@@ -292,6 +344,71 @@ pub struct ChipRegOffsets {
     pub hw_crypto_disable_end: u32,
 }
 
+impl ChipRegOffsets {
+    /// Returns the STA MAC address low register for filter `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn sta_mac_low_reg(&self, slot: usize) -> u32 {
+        self.sta_mac_base_low + (slot as u32) * self.sta_mac_stride
+    }
+
+    /// Returns the STA MAC address high register for filter `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn sta_mac_high_reg(&self, slot: usize) -> u32 {
+        self.sta_mac_base_high + (slot as u32) * self.sta_mac_stride
+    }
+
+    /// Returns the STA MAC mask low register for filter `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn sta_mac_mask_low_reg(&self, slot: usize) -> u32 {
+        self.sta_mac_mask_base_low + (slot as u32) * self.sta_mac_stride
+    }
+
+    /// Returns the STA MAC mask high / control register for filter `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn sta_mac_mask_high_ctrl_reg(&self, slot: usize) -> u32 {
+        self.sta_mac_mask_base_high_ctrl + (slot as u32) * self.sta_mac_stride
+    }
+
+    /// Returns the BSSID filter address low register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn bssid_filter_low_reg(&self, slot: usize) -> u32 {
+        self.bssid_filter_base_low + (slot as u32) * self.bssid_filter_stride
+    }
+
+    /// Returns the BSSID filter address high register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn bssid_filter_high_reg(&self, slot: usize) -> u32 {
+        self.bssid_filter_base_high + (slot as u32) * self.bssid_filter_stride
+    }
+
+    /// Returns the BSSID filter mask low register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn bssid_mask_low_reg(&self, slot: usize) -> u32 {
+        self.bssid_mask_base_low + (slot as u32) * self.bssid_filter_stride
+    }
+
+    /// Returns the BSSID filter mask high / control register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn bssid_mask_high_ctrl_reg(&self, slot: usize) -> u32 {
+        self.bssid_mask_base_high_ctrl + (slot as u32) * self.bssid_filter_stride
+    }
+
+    /// Returns the RX policy register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn rx_policy_reg(&self, slot: usize) -> u32 {
+        self.rx_policy_base + (slot as u32) * 4
+    }
+}
+
 /// Sealed silicon-specific LMAC hardware abstraction trait.
 pub trait ChipLmacHal: private::Sealed + Copy + Send + Sync + 'static {
     /// Human-readable silicon target name.
@@ -328,6 +445,12 @@ pub trait ChipLmacHal: private::Sealed + Copy + Send + Sync + 'static {
     #[inline]
     fn is_valid_dma_addr(addr: u32) -> bool {
         (addr & 0x3) == 0 && Self::DMA_DRAM_RANGE.contains(&(addr as usize))
+    }
+
+    /// Returns `true` if this silicon target uses the ESP32 classic LMAC register layout.
+    #[inline]
+    fn is_esp32_classic() -> bool {
+        Self::CHIP_NAME.as_bytes() == b"esp32"
     }
 }
 

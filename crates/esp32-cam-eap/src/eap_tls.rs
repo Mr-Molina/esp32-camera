@@ -66,6 +66,7 @@ pub struct TlsEapTunnel {
     rx_reasm: Vec<u8>,
     rx_expected_len: Option<usize>,
     tx_queue: Vec<u8>,
+    pending_tx_queue: Vec<u8>,
     tx_offset: usize,
     tx_total_len: usize,
     max_frag: usize,
@@ -92,6 +93,7 @@ impl TlsEapTunnel {
             rx_reasm: Vec::new(),
             rx_expected_len: None,
             tx_queue: Vec::new(),
+            pending_tx_queue: Vec::new(),
             tx_offset: 0,
             tx_total_len: 0,
             max_frag: DEFAULT_MAX_FRAG,
@@ -99,14 +101,18 @@ impl TlsEapTunnel {
     }
 
     pub fn has_pending_tx(&self) -> bool {
-        self.tx_offset < self.tx_queue.len()
+        self.tx_offset < self.tx_queue.len() || !self.pending_tx_queue.is_empty()
     }
 
     pub fn queue_outgoing_tls(&mut self) {
         let out = self.tls.take_outgoing();
         if !out.is_empty() {
-            self.tx_queue.extend_from_slice(&out);
-            self.tx_total_len = self.tx_queue.len().saturating_sub(self.tx_offset);
+            if self.tx_offset > 0 {
+                self.pending_tx_queue.extend_from_slice(&out);
+            } else {
+                self.tx_queue.extend_from_slice(&out);
+                self.tx_total_len = self.tx_queue.len();
+            }
         }
     }
 
@@ -136,6 +142,10 @@ impl TlsEapTunnel {
             self.tx_queue.clear();
             self.tx_offset = 0;
             self.tx_total_len = 0;
+            if !self.pending_tx_queue.is_empty() {
+                core::mem::swap(&mut self.tx_queue, &mut self.pending_tx_queue);
+                self.tx_total_len = self.tx_queue.len();
+            }
         }
         payload
     }
@@ -155,6 +165,10 @@ impl TlsEapTunnel {
                 return Err(e);
             }
         };
+        if (hdr.flags & FLAG_MORE_FRAGMENTS) != 0 && hdr.payload.is_empty() {
+            self.clear_rx_reasm();
+            return Err(EapError::MalformedPacket);
+        }
         if (hdr.flags & FLAG_START) != 0 && hdr.payload.is_empty() {
             self.clear_rx_reasm();
             return Ok(true);

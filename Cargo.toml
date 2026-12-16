@@ -12,6 +12,7 @@ members = [
     "crates/esp32-cam-bootloader",
     "crates/esp32-cam-rf-clock",
     "crates/esp-wifi-sys-esp32-seam",
+    "crates/esp-wifi-sys-esp32s3-seam",
     "crates/esp32-cam-wpa2",
     "crates/esp32-cam-eap",
     "crates/esp32-cam-wifi-mac",
@@ -46,6 +47,7 @@ embedded-hal = { version = "1.0.0", default-features = false }
 
 [patch.crates-io]
 esp-wifi-sys-esp32 = { path = "crates/esp-wifi-sys-esp32-seam" }
+esp-wifi-sys-esp32s3 = { path = "crates/esp-wifi-sys-esp32s3-seam" }
 
 # BUILD-04: cross-crate inlining of the ll, conversions and SPSC hot paths into
 # the firmware. `opt-level = 3` is pending a hardware A/B against "s" (WP-02).

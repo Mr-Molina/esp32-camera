@@ -57,7 +57,8 @@ fn test_pmk_and_cred() -> ([u8; 32], &'static [u8]) {
 fn test_pmk_and_cred() -> ([u8; 32], &'static [u8]) {
     let pass = b"supersecretpsk";
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac_sha1(pass, SSID, 4096, &mut pmk).expect("PBKDF2 PMK derivation should succeed");
+    let res = pbkdf2_hmac_sha1(pass, SSID, 4096, &mut pmk);
+    assert!(res.is_ok(), "PBKDF2 PMK derivation should succeed: {res:?}");
     (pmk, pass)
 }
 
@@ -185,7 +186,8 @@ fn build_eapol_m3(
     kde_off += 24;
     plain[kde_off] = 0xDD;
     let mut wrapped = [0u8; 56];
-    aes_wrap(&ptk.kek, &plain, &mut wrapped).expect("AES key wrap should succeed");
+    let res = aes_wrap(&ptk.kek, &plain, &mut wrapped);
+    assert!(res.is_ok(), "AES key wrap should succeed: {res:?}");
 
     let total = 99 + wrapped.len();
     let mut eapol = [0u8; 160];
@@ -228,8 +230,12 @@ fn wrap_fromds_ccmp(
     llc[8..pt_len].copy_from_slice(ip_payload);
 
     let mut out = [0u8; 256];
-    let len = ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out)
-        .expect("AP CCMP encrypt should succeed");
+    let len_res = ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out);
+    assert!(
+        len_res.is_ok(),
+        "AP CCMP encrypt should succeed: {len_res:?}"
+    );
+    let len = len_res.unwrap_or(0);
     (out, len)
 }
 
@@ -237,11 +243,11 @@ fn read_tx_mpdu(driver: &Esp32StaWifiDriver<Esp32Chip, MockWifiMmioBus>) -> &[u8
     let frame_len = driver.tx_slot().desc().payload_len() as usize;
     assert!(frame_len >= 4, "TX DMA frame must include 4-byte FCS");
     let mpdu_len = frame_len - 4;
-    assert_eq!(
-        &driver.tx_slot().buffer_slice()[mpdu_len..frame_len],
-        &[0u8; 4]
-    );
-    &driver.tx_slot().buffer_slice()[..mpdu_len]
+    let buf_opt = driver.tx_slot().try_buffer_slice();
+    assert!(buf_opt.is_some(), "tx slot reclaimed");
+    let buf = buf_opt.unwrap_or(&[]);
+    assert_eq!(&buf[mpdu_len..frame_len], &[0u8; 4]);
+    &buf[..mpdu_len]
 }
 
 static HOST_MOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -509,7 +515,7 @@ fn e2e_rejects_pre_key_plaintext_data_and_post_key_plaintext_eapol() {
     let mut driver = Esp32StaWifiDriver::new(bus);
     // JUSTIFICATION: Stack-pinned local driver never moved after init.
     // SAFETY: `driver` stays at a fixed stack address for the test lifetime.
-    unsafe { Pin::new_unchecked(&mut driver) }
+    let _ = unsafe { Pin::new_unchecked(&mut driver) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
     let cfg = StaConnectConfig::from_slices(SSID, cred, None, -90).expect("cfg");

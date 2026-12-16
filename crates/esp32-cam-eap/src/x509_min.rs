@@ -150,6 +150,7 @@ pub struct X509Cert<'a> {
     pub san_dns_names: Vec<&'a str>,
     pub common_name: Option<&'a str>,
     pub is_ca: bool,
+    pub path_len_constraint: Option<u32>,
     pub signature_bytes: &'a [u8],
 }
 
@@ -204,43 +205,66 @@ pub fn parse_x509_der(der: &[u8]) -> Result<X509Cert<'_>, EapError> {
 
     let mut san_dns_names = Vec::new();
     let mut is_ca = false;
+    let mut path_len_constraint = None;
+    let mut seen_issuer_uid = false;
+    let mut seen_subject_uid = false;
+    let mut seen_extensions = false;
 
     while !tbs.is_empty() {
         let field = tbs.read_tlv()?;
-        // [3] EXPLICIT Extensions
-        if field.tag == 0xA3 {
-            let mut ext_outer = DerReader::new(field.value);
-            let mut exts = ext_outer.read_sequence()?;
-            if !ext_outer.is_empty() {
-                return Err(EapError::InvalidCertificate);
+        match field.tag {
+            // [1] IMPLICIT issuerUniqueID (must precede subjectUniqueID and extensions)
+            0x81 if !seen_issuer_uid && !seen_subject_uid && !seen_extensions => {
+                seen_issuer_uid = true;
             }
-            while !exts.is_empty() {
-                let mut ext = exts.read_sequence()?;
-                let oid = ext.read_tag(TAG_OID)?.value;
-                // Optional critical BOOLEAN (DER: 0x00 or 0xFF)
-                let next = ext.read_tlv()?;
-                let (is_critical, octets) = if next.tag == TAG_BOOLEAN {
-                    let crit = parse_der_boolean(next.value)?;
-                    let oct = ext.read_tag(TAG_OCTET_STRING)?.value;
-                    (crit, oct)
-                } else if next.tag == TAG_OCTET_STRING {
-                    (false, next.value)
-                } else {
-                    return Err(EapError::InvalidCertificate);
-                };
-                if !ext.is_empty() {
+            // [2] IMPLICIT subjectUniqueID (must precede extensions)
+            0x82 if !seen_subject_uid && !seen_extensions => {
+                seen_subject_uid = true;
+            }
+            // [3] EXPLICIT Extensions (at most one block)
+            0xA3 if !seen_extensions => {
+                seen_extensions = true;
+                let mut ext_outer = DerReader::new(field.value);
+                let mut exts = ext_outer.read_sequence()?;
+                if !ext_outer.is_empty() {
                     return Err(EapError::InvalidCertificate);
                 }
+                let mut seen_oids: Vec<&[u8]> = Vec::new();
+                while !exts.is_empty() {
+                    let mut ext = exts.read_sequence()?;
+                    let oid = ext.read_tag(TAG_OID)?.value;
+                    if seen_oids.contains(&oid) {
+                        return Err(EapError::InvalidCertificate);
+                    }
+                    seen_oids.push(oid);
+                    // Optional critical BOOLEAN (DER: 0x00 or 0xFF)
+                    let next = ext.read_tlv()?;
+                    let (is_critical, octets) = if next.tag == TAG_BOOLEAN {
+                        let crit = parse_der_boolean(next.value)?;
+                        let oct = ext.read_tag(TAG_OCTET_STRING)?.value;
+                        (crit, oct)
+                    } else if next.tag == TAG_OCTET_STRING {
+                        (false, next.value)
+                    } else {
+                        return Err(EapError::InvalidCertificate);
+                    };
+                    if !ext.is_empty() {
+                        return Err(EapError::InvalidCertificate);
+                    }
 
-                if oid == OID_BASIC_CONSTRAINTS {
-                    is_ca = parse_basic_constraints_is_ca(octets)?;
-                } else if oid == OID_SUBJECT_ALT_NAME {
-                    parse_san_dns(octets, &mut san_dns_names)?;
-                } else if is_critical {
-                    // RFC 5280 Section 4.2: unrecognized critical extensions MUST be rejected.
-                    return Err(EapError::InvalidCertificate);
+                    if oid == OID_BASIC_CONSTRAINTS {
+                        let (ca, path_len) = parse_basic_constraints(octets)?;
+                        is_ca = ca;
+                        path_len_constraint = path_len;
+                    } else if oid == OID_SUBJECT_ALT_NAME {
+                        parse_san_dns(octets, &mut san_dns_names)?;
+                    } else if is_critical {
+                        // RFC 5280 Section 4.2: unrecognized critical extensions MUST be rejected.
+                        return Err(EapError::InvalidCertificate);
+                    }
                 }
             }
+            _ => return Err(EapError::InvalidCertificate),
         }
     }
 
@@ -271,6 +295,7 @@ pub fn parse_x509_der(der: &[u8]) -> Result<X509Cert<'_>, EapError> {
         san_dns_names,
         common_name,
         is_ca,
+        path_len_constraint,
         signature_bytes,
     })
 }
@@ -279,13 +304,15 @@ fn parse_spki<'a>(mut spki: DerReader<'a>) -> Result<SubjectPublicKey<'a>, EapEr
     let mut alg_seq = spki.read_sequence()?;
     let alg_oid = alg_seq.read_tag(TAG_OID)?.value;
     let param_oid = if !alg_seq.is_empty() {
-        alg_seq.read_tlv().ok().and_then(|t| {
-            if t.tag == TAG_OID {
-                Some(t.value)
-            } else {
-                None
-            }
-        })
+        let param = alg_seq.read_tlv()?;
+        if !alg_seq.is_empty() {
+            return Err(EapError::InvalidCertificate);
+        }
+        if param.tag == TAG_OID {
+            Some(param.value)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -310,8 +337,8 @@ fn parse_spki<'a>(mut spki: DerReader<'a>) -> Result<SubjectPublicKey<'a>, EapEr
         if !rsa_seq.is_empty() {
             return Err(EapError::InvalidCertificate);
         }
-        let n = strip_leading_zeros(n_raw);
-        let e = strip_leading_zeros(e_raw);
+        let n = parse_der_non_negative_int(n_raw)?;
+        let e = parse_der_non_negative_int(e_raw)?;
         Ok(SubjectPublicKey::Rsa { n, e })
     } else if alg_oid == OID_EC_PUBLIC_KEY {
         match param_oid {
@@ -354,24 +381,67 @@ fn extract_cn_from_name(name_seq: &[u8]) -> Option<&str> {
     None
 }
 
-fn parse_basic_constraints_is_ca(octets: &[u8]) -> Result<bool, EapError> {
+fn parse_der_non_negative_int(bytes: &[u8]) -> Result<&[u8], EapError> {
+    if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
+        return Err(EapError::InvalidCertificate);
+    }
+    if bytes.len() > 1 && bytes[0] == 0x00 && (bytes[1] & 0x80) == 0 {
+        return Err(EapError::InvalidCertificate);
+    }
+    Ok(if bytes.len() > 1 && bytes[0] == 0x00 {
+        &bytes[1..]
+    } else {
+        bytes
+    })
+}
+
+fn parse_der_non_negative_u32(bytes: &[u8]) -> Result<u32, EapError> {
+    let stripped = parse_der_non_negative_int(bytes)?;
+    if stripped.len() > 4 {
+        return Err(EapError::InvalidCertificate);
+    }
+    let mut val = 0u32;
+    for &b in stripped {
+        val = (val << 8) | u32::from(b);
+    }
+    Ok(val)
+}
+
+fn parse_basic_constraints(octets: &[u8]) -> Result<(bool, Option<u32>), EapError> {
     let mut outer = DerReader::new(octets);
     let mut seq = outer.read_sequence()?;
     if !outer.is_empty() {
         return Err(EapError::InvalidCertificate);
     }
     if seq.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let first = seq.read_tlv()?;
-    if first.tag == TAG_BOOLEAN {
-        parse_der_boolean(first.value)
+    let (is_ca, path_len) = if first.tag == TAG_BOOLEAN {
+        let ca = parse_der_boolean(first.value)?;
+        let path_len = if !seq.is_empty() {
+            let second = seq.read_tag(TAG_INTEGER)?;
+            let parsed = parse_der_non_negative_u32(second.value)?;
+            if ca {
+                Some(parsed)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (ca, path_len)
     } else if first.tag == TAG_INTEGER {
         // Optional pathLenConstraint without cA means cA defaults to FALSE.
-        Ok(false)
+        let _ = parse_der_non_negative_u32(first.value)?;
+        (false, None)
     } else {
-        Err(EapError::InvalidCertificate)
+        return Err(EapError::InvalidCertificate);
+    };
+    if !seq.is_empty() {
+        return Err(EapError::InvalidCertificate);
     }
+    Ok((is_ca, path_len))
 }
 
 fn parse_san_dns<'a>(octets: &'a [u8], out: &mut Vec<&'a str>) -> Result<(), EapError> {
@@ -599,16 +669,36 @@ pub fn verify_cert_chain_with_intermediates<'a>(
     }
 
     // Verify each certificate against the next certificate in the chain, or against the root CA.
+    let mut non_self_issued_intermediates: u32 = 0;
     for idx in 0..parsed_chain.len() {
         let child = &parsed_chain[idx];
+        if idx > 0 && child.subject_raw != child.issuer_raw {
+            non_self_issued_intermediates = non_self_issued_intermediates.saturating_add(1);
+        }
         if idx + 1 < parsed_chain.len() {
             // Stop early if the certificate is directly issued by the configured trust anchor.
             if child.issuer_raw == ca.subject_raw && verify_issued_by(child, &ca).is_ok() {
+                if let Some(max_len) = ca.path_len_constraint {
+                    if non_self_issued_intermediates > max_len {
+                        return Err(EapError::InvalidCertificate);
+                    }
+                }
                 break;
             }
-            verify_issued_by(child, &parsed_chain[idx + 1])?;
+            let issuer = &parsed_chain[idx + 1];
+            verify_issued_by(child, issuer)?;
+            if let Some(max_len) = issuer.path_len_constraint {
+                if non_self_issued_intermediates > max_len {
+                    return Err(EapError::InvalidCertificate);
+                }
+            }
         } else {
             verify_issued_by(child, &ca)?;
+            if let Some(max_len) = ca.path_len_constraint {
+                if non_self_issued_intermediates > max_len {
+                    return Err(EapError::InvalidCertificate);
+                }
+            }
         }
     }
 
@@ -753,6 +843,50 @@ fn parse_rsa_private_key(der: &[u8]) -> Result<RsaPrivateKey<'_>, EapError> {
     Ok(RsaPrivateKey { n, d, crt })
 }
 
+/// RAII guard that zeroizes a secret `Vec<u32>` on drop.
+struct ZeroizeU32(Vec<u32>);
+
+impl Drop for ZeroizeU32 {
+    fn drop(&mut self) {
+        zeroize_u32(&mut self.0);
+    }
+}
+
+impl core::ops::Deref for ZeroizeU32 {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for ZeroizeU32 {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        &mut self.0
+    }
+}
+
+/// RAII guard that zeroizes a secret `Vec<u8>` on drop.
+struct ZeroizeBytes(Vec<u8>);
+
+impl Drop for ZeroizeBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+impl core::ops::Deref for ZeroizeBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for ZeroizeBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 /// Sign `message` using RFC 8017 RSA PKCS#1 v1.5 SHA-256 with a DER PKCS#1 or PKCS#8 private key.
 pub fn rsa_pkcs1_v15_sha256_sign(
     private_key_der: &[u8],
@@ -767,67 +901,61 @@ pub fn rsa_pkcs1_v15_sha256_sign(
 
     let digest = sha256(message);
     let ps_len = k - t_len - 3;
-    let mut em = Vec::with_capacity(k);
-    em.push(0x00);
-    em.push(0x01);
-    em.resize(2 + ps_len, 0xFF);
-    em.push(0x00);
-    em.extend_from_slice(&SHA256_DIGEST_INFO);
-    em.extend_from_slice(&digest);
+    let mut em_buf = Vec::with_capacity(k);
+    em_buf.push(0x00);
+    em_buf.push(0x01);
+    em_buf.resize(2 + ps_len, 0xFF);
+    em_buf.push(0x00);
+    em_buf.extend_from_slice(&SHA256_DIGEST_INFO);
+    em_buf.extend_from_slice(&digest);
+    let em = ZeroizeBytes(em_buf);
 
     let sig = if let Some(crt) = key.crt {
         rsa_sign_crt(&em, &crt, k)?
     } else {
         modexp_be(&em, key.d, key.n).ok_or(EapError::TlsHandshakeFailed)?
     };
-    zeroize_bytes(&mut em);
     Ok(sig)
 }
 
 fn rsa_sign_crt(em: &[u8], crt: &RsaCrtParams<'_>, k: usize) -> Result<Vec<u8>, EapError> {
-    let mut p_limbs = bytes_to_limbs(crt.p);
-    let mut q_limbs = bytes_to_limbs(crt.q);
-    let mut qinv_limbs = bytes_to_limbs(crt.qinv);
+    let p_limbs = ZeroizeU32(bytes_to_limbs(crt.p));
+    let q_limbs = ZeroizeU32(bytes_to_limbs(crt.q));
+    let qinv_limbs = ZeroizeU32(bytes_to_limbs(crt.qinv));
 
-    let mut m1_bytes = modexp_be(em, crt.dp, crt.p).ok_or(EapError::TlsHandshakeFailed)?;
-    let mut m2_bytes = modexp_be(em, crt.dq, crt.q).ok_or(EapError::TlsHandshakeFailed)?;
+    let m1_bytes = ZeroizeBytes(modexp_be(em, crt.dp, crt.p).ok_or(EapError::TlsHandshakeFailed)?);
+    let m2_bytes = ZeroizeBytes(modexp_be(em, crt.dq, crt.q).ok_or(EapError::TlsHandshakeFailed)?);
 
-    let mut m1 = bytes_to_limbs(&m1_bytes);
-    let mut m2 = bytes_to_limbs(&m2_bytes);
-    let mut m2_mod_p = mod_reduce(&m2, &p_limbs);
+    let m1 = ZeroizeU32(bytes_to_limbs(&m1_bytes));
+    let m2 = ZeroizeU32(bytes_to_limbs(&m2_bytes));
+    let m2_mod_p = ZeroizeU32(mod_reduce(&m2, &p_limbs));
 
-    // diff = (m1 - m2) mod p
-    let mut diff = if cmp_limbs(&m1, &m2_mod_p) != core::cmp::Ordering::Less {
-        sub_limbs(&m1, &m2_mod_p)
-    } else {
-        let mut sum = add_limbs(&m1, &p_limbs);
-        let res = sub_limbs(&sum, &m2_mod_p);
-        zeroize_u32(&mut sum);
-        res
-    };
+    // diff = (m1 - m2) mod p (constant-time)
+    let (direct_diff_vec, borrow) = sub_limbs_with_borrow(&m1, &m2_mod_p);
+    let direct_diff = ZeroizeU32(direct_diff_vec);
+    let sum = ZeroizeU32(add_limbs(&m1, &p_limbs));
+    let wrapped_diff = ZeroizeU32(sub_limbs(&sum, &m2_mod_p));
+    drop(sum);
+    let mut diff = ZeroizeU32(vec![0u32; p_limbs.len()]);
+    let use_wrapped = 0u32.wrapping_sub(borrow & 1);
+    for (i, dst) in diff.iter_mut().enumerate() {
+        let d0 = direct_diff.get(i).copied().unwrap_or(0);
+        let d1 = wrapped_diff.get(i).copied().unwrap_or(0);
+        *dst = (d0 & !use_wrapped) | (d1 & use_wrapped);
+    }
+    drop(direct_diff);
+    drop(wrapped_diff);
 
-    let mut h = mod_mul(&qinv_limbs, &diff, &p_limbs);
-    let mut hq = mul_limbs(&h, &q_limbs);
-    let mut s = add_limbs(&hq, &m2);
+    let h = ZeroizeU32(mod_mul(&qinv_limbs, &diff, &p_limbs));
+    let hq = ZeroizeU32(mul_limbs(&h, &q_limbs));
+    let s = ZeroizeU32(add_limbs(&hq, &m2));
     let out = limbs_to_bytes_padded(&s, k);
-
-    zeroize_u32(&mut p_limbs);
-    zeroize_u32(&mut q_limbs);
-    zeroize_u32(&mut qinv_limbs);
-    zeroize_bytes(&mut m1_bytes);
-    zeroize_bytes(&mut m2_bytes);
-    zeroize_u32(&mut m1);
-    zeroize_u32(&mut m2);
-    zeroize_u32(&mut m2_mod_p);
-    zeroize_u32(&mut diff);
-    zeroize_u32(&mut h);
-    zeroize_u32(&mut hq);
-    zeroize_u32(&mut s);
 
     Ok(out)
 }
 
-/// Big-endian modular exponentiation `base^exp mod modulus` (returned zero-padded to `modulus.len()`).
+/// Constant-time big-endian modular exponentiation `base^exp mod modulus`
+/// using a Montgomery ladder (returned zero-padded to `modulus.len()`).
 fn modexp_be(base: &[u8], exp: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
     let n_len = modulus.len();
     if n_len == 0 || modulus.iter().all(|&b| b == 0) {
@@ -838,27 +966,39 @@ fn modexp_be(base: &[u8], exp: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
     let mut b_limbs = mod_reduce(&base_raw, &n_limbs);
     zeroize_u32(&mut base_raw);
 
-    let mut result = vec![0u32; n_limbs.len()];
-    result[0] = 1;
+    let mut r0 = mod_reduce(&[1u32], &n_limbs);
+    let mut r1 = b_limbs.clone();
 
     for &byte in exp {
         for bit_idx in (0..8).rev() {
-            let next = mod_mul(&result, &result, &n_limbs);
-            zeroize_u32(&mut result);
-            result = next;
-            if ((byte >> bit_idx) & 1) == 1 {
-                let next2 = mod_mul(&result, &b_limbs, &n_limbs);
-                zeroize_u32(&mut result);
-                result = next2;
-            }
+            let bit = u32::from((byte >> bit_idx) & 1);
+            ct_cswap_limbs(&mut r0, &mut r1, bit);
+            let next_r1 = mod_mul(&r0, &r1, &n_limbs);
+            let next_r0 = mod_mul(&r0, &r0, &n_limbs);
+            zeroize_u32(&mut r0);
+            zeroize_u32(&mut r1);
+            r0 = next_r0;
+            r1 = next_r1;
+            ct_cswap_limbs(&mut r0, &mut r1, bit);
         }
     }
 
-    let out = limbs_to_bytes_padded(&result, n_len);
-    zeroize_u32(&mut result);
+    let out = limbs_to_bytes_padded(&r0, n_len);
+    zeroize_u32(&mut r0);
+    zeroize_u32(&mut r1);
     zeroize_u32(&mut b_limbs);
     zeroize_u32(&mut n_limbs);
     Some(out)
+}
+
+#[inline]
+fn ct_cswap_limbs(a: &mut [u32], b: &mut [u32], swap: u32) {
+    let mask = 0u32.wrapping_sub(swap & 1);
+    for (ai, bi) in a.iter_mut().zip(b.iter_mut()) {
+        let diff = (*ai ^ *bi) & mask;
+        *ai ^= diff;
+        *bi ^= diff;
+    }
 }
 
 fn bytes_to_limbs(bytes: &[u8]) -> Vec<u32> {
@@ -881,19 +1021,6 @@ fn limbs_to_bytes_padded(limbs: &[u32], len: usize) -> Vec<u8> {
     out
 }
 
-fn cmp_limbs(a: &[u32], b: &[u32]) -> core::cmp::Ordering {
-    let max_len = a.len().max(b.len());
-    for i in (0..max_len).rev() {
-        let av = a.get(i).copied().unwrap_or(0);
-        let bv = b.get(i).copied().unwrap_or(0);
-        match av.cmp(&bv) {
-            core::cmp::Ordering::Equal => continue,
-            ord => return ord,
-        }
-    }
-    core::cmp::Ordering::Equal
-}
-
 fn add_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     let max_len = a.len().max(b.len());
     let mut out = vec![0u32; max_len + 1];
@@ -909,21 +1036,21 @@ fn add_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
-fn sub_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+fn sub_limbs_with_borrow(a: &[u32], b: &[u32]) -> (Vec<u32>, u32) {
     let mut out = vec![0u32; a.len()];
     let mut borrow: u64 = 0;
-    for i in 0..a.len() {
+    for (i, dst) in out.iter_mut().enumerate() {
         let av = u64::from(a[i]);
-        let bv = u64::from(b.get(i).copied().unwrap_or(0)) + borrow;
-        if av >= bv {
-            out[i] = (av - bv) as u32;
-            borrow = 0;
-        } else {
-            out[i] = ((1u64 << 32) + av - bv) as u32;
-            borrow = 1;
-        }
+        let bv = u64::from(b.get(i).copied().unwrap_or(0));
+        let diff = av.wrapping_sub(bv).wrapping_sub(borrow);
+        *dst = diff as u32;
+        borrow = (diff >> 32) & 1;
     }
-    out
+    (out, borrow as u32)
+}
+
+fn sub_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    sub_limbs_with_borrow(a, b).0
 }
 
 fn mul_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -951,10 +1078,15 @@ fn mod_reduce(a: &[u32], m: &[u32]) -> Vec<u32> {
             *limb = (*limb << 1) | carry;
             carry = next_carry;
         }
-        if cmp_limbs(&rem, m) != core::cmp::Ordering::Less {
-            rem = sub_limbs(&rem, m);
+        let (mut diff, borrow) = sub_limbs_with_borrow(&rem, m);
+        let take_diff = 1 ^ (borrow & 1);
+        let mask = 0u32.wrapping_sub(take_diff);
+        for (r, &d) in rem.iter_mut().zip(diff.iter()) {
+            *r = (*r & !mask) | (d & mask);
         }
+        zeroize_u32(&mut diff);
     }
+    zeroize_u32(&mut rem[m.len()..]);
     rem.truncate(m.len());
     rem
 }

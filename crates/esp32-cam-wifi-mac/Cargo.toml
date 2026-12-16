@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 license = "Apache-2.0 OR MIT"
-description = "Pure-Rust ESP32 802.11 STA MAC, LMAC DMA, and smoltcp phy adapter"
+description = "Pure-Rust ESP32 802.11 STA MAC, LMAC DMA, and smoltcp phy adapter replacing libnet80211.a and libpp.a"
 
 [dependencies]
 embassy-net-driver = { version = "0.2", optional = true }
@@ -14,12 +14,17 @@ smoltcp = { version = "0.13", default-features = false, features = ["medium-ethe
 
 [features]
 default = ["esp32"]
+compact = []
 esp32 = ["esp-phy/esp32", "dep:esp-wifi-sys-esp32"]
+# Preserved per Invariant 69; currently pulls upstream `esp-wifi-sys-esp32s2` (no seam crate yet).
 esp32s2 = ["esp-phy/esp32s2"]
-esp32s3 = ["esp-phy/esp32s3"]
+esp32s3 = ["esp-phy/esp32s3", "dep:esp-wifi-sys-esp32s3"]
+# Preserved per Invariant 69; currently pull upstream `esp-wifi-sys-*` (no seam crates yet).
 esp32c2 = ["esp-phy/esp32c2"]
 esp32c3 = ["esp-phy/esp32c3"]
 esp32c6 = ["esp-phy/esp32c6"]
+libcoexist = ["esp-wifi-sys-esp32?/libcoexist", "esp-wifi-sys-esp32s3?/libcoexist"]
+btdm = ["libcoexist", "esp-wifi-sys-esp32?/btdm", "esp-wifi-sys-esp32s3?/btdm"]
 csi-ftm = []
 embassy-net = ["dep:embassy-net-driver"]
 enterprise-eap = ["dep:esp32-cam-eap"]
@@ -32,12 +37,17 @@ wps-dpp = ["esp32-cam-wpa2/wps-dpp"]
 [target.'cfg(any(target_arch = "xtensa", target_arch = "riscv32"))'.dependencies]
 esp-phy = { version = "0.4.0" }
 esp-wifi-sys-esp32 = { version = "0.4.0", optional = true }
+esp-wifi-sys-esp32s3 = { version = "0.4.0", optional = true }
 
 [target.'cfg(not(target_has_atomic = "32"))'.dependencies]
 portable-atomic = { version = "1.15", default-features = false, features = ["unsafe-assume-single-core"] }
 
 [dev-dependencies]
 esp32-cam-wifi-mesh = { path = "../esp32-cam-wifi-mesh" }
+
+[[bench]]
+name = "frame_bench"
+harness = false
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

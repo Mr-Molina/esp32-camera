@@ -189,6 +189,12 @@ impl<'a> Default for EapClientConfig<'a> {
     }
 }
 
+impl Drop for EapClientConfig<'_> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.seed_entropy);
+    }
+}
+
 #[derive(Debug)]
 enum ActiveMethod {
     None,
@@ -322,6 +328,9 @@ impl EapClient {
                 if self.failed {
                     return Err(EapError::AuthenticationFailed);
                 }
+                if let ActiveMethod::Ttls(ref mut s) = self.active {
+                    s.on_eap_success();
+                }
                 self.sync_msk();
                 let method_authenticated = match &self.active {
                     ActiveMethod::None => false,
@@ -336,6 +345,9 @@ impl EapClient {
                 Ok(None)
             }
             EapCode::Failure => {
+                if self.succeeded {
+                    return Ok(None);
+                }
                 self.failed = true;
                 if let Some(ref mut msk) = self.msk {
                     zeroize_bytes(msk);
@@ -344,6 +356,9 @@ impl EapClient {
                 Err(EapError::AuthenticationFailed)
             }
             EapCode::Request => {
+                if self.succeeded {
+                    return Ok(None);
+                }
                 if self.failed {
                     return Err(EapError::AuthenticationFailed);
                 }
@@ -370,9 +385,11 @@ impl EapClient {
                             self.session_counter = self.session_counter.wrapping_add(1);
                             let mut tls_seed =
                                 self.derive_domain_seed(b"esp32-cam-eap-tls-seed-v1");
-                            let tls_cfg = self.make_tls_config(tls_seed);
-                            let sess = EapTlsSession::new(TlsRole::Client, &tls_cfg);
+                            let mut tls_cfg = self.make_tls_config(&tls_seed);
                             zeroize_bytes(&mut tls_seed);
+                            let sess = EapTlsSession::new(TlsRole::Client, &tls_cfg);
+                            zeroize_bytes(&mut tls_cfg.seed_entropy);
+                            drop(tls_cfg);
                             self.active = ActiveMethod::Tls(sess);
                         }
                         let ActiveMethod::Tls(ref mut sess) = self.active else {
@@ -401,12 +418,14 @@ impl EapClient {
                                 .derive_domain_seed(b"esp32-cam-eap-mschapv2-peer-challenge-v1");
                             let mut ch16 = [0u8; 16];
                             ch16.copy_from_slice(&peer_ch[..16]);
-                            let tls_cfg = self.make_tls_config(tls_seed);
+                            let mut tls_cfg = self.make_tls_config(&tls_seed);
+                            zeroize_bytes(&mut tls_seed);
                             let sess =
                                 PeapClient::new(&tls_cfg, &self.username, &self.password, ch16);
-                            zeroize_bytes(&mut tls_seed);
+                            zeroize_bytes(&mut tls_cfg.seed_entropy);
                             zeroize_bytes(&mut peer_ch);
                             zeroize_bytes(&mut ch16);
+                            drop(tls_cfg);
                             self.active = ActiveMethod::Peap(sess);
                         }
                         let ActiveMethod::Peap(ref mut sess) = self.active else {
@@ -435,7 +454,8 @@ impl EapClient {
                                 .derive_domain_seed(b"esp32-cam-eap-mschapv2-peer-challenge-v1");
                             let mut ch16 = [0u8; 16];
                             ch16.copy_from_slice(&peer_ch[..16]);
-                            let tls_cfg = self.make_tls_config(tls_seed);
+                            let mut tls_cfg = self.make_tls_config(&tls_seed);
+                            zeroize_bytes(&mut tls_seed);
                             let sess = EapTtlsClient::new(
                                 &tls_cfg,
                                 self.ttls_phase2,
@@ -443,9 +463,10 @@ impl EapClient {
                                 &self.password,
                                 ch16,
                             );
-                            zeroize_bytes(&mut tls_seed);
+                            zeroize_bytes(&mut tls_cfg.seed_entropy);
                             zeroize_bytes(&mut peer_ch);
                             zeroize_bytes(&mut ch16);
+                            drop(tls_cfg);
                             self.active = ActiveMethod::Ttls(sess);
                         }
                         let ActiveMethod::Ttls(ref mut sess) = self.active else {
@@ -483,7 +504,7 @@ impl EapClient {
         }
     }
 
-    fn make_tls_config(&self, tls_seed: [u8; 32]) -> TlsConfig<'_> {
+    fn make_tls_config(&self, tls_seed: &[u8; 32]) -> TlsConfig<'_> {
         TlsConfig {
             ca_cert_der: self.ca_cert_der.as_deref(),
             cert_der: self.client_cert_der.as_deref(),
@@ -494,32 +515,46 @@ impl EapClient {
             now_unix: self.now_unix,
             require_client_cert: false,
             suite_b_192: self.suite_b_192,
-            seed_entropy: tls_seed,
+            seed_entropy: *tls_seed,
         }
     }
 
     fn sync_msk(&mut self) {
-        let msk = match &self.active {
-            ActiveMethod::Tls(s) => s.msk().copied(),
-            ActiveMethod::Peap(s) => s.msk().copied(),
-            ActiveMethod::Ttls(s) => s.msk().copied(),
+        let msk_ref = match &self.active {
+            ActiveMethod::Tls(s) => s.msk(),
+            ActiveMethod::Peap(s) => s.msk(),
+            ActiveMethod::Ttls(s) => s.msk(),
             ActiveMethod::None => None,
         };
-        if msk.is_some() {
-            self.msk = msk;
+        if let Some(src) = msk_ref {
+            let dst = self.msk.get_or_insert([0u8; 64]);
+            dst.copy_from_slice(src);
         }
     }
 
-    /// Return the 64-byte Master Session Key (`MSK`) once derived.
+    /// Return the 64-byte Master Session Key (`MSK`) once EAP-Success is verified.
     pub fn msk(&self) -> Option<&[u8; 64]> {
-        self.msk.as_ref()
+        if self.succeeded && !self.failed {
+            self.msk.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Return the 32-byte Pairwise Master Key (`&MSK[..32]`) for `WpaStaStateMachine::set_pmk`.
     pub fn pmk(&self) -> Option<[u8; 32]> {
-        self.msk.map(|m| {
+        self.msk().map(|m| {
             let mut pmk = [0u8; 32];
             pmk.copy_from_slice(&m[..32]);
+            pmk
+        })
+    }
+
+    /// Return the 48-byte Pairwise Master Key (`&MSK[..48]`) for Suite-B-192 `WpaStaStateMachine::set_pmk_48`.
+    pub fn pmk_48(&self) -> Option<[u8; 48]> {
+        self.msk().map(|m| {
+            let mut pmk = [0u8; 48];
+            pmk.copy_from_slice(&m[..48]);
             pmk
         })
     }
@@ -917,5 +952,27 @@ mod tests {
         assert!(!supplicant.is_failed());
         assert_eq!(supplicant.session_counter, 3);
         assert_ne!(first_msk, second_msk);
+    }
+
+    #[test]
+    fn suite_b_192_pmk_48_returns_48_bytes_from_msk() {
+        let mut cfg = EapClientConfig::new(test_seed(0x55));
+        cfg.method = EapMethod::Peap;
+        cfg.suite_b_192 = true;
+        cfg.identity = b"alice";
+        cfg.username = b"alice";
+        cfg.password = b"s3cr3tPass!";
+        cfg.disable_time_check = true;
+        cfg.danger_skip_ca_verification = true;
+
+        let mut supplicant = EapClient::new(&cfg);
+        assert!(supplicant.pmk_48().is_none());
+
+        let msk = run_peap_handshake(&mut supplicant);
+        let pmk48 = supplicant.pmk_48().expect("48-byte Suite-B-192 PMK");
+        assert_eq!(pmk48, msk[..48]);
+
+        supplicant.reset();
+        assert!(supplicant.pmk_48().is_none());
     }
 }

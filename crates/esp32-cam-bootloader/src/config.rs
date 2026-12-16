@@ -14,14 +14,25 @@ pub const MAX_ERASE_LABELS: usize = 8;
 /// Error returned when validating a `BootCompileConfig` at runtime or in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
-    /// Partition offset is unaligned or outside `[boot + 0x2000, 0x20000]`.
+    /// Partition or boot offset is unaligned or `part_offset` is outside
+    /// `[boot + 0x2000 + journal, 0x20000]`.
     InvalidPartOffset,
     /// Erase label count exceeds `MAX_ERASE_LABELS`.
     TooManyEraseLabels,
+    /// An active factory-reset erase label is empty.
+    EmptyEraseLabel,
     /// Hold time is outside `1..=60` seconds.
     InvalidHoldTime,
     /// UART controller index is unsupported (`> 1`).
     InvalidUartNum,
+    /// UART baud rate is outside `9_600..=5_000_000`.
+    InvalidUartBaud,
+    /// A configured GPIO pin exceeds the active `SoC` pin range.
+    InvalidGpioPin,
+    /// Two configured GPIO functions are assigned to the same pin.
+    DuplicateGpioPin,
+    /// Embedded Secure Boot v1 P-256 public key has a zero coordinate.
+    InvalidSbv1Pubkey,
 }
 
 /// Partition table MD5 row validation policy.
@@ -172,17 +183,38 @@ impl BootCompileConfig {
     /// Validates configuration invariants against `boot_offset`.
     ///
     /// # Errors
-    /// Returns [`ConfigError::InvalidPartOffset`] if `part_offset` is unaligned
-    /// or outside `[boot_offset + 0x2000, 0x20000]`,
+    /// Returns [`ConfigError::InvalidPartOffset`] if `boot_offset` or
+    /// `part_offset` is unaligned or `part_offset` is outside
+    /// `[boot_offset + 0x2000 + active_journal_sectors() * 0x1000, 0x20000]`,
     /// [`ConfigError::TooManyEraseLabels`] if `erase_label_count` exceeds
-    /// [`MAX_ERASE_LABELS`], [`ConfigError::InvalidHoldTime`] if `hold_time_sec`
-    /// is outside `1..=60`, or [`ConfigError::InvalidUartNum`] if `uart_num > 1`.
+    /// [`MAX_ERASE_LABELS`], [`ConfigError::EmptyEraseLabel`] if any active
+    /// entry in `erase_labels` is empty, [`ConfigError::InvalidHoldTime`] if
+    /// `hold_time_sec` is outside `1..=60`, [`ConfigError::InvalidUartNum`] if
+    /// `uart_num > 1`, [`ConfigError::InvalidUartBaud`] if `uart_baud` is
+    /// outside `9_600..=5_000_000`, [`ConfigError::InvalidGpioPin`] if a
+    /// configured GPIO pin exceeds the active `SoC` range,
+    /// [`ConfigError::DuplicateGpioPin`] if configured GPIO pins collide, or
+    /// [`ConfigError::InvalidSbv1Pubkey`] if `sbv1_pubkey` has a zero
+    /// coordinate.
     pub fn validate(&self, boot_offset: u32) -> Result<(), ConfigError> {
-        let min_offset = boot_offset.saturating_add(0x2000);
+        const MIN_UART_BAUD: u32 = 9_600;
+        const MAX_UART_BAUD: u32 = 5_000_000;
+        const MIN_BOOTLOADER_FLASH_BUDGET: u32 = 0x2000;
         ensure(
-            self.part_offset.is_multiple_of(PART_OFFSET_ALIGN)
-                && self.part_offset >= min_offset
-                && self.part_offset <= MAX_PART_OFFSET,
+            boot_offset.is_multiple_of(PART_OFFSET_ALIGN),
+            ConfigError::InvalidPartOffset,
+        )?;
+        let journal_bytes = u32::from(active_journal_sectors()) * PART_OFFSET_ALIGN;
+        let min_offset = boot_offset
+            .checked_add(MIN_BOOTLOADER_FLASH_BUDGET)
+            .and_then(|offset| offset.checked_add(journal_bytes))
+            .ok_or(ConfigError::InvalidPartOffset)?;
+        ensure(
+            self.part_offset.is_multiple_of(PART_OFFSET_ALIGN),
+            ConfigError::InvalidPartOffset,
+        )?;
+        ensure(
+            self.part_offset >= min_offset && self.part_offset <= MAX_PART_OFFSET,
             ConfigError::InvalidPartOffset,
         )?;
         ensure(
@@ -194,6 +226,80 @@ impl BootCompileConfig {
             ConfigError::InvalidHoldTime,
         )?;
         ensure(self.uart_num <= 1, ConfigError::InvalidUartNum)?;
+        ensure(
+            self.uart_baud >= MIN_UART_BAUD,
+            ConfigError::InvalidUartBaud,
+        )?;
+        ensure(
+            self.uart_baud <= MAX_UART_BAUD,
+            ConfigError::InvalidUartBaud,
+        )?;
+        self.validate_gpio_pins()?;
+        self.validate_erase_labels()?;
+        self.validate_sbv1_pubkey()?;
+        Ok(())
+    }
+
+    fn validate_gpio_pins(&self) -> Result<(), ConfigError> {
+        let max_gpio = match crate::soc::ACTIVE_SOC.family {
+            crate::soc::SocFamily::Esp32 => 39,
+            crate::soc::SocFamily::Esp32S2 => 46,
+            crate::soc::SocFamily::Esp32S3 => 48,
+            crate::soc::SocFamily::Esp32C2 => 20,
+            crate::soc::SocFamily::Esp32C3 => 21,
+            crate::soc::SocFamily::Esp32C5 => 28,
+            crate::soc::SocFamily::Esp32C6 => 30,
+            crate::soc::SocFamily::Esp32H2 => 27,
+            crate::soc::SocFamily::Esp32P4 => 54,
+        };
+        let pins = [
+            self.factory_gpio,
+            self.test_gpio,
+            self.uart_tx_gpio,
+            self.uart_rx_gpio,
+        ];
+        for (i, pin_a) in pins.iter().enumerate() {
+            let Some(a) = *pin_a else {
+                continue;
+            };
+            ensure(a <= max_gpio, ConfigError::InvalidGpioPin)?;
+            for (j, pin_b) in pins.iter().enumerate() {
+                if j <= i {
+                    continue;
+                }
+                if let Some(b) = *pin_b {
+                    ensure(a != b, ConfigError::DuplicateGpioPin)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_erase_labels(&self) -> Result<(), ConfigError> {
+        let active_count = usize::from(self.erase_label_count);
+        ensure(
+            active_count <= MAX_ERASE_LABELS,
+            ConfigError::TooManyEraseLabels,
+        )?;
+        for (idx, label) in self.erase_labels.iter().enumerate() {
+            if idx < active_count {
+                ensure(
+                    label.first().is_some_and(|&b| b != 0),
+                    ConfigError::EmptyEraseLabel,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_sbv1_pubkey(&self) -> Result<(), ConfigError> {
+        if let Some(pubkey) = self.sbv1_pubkey {
+            let (Some(qx), Some(qy)) = (pubkey.get(..32), pubkey.get(32..)) else {
+                return Err(ConfigError::InvalidSbv1Pubkey);
+            };
+            ensure(qx.iter().any(|&b| b != 0), ConfigError::InvalidSbv1Pubkey)?;
+            ensure(qy.iter().any(|&b| b != 0), ConfigError::InvalidSbv1Pubkey)?;
+        }
         Ok(())
     }
 }
@@ -232,6 +338,22 @@ mod tests {
         assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidPartOffset));
 
         cfg = ACTIVE_BOOT_CONFIG;
+        assert_eq!(cfg.validate(0x1500), Err(ConfigError::InvalidPartOffset));
+        assert_eq!(
+            cfg.validate(0xFFFF_F000),
+            Err(ConfigError::InvalidPartOffset)
+        );
+
+        let min_offset = 0x1000 + 0x2000 + u32::from(active_journal_sectors()) * PART_OFFSET_ALIGN;
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.part_offset = min_offset - PART_OFFSET_ALIGN;
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidPartOffset));
+        cfg.part_offset = min_offset;
+        assert_eq!(cfg.validate(0x1000), Ok(()));
+        cfg.part_offset = MAX_PART_OFFSET + PART_OFFSET_ALIGN;
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidPartOffset));
+
+        cfg = ACTIVE_BOOT_CONFIG;
         cfg.erase_label_count = 9;
         assert_eq!(cfg.validate(0x1000), Err(ConfigError::TooManyEraseLabels));
 
@@ -242,5 +364,116 @@ mod tests {
         cfg = ACTIVE_BOOT_CONFIG;
         cfg.uart_num = 2;
         assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidUartNum));
+    }
+
+    #[test]
+    fn validate_checks_uart_baud_bounds() {
+        for bad_baud in [0, 9_599, 5_000_001] {
+            let mut cfg = ACTIVE_BOOT_CONFIG;
+            cfg.uart_baud = bad_baud;
+            assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidUartBaud));
+        }
+
+        for good_baud in [9_600, 115_200, 5_000_000] {
+            let mut cfg = ACTIVE_BOOT_CONFIG;
+            cfg.uart_baud = good_baud;
+            assert_eq!(cfg.validate(0x1000), Ok(()));
+        }
+    }
+
+    #[test]
+    fn validate_checks_gpio_bounds_and_collisions() {
+        let max_gpio = match crate::soc::ACTIVE_SOC.family {
+            crate::soc::SocFamily::Esp32 => 39,
+            crate::soc::SocFamily::Esp32S2 => 46,
+            crate::soc::SocFamily::Esp32S3 => 48,
+            crate::soc::SocFamily::Esp32C2 => 20,
+            crate::soc::SocFamily::Esp32C3 => 21,
+            crate::soc::SocFamily::Esp32C5 => 28,
+            crate::soc::SocFamily::Esp32C6 => 30,
+            crate::soc::SocFamily::Esp32H2 => 27,
+            crate::soc::SocFamily::Esp32P4 => 54,
+        };
+
+        let mut cfg = ACTIVE_BOOT_CONFIG;
+        cfg.uart_tx_gpio = Some(max_gpio + 1);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidGpioPin));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.uart_rx_gpio = Some(max_gpio + 1);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidGpioPin));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.factory_gpio = Some(max_gpio + 1);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidGpioPin));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.test_gpio = Some(max_gpio + 1);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidGpioPin));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.uart_tx_gpio = Some(4);
+        cfg.uart_rx_gpio = Some(4);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::DuplicateGpioPin));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.factory_gpio = Some(5);
+        cfg.test_gpio = Some(5);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::DuplicateGpioPin));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.factory_gpio = Some(2);
+        cfg.uart_tx_gpio = Some(2);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::DuplicateGpioPin));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.factory_gpio = Some(0);
+        cfg.test_gpio = Some(2);
+        cfg.uart_tx_gpio = Some(1);
+        cfg.uart_rx_gpio = Some(3);
+        assert_eq!(cfg.validate(0x1000), Ok(()));
+    }
+
+    #[test]
+    fn validate_checks_active_erase_labels_and_sbv1_pubkey() {
+        let mut cfg = ACTIVE_BOOT_CONFIG;
+        cfg.erase_label_count = 1;
+        cfg.erase_labels[0] = [0u8; 16];
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::EmptyEraseLabel));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.erase_label_count = 2;
+        cfg.erase_labels[0][..3].copy_from_slice(b"nvs");
+        cfg.erase_labels[1] = [0u8; 16];
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::EmptyEraseLabel));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.erase_label_count = 2;
+        cfg.erase_labels[0][..3].copy_from_slice(b"nvs");
+        cfg.erase_labels[1][..7].copy_from_slice(b"storage");
+        assert_eq!(cfg.validate(0x1000), Ok(()));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.sbv1_pubkey = Some([0u8; 64]);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidSbv1Pubkey));
+
+        let mut zero_qy = [0u8; 64];
+        zero_qy[0] = 1;
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.sbv1_pubkey = Some(zero_qy);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidSbv1Pubkey));
+
+        let mut zero_qx = [0u8; 64];
+        zero_qx[32] = 1;
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.sbv1_pubkey = Some(zero_qx);
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidSbv1Pubkey));
+
+        let mut valid_key = [0u8; 64];
+        valid_key[0] = 1;
+        valid_key[32] = 2;
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.sbv1_pubkey = Some(valid_key);
+        assert_eq!(cfg.validate(0x1000), Ok(()));
     }
 }

@@ -134,7 +134,8 @@ fn build_eapol_m3(
     kde_off += 24;
     plain[kde_off] = 0xDD;
     let mut wrapped = [0u8; 56];
-    aes_wrap(&ptk.kek, &plain, &mut wrapped).expect("AES key wrap");
+    let res = aes_wrap(&ptk.kek, &plain, &mut wrapped);
+    assert!(res.is_ok(), "AES key wrap: {res:?}");
 
     let total = 99 + wrapped.len();
     let mut eapol = [0u8; 160];
@@ -174,7 +175,9 @@ fn make_qos_ccmp_frame(
         0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, marker, seq as u8, 0xCA, 0xFE,
     ];
     let mut enc = [0u8; 128];
-    let n = ccmp_encrypt_mpdu(tk, 0, pn, &hdr, &pt, &mut enc).expect("ccmp encrypt");
+    let n_res = ccmp_encrypt_mpdu(tk, 0, pn, &hdr, &pt, &mut enc);
+    assert!(n_res.is_ok(), "ccmp encrypt: {n_res:?}");
+    let n = n_res.unwrap_or(0);
     (enc, n)
 }
 
@@ -262,7 +265,7 @@ fn test_review_focus_1_ba_reorder_and_ccmp_replay_e2e() {
     // SAFETY: `driver` is heap-pinned for the duration of this test.
     let driver_ref = unsafe { driver.as_mut().get_unchecked_mut() };
     // SAFETY: `driver_ref` points to the heap-pinned `driver` and is never moved.
-    unsafe { Pin::new_unchecked(&mut *driver_ref) }
+    let _ = unsafe { Pin::new_unchecked(&mut *driver_ref) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
     let cfg = StaConnectConfig::from_slices(SSID, PASS, None, -90).expect("cfg");
@@ -308,7 +311,9 @@ fn test_review_focus_1_ba_reorder_and_ccmp_replay_e2e() {
     driver_ref.poll(now).expect("poll M1");
 
     let m2_len = driver_ref.tx_slot().desc().payload_len() as usize - 4;
-    let m2_mpdu = driver_ref.tx_slot().buffer_slice()[..m2_len].to_vec();
+    let m2_buf = driver_ref.tx_slot().try_buffer_slice();
+    assert!(m2_buf.is_some(), "tx slot reclaimed");
+    let m2_mpdu = m2_buf.unwrap_or(&[])[..m2_len].to_vec();
     let snonce: [u8; 32] = m2_mpdu[24 + 8 + 17..24 + 8 + 49]
         .try_into()
         .expect("snonce");

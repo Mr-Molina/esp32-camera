@@ -38,13 +38,13 @@ pub unsafe extern "C" fn hexstr2bin(
         if hex_len > isize::MAX as usize {
             return -1;
         }
-        let hex_slice = core::slice::from_raw_parts(hex.cast::<u8>(), hex_len);
+        let hex_ptr = hex.cast::<u8>();
         for i in 0..len {
-            let h = match hex_val(hex_slice[i * 2]) {
+            let h = match hex_val(*hex_ptr.add(i * 2)) {
                 Some(v) => v,
                 None => return -1,
             };
-            let l = match hex_val(hex_slice[i * 2 + 1]) {
+            let l = match hex_val(*hex_ptr.add(i * 2 + 1)) {
                 Some(v) => v,
                 None => return -1,
             };

@@ -44,7 +44,7 @@ pub const DEFAULT_XCLK_FREQ_HZ: u32 = 20_000_000;
 
 /// Default JPEG compression quality (`12`, range `0..=63`, lower is higher
 /// quality).
-pub const DEFAULT_JPEG_QUALITY: u8 = 12;
+pub const DEFAULT_JPEG_QUALITY: u8 = 18;
 
 /// Default frame buffer count in PSRAM (`2` for double-buffered continuous
 /// capture).
@@ -1035,7 +1035,7 @@ mod tests {
         assert_eq!(cfg.width(), 1280);
         assert_eq!(cfg.height(), 720);
         assert_eq!(cfg.pixel_format, PixelFormat::Jpeg);
-        assert_eq!(cfg.quality, 12);
+        assert_eq!(cfg.quality, DEFAULT_JPEG_QUALITY);
         assert_eq!(cfg.fb_count, 2);
         assert_eq!(cfg.xclk_freq_hz, 20_000_000);
         assert_eq!(cfg.control_port, 80);
@@ -1141,7 +1141,7 @@ mod tests {
         let tp = TakePictureConfig::default();
         assert_eq!(tp.frame_size, FrameSize::Qvga);
         assert_eq!(tp.pixel_format, PixelFormat::Rgb565);
-        assert_eq!(tp.quality, 12);
+        assert_eq!(tp.quality, DEFAULT_JPEG_QUALITY);
         assert_eq!(tp.fb_count, 1);
         assert_eq!(tp.grab_mode, CameraGrabMode::WhenEmpty);
         assert_eq!(tp.capture_interval_ms, 5000);

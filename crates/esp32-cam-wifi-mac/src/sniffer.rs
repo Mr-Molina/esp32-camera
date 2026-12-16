@@ -247,14 +247,14 @@ mod tests {
     static VENDOR_IE_LAST_TAG: AtomicUsize = AtomicUsize::new(0);
 
     fn test_sniffer_cb(mpdu: &[u8], _ctrl: &WifiRxCtrl) {
-        SNIFFER_RX_COUNT.fetch_add(1, Ordering::SeqCst);
+        let _ = SNIFFER_RX_COUNT.fetch_add(1, Ordering::SeqCst);
         if let Some(&fc0) = mpdu.first() {
             SNIFFER_LAST_FC0.store(usize::from(fc0), Ordering::SeqCst);
         }
     }
 
     fn test_vendor_ie_cb(_frame_type: VendorIeFrameMask, ie_bytes: &[u8], _rssi: i8) {
-        VENDOR_IE_HITS.fetch_add(1, Ordering::SeqCst);
+        let _ = VENDOR_IE_HITS.fetch_add(1, Ordering::SeqCst);
         if ie_bytes.len() >= 6 {
             VENDOR_IE_LAST_TAG.store(usize::from(ie_bytes[5]), Ordering::SeqCst);
         }
@@ -273,7 +273,8 @@ mod tests {
         bus.auto_tx_done = true;
         bus.set_reg(regs::MAC_CTRL_REG_3C04, 0xFF);
         let mut ctrl = core::pin::pin!(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl
+            .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned");
         // SAFETY: `ctrl` is pinned for the remainder of this test and never moved.
@@ -328,7 +329,8 @@ mod tests {
         bus.auto_tx_done = true;
         bus.set_reg(regs::MAC_CTRL_REG_3C04, 0xFF);
         let mut ctrl = core::pin::pin!(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl
+            .as_mut()
             .init_pinned(Some([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]))
             .expect("init_pinned");
         // SAFETY: `ctrl` is pinned for the remainder of this test and never moved.
@@ -342,25 +344,30 @@ mod tests {
         // With en_sys_seq = false, caller's sequence number is preserved.
         ctrl.send_raw_80211_tx(VifId::Sta, &frame, WifiPhyRate::Rate6m, false)
             .expect("raw tx no sys seq");
-        let tx_frame_no_seq = ctrl.tx_slot().buffer_slice();
+        let tx_frame_no_seq = ctrl
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed");
         assert_eq!(tx_frame_no_seq[22], 0x25);
         assert_eq!(tx_frame_no_seq[23], 0x00);
 
         // With en_sys_seq = true, sequence number is injected while preserving frag=5.
         ctrl.send_raw_80211_tx(VifId::Sta, &frame, WifiPhyRate::Rate6m, true)
             .expect("raw tx sys seq 1");
-        let seq1 = u16::from_le_bytes([
-            ctrl.tx_slot().buffer_slice()[22],
-            ctrl.tx_slot().buffer_slice()[23],
-        ]);
+        let tx_frame_seq1 = ctrl
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed");
+        let seq1 = u16::from_le_bytes([tx_frame_seq1[22], tx_frame_seq1[23]]);
         assert_eq!(seq1 & 0x000F, 5);
 
         ctrl.send_raw_80211_tx(VifId::Sta, &frame, WifiPhyRate::Rate6m, true)
             .expect("raw tx sys seq 2");
-        let seq2 = u16::from_le_bytes([
-            ctrl.tx_slot().buffer_slice()[22],
-            ctrl.tx_slot().buffer_slice()[23],
-        ]);
+        let tx_frame_seq2 = ctrl
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed");
+        let seq2 = u16::from_le_bytes([tx_frame_seq2[22], tx_frame_seq2[23]]);
         assert_eq!(seq2 & 0x000F, 5);
         assert_eq!((seq2 >> 4), ((seq1 >> 4) + 1) & 0x0FFF);
     }
@@ -378,7 +385,8 @@ mod tests {
         bus.auto_tx_done = true;
         bus.set_reg(regs::MAC_CTRL_REG_3C04, 0xFF);
         let mut ctrl = core::pin::pin!(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl
+            .as_mut()
             .init_pinned(Some([0x02, 0x10, 0x20, 0x30, 0x40, 0x50]))
             .expect("init_pinned");
         // SAFETY: `ctrl` is pinned for the remainder of this test and never moved.
@@ -397,7 +405,10 @@ mod tests {
         ctrl.enter_ap_mode(ap_cfg).expect("enter_ap_mode");
         // Trigger AP beacon transmission.
         ctrl.poll(200).expect("poll beacon");
-        let beacon_bytes = ctrl.tx_slot().buffer_slice();
+        let beacon_bytes = ctrl
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed");
         assert!(
             beacon_bytes
                 .windows(custom_ie.len())
@@ -416,7 +427,10 @@ mod tests {
         ctrl.push_mock_rx_mpdu(&probe_req, -40)
             .expect("push probe_req");
         ctrl.poll(300).expect("poll probe_resp");
-        let probe_resp_bytes = ctrl.tx_slot().buffer_slice();
+        let probe_resp_bytes = ctrl
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed");
         assert!(
             probe_resp_bytes
                 .windows(custom_ie.len())

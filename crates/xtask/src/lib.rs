@@ -14,6 +14,7 @@ pub mod ota_deploy;
 pub mod pure_rust_audit;
 #[cfg(not(target_arch = "xtensa"))]
 pub mod serial_passive;
+#[cfg(not(target_arch = "xtensa"))]
 pub mod sha256;
 #[cfg(not(target_arch = "xtensa"))]
 pub mod verify_invariants;

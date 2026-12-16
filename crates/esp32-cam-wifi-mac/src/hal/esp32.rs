@@ -1,6 +1,8 @@
 //! Classic ESP32 (Xtensa LX6) LMAC HAL implementation.
 
 use core::ops::RangeInclusive;
+#[cfg(target_arch = "xtensa")]
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{fence, Ordering};
 
 use super::{private, ChipLmacHal, ChipRegOffsets};
@@ -107,28 +109,43 @@ impl ChipLmacHal for Esp32Chip {
 
     #[inline]
     fn enable_wifi_clocks_and_reset<B: WifiMmioBus>(bus: &mut B) {
-        let clk = bus.read_reg(regs::DPORT_WIFI_CLK_EN_REG);
-        bus.write_reg(
-            regs::DPORT_WIFI_CLK_EN_REG,
-            clk | (regs::DPORT_WIFI_CLK_WIFI_EN_M | regs::DPORT_WIFI_CLK_WIFI_BT_COMMON_M),
-        );
-        Self::memory_fence();
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let clk = bus.read_reg(regs::DPORT_WIFI_CLK_EN_REG);
+            bus.write_reg(
+                regs::DPORT_WIFI_CLK_EN_REG,
+                clk | (regs::DPORT_WIFI_CLK_WIFI_EN_M | regs::DPORT_WIFI_CLK_WIFI_BT_COMMON_M),
+            );
+            Self::memory_fence();
 
-        let rst = bus.read_reg(regs::DPORT_CORE_RST_EN_REG);
-        bus.write_reg(regs::DPORT_CORE_RST_EN_REG, rst | regs::DPORT_WIFIMAC_RST);
-        Self::memory_fence();
+            let rst = bus.read_reg(regs::DPORT_CORE_RST_EN_REG);
+            bus.write_reg(regs::DPORT_CORE_RST_EN_REG, rst | regs::DPORT_WIFIMAC_RST);
+            Self::memory_fence();
+        });
         bus.delay_us(10);
-        bus.write_reg(regs::DPORT_CORE_RST_EN_REG, rst & !regs::DPORT_WIFIMAC_RST);
-        Self::memory_fence();
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let rst = bus.read_reg(regs::DPORT_CORE_RST_EN_REG);
+            bus.write_reg(regs::DPORT_CORE_RST_EN_REG, rst & !regs::DPORT_WIFIMAC_RST);
+            Self::memory_fence();
+        });
     }
 
     #[inline]
     fn read_cycle_us() -> u64 {
         #[cfg(target_arch = "xtensa")]
         {
-            // JUSTIFICATION: Reading `MAC_TIMER_US_REG` or `CCOUNT` provides monotonic us.
-            // SAFETY: `MAC_TIMER_US_REG` is a 4-byte aligned read-only ESP32 MAC timer MMIO.
-            u64::from(unsafe { core::ptr::read_volatile(regs::MAC_TIMER_US_REG as *const u32) })
+            static LAST_RAW_US: AtomicU32 = AtomicU32::new(0);
+            static WRAP_EPOCHS: AtomicU32 = AtomicU32::new(0);
+            crate::phy_bridge::with_mmio_rmw_lock(|| {
+                // JUSTIFICATION: Reading `MAC_TIMER_US_REG` provides a 32-bit microsecond counter.
+                // SAFETY: `MAC_TIMER_US_REG` is a 4-byte aligned read-only ESP32 MAC timer MMIO.
+                let raw = unsafe { core::ptr::read_volatile(regs::MAC_TIMER_US_REG as *const u32) };
+                let prev = LAST_RAW_US.load(Ordering::Relaxed);
+                if raw < prev {
+                    WRAP_EPOCHS.fetch_add(1, Ordering::Relaxed);
+                }
+                LAST_RAW_US.store(raw, Ordering::Relaxed);
+                (u64::from(WRAP_EPOCHS.load(Ordering::Relaxed)) << 32) | u64::from(raw)
+            })
         }
         #[cfg(not(target_arch = "xtensa"))]
         {

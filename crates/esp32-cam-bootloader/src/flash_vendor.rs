@@ -4,8 +4,9 @@
 
 use crate::clock_spi_psram::{
     spi1_read_rdid_mmio, spi1_read_status_reg_mmio, spi1_user_cmd_mmio, ClockMmio, ClockReadReg,
-    ClockWriteReg, SPI_CMD_ACTIVE_MASK, SPI_EXT2_ST_MASK, SPI_FREAD_QIO, SPI_FREAD_QUAD,
-    SPI_USR_BIT, SPI_USR_COMMAND_BIT, SPI_USR_DUMMY, SPI_USR_MISO_BIT, SPI_USR_MOSI_BIT,
+    ClockWriteReg, SPI_CMD_ACTIVE_MASK, SPI_EXT2_ST_MASK, SPI_FREAD_DIO, SPI_FREAD_DUAL,
+    SPI_FREAD_QIO, SPI_FREAD_QUAD, SPI_USR_BIT, SPI_USR_COMMAND_BIT, SPI_USR_DUMMY,
+    SPI_USR_MISO_BIT, SPI_USR_MOSI_BIT,
 };
 use crate::gpio16::GpioMmio;
 use crate::soc::{ensure, SocFamily, SocProfile};
@@ -33,6 +34,14 @@ pub const CMD_FAST_READ_4B: u8 = 0x0C;
 
 /// SPI flash 4-byte Quad I/O read opcode (`0xEC`).
 pub const CMD_QIO_4B: u8 = 0xEC;
+
+/// Octal OPI Single Transfer Rate (`8S-8S-8S`) read primary opcode (`0xEC`,
+/// paired with `0x13` bitwise-complement extension in OPI mode).
+pub const CMD_OCTAL_OPI_STR_READ: u8 = 0xEC;
+
+/// Octal OPI Double Transfer Rate (`8D-8D-8D`) read primary opcode (`0xEE`,
+/// paired with `0x11` bitwise-complement extension in OPI mode).
+pub const CMD_OCTAL_OPI_DTR_READ: u8 = 0xEE;
 
 /// SPI flash command to enter 4-byte addressing mode (`0xB7`).
 pub const CMD_ENTER_4B: u8 = 0xB7;
@@ -72,7 +81,8 @@ pub enum FlashAddrWidth {
     OctalOpi32Bit,
 }
 
-/// Bus read mode used to select 24-bit vs 32-bit SPI flash read opcodes.
+/// Bus read mode used to select 24-bit, 32-bit, or Octal OPI SPI flash read
+/// opcodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashReadBusMode {
     /// Standard 1-line SPI read (`0x03` / `0x13`).
@@ -81,6 +91,25 @@ pub enum FlashReadBusMode {
     FastRead,
     /// Quad I/O read (`0xEB` / `0xEC`).
     QuadIo,
+    /// Octal OPI Single Transfer Rate (`8S-8S-8S`) read (`0xEC` / `0x13`).
+    OctalOpiStr,
+    /// Octal OPI Double Transfer Rate (`8D-8D-8D`) read (`0xEE` / `0x11`).
+    OctalOpiDtr,
+}
+
+/// Resolved SPI NOR or xSPI Octal OPI read command opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashReadOpcode {
+    /// Single-byte 1-line or Quad SPI read opcode.
+    Spi8Bit(u8),
+    /// 16-bit Octal OPI `(opcode, extension)` pair (e.g. `0xEC`/`0x13` or
+    /// `0xEE`/`0x11`).
+    Opi16Bit {
+        /// Primary 8-bit command opcode.
+        opcode: u8,
+        /// Secondary 8-bit command extension (bitwise complement in OPI mode).
+        extension: u8,
+    },
 }
 
 /// Addressing width capabilities decoded from SFDP BFPT DWORD 1 bits `[18:17]`.
@@ -137,6 +166,8 @@ pub enum FlashVendorError {
     InvalidSfdp,
     /// SPI1 command timed out.
     SpiTimeout,
+    /// Flash addressing width and read bus mode combination is invalid.
+    UnsupportedBusMode,
 }
 
 /// Returns `true` when JEDEC `mfg_id`, `chip_id`, and optional SFDP
@@ -171,22 +202,63 @@ pub const fn is_octal_opi_jedec(rdid: u32) -> bool {
     }
 }
 
-/// Returns the SPI NOR read opcode matching `width` and `bus_mode`.
-#[must_use]
-pub const fn read_opcode_for_width(width: FlashAddrWidth, bus_mode: FlashReadBusMode) -> u8 {
+/// Resolves the SPI NOR or Octal OPI read opcode matching `width` and
+/// `bus_mode`.
+///
+/// # Errors
+/// Returns [`FlashVendorError::UnsupportedBusMode`] when `width` and
+/// `bus_mode` form an invalid combination (such as
+/// [`FlashAddrWidth::OctalOpi32Bit`] paired with 1-line or Quad SPI bus
+/// modes, or non-OPI widths paired with Octal OPI bus modes).
+pub fn read_opcode_for_width(
+    width: FlashAddrWidth,
+    bus_mode: FlashReadBusMode,
+) -> Result<FlashReadOpcode, FlashVendorError> {
+    let is_octal_width = width == FlashAddrWidth::OctalOpi32Bit;
+    let is_octal_bus = matches!(
+        bus_mode,
+        FlashReadBusMode::OctalOpiStr | FlashReadBusMode::OctalOpiDtr
+    );
+    ensure(
+        !is_octal_width || is_octal_bus,
+        FlashVendorError::UnsupportedBusMode,
+    )?;
+    ensure(
+        is_octal_width || !is_octal_bus,
+        FlashVendorError::UnsupportedBusMode,
+    )?;
     match (width, bus_mode) {
-        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::Standard) => CMD_READ_3B,
-        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::FastRead) => CMD_FAST_READ_3B,
-        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::QuadIo) => CMD_QIO_3B,
-        (FlashAddrWidth::Addr32Bit | FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::Standard) => {
-            CMD_READ_4B
+        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::Standard) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_READ_3B))
         }
-        (FlashAddrWidth::Addr32Bit | FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::FastRead) => {
-            CMD_FAST_READ_4B
+        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::FastRead) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_FAST_READ_3B))
         }
-        (FlashAddrWidth::Addr32Bit | FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::QuadIo) => {
-            CMD_QIO_4B
+        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::QuadIo) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_QIO_3B))
         }
+        (FlashAddrWidth::Addr32Bit, FlashReadBusMode::Standard) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_READ_4B))
+        }
+        (FlashAddrWidth::Addr32Bit, FlashReadBusMode::FastRead) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_FAST_READ_4B))
+        }
+        (FlashAddrWidth::Addr32Bit, FlashReadBusMode::QuadIo) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_QIO_4B))
+        }
+        (FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::OctalOpiStr) => {
+            Ok(FlashReadOpcode::Opi16Bit {
+                opcode: CMD_OCTAL_OPI_STR_READ,
+                extension: !CMD_OCTAL_OPI_STR_READ,
+            })
+        }
+        (FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::OctalOpiDtr) => {
+            Ok(FlashReadOpcode::Opi16Bit {
+                opcode: CMD_OCTAL_OPI_DTR_READ,
+                extension: !CMD_OCTAL_OPI_DTR_READ,
+            })
+        }
+        _ => Err(FlashVendorError::UnsupportedBusMode),
     }
 }
 
@@ -283,7 +355,8 @@ fn spi1_read_sfdp_u32<K: ClockMmio>(clk: &mut K, sfdp_addr: u32) -> Result<u32, 
     let addr_be24 = sfdp_addr.swap_bytes() >> 8;
     let user_val = SPI_USR_COMMAND_BIT | SPI_USR_MOSI_BIT | SPI_USR_DUMMY | SPI_USR_MISO_BIT;
 
-    clk.write_u32(ClockWriteReg::Spi1Ctrl, 0);
+    let ctrl_clear_mask = SPI_FREAD_DUAL | SPI_FREAD_QUAD | SPI_FREAD_DIO | SPI_FREAD_QIO;
+    clk.write_u32(ClockWriteReg::Spi1Ctrl, saved[0] & !ctrl_clear_mask);
     clk.write_u32(ClockWriteReg::Spi1User, user_val);
     clk.write_u32(ClockWriteReg::Spi1User1, 7);
     clk.write_u32(ClockWriteReg::Spi1User2, (7 << 28) | u32::from(CMD_RDSFDP));
@@ -292,12 +365,11 @@ fn spi1_read_sfdp_u32<K: ClockMmio>(clk: &mut K, sfdp_addr: u32) -> Result<u32, 
     clk.write_u32(ClockWriteReg::Spi1W0, addr_be24);
     clk.write_u32(ClockWriteReg::Spi1Cmd, SPI_USR_BIT);
 
-    let wait_res = wait_spi1_vendor_idle(clk);
+    wait_spi1_vendor_idle(clk)?;
     let rx = clk.read_u32(ClockReadReg::Spi1W0);
     for (&val, &(_, wreg)) in saved.iter().zip(SAVE_REGS.iter()) {
         clk.write_u32(wreg, val);
     }
-    wait_res?;
     Ok(rx)
 }
 
@@ -363,10 +435,12 @@ pub fn read_sfdp_params<K: ClockMmio>(clk: &mut K) -> Result<SfdpParams, FlashVe
 
     let mut bfpt_ptr: Option<u32> = None;
     let mut supports_octal_opi = matches!(access_proto, 0xFC..=0xFE);
+    let mut headers_scanned = 0usize;
     for idx in 0..MAX_SFDP_HEADERS {
         if idx > usize::from(nph) {
             break;
         }
+        headers_scanned += 1;
         let idx_u32 = u32::try_from(idx).map_err(|_| FlashVendorError::InvalidSfdp)?;
         let ph_addr = 0x08u32 + idx_u32 * 8;
         let ph0 = spi1_read_sfdp_u32(clk, ph_addr)?;
@@ -382,8 +456,17 @@ pub fn read_sfdp_params<K: ClockMmio>(clk: &mut K) -> Result<SfdpParams, FlashVe
             supports_octal_opi = true;
         }
     }
+    ensure(
+        headers_scanned == usize::from(nph) + 1,
+        FlashVendorError::InvalidSfdp,
+    )?;
 
     let ptr = bfpt_ptr.ok_or(FlashVendorError::InvalidSfdp)?;
+    let min_bfpt_ptr = 0x08u32 + (u32::from(nph) + 1) * 8;
+    ensure(
+        ptr >= min_bfpt_ptr && ptr <= 0x00FF_FFF8,
+        FlashVendorError::InvalidSfdp,
+    )?;
     let bfpt_dw1 = spi1_read_sfdp_u32(clk, ptr)?;
     let bfpt_dw2 = spi1_read_sfdp_u32(clk, ptr + 4)?;
     let addr_bytes = decode_sfdp_addr_bytes(bfpt_dw1)?;
@@ -394,6 +477,10 @@ pub fn read_sfdp_params<K: ClockMmio>(clk: &mut K) -> Result<SfdpParams, FlashVe
     let density_bytes = (bfpt_dw2 >> 3) + 1;
     ensure(
         (MIN_FLASH_BYTES..=MAX_FLASH_BYTES).contains(&density_bytes),
+        FlashVendorError::UnsupportedCapacity,
+    )?;
+    ensure(
+        density_bytes.is_power_of_two(),
         FlashVendorError::UnsupportedCapacity,
     )?;
     Ok(SfdpParams {
@@ -615,6 +702,9 @@ mod tests {
         spi1_user2: u32,
         spi1_mosi_dlen: u32,
         spi1_miso_dlen: u32,
+        spi1_cmd_issued: Cell<bool>,
+        spi1_ctrl_at_cmd: Cell<u32>,
+        stuck_busy_after_cmd: bool,
     }
 
     impl VendorFlashMock {
@@ -635,6 +725,9 @@ mod tests {
                 spi1_user2: 0,
                 spi1_mosi_dlen: 0,
                 spi1_miso_dlen: 0,
+                spi1_cmd_issued: Cell::new(false),
+                spi1_ctrl_at_cmd: Cell::new(0),
+                stuck_busy_after_cmd: false,
             }
         }
 
@@ -660,8 +753,20 @@ mod tests {
     impl ClockMmio for VendorFlashMock {
         fn read_u32(&self, reg: ClockReadReg) -> u32 {
             match reg.addr() {
-                SPI1_CMD_REG => 0,
-                SPI1_EXT2_REG => 0,
+                SPI1_CMD_REG => {
+                    if self.stuck_busy_after_cmd && self.spi1_cmd_issued.get() {
+                        SPI_CMD_ACTIVE_MASK
+                    } else {
+                        0
+                    }
+                }
+                SPI1_EXT2_REG => {
+                    if self.stuck_busy_after_cmd && self.spi1_cmd_issued.get() {
+                        SPI_EXT2_ST_MASK
+                    } else {
+                        0
+                    }
+                }
                 SPI1_W0_REG => match self.last_cmd.get() {
                     0x9F => self.rdid_le,
                     0x05 => u32::from(self.sr1),
@@ -710,6 +815,9 @@ mod tests {
                 self.spi1_mosi_dlen = val;
             } else if reg == ClockWriteReg::Spi1MisoDlen {
                 self.spi1_miso_dlen = val;
+            } else if reg == ClockWriteReg::Spi1Cmd {
+                self.spi1_cmd_issued.set(true);
+                self.spi1_ctrl_at_cmd.set(self.spi1_ctrl);
             }
         }
     }
@@ -829,21 +937,61 @@ mod tests {
     #[test]
     fn test_4byte_opcodes_exit_mode_and_octal_opi_detection() {
         assert_eq!(
-            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::Standard),
-            CMD_READ_4B
+            read_opcode_for_width(FlashAddrWidth::Addr24Bit, FlashReadBusMode::Standard),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_READ_3B))
         );
         assert_eq!(
-            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::FastRead),
-            CMD_FAST_READ_4B
-        );
-        assert_eq!(
-            read_opcode_for_width(FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::QuadIo),
-            CMD_QIO_4B
+            read_opcode_for_width(FlashAddrWidth::Addr24Bit, FlashReadBusMode::FastRead),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_FAST_READ_3B))
         );
         assert_eq!(
             read_opcode_for_width(FlashAddrWidth::Addr24Bit, FlashReadBusMode::QuadIo),
-            0xEB
+            Ok(FlashReadOpcode::Spi8Bit(0xEB))
         );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::Standard),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_READ_4B))
+        );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::FastRead),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_FAST_READ_4B))
+        );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::QuadIo),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_QIO_4B))
+        );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::OctalOpiStr),
+            Ok(FlashReadOpcode::Opi16Bit {
+                opcode: 0xEC,
+                extension: 0x13,
+            })
+        );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::OctalOpiDtr),
+            Ok(FlashReadOpcode::Opi16Bit {
+                opcode: 0xEE,
+                extension: 0x11,
+            })
+        );
+        for invalid_bus in [
+            FlashReadBusMode::Standard,
+            FlashReadBusMode::FastRead,
+            FlashReadBusMode::QuadIo,
+        ] {
+            assert_eq!(
+                read_opcode_for_width(FlashAddrWidth::OctalOpi32Bit, invalid_bus),
+                Err(FlashVendorError::UnsupportedBusMode)
+            );
+        }
+        for non_opi_width in [FlashAddrWidth::Addr24Bit, FlashAddrWidth::Addr32Bit] {
+            for opi_bus in [FlashReadBusMode::OctalOpiStr, FlashReadBusMode::OctalOpiDtr] {
+                assert_eq!(
+                    read_opcode_for_width(non_opi_width, opi_bus),
+                    Err(FlashVendorError::UnsupportedBusMode)
+                );
+            }
+        }
 
         // Macronix MX25UM 32 MiB Octal OPI (W0 LE: 0xC2/0x81/0x39, SFDP 32M).
         let mut octal_mock = VendorFlashMock::new(0x0039_81C2, 0);
@@ -912,5 +1060,62 @@ mod tests {
         clk.spi0_ctrl = 0;
         configure_qio_wp_pin(&mut gpio_dio, &clk, 21);
         assert_eq!(gpio_dio.wp_pin, None);
+    }
+
+    #[test]
+    fn test_sfdp_preserves_spi1_ctrl_bits_and_skips_restore_on_timeout() {
+        let preserved_bits = (1 << 21) | (1 << 19) | (1 << 18) | (1 << 13);
+        let fread_bits = SPI_FREAD_DUAL | SPI_FREAD_QUAD | SPI_FREAD_DIO | SPI_FREAD_QIO;
+        let initial_ctrl = preserved_bits | fread_bits;
+
+        let mut ok_mock = VendorFlashMock::new(0x00FF_40EF, 0);
+        ok_mock.install_sfdp((1 << 17) | 0xE5, 0x3FFF_FFFF, false);
+        ok_mock.spi1_ctrl = initial_ctrl;
+
+        assert_eq!(spi1_read_sfdp_u32(&mut ok_mock, 0x00), Ok(SFDP_SIGNATURE));
+        assert_eq!(ok_mock.spi1_ctrl_at_cmd.get(), preserved_bits);
+        assert_eq!(ok_mock.spi1_ctrl, initial_ctrl);
+
+        let mut timeout_mock = VendorFlashMock::new(0x00FF_40EF, 0);
+        timeout_mock.install_sfdp((1 << 17) | 0xE5, 0x3FFF_FFFF, false);
+        timeout_mock.spi1_ctrl = initial_ctrl;
+        timeout_mock.spi1_user = 0x1234_5678;
+        timeout_mock.stuck_busy_after_cmd = true;
+
+        assert_eq!(
+            spi1_read_sfdp_u32(&mut timeout_mock, 0x00),
+            Err(FlashVendorError::SpiTimeout)
+        );
+        assert_eq!(timeout_mock.spi1_ctrl, preserved_bits);
+        assert_ne!(timeout_mock.spi1_user, 0x1234_5678);
+    }
+
+    #[test]
+    fn test_sfdp_rejects_non_power_of_two_density_and_invalid_bfpt_ptr() {
+        // Non-power-of-two density (1_048_577 bytes) is rejected.
+        let mut unaligned = VendorFlashMock::new(0x00FF_40EF, 0);
+        unaligned.install_sfdp((1 << 17) | 0xE5, 0x0080_0007, false);
+        assert_eq!(
+            read_sfdp_params(&mut unaligned),
+            Err(FlashVendorError::UnsupportedCapacity)
+        );
+
+        // BFPT pointer overlapping SFDP header table (ptr = 0x08 < 0x10 for nph = 0) is rejected.
+        let mut overlap = VendorFlashMock::new(0x00FF_40EF, 0);
+        overlap.install_sfdp((1 << 17) | 0xE5, 0x007F_FFFF, false);
+        overlap.sfdp_table[3] = (0xFFu32 << 24) | 0x08;
+        assert_eq!(
+            read_sfdp_params(&mut overlap),
+            Err(FlashVendorError::InvalidSfdp)
+        );
+
+        // BFPT pointer without room for DWORD 2 (ptr = 0x00FF_FFFC > 0x00FF_FFF8) is rejected.
+        let mut oob = VendorFlashMock::new(0x00FF_40EF, 0);
+        oob.install_sfdp((1 << 17) | 0xE5, 0x007F_FFFF, false);
+        oob.sfdp_table[3] = (0xFFu32 << 24) | 0x00FF_FFFC;
+        assert_eq!(
+            read_sfdp_params(&mut oob),
+            Err(FlashVendorError::InvalidSfdp)
+        );
     }
 }

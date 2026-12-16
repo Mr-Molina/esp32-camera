@@ -456,41 +456,53 @@ fn scalar_mul(k: U256, p: EcPoint) -> Option<EcPoint> {
 }
 
 /// RFC 5869 `HKDF-Expand` with HMAC-SHA256 (`1`-byte counter, no NUL suffix).
-fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8], out: &mut [u8]) {
+fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8], out: &mut [u8]) -> Result<(), SaeError> {
+    if out.len() > 255 * 32 {
+        return Err(SaeError::PweDerivationFailed);
+    }
     let mut prev = [0u8; 32];
     let mut prev_len = 0usize;
     let mut written = 0usize;
-    let mut ctr = 1u8;
-    while written < out.len() && ctr < 255 {
+    for ctr in 1u8..=255 {
+        if written >= out.len() {
+            break;
+        }
         let ctr_buf = [ctr];
-        let block = hmac_sha256_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
+        let mut block = hmac_sha256_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
         let take = (out.len() - written).min(32);
         out[written..written + take].copy_from_slice(&block[..take]);
         prev = block;
+        zeroize_bytes(&mut block);
         prev_len = 32;
         written += take;
-        ctr += 1;
     }
     zeroize_bytes(&mut prev);
+    Ok(())
 }
 
 /// RFC 5869 `HKDF-Expand` with HMAC-SHA384 (`1`-byte counter, no NUL suffix).
-fn hkdf_expand_sha384(prk: &[u8; 48], info: &[u8], out: &mut [u8]) {
+fn hkdf_expand_sha384(prk: &[u8; 48], info: &[u8], out: &mut [u8]) -> Result<(), SaeError> {
+    if out.len() > 255 * 48 {
+        return Err(SaeError::PweDerivationFailed);
+    }
     let mut prev = [0u8; 48];
     let mut prev_len = 0usize;
     let mut written = 0usize;
-    let mut ctr = 1u8;
-    while written < out.len() && ctr < 255 {
+    for ctr in 1u8..=255 {
+        if written >= out.len() {
+            break;
+        }
         let ctr_buf = [ctr];
-        let block = hmac_sha384_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
+        let mut block = hmac_sha384_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
         let take = (out.len() - written).min(48);
         out[written..written + take].copy_from_slice(&block[..take]);
         prev = block;
+        zeroize_bytes(&mut block);
         prev_len = 48;
         written += take;
-        ctr += 1;
     }
     zeroize_bytes(&mut prev);
+    Ok(())
 }
 
 /// Derives the P-256 Password Element Token (`PT`) via WPA3-SAE H2E
@@ -504,17 +516,23 @@ pub fn derive_pt_h2e(
     let mut pwd_seed = hmac_sha256_vector(ssid, &[password, id_slice]);
     let mut val1 = [0u8; 48];
     let mut val2 = [0u8; 48];
-    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1);
-    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2);
+    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1)?;
+    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2)?;
     zeroize_bytes(&mut pwd_seed);
 
-    let u1 = reduce_48_mod_p256(&val1);
-    let u2 = reduce_48_mod_p256(&val2);
+    let mut u1 = reduce_48_mod_p256(&val1);
+    let mut u2 = reduce_48_mod_p256(&val2);
     zeroize_bytes(&mut val1);
     zeroize_bytes(&mut val2);
 
-    let p1 = map_to_curve_simple_swu_p256(&u1.to_be_bytes());
-    let p2 = map_to_curve_simple_swu_p256(&u2.to_be_bytes());
+    let mut u1_bytes = u1.to_be_bytes();
+    let mut u2_bytes = u2.to_be_bytes();
+    u1.zeroize();
+    u2.zeroize();
+    let p1 = map_to_curve_simple_swu_p256(&u1_bytes);
+    let p2 = map_to_curve_simple_swu_p256(&u2_bytes);
+    zeroize_bytes(&mut u1_bytes);
+    zeroize_bytes(&mut u2_bytes);
     let sum = JacobianPoint::from_affine(p1).add(JacobianPoint::from_affine(p2));
     sum.to_affine().ok_or(SaeError::PweDerivationFailed)
 }
@@ -565,17 +583,23 @@ pub fn derive_pt_h2e_p384(
     let mut pwd_seed = hmac_sha384_vector(ssid, &[password, id_slice]);
     let mut val1 = [0u8; 72];
     let mut val2 = [0u8; 72];
-    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1);
-    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2);
+    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1)?;
+    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2)?;
     zeroize_bytes(&mut pwd_seed);
 
-    let u1 = reduce_72_mod_p384(&val1);
-    let u2 = reduce_72_mod_p384(&val2);
+    let mut u1 = reduce_72_mod_p384(&val1);
+    let mut u2 = reduce_72_mod_p384(&val2);
     zeroize_bytes(&mut val1);
     zeroize_bytes(&mut val2);
 
-    let p1 = map_to_curve_simple_swu_p384(&u1.to_be_bytes());
-    let p2 = map_to_curve_simple_swu_p384(&u2.to_be_bytes());
+    let mut u1_bytes = u1.to_be_bytes();
+    let mut u2_bytes = u2.to_be_bytes();
+    u1.zeroize();
+    u2.zeroize();
+    let p1 = map_to_curve_simple_swu_p384(&u1_bytes);
+    let p2 = map_to_curve_simple_swu_p384(&u2_bytes);
+    zeroize_bytes(&mut u1_bytes);
+    zeroize_bytes(&mut u2_bytes);
     let sum = JacobianPoint384::from_affine(p1).add(JacobianPoint384::from_affine(p2));
     sum.to_affine().ok_or(SaeError::PweDerivationFailed)
 }
@@ -903,6 +927,10 @@ const P384_N: U384 = U384([
 impl U384 {
     const ZERO: Self = Self([0; 6]);
     const ONE: Self = Self([1, 0, 0, 0, 0, 0]);
+
+    fn zeroize(&mut self) {
+        zeroize_u64s(&mut self.0);
+    }
 
     fn from_be_bytes(bytes: &[u8; 48]) -> Self {
         let mut limbs = [0u64; 6];
@@ -1423,21 +1451,38 @@ impl SaeState {
         if self.phase != SaePhase::Init {
             return Err(SaeError::InvalidState);
         }
-        let rand = parse_nonzero_scalar(rand_bytes)?;
-        let mask = parse_nonzero_scalar(mask_bytes)?;
+        let mut rand = parse_nonzero_scalar(rand_bytes)?;
+        let mut mask = match parse_nonzero_scalar(mask_bytes) {
+            Ok(m) => m,
+            Err(err) => {
+                rand.zeroize();
+                return Err(err);
+            }
+        };
         let scalar = rand.add_mod(mask, P256_Q);
         if scalar.ct_is_zero() == 1 || scalar.ct_eq(U256::ONE) == 1 {
+            rand.zeroize();
+            mask.zeroize();
             return Err(SaeError::InvalidScalar);
         }
 
         // element = -(mask * PWE) = (q - mask) * PWE
-        let neg_mask = P256_Q.sub_mod(mask, P256_Q);
-        let element = scalar_mul(neg_mask, self.pwe).ok_or(SaeError::InvalidScalar)?;
+        let mut neg_mask = P256_Q.sub_mod(mask, P256_Q);
+        let Some(element) = scalar_mul(neg_mask, self.pwe) else {
+            rand.zeroize();
+            mask.zeroize();
+            neg_mask.zeroize();
+            return Err(SaeError::InvalidScalar);
+        };
 
         self.rand = rand;
         self.own_scalar = scalar;
         self.own_element = element;
         self.phase = SaePhase::Committed;
+
+        rand.zeroize();
+        mask.zeroize();
+        neg_mask.zeroize();
 
         Ok(SaeCommit {
             scalar: scalar.to_be_bytes(),

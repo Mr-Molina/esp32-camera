@@ -20,10 +20,6 @@ use crate::image_verify::LoadableDigest;
 use crate::image_verify::SegmentKind;
 use crate::image_verify::VerifiedImage;
 use crate::image_verify::MAX_SEGMENTS;
-use crate::image_verify::SOC_DROM_HIGH;
-use crate::image_verify::SOC_DROM_LOW;
-use crate::image_verify::SOC_IROM_HIGH;
-use crate::image_verify::SOC_IROM_LOW;
 use crate::rom_boundary::AlignedBounce64;
 use crate::rom_boundary::CacheControl;
 use crate::rom_boundary::CpuId;
@@ -506,8 +502,8 @@ pub const fn compute_mmu_mapping_for_soc(
             page_size,
             flash_cap,
             max_xip_bytes,
-            drom_window: (SOC_DROM_LOW, SOC_DROM_HIGH),
-            irom_window: (SOC_IROM_LOW, SOC_IROM_HIGH),
+            drom_window: (ACTIVE_SOC.drom0_start, ACTIVE_SOC.drom0_end),
+            irom_window: (ACTIVE_SOC.irom0_start, ACTIVE_SOC.irom0_end),
         },
     )
 }
@@ -603,10 +599,13 @@ fn verify_image_entry_for_load_for_soc(
     for seg in image.segments().iter().flatten() {
         let is_exec = match seg.kind() {
             SegmentKind::IromMap => true,
+            SegmentKind::DromMap => {
+                seg.load_addr() >= soc.irom0_start && seg.load_addr() < soc.irom0_end
+            }
             SegmentKind::RamLoad => {
                 seg.load_addr() >= soc.app_iram.0 && seg.load_addr() < soc.app_iram.1
             }
-            SegmentKind::DromMap | SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
+            SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
         };
         if !is_exec || seg.data_len() < min_prologue {
             continue;
@@ -1066,11 +1065,10 @@ pub(crate) unsafe fn write_partial_word_le(
         return Ok(0);
     }
     let dst_start = word_ptr as usize;
-    let dst_end = dst_start.saturating_add(4);
-    let src_start = bytes.as_ptr() as usize;
-    let src_end = src_start.saturating_add(bytes.len());
     crate::soc::ensure(
-        dst_end <= src_start || src_end <= dst_start,
+        dst_start != 0
+            && (dst_start & 3) == 0
+            && !spans_overlap(dst_start, 4, bytes.as_ptr() as usize, bytes.len()),
         BootJumpError::InvalidRamWrite,
     )?;
     let count = core::cmp::min(4 - lane_offset, bytes.len());
@@ -1139,16 +1137,15 @@ pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) -> Result<()
         return Ok(());
     }
     let dst_start = dst_words as usize;
-    let dst_bytes = bytes.len().div_ceil(4).saturating_mul(4);
-    let dst_end = dst_start.saturating_add(dst_bytes);
-    let src_start = bytes.as_ptr() as usize;
-    let src_end = src_start.saturating_add(bytes.len());
+    let dst_bytes = bytes
+        .len()
+        .checked_add(3)
+        .map(|v| v & !3)
+        .ok_or(BootJumpError::InvalidRamWrite)?;
     crate::soc::ensure(
-        dst_start.trailing_zeros() >= 2,
-        BootJumpError::InvalidRamWrite,
-    )?;
-    crate::soc::ensure(
-        dst_end <= src_start || src_end <= dst_start,
+        dst_start != 0
+            && (dst_start & 3) == 0
+            && !spans_overlap(dst_start, dst_bytes, bytes.as_ptr() as usize, bytes.len()),
         BootJumpError::InvalidRamWrite,
     )?;
     let full_words = bytes.len() / 4;
@@ -1205,12 +1202,18 @@ pub(crate) unsafe fn write_ram_aligned_32(addr: u32, bytes: &[u8]) -> Result<(),
         .checked_add(len_u32)
         .ok_or(BootJumpError::InvalidRamWrite)?;
     let aligned_start = (addr & !3) as usize;
-    let aligned_end = ((end_addr as usize).div_ceil(4)).saturating_mul(4);
+    let aligned_end = end_addr
+        .checked_add(3)
+        .map(|v| v & !3)
+        .ok_or(BootJumpError::InvalidRamWrite)? as usize;
+    let aligned_len = aligned_end
+        .checked_sub(aligned_start)
+        .ok_or(BootJumpError::InvalidRamWrite)?;
     crate::soc::ensure(
-        addr != 0
+        aligned_start != 0
             && !spans_overlap(
                 aligned_start,
-                aligned_end.saturating_sub(aligned_start),
+                aligned_len,
                 bytes.as_ptr() as usize,
                 bytes.len(),
             ),
@@ -2559,6 +2562,67 @@ mod tests {
     }
 
     #[test]
+    fn test_unified_xip_drom_classified_entry_accepted_in_mmu_jump_handoff() {
+        use crate::soc::{
+            ESP32C3_PROFILE, ESP32C5_PROFILE, ESP32C6_PROFILE, ESP32H2_PROFILE, ESP32P4_PROFILE,
+            ESP32S3_PROFILE, ESP32_PROFILE,
+        };
+
+        for prof in [
+            &ESP32C5_PROFILE,
+            &ESP32C6_PROFILE,
+            &ESP32H2_PROFILE,
+            &ESP32P4_PROFILE,
+        ] {
+            let xip_addr = prof.irom0_start + 0x20;
+            let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+            segments[0] = Some(VerifiedSegment::new_for_test(
+                0x20,
+                xip_addr,
+                64,
+                SegmentKind::DromMap,
+            ));
+            let image = VerifiedImage::new_for_test(xip_addr, 1, segments, 0x100)
+                .with_loadable_digest_for_test(LoadableDigest::new().finalize());
+            assert_eq!(verify_image_entry_for_load_for_soc(prof, &image), Ok(()));
+
+            let mut flash = MockFlash::<2>::new();
+            let mut cache = RecordingCache::default();
+            let mut ram = TestRamSink::new();
+            let mut dport = TestCacheMask::new();
+            assert_eq!(
+                load_ram_and_map_mmu_for_soc(
+                    &mut flash, &mut cache, &mut ram, &mut dport, &image, prof,
+                ),
+                Ok(())
+            );
+            let expected_maps = if prof.is_dual_core { 2 } else { 1 };
+            assert_eq!(cache.map_calls, expected_maps);
+            assert_eq!(cache.mapped_vaddr[0], prof.irom0_start);
+            assert_eq!(cache.mapped_paddr[0], 0);
+            assert_eq!(cache.mapped_pages[0], 1);
+            assert!(dport.unmasked);
+        }
+
+        // Split-bus SoCs must still reject DromMap entry points in mmu_jump.
+        for prof in [&ESP32_PROFILE, &ESP32S3_PROFILE, &ESP32C3_PROFILE] {
+            let drom_addr = prof.drom0_start + 0x20;
+            let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+            segments[0] = Some(VerifiedSegment::new_for_test(
+                0x20,
+                drom_addr,
+                64,
+                SegmentKind::DromMap,
+            ));
+            let image = VerifiedImage::new_for_test(drom_addr, 1, segments, 0x100);
+            assert_eq!(
+                verify_image_entry_for_load_for_soc(prof, &image),
+                Err(BootJumpError::InvalidEntryAddress)
+            );
+        }
+    }
+
+    #[test]
     fn test_write_partial_word_le_full_word_skips_read() {
         let mut uninit_word = core::mem::MaybeUninit::<u32>::uninit();
         let bytes = [0x11, 0x22, 0x33, 0x44];
@@ -2600,6 +2664,41 @@ mod tests {
             write_partial_word_le((&word as *const u32).cast_mut(), 0, bytes)
         };
         assert_eq!(res, Err(BootJumpError::InvalidRamWrite));
+    }
+
+    #[test]
+    fn test_ram_writers_reject_null_low_addr_and_overflow() {
+        let payload = [0xAA_u8, 0xBB];
+        // SAFETY: Guard checks reject null/low/overflowing destinations before
+        // any volatile memory access occurs.
+        unsafe {
+            assert_eq!(
+                write_partial_word_le(core::ptr::null_mut(), 0, &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+            assert_eq!(
+                write_partial_word_le((!3_usize) as *mut u32, 0, &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+            assert_eq!(
+                write_ram_words_32(core::ptr::null_mut(), &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+            assert_eq!(
+                write_ram_words_32((!3_usize) as *mut u32, &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+            for addr in 0..=3 {
+                assert_eq!(
+                    write_ram_aligned_32(addr, &payload),
+                    Err(BootJumpError::InvalidRamWrite)
+                );
+            }
+            assert_eq!(
+                write_ram_aligned_32(0xFFFF_FFFC, &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+        }
     }
 
     struct AddressableRamSink {
@@ -2926,9 +3025,12 @@ mod tests {
 
     #[test]
     fn test_compute_mmu_mapping_for_soc_full_capacity_and_page_sizes() {
-        // ESP32 16 MiB flash: ota_1 at 0x0042_0000 (> 4 MiB) and 0x00F0_0000 succeed.
+        let drom_base = ACTIVE_SOC.drom0_start;
+        let irom_base = ACTIVE_SOC.irom0_start;
+
+        // 16 MiB flash: ota_1 at 0x0042_0000 (> 4 MiB) and 0x00F0_0000 succeed.
         let p_ota1 = compute_mmu_mapping_for_soc(
-            0x3F40_0000,
+            drom_base,
             0x0042_0000,
             0x2_0000,
             65_536,
@@ -2936,11 +3038,12 @@ mod tests {
             16 * 1024 * 1024,
         )
         .expect("ota_1 above 4 MiB must map on 16 MiB flash");
+        assert_eq!(p_ota1.vaddr_aligned, drom_base);
         assert_eq!(p_ota1.paddr_aligned, 0x0042_0000);
         assert_eq!(p_ota1.page_count, 2);
 
         let p_high = compute_mmu_mapping_for_soc(
-            0x3F40_0000,
+            irom_base,
             0x00F0_0000,
             0x1_0000,
             65_536,
@@ -2948,11 +3051,12 @@ mod tests {
             16 * 1024 * 1024,
         )
         .expect("15 MiB offset must map on 16 MiB flash");
+        assert_eq!(p_high.vaddr_aligned, irom_base);
         assert_eq!(p_high.page_count, 1);
 
         // S3/P4 64 MiB flash: 0x0200_0000 (32 MiB) succeeds.
         let p_s3 = compute_mmu_mapping_for_soc(
-            0x3F40_0000,
+            drom_base,
             0x0200_0000,
             0x4_0000,
             65_536,
@@ -2965,7 +3069,7 @@ mod tests {
         // Rejects offsets >= min(flash_cap, max_xip_bytes).
         assert_eq!(
             compute_mmu_mapping_for_soc(
-                0x3F40_0000,
+                drom_base,
                 0x0080_0000,
                 0x1_0000,
                 65_536,
@@ -2976,7 +3080,7 @@ mod tests {
         );
         assert_eq!(
             compute_mmu_mapping_for_soc(
-                0x3F40_0000,
+                drom_base,
                 0x0100_0000,
                 0x1_0000,
                 65_536,
@@ -2988,7 +3092,7 @@ mod tests {
 
         // 16 KiB (C2) and 32 KiB (C6) page sizes.
         let p_16k = compute_mmu_mapping_for_soc(
-            0x3F40_4000,
+            drom_base + 0x4000,
             0x0010_4000,
             0x8000,
             16_384,
@@ -2999,7 +3103,7 @@ mod tests {
         assert_eq!(p_16k.page_count, 2);
 
         let p_32k = compute_mmu_mapping_for_soc(
-            0x3F40_8000,
+            drom_base + 0x8000,
             0x0020_8000,
             0x1_0000,
             32_768,
@@ -3008,6 +3112,87 @@ mod tests {
         )
         .expect("32 KiB pages must map");
         assert_eq!(p_32k.page_count, 2);
+    }
+
+    #[test]
+    fn test_compute_mmu_mapping_for_soc_uses_active_soc_windows() {
+        let page_size = ACTIVE_SOC.mmu_page_size;
+        let max_xip = ACTIVE_SOC.max_xip_flash_bytes;
+
+        let drom_plan = compute_mmu_mapping_for_soc(
+            ACTIVE_SOC.drom0_start,
+            0x0001_0000,
+            page_size,
+            page_size,
+            max_xip,
+            max_xip,
+        )
+        .expect("ACTIVE_SOC.drom0_start must map");
+        assert_eq!(
+            Ok(drom_plan),
+            compute_mmu_mapping_for_profile(
+                &ACTIVE_SOC,
+                0x0001_0000,
+                ACTIVE_SOC.drom0_start,
+                page_size,
+                max_xip
+            )
+        );
+
+        let irom_plan = compute_mmu_mapping_for_soc(
+            ACTIVE_SOC.irom0_start,
+            0x0002_0000,
+            page_size,
+            page_size,
+            max_xip,
+            max_xip,
+        )
+        .expect("ACTIVE_SOC.irom0_start must map");
+        assert_eq!(
+            Ok(irom_plan),
+            compute_mmu_mapping_for_profile(
+                &ACTIVE_SOC,
+                0x0002_0000,
+                ACTIVE_SOC.irom0_start,
+                page_size,
+                max_xip
+            )
+        );
+
+        // Reject virtual addresses beyond ACTIVE_SOC DROM/IROM upper bounds or in DRAM.
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                ACTIVE_SOC.drom0_end,
+                0x0001_0000,
+                page_size,
+                page_size,
+                max_xip,
+                max_xip,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                ACTIVE_SOC.irom0_end,
+                0x0001_0000,
+                page_size,
+                page_size,
+                max_xip,
+                max_xip,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                ACTIVE_SOC.app_dram.0,
+                0x0001_0000,
+                page_size,
+                page_size,
+                max_xip,
+                max_xip,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
     }
 
     #[test]

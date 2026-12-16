@@ -1,18 +1,17 @@
 //! Hardware SHA-256 and ECC peripheral accelerators.
 //!
 //! Provides [`Sha256Accelerator`] ([`SoftwareSha256Accel`] and
-//! [`TargetHwSha256`]) and [`EccPointVerifier`] ([`HwEcc`],
-//! [`TargetEccMmio`]) with bounded MMIO polling across all nine ESP32-family
-//! `SoCs` and constant-time-friendly pure-Rust NIST point verification.
+//! `TargetHwSha256`) and [`EccPointVerifier`] ([`HwEcc`], `TargetEccMmio`)
+//! with bounded MMIO polling across all nine ESP32-family `SoCs` and
+//! constant-time-friendly pure-Rust NIST point verification.
 
 use crate::image_verify::Sha256;
-use crate::soc::{ensure, SocFamily, SocProfile, ACTIVE_SOC};
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use crate::soc::ACTIVE_SOC;
+use crate::soc::{ensure, SocFamily, SocProfile};
 
 /// Maximum poll iterations while waiting for the hardware SHA engine.
 pub const MAX_SHA_BUSY_POLLS: usize = 100_000;
-
-/// Maximum poll iterations while waiting for the hardware `ECC_MULT` engine.
-pub const MAX_ECC_BUSY_POLLS: usize = 100_000;
 
 /// Maximum 64-byte SHA-256 blocks processed in a single accelerator call.
 const MAX_SHA_BLOCKS: usize = 65_536;
@@ -35,10 +34,13 @@ const GEN2_SHA_MODE_SHA256: u32 = 2;
 const SHA_MAX_REG_OFFSET: u32 = 0x100;
 
 /// Hardware `ECC_MULT` control register offset (`ECC_MULT_CONF_REG`).
-pub const ECC_MULT_CONF_REG: u32 = 0x1C;
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
+const ECC_MULT_CONF_REG: u32 = 0x1C;
 /// `ECC_MULT` point-on-curve verification work mode (`ECC_MODE_VERIFY`).
-pub const ECC_WORK_MODE_VERIFY: u32 = 2;
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
+const ECC_WORK_MODE_VERIFY: u32 = 2;
 /// `ECC_MULT_START` bit in `ECC_MULT_CONF_REG`.
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
 const ECC_MULT_START_BIT: u32 = 1 << 0;
 /// Maximum valid 32-bit aligned offset within the `ECC_MULT` aperture.
 const ECC_MAX_REG_OFFSET: u32 = 0x1FC;
@@ -551,15 +553,62 @@ impl<M: ShaMmioOps> HwSha256Stream<M> {
     }
 }
 
-/// Target hardware SHA-256 accelerator using volatile peripheral MMIO.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TargetHwSha256;
+/// Validates that `addr` is non-zero, 4-byte aligned, and within the active
+/// `SoC`'s hardware SHA, ECC, or crypto clock/reset MMIO register apertures.
+///
+/// # Errors
+///
+/// Returns [`CryptoHwError::InvalidInputLength`] if `addr` is zero, misaligned,
+/// below the peripheral bus base, or outside `soc`'s crypto MMIO apertures.
+pub fn validate_crypto_mmio_addr(soc: &SocProfile, addr: u32) -> Result<(), CryptoHwError> {
+    ensure(addr != 0, CryptoHwError::InvalidInputLength)?;
+    ensure(
+        addr.trailing_zeros() >= 2,
+        CryptoHwError::InvalidInputLength,
+    )?;
+    ensure(addr >= 0x3F40_0000, CryptoHwError::InvalidInputLength)?;
+    let in_sha = soc.sha_base != 0
+        && addr
+            .checked_sub(soc.sha_base)
+            .is_some_and(|off| off <= SHA_MAX_REG_OFFSET);
+    let sha_clk = sha_clock_config_for_soc(soc);
+    let in_sha_clk = soc.sha_base != 0 && (addr == sha_clk.clk_reg || addr == sha_clk.rst_reg);
+    let (in_ecc, in_ecc_clk) = if let Some(ecc_cfg) = ecc_hw_config_for_soc(soc) {
+        let ecc_mmio = ecc_cfg.ecc_base != 0
+            && addr
+                .checked_sub(ecc_cfg.ecc_base)
+                .is_some_and(|off| off <= ECC_MAX_REG_OFFSET);
+        let ecc_clk = addr == ecc_cfg.clk_reg
+            || addr == ecc_cfg.rst_reg
+            || (ecc_cfg.mem_pd_reg != 0 && addr == ecc_cfg.mem_pd_reg);
+        (ecc_mmio, ecc_clk)
+    } else {
+        (false, false)
+    };
+    ensure(
+        in_sha || in_sha_clk || in_ecc || in_ecc_clk,
+        CryptoHwError::InvalidInputLength,
+    )?;
+    Ok(())
+}
 
+/// Target hardware SHA-256 accelerator using volatile peripheral MMIO.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[derive(Debug)]
+pub struct TargetHwSha256 {
+    _private: (),
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl TargetHwSha256 {
     /// Creates a new [`TargetHwSha256`] accelerator handle.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub(crate) const fn new() -> Self {
+        Self {
+            _private: (),
+            _not_send_sync: core::marker::PhantomData,
+        }
     }
 
     /// Starts a streaming hardware SHA-256 session on `ACTIVE_SOC`.
@@ -567,63 +616,65 @@ impl TargetHwSha256 {
     /// # Errors
     ///
     /// Returns [`CryptoHwError::UnsupportedOnSoc`] if `ACTIVE_SOC` lacks a
-    /// hardware SHA peripheral, or an MMIO error if initialization fails.
-    pub fn start_stream(&self) -> Result<HwSha256Stream<TargetShaMmio>, CryptoHwError> {
+    /// hardware SHA peripheral, [`CryptoHwError::BusyTimeout`] if the hardware
+    /// SHA singleton is already claimed, or an MMIO error if initialization
+    /// fails.
+    pub fn start_stream(self) -> Result<HwSha256Stream<TargetShaMmio>, CryptoHwError> {
         ensure(ACTIVE_SOC.sha_base != 0, CryptoHwError::UnsupportedOnSoc)?;
         ensure(MAX_SHA_BLOCKS > 0, CryptoHwError::InvalidInputLength)?;
         ensure(MAX_SHA_BUSY_POLLS > 0, CryptoHwError::BusyTimeout)?;
-        HwSha256Stream::start(TargetShaMmio)
+        let mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+        HwSha256Stream::start(mmio)
     }
 }
 
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl Sha256Accelerator for TargetHwSha256 {
     fn hash_blocks(&mut self, data: &[u8]) -> Result<[u8; 32], CryptoHwError> {
-        let mut drv = HwSha256::new(TargetShaMmio);
+        ensure(ACTIVE_SOC.sha_base != 0, CryptoHwError::UnsupportedOnSoc)?;
+        let mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+        let mut drv = HwSha256::new(mmio);
         let digest = drv.hash_blocks(data)?;
         ensure(digest.len() == 32, CryptoHwError::HardwareFailure)?;
-        ensure(ACTIVE_SOC.sha_base != 0, CryptoHwError::UnsupportedOnSoc)?;
         Ok(digest)
     }
 }
 
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[inline]
 fn mmio_read_u32(addr: u32) -> Result<u32, CryptoHwError> {
-    ensure(addr != 0, CryptoHwError::InvalidInputLength)?;
-    ensure(
-        addr.trailing_zeros() >= 2,
-        CryptoHwError::InvalidInputLength,
-    )?;
+    validate_crypto_mmio_addr(&ACTIVE_SOC, addr)?;
     // DEVIATION R9-1: Volatile crypto peripheral register read requires unsafe.
     // Approved by Jose Molina on 2026-12-13.
     // DEVIATION R9-2: Raw pointer cast to crypto MMIO aperture required for
     // read_volatile. Approved by Jose Molina on 2026-12-13.
     // JUSTIFICATION: Reading hardware SHA/ECC status and data registers on
     // bare-metal target.
-    // SAFETY: Caller verified `addr` is non-zero, 4-byte aligned, and within
-    // the active SoC crypto MMIO aperture.
+    // SAFETY: `validate_crypto_mmio_addr` verified `addr` is non-zero,
+    // 4-byte aligned, and within the active SoC SHA, ECC, or crypto
+    // clock/reset MMIO register set.
     let val = unsafe { core::ptr::read_volatile(addr as *const u32) };
     Ok(val)
 }
 
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[inline]
 fn mmio_write_u32(addr: u32, value: u32) -> Result<(), CryptoHwError> {
-    ensure(addr != 0, CryptoHwError::InvalidInputLength)?;
-    ensure(
-        addr.trailing_zeros() >= 2,
-        CryptoHwError::InvalidInputLength,
-    )?;
+    validate_crypto_mmio_addr(&ACTIVE_SOC, addr)?;
     // DEVIATION R9-1: Volatile crypto peripheral register write requires
     // unsafe. Approved by Jose Molina on 2026-12-13.
     // DEVIATION R9-2: Raw pointer cast to crypto MMIO aperture required for
     // write_volatile. Approved by Jose Molina on 2026-12-13.
     // JUSTIFICATION: Writing hardware SHA/ECC operand, control, and clock
     // registers on bare-metal target.
-    // SAFETY: Caller verified `addr` is non-zero, 4-byte aligned, and within
-    // the active SoC crypto MMIO aperture.
+    // SAFETY: `validate_crypto_mmio_addr` verified `addr` is non-zero,
+    // 4-byte aligned, and within the active SoC SHA, ECC, or crypto
+    // clock/reset MMIO register set.
     unsafe { core::ptr::write_volatile(addr as *mut u32, value) };
     Ok(())
 }
 
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
 #[inline]
 fn pulse_clock_and_reset<R, W>(
     cfg: ShaClockConfig,
@@ -689,10 +740,44 @@ where
     Ok(())
 }
 
-/// Volatile MMIO implementation for the active `SoC` SHA-256 peripheral.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TargetShaMmio;
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+static TARGET_SHA_MMIO_TAKEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
+/// Volatile MMIO singleton for the active `SoC` SHA-256 peripheral.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[derive(Debug)]
+pub struct TargetShaMmio {
+    _private: (),
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl TargetShaMmio {
+    /// Claims exclusive ownership of the `SoC` hardware SHA-256 MMIO handle.
+    ///
+    /// Returns `None` if a [`TargetShaMmio`] handle is already active.
+    #[must_use]
+    pub fn take() -> Option<Self> {
+        if crate::soc::claim_singleton(&TARGET_SHA_MMIO_TAKEN) {
+            Some(Self {
+                _private: (),
+                _not_send_sync: core::marker::PhantomData,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl Drop for TargetShaMmio {
+    fn drop(&mut self) {
+        TARGET_SHA_MMIO_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl ShaMmioOps for TargetShaMmio {
     #[inline]
     fn enable_clock_and_reset(&mut self) -> Result<(), CryptoHwError> {
@@ -766,7 +851,7 @@ pub(crate) fn hw_sha256_init() -> Result<(), CryptoHwError> {
     // Approved by Jose Molina on 2026-12-13.
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     {
-        let mut mmio = TargetShaMmio;
+        let mut mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
         mmio.enable_clock_and_reset()
     }
     // DEVIATION R8-8: Host builds fall back to software SHA-256.
@@ -794,7 +879,8 @@ pub(crate) fn hw_sha256_compress_block(
     // Approved by Jose Molina on 2026-12-13.
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     {
-        let mut drv = HwSha256::new(TargetShaMmio);
+        let mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+        let mut drv = HwSha256::new(mmio);
         drv.feed_block(block, phase)
     }
     // DEVIATION R8-8: Host builds fall back to software SHA-256.
@@ -820,7 +906,8 @@ pub(crate) fn hw_sha256_read_digest(out: &mut [u8; 32]) -> Result<(), CryptoHwEr
     // Approved by Jose Molina on 2026-12-13.
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     {
-        let mut drv = HwSha256::new(TargetShaMmio);
+        let mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+        let mut drv = HwSha256::new(mmio);
         drv.read_digest_into(out)
     }
     // DEVIATION R8-8: Host builds fall back to software SHA-256.
@@ -960,10 +1047,44 @@ pub trait EccMmioOps {
     fn hw_config(&self) -> Option<EccHwConfig>;
 }
 
-/// Volatile MMIO implementation for the active `SoC` `ECC_MULT` peripheral.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TargetEccMmio;
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+static TARGET_ECC_MMIO_TAKEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
+/// Volatile MMIO singleton for the active `SoC` `ECC_MULT` peripheral.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[derive(Debug)]
+pub struct TargetEccMmio {
+    _private: (),
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl TargetEccMmio {
+    /// Claims exclusive ownership of the `SoC` `ECC_MULT` MMIO handle.
+    ///
+    /// Returns `None` if a [`TargetEccMmio`] handle is already active.
+    #[must_use]
+    pub fn take() -> Option<Self> {
+        if crate::soc::claim_singleton(&TARGET_ECC_MMIO_TAKEN) {
+            Some(Self {
+                _private: (),
+                _not_send_sync: core::marker::PhantomData,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl Drop for TargetEccMmio {
+    fn drop(&mut self) {
+        TARGET_ECC_MMIO_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl EccMmioOps for TargetEccMmio {
     fn enable_and_power_up(&mut self) -> Result<(), CryptoHwError> {
         let cfg = ecc_hw_config_for_soc(&ACTIVE_SOC).ok_or(CryptoHwError::UnsupportedOnSoc)?;
@@ -1018,6 +1139,7 @@ impl EccMmioOps for TargetEccMmio {
     }
 }
 
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
 fn write_be_coord_to_ecc_mem<M: EccMmioOps>(
     mmio: &mut M,
     base_offset: u32,
@@ -1069,12 +1191,14 @@ fn write_be_coord_to_ecc_mem<M: EccMmioOps>(
 /// Returns [`CryptoHwError::InvalidInputLength`] on malformed coordinate
 /// lengths, [`CryptoHwError::UnsupportedOnSoc`] when `mmio.hw_config()` is
 /// `None`, or [`CryptoHwError::BusyTimeout`] if `ECC_MULT` does not complete
-/// within [`MAX_ECC_BUSY_POLLS`].
-pub fn verify_point_with_mmio<M: EccMmioOps>(
+/// within `MAX_ECC_BUSY_POLLS`.
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
+fn verify_point_with_mmio<M: EccMmioOps>(
     mmio: &mut M,
     curve: EcdsaCurve,
     pubkey: &[u8],
 ) -> Result<bool, CryptoHwError> {
+    const MAX_ECC_BUSY_POLLS: usize = 100_000;
     let (coord_bytes, key_len_field) = match curve {
         EcdsaCurve::P192 => (24usize, 0u32 << 2),
         EcdsaCurve::P256 => (32usize, 1u32 << 2),
@@ -1129,73 +1253,6 @@ pub fn verify_point_with_mmio<M: EccMmioOps>(
 // Constant-time-friendly software NIST point-on-curve verifier (P-192/256/384)
 // ---------------------------------------------------------------------------
 
-const P192_P: [u32; 6] = [
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFE,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-];
-const P192_B: [u32; 6] = [
-    0xC146_B9B1,
-    0xFEB8_DEEC,
-    0x7224_3049,
-    0x0FA7_E9AB,
-    0xE59C_80E7,
-    0x6421_0519,
-];
-
-const P256_P: [u32; 8] = [
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0x0000_0000,
-    0x0000_0000,
-    0x0000_0000,
-    0x0000_0001,
-    0xFFFF_FFFF,
-];
-const P256_B: [u32; 8] = [
-    0x27D2_604B,
-    0x3BCE_3C3E,
-    0xCC53_B0F6,
-    0x651D_06B0,
-    0x7698_86BC,
-    0xB3EB_BD55,
-    0xAA3A_93E7,
-    0x5AC6_35D8,
-];
-
-const P384_P: [u32; 12] = [
-    0xFFFF_FFFF,
-    0x0000_0000,
-    0x0000_0000,
-    0xFFFF_FFFF,
-    0xFFFF_FFFE,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-];
-const P384_B: [u32; 12] = [
-    0xD3EC_2AEF,
-    0x2A85_C8ED,
-    0x8A2E_D19D,
-    0xC656_398D,
-    0x5013_875A,
-    0x0314_088F,
-    0xFE81_4112,
-    0x181D_9C6E,
-    0xE3F8_2D19,
-    0x988E_056B,
-    0xE23E_E7E4,
-    0xB331_2FA7,
-];
-
 const fn ecc_mont_m_dash(m0: u32) -> u32 {
     let mut inv = 1u32;
     let mut i = 0;
@@ -1206,13 +1263,17 @@ const fn ecc_mont_m_dash(m0: u32) -> u32 {
     inv.wrapping_neg()
 }
 
-fn ct_select<const W: usize>(a: &[u32; W], b: &[u32; W], pick_b_mask: u32) -> [u32; W] {
+fn ct_select<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+    pick_b_mask: u32,
+) -> Result<[u32; W], CryptoHwError> {
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        pick_b_mask == 0 || pick_b_mask == u32::MAX,
+        CryptoHwError::InvalidInputLength,
+    )?;
     let mut out = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure(pick_b_mask == 0 || pick_b_mask == u32::MAX, ()).is_err()
-    {
-        return out;
-    }
     for i in 0..W {
         let av = a.get(i).copied().unwrap_or(0);
         let bv = b.get(i).copied().unwrap_or(0);
@@ -1220,18 +1281,17 @@ fn ct_select<const W: usize>(a: &[u32; W], b: &[u32; W], pick_b_mask: u32) -> [u
             *slot = av ^ (pick_b_mask & (av ^ bv));
         }
     }
-    out
+    Ok(out)
 }
 
-fn ct_eq<const W: usize>(a: &[u32; W], b: &[u32; W]) -> bool {
-    if ensure((6..=12).contains(&W), ()).is_err() || ensure(a.len() == b.len(), ()).is_err() {
-        return false;
-    }
+fn ct_eq<const W: usize>(a: &[u32; W], b: &[u32; W]) -> Result<bool, CryptoHwError> {
+    ensure(W >= 6, CryptoHwError::InvalidCurve)?;
+    ensure(W <= 12, CryptoHwError::InvalidCurve)?;
     let mut diff = 0u32;
     for i in 0..W {
         diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
-    diff == 0
+    Ok(diff == 0)
 }
 
 #[inline]
@@ -1240,11 +1300,13 @@ const fn low_u32(val: u64) -> u32 {
     u32::from_le_bytes([b0, b1, b2, b3])
 }
 
-fn fe_add_raw<const W: usize>(a: &[u32; W], b: &[u32; W]) -> ([u32; W], u32) {
+fn fe_add_raw<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+) -> Result<([u32; W], u32), CryptoHwError> {
+    ensure(W >= 6, CryptoHwError::InvalidCurve)?;
+    ensure(W <= 12, CryptoHwError::InvalidCurve)?;
     let mut out = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err() || ensure(a.len() == b.len(), ()).is_err() {
-        return (out, 0);
-    }
     let mut carry = 0u64;
     for i in 0..W {
         let sum = u64::from(a.get(i).copied().unwrap_or(0))
@@ -1255,14 +1317,16 @@ fn fe_add_raw<const W: usize>(a: &[u32; W], b: &[u32; W]) -> ([u32; W], u32) {
         }
         carry = sum >> 32;
     }
-    (out, low_u32(carry))
+    Ok((out, low_u32(carry)))
 }
 
-fn fe_sub_raw<const W: usize>(a: &[u32; W], b: &[u32; W]) -> ([u32; W], u32) {
+fn fe_sub_raw<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+) -> Result<([u32; W], u32), CryptoHwError> {
+    ensure(W >= 6, CryptoHwError::InvalidCurve)?;
+    ensure(W <= 12, CryptoHwError::InvalidCurve)?;
     let mut out = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err() || ensure(a.len() == b.len(), ()).is_err() {
-        return (out, 0);
-    }
     let mut borrow = 0u64;
     for i in 0..W {
         let av = u64::from(a.get(i).copied().unwrap_or(0));
@@ -1273,29 +1337,37 @@ fn fe_sub_raw<const W: usize>(a: &[u32; W], b: &[u32; W]) -> ([u32; W], u32) {
         }
         borrow = u64::from(av < bv);
     }
-    (out, low_u32(borrow))
+    Ok((out, low_u32(borrow)))
 }
 
-fn fe_add_mod<const W: usize>(a: &[u32; W], b: &[u32; W], m: &[u32; W]) -> [u32; W] {
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure((m.first().copied().unwrap_or(0) & 1) == 1, ()).is_err()
-    {
-        return [0u32; W];
-    }
-    let (sum, carry) = fe_add_raw(a, b);
-    let (reduced, borrow) = fe_sub_raw(&sum, m);
+fn fe_add_mod<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+    m: &[u32; W],
+) -> Result<[u32; W], CryptoHwError> {
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        (m.first().copied().unwrap_or(0) & 1) == 1,
+        CryptoHwError::InvalidCurve,
+    )?;
+    let (sum, carry) = fe_add_raw(a, b)?;
+    let (reduced, borrow) = fe_sub_raw(&sum, m)?;
     let use_reduced = 0u32.wrapping_sub(u32::from(carry != 0 || borrow == 0));
     ct_select(&sum, &reduced, use_reduced)
 }
 
-fn fe_sub_mod<const W: usize>(a: &[u32; W], b: &[u32; W], m: &[u32; W]) -> [u32; W] {
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure((m.first().copied().unwrap_or(0) & 1) == 1, ()).is_err()
-    {
-        return [0u32; W];
-    }
-    let (diff, borrow) = fe_sub_raw(a, b);
-    let (wrapped, _) = fe_add_raw(&diff, m);
+fn fe_sub_mod<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+    m: &[u32; W],
+) -> Result<[u32; W], CryptoHwError> {
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        (m.first().copied().unwrap_or(0) & 1) == 1,
+        CryptoHwError::InvalidCurve,
+    )?;
+    let (diff, borrow) = fe_sub_raw(a, b)?;
+    let (wrapped, _) = fe_add_raw(&diff, m)?;
     let use_wrapped = 0u32.wrapping_sub(u32::from(borrow != 0));
     ct_select(&diff, &wrapped, use_wrapped)
 }
@@ -1305,13 +1377,13 @@ fn ecc_mont_mul<const W: usize>(
     right: &[u32; W],
     modulus: &[u32; W],
     md: u32,
-) -> [u32; W] {
+) -> Result<[u32; W], CryptoHwError> {
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        (modulus.first().copied().unwrap_or(0) & 1) == 1,
+        CryptoHwError::InvalidCurve,
+    )?;
     let mut acc = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure((modulus.first().copied().unwrap_or(0) & 1) == 1, ()).is_err()
-    {
-        return acc;
-    }
     let mut top = 0u64;
     for outer in 0..W {
         let left_limb = u64::from(left.get(outer).copied().unwrap_or(0));
@@ -1347,27 +1419,35 @@ fn ecc_mont_mul<const W: usize>(
         }
         top = top_hi + (last_limb >> 32);
     }
-    let (reduced, borrow) = fe_sub_raw(&acc, modulus);
+    let (reduced, borrow) = fe_sub_raw(&acc, modulus)?;
     let use_reduced = 0u32.wrapping_sub(u32::from(top != 0 || borrow == 0));
     ct_select(&acc, &reduced, use_reduced)
 }
 
-fn ecc_mont_r2<const W: usize>(m: &[u32; W]) -> [u32; W] {
+fn ecc_mont_r2<const W: usize>(m: &[u32; W]) -> Result<[u32; W], CryptoHwError> {
+    const MAX_MONT_BITS: usize = 384;
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        (m.first().copied().unwrap_or(0) & 1) == 1,
+        CryptoHwError::InvalidCurve,
+    )?;
     let mut cur = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure((m.first().copied().unwrap_or(0) & 1) == 1, ()).is_err()
-    {
-        return cur;
-    }
     if let Some(slot) = cur.get_mut(0) {
         *slot = 1;
     }
+    let target_bits = W * 32;
     for _ in 0..2 {
-        for _ in 0..(W * 32) {
-            cur = fe_add_mod(&cur, &cur, m);
+        let mut doubled = 0usize;
+        for bit_idx in 0..MAX_MONT_BITS {
+            if bit_idx >= target_bits {
+                break;
+            }
+            cur = fe_add_mod(&cur, &cur, m)?;
+            doubled += 1;
         }
+        ensure(doubled == target_bits, CryptoHwError::InvalidCurve)?;
     }
-    cur
+    Ok(cur)
 }
 
 fn parse_be_coord<const W: usize>(bytes: &[u8]) -> Result<[u32; W], CryptoHwError> {
@@ -1409,29 +1489,111 @@ fn verify_point_limbs<const W: usize>(
     let qx = parse_be_coord::<W>(x_coord_be)?;
     let qy = parse_be_coord::<W>(y_coord_be)?;
     let zero = [0u32; W];
-    let x_nz = !ct_eq(&qx, &zero);
-    let y_nz = !ct_eq(&qy, &zero);
-    let x_lt_p = fe_sub_raw(&qx, p).1 != 0;
-    let y_lt_p = fe_sub_raw(&qy, p).1 != 0;
+    let x_nz = !ct_eq(&qx, &zero)?;
+    let y_nz = !ct_eq(&qy, &zero)?;
+    let x_lt_p = fe_sub_raw(&qx, p)?.1 != 0;
+    let y_lt_p = fe_sub_raw(&qy, p)?.1 != 0;
     if !(x_nz && y_nz && x_lt_p && y_lt_p) {
         return Ok(false);
     }
     let pd = ecc_mont_m_dash(p.first().copied().unwrap_or(1));
-    let r2 = ecc_mont_r2(p);
+    let r2 = ecc_mont_r2(p)?;
     let mut three = [0u32; W];
     if let Some(slot) = three.get_mut(0) {
         *slot = 3;
     }
-    let x_m = ecc_mont_mul(&qx, &r2, p, pd);
-    let y_m = ecc_mont_mul(&qy, &r2, p, pd);
-    let b_m = ecc_mont_mul(b, &r2, p, pd);
-    let three_m = ecc_mont_mul(&three, &r2, p, pd);
-    let lhs = ecc_mont_mul(&y_m, &y_m, p, pd);
-    let x2 = ecc_mont_mul(&x_m, &x_m, p, pd);
-    let x3 = ecc_mont_mul(&x2, &x_m, p, pd);
-    let ax = ecc_mont_mul(&three_m, &x_m, p, pd);
-    let rhs = fe_add_mod(&fe_sub_mod(&x3, &ax, p), &b_m, p);
-    Ok(ct_eq(&lhs, &rhs))
+    let x_m = ecc_mont_mul(&qx, &r2, p, pd)?;
+    let y_m = ecc_mont_mul(&qy, &r2, p, pd)?;
+    let b_m = ecc_mont_mul(b, &r2, p, pd)?;
+    let three_m = ecc_mont_mul(&three, &r2, p, pd)?;
+    let lhs = ecc_mont_mul(&y_m, &y_m, p, pd)?;
+    let x2 = ecc_mont_mul(&x_m, &x_m, p, pd)?;
+    let x3 = ecc_mont_mul(&x2, &x_m, p, pd)?;
+    let ax = ecc_mont_mul(&three_m, &x_m, p, pd)?;
+    let rhs = fe_add_mod(&fe_sub_mod(&x3, &ax, p)?, &b_m, p)?;
+    ct_eq(&lhs, &rhs)
+}
+
+fn verify_p192_point(qx: &[u8], qy: &[u8]) -> Result<bool, CryptoHwError> {
+    const P192_P: [u32; 6] = [
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFE,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+    ];
+    const P192_B: [u32; 6] = [
+        0xC146_B9B1,
+        0xFEB8_DEEC,
+        0x7224_3049,
+        0x0FA7_E9AB,
+        0xE59C_80E7,
+        0x6421_0519,
+    ];
+    ensure(qx.len() == 24, CryptoHwError::InvalidInputLength)?;
+    ensure(qy.len() == 24, CryptoHwError::InvalidInputLength)?;
+    verify_point_limbs::<6>(qx, qy, &P192_P, &P192_B)
+}
+
+fn verify_p256_point(qx: &[u8], qy: &[u8]) -> Result<bool, CryptoHwError> {
+    const P256_P: [u32; 8] = [
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0001,
+        0xFFFF_FFFF,
+    ];
+    const P256_B: [u32; 8] = [
+        0x27D2_604B,
+        0x3BCE_3C3E,
+        0xCC53_B0F6,
+        0x651D_06B0,
+        0x7698_86BC,
+        0xB3EB_BD55,
+        0xAA3A_93E7,
+        0x5AC6_35D8,
+    ];
+    ensure(qx.len() == 32, CryptoHwError::InvalidInputLength)?;
+    ensure(qy.len() == 32, CryptoHwError::InvalidInputLength)?;
+    verify_point_limbs::<8>(qx, qy, &P256_P, &P256_B)
+}
+
+fn verify_p384_point(qx: &[u8], qy: &[u8]) -> Result<bool, CryptoHwError> {
+    const P384_P: [u32; 12] = [
+        0xFFFF_FFFF,
+        0x0000_0000,
+        0x0000_0000,
+        0xFFFF_FFFF,
+        0xFFFF_FFFE,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+    ];
+    const P384_B: [u32; 12] = [
+        0xD3EC_2AEF,
+        0x2A85_C8ED,
+        0x8A2E_D19D,
+        0xC656_398D,
+        0x5013_875A,
+        0x0314_088F,
+        0xFE81_4112,
+        0x181D_9C6E,
+        0xE3F8_2D19,
+        0x988E_056B,
+        0xE23E_E7E4,
+        0xB331_2FA7,
+    ];
+    ensure(qx.len() == 48, CryptoHwError::InvalidInputLength)?;
+    ensure(qy.len() == 48, CryptoHwError::InvalidInputLength)?;
+    verify_point_limbs::<12>(qx, qy, &P384_P, &P384_B)
 }
 
 /// Pure-Rust constant-time-friendly NIST point-on-curve verification
@@ -1441,7 +1603,8 @@ fn verify_point_limbs<const W: usize>(
 /// # Errors
 /// Returns [`CryptoHwError::InvalidInputLength`] if `pubkey.len()` does not
 /// match `curve` (`48`, `64`, or `96` bytes).
-pub fn verify_nist_point_sw(curve: EcdsaCurve, pubkey: &[u8]) -> Result<bool, CryptoHwError> {
+fn verify_nist_point_sw(curve: EcdsaCurve, pubkey: &[u8]) -> Result<bool, CryptoHwError> {
+    ensure(!pubkey.is_empty(), CryptoHwError::InvalidInputLength)?;
     let coord_bytes = match curve {
         EcdsaCurve::P192 => 24usize,
         EcdsaCurve::P256 => 32usize,
@@ -1457,12 +1620,10 @@ pub fn verify_nist_point_sw(curve: EcdsaCurve, pubkey: &[u8]) -> Result<bool, Cr
     let qy = pubkey
         .get(coord_bytes..coord_bytes * 2)
         .ok_or(CryptoHwError::InvalidInputLength)?;
-    ensure(qx.len() == coord_bytes, CryptoHwError::InvalidInputLength)?;
-    ensure(qy.len() == coord_bytes, CryptoHwError::InvalidInputLength)?;
     match curve {
-        EcdsaCurve::P192 => verify_point_limbs::<6>(qx, qy, &P192_P, &P192_B),
-        EcdsaCurve::P256 => verify_point_limbs::<8>(qx, qy, &P256_P, &P256_B),
-        EcdsaCurve::P384 => verify_point_limbs::<12>(qx, qy, &P384_P, &P384_B),
+        EcdsaCurve::P192 => verify_p192_point(qx, qy),
+        EcdsaCurve::P256 => verify_p256_point(qx, qy),
+        EcdsaCurve::P384 => verify_p384_point(qx, qy),
     }
 }
 
@@ -1521,7 +1682,8 @@ impl EccPointVerifier for HwEcc {
         // Approved by Jose Molina on 2026-12-13.
         #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
         if ecc_hw_config_for_soc(&ACTIVE_SOC).is_some() {
-            return verify_point_with_mmio(&mut TargetEccMmio, curve, pubkey);
+            let mut mmio = TargetEccMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+            return verify_point_with_mmio(&mut mmio, curve, pubkey);
         }
         verify_nist_point_sw(curve, pubkey)
     }
@@ -2039,6 +2201,120 @@ mod tests {
         assert_eq!(
             pulse_clock_and_reset(bad_align, |_| Ok(0), |_, _| Ok(())),
             Err(CryptoHwError::InvalidInputLength)
+        );
+    }
+
+    #[test]
+    fn ecc_field_helpers_return_errors_on_invalid_parameters() {
+        let a6 = [1u32; 6];
+        let b6 = [2u32; 6];
+        let even_m = [2u32, 0, 0, 0, 0, 1];
+        let odd_m = [0xFFFF_FFFFu32; 6];
+        let bad_w = [1u32; 5];
+        assert_eq!(
+            ct_select(&a6, &b6, 1),
+            Err(CryptoHwError::InvalidInputLength)
+        );
+        assert_eq!(ct_select(&a6, &b6, u32::MAX), Ok(b6));
+        assert_eq!(
+            ct_select(&bad_w, &bad_w, 0),
+            Err(CryptoHwError::InvalidCurve)
+        );
+        assert_eq!(ct_eq(&bad_w, &bad_w), Err(CryptoHwError::InvalidCurve));
+        assert_eq!(ct_eq(&a6, &a6), Ok(true));
+        assert_eq!(fe_add_raw(&bad_w, &bad_w), Err(CryptoHwError::InvalidCurve));
+        assert_eq!(fe_sub_raw(&bad_w, &bad_w), Err(CryptoHwError::InvalidCurve));
+        assert_eq!(
+            fe_add_mod(&a6, &b6, &even_m),
+            Err(CryptoHwError::InvalidCurve)
+        );
+        assert_eq!(
+            fe_sub_mod(&a6, &b6, &even_m),
+            Err(CryptoHwError::InvalidCurve)
+        );
+        assert_eq!(
+            ecc_mont_mul(&a6, &b6, &even_m, 1),
+            Err(CryptoHwError::InvalidCurve)
+        );
+        assert_eq!(ecc_mont_r2(&even_m), Err(CryptoHwError::InvalidCurve));
+        assert_eq!(ecc_mont_r2(&bad_w), Err(CryptoHwError::InvalidCurve));
+        assert!(ecc_mont_r2(&odd_m).is_ok());
+    }
+
+    #[test]
+    fn validate_crypto_mmio_addr_accepts_soc_apertures_and_rejects_invalid() {
+        let all = [
+            &ESP32_PROFILE,
+            &ESP32S2_PROFILE,
+            &ESP32S3_PROFILE,
+            &ESP32C2_PROFILE,
+            &ESP32C3_PROFILE,
+            &ESP32C5_PROFILE,
+            &ESP32C6_PROFILE,
+            &ESP32H2_PROFILE,
+            &ESP32P4_PROFILE,
+        ];
+        for soc in all {
+            assert_eq!(validate_crypto_mmio_addr(soc, soc.sha_base), Ok(()));
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, soc.sha_base + SHA_MAX_REG_OFFSET),
+                Ok(())
+            );
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, soc.sha_base + SHA_MAX_REG_OFFSET + 4),
+                Err(CryptoHwError::InvalidInputLength)
+            );
+            let sha_clk = sha_clock_config_for_soc(soc);
+            assert_eq!(validate_crypto_mmio_addr(soc, sha_clk.clk_reg), Ok(()));
+            assert_eq!(validate_crypto_mmio_addr(soc, sha_clk.rst_reg), Ok(()));
+            if let Some(ecc_cfg) = ecc_hw_config_for_soc(soc) {
+                assert_eq!(validate_crypto_mmio_addr(soc, ecc_cfg.ecc_base), Ok(()));
+                assert_eq!(
+                    validate_crypto_mmio_addr(soc, ecc_cfg.ecc_base + ECC_MAX_REG_OFFSET),
+                    Ok(())
+                );
+                assert_eq!(
+                    validate_crypto_mmio_addr(soc, ecc_cfg.ecc_base + ECC_MAX_REG_OFFSET + 4),
+                    Err(CryptoHwError::InvalidInputLength)
+                );
+                assert_eq!(validate_crypto_mmio_addr(soc, ecc_cfg.clk_reg), Ok(()));
+                assert_eq!(validate_crypto_mmio_addr(soc, ecc_cfg.rst_reg), Ok(()));
+                if ecc_cfg.mem_pd_reg != 0 {
+                    assert_eq!(validate_crypto_mmio_addr(soc, ecc_cfg.mem_pd_reg), Ok(()));
+                }
+            }
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, 0),
+                Err(CryptoHwError::InvalidInputLength)
+            );
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, soc.sha_base + 1),
+                Err(CryptoHwError::InvalidInputLength)
+            );
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, 0x3FFF_0000),
+                Err(CryptoHwError::InvalidInputLength)
+            );
+        }
+        // Cross-SoC ECC register is rejected on ESP32 which has no ECC peripheral.
+        let c6_ecc = ecc_hw_config_for_soc(&ESP32C6_PROFILE).expect("C6 ECC");
+        assert_eq!(
+            validate_crypto_mmio_addr(&ESP32_PROFILE, c6_ecc.ecc_base),
+            Err(CryptoHwError::InvalidInputLength)
+        );
+    }
+
+    #[test]
+    fn host_hw_sha256_helpers_fail_closed_with_unsupported_on_soc() {
+        assert_eq!(hw_sha256_init(), Err(CryptoHwError::UnsupportedOnSoc));
+        assert_eq!(
+            hw_sha256_compress_block(ShaBlockPhase::First, &[0u8; 64]),
+            Err(CryptoHwError::UnsupportedOnSoc)
+        );
+        let mut digest = [0u8; 32];
+        assert_eq!(
+            hw_sha256_read_digest(&mut digest),
+            Err(CryptoHwError::UnsupportedOnSoc)
         );
     }
 }

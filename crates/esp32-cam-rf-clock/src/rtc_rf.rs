@@ -6,9 +6,9 @@
 //! preserve the exact `memw` + volatile MMIO and ROM/DPORT FFI call sequences.
 
 use core::hint;
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(esp32_classic, not(feature = "external-rtc")))]
 use core::ptr;
-#[cfg(any(target_arch = "xtensa", test))]
+#[cfg(any(all(esp32_classic, not(feature = "external-rtc")), test))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Temperature sensor output register (`sens_reg.h:344`).
@@ -240,19 +240,19 @@ pub const fn is_valid_mmio_write_addr(addr: u32) -> bool {
 /// during contention backoff rather than spinning with interrupts masked.
 /// [`AtomicSpinLock::lock_unmasked`] serializes task-context callers without
 /// masking local interrupts across long settling delays.
-#[cfg(any(target_arch = "xtensa", test))]
+#[cfg(any(all(esp32_classic, not(feature = "external-rtc")), test))]
 struct AtomicSpinLock {
     locked: AtomicBool,
 }
 
-#[cfg(any(target_arch = "xtensa", test))]
+#[cfg(any(all(esp32_classic, not(feature = "external-rtc")), test))]
 struct SpinLockGuard<'a> {
     lock: &'a AtomicSpinLock,
     #[cfg(target_arch = "xtensa")]
     saved_ps: Option<u32>,
 }
 
-#[cfg(any(target_arch = "xtensa", test))]
+#[cfg(any(all(esp32_classic, not(feature = "external-rtc")), test))]
 impl AtomicSpinLock {
     const fn new() -> Self {
         Self {
@@ -359,7 +359,7 @@ impl AtomicSpinLock {
     }
 }
 
-#[cfg(any(target_arch = "xtensa", test))]
+#[cfg(any(all(esp32_classic, not(feature = "external-rtc")), test))]
 impl Drop for SpinLockGuard<'_> {
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn drop(&mut self) {
@@ -371,25 +371,25 @@ impl Drop for SpinLockGuard<'_> {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(esp32_classic, not(feature = "external-rtc")))]
 static COEX_LOCK: AtomicSpinLock = AtomicSpinLock::new();
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(esp32_classic, not(feature = "external-rtc")))]
 static TSENS_LOCK: AtomicSpinLock = AtomicSpinLock::new();
 
 // JUSTIFICATION: Declares ESP32 ROM `ets_delay_us` linked on Xtensa targets
 // for TSENS FSM settling delays.
 // SAFETY: Uses the standard C ABI, takes a plain `u32` value argument, and
 // never unwinds across FFI.
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(esp32_classic, not(feature = "external-rtc")))]
 extern "C" {
     fn ets_delay_us(us: u32);
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(esp32_classic, not(feature = "external-rtc")))]
 struct HwRegOps;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(esp32_classic, not(feature = "external-rtc")))]
 impl RegOps for HwRegOps {
     #[link_section = ".iram1.text"]
     #[inline]
@@ -467,7 +467,7 @@ impl RegOps for HwRegOps {
 // the unmangled `coex_bt_high_prio` symbol across the C ABI boundary.
 // SAFETY: Acquires `COEX_LOCK` and delegates to `coex_bt_high_prio_ops` using
 // `HwRegOps` under the caller's `# Safety` hardware-clock precondition.
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(esp32_classic, not(feature = "external-rtc")))]
 #[no_mangle]
 #[link_section = ".iram1.text"]
 pub unsafe extern "C" fn coex_bt_high_prio() {
@@ -488,7 +488,7 @@ pub unsafe extern "C" fn coex_bt_high_prio() {
 // SAFETY: Acquires `TSENS_LOCK` without masking interrupts and delegates to
 // `temprature_sens_read_ops` using `HwRegOps` under the caller's `# Safety`
 // task-context and hardware-clock preconditions.
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(esp32_classic, not(feature = "external-rtc")))]
 #[no_mangle]
 #[link_section = ".iram1.text"]
 pub unsafe extern "C" fn temprature_sens_read() -> u8 {
@@ -497,12 +497,13 @@ pub unsafe extern "C" fn temprature_sens_read() -> u8 {
     temprature_sens_read_ops(&mut hw)
 }
 
-/// References `coex_bt_high_prio` and `temprature_sens_read` on Xtensa so the
-/// linker preserves both compatibility symbols before `--gc-sections`.
+/// References `coex_bt_high_prio` and `temprature_sens_read` on ESP32 classic
+/// (`xtensa-esp32-none-elf`, when `external-rtc` is disabled) so the linker
+/// preserves both compatibility symbols before `--gc-sections`.
 #[must_use]
 #[inline(never)]
 pub fn link_touch() -> usize {
-    #[cfg(target_arch = "xtensa")]
+    #[cfg(all(esp32_classic, not(feature = "external-rtc")))]
     {
         // JUSTIFICATION: Takes the address of `coex_bt_high_prio` to retain
         // its symbol across `--gc-sections` without invoking it.
@@ -519,7 +520,7 @@ pub fn link_touch() -> usize {
         let tsens = hint::black_box(tsens_fn as *const () as usize);
         coex ^ tsens
     }
-    #[cfg(not(target_arch = "xtensa"))]
+    #[cfg(not(all(esp32_classic, not(feature = "external-rtc"))))]
     {
         hint::black_box(0)
     }

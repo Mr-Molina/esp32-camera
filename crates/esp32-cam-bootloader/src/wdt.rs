@@ -439,15 +439,33 @@ pub trait WdtMmio {
 
     /// Writes a 32-bit value to the specified verified MMIO register.
     fn write_u32(&mut self, reg: WdtReg, val: u32);
+
+    /// Returns the HAL generation implemented by this MMIO backend.
+    #[must_use]
+    fn hal_generation(&self) -> crate::soc::HalGeneration {
+        crate::soc::ACTIVE_SOC.hal_gen
+    }
+
+    /// Executes Generation 4 (`ESP32-P4`) secondary-core reset and clock-gate
+    /// isolation when supported by the backend.
+    fn hold_secondary_core_gen4(&mut self) {}
+
+    /// Executes Generation 4 (`ESP32-P4`) brownout configuration when
+    /// supported by the backend.
+    fn configure_brownout_gen4(&mut self) {}
+
+    /// Executes Generation 4 (`ESP32-P4`) software system reset when supported
+    /// by the backend.
+    fn trigger_sw_reset_gen4(&mut self) {}
 }
 
 /// Holds APP CPU (Core 1) in reset, gates its clock, and clears any stale RTC
-/// software stall bits to enforce single-core isolation before DPORT, SPI, or
-/// shared-RAM mutations.
-///
-/// Direct writes to `DPORT_APPCPU_CTRL_A_REG` and `DPORT_APPCPU_CTRL_B_REG`
-/// avoid any DPORT read while Core 1 could still be running (ESP32 ECO 3.10).
-pub fn hold_app_cpu_in_reset<M: WdtMmio>(mmio: &mut M) {
+/// software stall bits using generation-specific registers for `hal_gen`.
+pub fn hold_app_cpu_in_reset_for_gen<M: WdtMmio>(mmio: &mut M, hal_gen: crate::soc::HalGeneration) {
+    if matches!(hal_gen, crate::soc::HalGeneration::Gen4P4) {
+        mmio.hold_secondary_core_gen4();
+        return;
+    }
     mmio.write_u32(WdtReg::DportAppCpuCtrlA, DPORT_APPCPU_RESETTING);
     mmio.write_u32(WdtReg::DportAppCpuCtrlB, 0);
 
@@ -464,13 +482,26 @@ pub fn hold_app_cpu_in_reset<M: WdtMmio>(mmio: &mut M) {
     );
 }
 
-/// Isolates and powers down the Wi-Fi/RF modem domain and enables the hardware
-/// brownout detector.
+/// Holds APP CPU (Core 1) in reset, gates its clock, and clears any stale RTC
+/// software stall bits to enforce single-core isolation before DPORT, SPI, or
+/// shared-RAM mutations.
 ///
-/// Called in early boot before the 240 MHz BBPLL ramp and 40 MHz SPI flash
-/// attach so peak early-boot current surges are protected against voltage
-/// droop.
-pub fn configure_brownout_and_isolation<M: WdtMmio>(mmio: &mut M) {
+/// Direct writes to `DPORT_APPCPU_CTRL_A_REG` and `DPORT_APPCPU_CTRL_B_REG`
+/// avoid any DPORT read while Core 1 could still be running (ESP32 ECO 3.10).
+pub fn hold_app_cpu_in_reset<M: WdtMmio>(mmio: &mut M) {
+    hold_app_cpu_in_reset_for_gen(mmio, mmio.hal_generation());
+}
+
+/// Isolates and powers down the Wi-Fi/RF modem domain and enables the hardware
+/// brownout detector for `hal_gen`.
+pub fn configure_brownout_and_isolation_for_gen<M: WdtMmio>(
+    mmio: &mut M,
+    hal_gen: crate::soc::HalGeneration,
+) {
+    if matches!(hal_gen, crate::soc::HalGeneration::Gen4P4) {
+        mmio.configure_brownout_gen4();
+        return;
+    }
     let iso = mmio.read_u32(WdtReg::RtcCntlDigIso);
     mmio.write_u32(WdtReg::RtcCntlDigIso, (iso & !(1 << 29)) | (1 << 28));
 
@@ -478,6 +509,16 @@ pub fn configure_brownout_and_isolation<M: WdtMmio>(mmio: &mut M) {
     mmio.write_u32(WdtReg::RtcCntlDigPwc, (pwc & !(1 << 18)) | (1 << 17));
 
     mmio.write_u32(WdtReg::RtcCntlBrownOut, BROWN_OUT_BOOT_CFG);
+}
+
+/// Isolates and powers down the Wi-Fi/RF modem domain and enables the hardware
+/// brownout detector.
+///
+/// Called in early boot before the 240 MHz BBPLL ramp and 40 MHz SPI flash
+/// attach so peak early-boot current surges are protected against voltage
+/// droop.
+pub fn configure_brownout_and_isolation<M: WdtMmio>(mmio: &mut M) {
+    configure_brownout_and_isolation_for_gen(mmio, mmio.hal_generation());
 }
 
 /// Disables Timer Group 0 MWDT and arms the RTC watchdog (~9 s stage-0 system
@@ -551,8 +592,10 @@ pub fn configure_all_watchdogs_and_glitch_for_gen<W: WdtMmio>(
     wdt.write_u32(WdtReg::RtcCntlSwdConf, swd | params.auto_feed_en);
     wdt.write_u32(WdtReg::RtcCntlSwdWprotect, 0);
 
-    let fib = wdt.read_u32(WdtReg::RtcCntlFibSel);
-    wdt.write_u32(WdtReg::RtcCntlFibSel, fib | RTC_CNTL_ANA_CLK_GLITCH_RST_EN);
+    if !matches!(hal_gen, crate::soc::HalGeneration::Gen4P4) {
+        let fib = wdt.read_u32(WdtReg::RtcCntlFibSel);
+        wdt.write_u32(WdtReg::RtcCntlFibSel, fib | RTC_CNTL_ANA_CLK_GLITCH_RST_EN);
+    }
 
     let ticks = rtc_wdt_timeout_ticks(RTC_WDT_BOOT_TIMEOUT_MS, slow_clk_hz)
         .unwrap_or(RTC_WDT_BOOT_STG0_TICKS);
@@ -568,9 +611,9 @@ pub fn configure_all_watchdogs_and_glitch_for_gen<W: WdtMmio>(
 
 /// Disables `MWDT0` and `MWDT1`, enables `SWD` auto-feed and analog
 /// clock-glitch reset, and arms `RTC_WDT`/`LP_WDT` stage 0 for `9_000` ms
-/// using `ACTIVE_SOC.hal_gen`.
+/// using `wdt.hal_generation()`.
 pub fn configure_all_watchdogs_and_glitch<W: WdtMmio>(wdt: &mut W, slow_clk_hz: u32) {
-    configure_all_watchdogs_and_glitch_for_gen(wdt, slow_clk_hz, crate::soc::ACTIVE_SOC.hal_gen);
+    configure_all_watchdogs_and_glitch_for_gen(wdt, slow_clk_hz, wdt.hal_generation());
 }
 
 /// Feeds (restarts) the RTC watchdog stage-0 timer.
@@ -595,17 +638,24 @@ pub fn record_boot_stage<M: WdtMmio>(mmio: &mut M, stage: u32) {
     // Postcondition breadcrumb check.
 }
 
-/// Emits an immediate software system reset write to `RTC_CNTL_OPTIONS0_REG`.
-///
-/// This function returns `()` solely to support unit-testable MMIO register
-/// emission. On ESP32 hardware, `RTC_CNTL_SW_SYS_RST` must synchronize from the
-/// 80 MHz APB bus into the ~150 kHz RTC slow-clock domain, so the CPU continues
-/// executing instructions during the reset latency window. Hardware callers
-/// **MUST** diverge immediately after calling this function, or prefer
-/// [`sw_reset_and_halt`] to enforce halting automatically.
-pub fn trigger_sw_reset<M: WdtMmio>(mmio: &mut M) {
+/// Emits an immediate software system reset for `hal_gen`.
+pub fn trigger_sw_reset_for_gen<M: WdtMmio>(mmio: &mut M, hal_gen: crate::soc::HalGeneration) {
+    if matches!(hal_gen, crate::soc::HalGeneration::Gen4P4) {
+        mmio.trigger_sw_reset_gen4();
+        return;
+    }
     let opt = mmio.read_u32(WdtReg::RtcCntlOptions0);
     mmio.write_u32(WdtReg::RtcCntlOptions0, opt | RTC_CNTL_SW_SYS_RST);
+}
+
+/// Emits an immediate software system reset via generation-appropriate MMIO.
+///
+/// This function returns `()` solely to support unit-testable MMIO register
+/// emission. On hardware, software reset must synchronize into the slow-clock
+/// domain, so callers **MUST** diverge immediately after calling this function,
+/// or prefer [`sw_reset_and_halt`] to enforce halting automatically.
+pub fn trigger_sw_reset<M: WdtMmio>(mmio: &mut M) {
+    trigger_sw_reset_for_gen(mmio, mmio.hal_generation());
 }
 
 /// Triggers an immediate software system reset via `RTC_CNTL_OPTIONS0_REG` and
@@ -620,6 +670,47 @@ pub fn sw_reset_and_halt<M: WdtMmio>(mmio: &mut M) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// Validates and resolves the physical MMIO address for `reg` on Generation 1
+/// or Generation 2 Xtensa `SoCs`, rejecting RISC-V and unsupported generations.
+fn resolve_xtensa_wdt_addr(soc: &crate::soc::SocProfile, reg: WdtReg) -> Result<u32, &'static str> {
+    crate::soc::ensure(
+        soc.arch == crate::soc::ArchKind::Xtensa,
+        "non-xtensa SoC cannot use XtensaWdtMmio",
+    )?;
+    crate::soc::ensure(
+        soc.rtc_cntl_base != 0 && soc.timg0_base != 0,
+        "missing WDT peripheral base",
+    )?;
+    let addr = match soc.hal_gen {
+        crate::soc::HalGeneration::Gen1Esp32 => reg.addr(),
+        crate::soc::HalGeneration::Gen2Extmem => {
+            crate::hal_gen2_extmem::wdt_reg_addr_for_soc(soc, reg)
+                .ok_or("unsupported Gen2 WdtReg")?
+        }
+        crate::soc::HalGeneration::Gen3PmuLp | crate::soc::HalGeneration::Gen4P4 => {
+            return Err("unsupported HAL generation for XtensaWdtMmio");
+        }
+    };
+    crate::soc::ensure(addr != 0, "null WDT MMIO address")?;
+    crate::soc::ensure(addr.trailing_zeros() >= 2, "unaligned WDT MMIO address")?;
+    Ok(addr)
+}
+
+/// Returns the verified 4-byte-aligned physical MMIO address for `reg` on
+/// Generation 1/2 Xtensa `SoCs`, or `None` on RISC-V or unsupported
+/// generations/registers.
+#[must_use]
+pub fn xtensa_wdt_reg_addr_for_soc(soc: &crate::soc::SocProfile, reg: WdtReg) -> Option<u32> {
+    resolve_xtensa_wdt_addr(soc, reg).ok()
+}
+
+/// Returns `true` when `soc` is a Generation 1 or Generation 2 Xtensa `SoC`
+/// permitted to claim [`XtensaWdtMmio`].
+#[must_use]
+pub fn xtensa_wdt_take_allowed(soc: &crate::soc::SocProfile) -> bool {
+    resolve_xtensa_wdt_addr(soc, WdtReg::RtcCntlWdtConfig0).is_ok()
 }
 
 // DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO singleton.
@@ -639,8 +730,8 @@ static XTENSA_WDT_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 // DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO struct.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-/// Real hardware MMIO singleton accessor for target WDT, RTC, and APP CPU
-/// reset registers (`!Send + !Sync`).
+/// Real hardware MMIO singleton accessor for Generation 1/2 Xtensa WDT, RTC,
+/// and APP CPU reset registers (`!Send + !Sync`).
 #[derive(Debug)]
 pub struct XtensaWdtMmio {
     _private: (),
@@ -651,11 +742,16 @@ pub struct XtensaWdtMmio {
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaWdtMmio {
-    /// Claims exclusive ownership of the Xtensa WDT/RTC MMIO singleton.
+    /// Claims exclusive ownership of the Xtensa WDT/RTC MMIO singleton on
+    /// Generation 1/2 Xtensa `SoCs`.
     ///
-    /// Returns `None` if the singleton has already been claimed.
+    /// Returns `None` on RISC-V or unsupported generations, or if the singleton
+    /// has already been claimed.
     #[must_use]
     pub fn take() -> Option<Self> {
+        if !xtensa_wdt_take_allowed(&crate::soc::ACTIVE_SOC) {
+            return None;
+        }
         if crate::soc::claim_singleton(&XTENSA_WDT_MMIO_TAKEN) {
             Some(Self {
                 _private: (),
@@ -693,24 +789,32 @@ impl XtensaWdtMmio {
 impl WdtMmio for XtensaWdtMmio {
     #[inline]
     fn read_u32(&self, reg: WdtReg) -> u32 {
+        let Some(addr) = xtensa_wdt_reg_addr_for_soc(&crate::soc::ACTIVE_SOC, reg) else {
+            return 0;
+        };
         // DEVIATION R9-1: Volatile MMIO read of verified WDT/RTC register.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading hardware MMIO registers on physical Xtensa
         // SoC.
-        // SAFETY: `WdtReg` is a closed enum whose variants are verified at
-        // compile time to be non-null, 4-byte-aligned ESP32 MMIO registers.
-        unsafe { core::ptr::read_volatile(reg.addr() as *const u32) }
+        // SAFETY: `xtensa_wdt_reg_addr_for_soc` restricts access to Gen1/Gen2
+        // Xtensa SoCs and resolves `WdtReg` to a verified non-null,
+        // 4-byte-aligned physical MMIO address for `ACTIVE_SOC`.
+        unsafe { core::ptr::read_volatile(addr as *const u32) }
     }
 
     #[inline]
     fn write_u32(&mut self, reg: WdtReg, val: u32) {
+        let Some(addr) = xtensa_wdt_reg_addr_for_soc(&crate::soc::ACTIVE_SOC, reg) else {
+            return;
+        };
         // DEVIATION R9-1: Volatile MMIO write of verified WDT/RTC register.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Writing hardware MMIO registers on physical Xtensa
         // SoC.
-        // SAFETY: `WdtReg` is a closed enum whose variants are verified at
-        // compile time to be non-null, 4-byte-aligned ESP32 MMIO registers.
-        unsafe { core::ptr::write_volatile(reg.addr() as *mut u32, val) }
+        // SAFETY: `xtensa_wdt_reg_addr_for_soc` restricts access to Gen1/Gen2
+        // Xtensa SoCs and resolves `WdtReg` to a verified non-null,
+        // 4-byte-aligned physical MMIO address for `ACTIVE_SOC`.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
     }
 }
 
@@ -767,6 +871,10 @@ mod tests {
             );
             self.log[self.log_len] = (reg, val);
             self.log_len += 1;
+        }
+
+        fn hal_generation(&self) -> crate::soc::HalGeneration {
+            crate::soc::HalGeneration::Gen1Esp32
         }
     }
 
@@ -1194,6 +1302,157 @@ mod tests {
                 .contains(&(WdtReg::RtcCntlSwdWprotect, 0x8F1D_312A)));
             assert!(mock_lp.log[..mock_lp.log_len]
                 .contains(&(WdtReg::RtcCntlWdtConfig0, LP_WDT_BOOT_CFG0)));
+            if gen == crate::soc::HalGeneration::Gen4P4 {
+                assert!(!mock_lp.log[..mock_lp.log_len]
+                    .iter()
+                    .any(|&(reg, _)| reg == WdtReg::RtcCntlFibSel));
+            }
         }
+    }
+
+    #[test]
+    fn test_gen4_dispatches_natively_without_gen1_wdt_reg_writes() {
+        struct MockGen4Wdt {
+            core1_held: u32,
+            brownout_configured: u32,
+            sw_reset_triggered: u32,
+            wdt_writes: [(WdtReg, u32); 32],
+            wdt_len: usize,
+        }
+
+        impl MockGen4Wdt {
+            const fn new() -> Self {
+                Self {
+                    core1_held: 0,
+                    brownout_configured: 0,
+                    sw_reset_triggered: 0,
+                    wdt_writes: [(WdtReg::RtcCntlStore0, 0); 32],
+                    wdt_len: 0,
+                }
+            }
+        }
+
+        impl WdtMmio for MockGen4Wdt {
+            fn read_u32(&self, _reg: WdtReg) -> u32 {
+                0
+            }
+
+            fn write_u32(&mut self, reg: WdtReg, val: u32) {
+                assert!(self.wdt_len < self.wdt_writes.len());
+                self.wdt_writes[self.wdt_len] = (reg, val);
+                self.wdt_len += 1;
+            }
+
+            fn hal_generation(&self) -> crate::soc::HalGeneration {
+                crate::soc::HalGeneration::Gen4P4
+            }
+
+            fn hold_secondary_core_gen4(&mut self) {
+                self.core1_held += 1;
+            }
+
+            fn configure_brownout_gen4(&mut self) {
+                self.brownout_configured += 1;
+            }
+
+            fn trigger_sw_reset_gen4(&mut self) {
+                self.sw_reset_triggered += 1;
+            }
+        }
+
+        let mut mock = MockGen4Wdt::new();
+        configure_watchdogs_and_isolation(&mut mock);
+        configure_all_watchdogs_and_glitch(&mut mock, 150_000);
+        trigger_sw_reset(&mut mock);
+
+        assert_eq!(mock.core1_held, 1);
+        assert_eq!(mock.brownout_configured, 1);
+        assert_eq!(mock.sw_reset_triggered, 1);
+
+        let writes = &mock.wdt_writes[..mock.wdt_len];
+        for forbidden in [
+            WdtReg::DportAppCpuCtrlA,
+            WdtReg::DportAppCpuCtrlB,
+            WdtReg::RtcCntlOptions0,
+            WdtReg::RtcCntlSwCpuStall,
+            WdtReg::RtcCntlDigIso,
+            WdtReg::RtcCntlDigPwc,
+            WdtReg::RtcCntlBrownOut,
+            WdtReg::RtcCntlFibSel,
+        ] {
+            assert!(
+                !writes.iter().any(|&(r, _)| r == forbidden),
+                "unexpected Gen1 WdtReg write on Gen4P4: {forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_xtensa_wdt_gates_riscv_and_translates_gen1_gen2() {
+        assert!(xtensa_wdt_take_allowed(&crate::soc::ESP32_PROFILE));
+        assert!(xtensa_wdt_take_allowed(&crate::soc::ESP32S2_PROFILE));
+        assert!(xtensa_wdt_take_allowed(&crate::soc::ESP32S3_PROFILE));
+
+        for reg in WdtReg::ALL {
+            assert_eq!(
+                xtensa_wdt_reg_addr_for_soc(&crate::soc::ESP32_PROFILE, reg),
+                Some(reg.addr())
+            );
+
+            let s2_addr = xtensa_wdt_reg_addr_for_soc(&crate::soc::ESP32S2_PROFILE, reg);
+            assert_eq!(
+                s2_addr,
+                crate::hal_gen2_extmem::wdt_reg_addr_for_soc(&crate::soc::ESP32S2_PROFILE, reg)
+            );
+            if let Some(addr) = s2_addr {
+                assert_ne!(addr, reg.addr());
+            }
+
+            let s3_addr = xtensa_wdt_reg_addr_for_soc(&crate::soc::ESP32S3_PROFILE, reg);
+            assert_eq!(
+                s3_addr,
+                crate::hal_gen2_extmem::wdt_reg_addr_for_soc(&crate::soc::ESP32S3_PROFILE, reg)
+            );
+            if let Some(addr) = s3_addr {
+                assert_ne!(addr, reg.addr());
+            }
+        }
+
+        let riscv_profiles = [
+            &crate::soc::ESP32C2_PROFILE,
+            &crate::soc::ESP32C3_PROFILE,
+            &crate::soc::ESP32C5_PROFILE,
+            &crate::soc::ESP32C6_PROFILE,
+            &crate::soc::ESP32H2_PROFILE,
+            &crate::soc::ESP32P4_PROFILE,
+        ];
+        for soc in riscv_profiles {
+            assert!(
+                !xtensa_wdt_take_allowed(soc),
+                "RISC-V SoC {} must not claim XtensaWdtMmio",
+                soc.name
+            );
+            for reg in WdtReg::ALL {
+                assert_eq!(
+                    xtensa_wdt_reg_addr_for_soc(soc, reg),
+                    None,
+                    "RISC-V SoC {} must not resolve WdtReg::{:?}",
+                    soc.name,
+                    reg
+                );
+            }
+        }
+
+        let mut bad_gen = crate::soc::ESP32_PROFILE;
+        bad_gen.hal_gen = crate::soc::HalGeneration::Gen3PmuLp;
+        assert!(!xtensa_wdt_take_allowed(&bad_gen));
+        assert_eq!(
+            xtensa_wdt_reg_addr_for_soc(&bad_gen, WdtReg::RtcCntlWdtConfig0),
+            None
+        );
+
+        let mut zero_base = crate::soc::ESP32_PROFILE;
+        zero_base.rtc_cntl_base = 0;
+        assert!(!xtensa_wdt_take_allowed(&zero_base));
     }
 }

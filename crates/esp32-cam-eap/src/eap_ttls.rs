@@ -65,6 +65,7 @@ pub fn encode_avp(code: u32, vendor_id: Option<u32>, data: &[u8]) -> Result<Vec<
 #[derive(Debug, Clone, Copy)]
 pub struct Avp<'a> {
     pub code: u32,
+    pub flags: u8,
     pub vendor_id: Option<u32>,
     pub data: &'a [u8],
 }
@@ -92,12 +93,13 @@ pub fn parse_avps(mut buf: &[u8]) -> Result<Vec<Avp<'_>>, EapError> {
         let data = &buf[hdr_len..len];
         out.push(Avp {
             code,
+            flags,
             vendor_id,
             data,
         });
         let padded = len.checked_add(3).ok_or(EapError::MalformedPacket)? & !3;
         if buf.len() < padded {
-            break;
+            return Err(EapError::MalformedPacket);
         }
         buf = &buf[padded..];
     }
@@ -207,10 +209,6 @@ impl EapTtlsClient {
             send_res?;
             self.tunnel.queue_outgoing_tls();
             self.phase2_sent = true;
-            if self.phase2 != TtlsPhase2::MschapV2 {
-                // PAP and CHAP have no server-to-client mutual auth AVP in RFC 5281.
-                self.phase2_authenticated = true;
-            }
         }
 
         let mut app_rx = self.tunnel.tls.take_app_data();
@@ -246,10 +244,11 @@ impl EapTtlsClient {
             .as_ref()
             .ok_or(EapError::AuthenticationFailed)?;
 
+        let mut authenticated = false;
         for avp in avps {
             if avp.vendor_id == Some(VENDOR_MICROSOFT) && avp.code == AVP_MS_CHAP2_SUCCESS {
                 // RFC 2548 / RFC 5281 Section 11.4: Ident (1 byte) || "S=<40 uppercase hex>" (42 bytes)
-                if avp.data.len() < 43 || avp.data[0] != expected_ident {
+                if avp.data.len() != 43 || avp.data[0] != expected_ident {
                     return Err(EapError::AuthenticationFailed);
                 }
                 if !verify_authenticator_response(
@@ -262,18 +261,31 @@ impl EapTtlsClient {
                 ) {
                     return Err(EapError::AuthenticationFailed);
                 }
-                self.phase2_authenticated = true;
-                return Ok(());
+                authenticated = true;
+            } else if (avp.flags & AVP_FLAG_MANDATORY) != 0 {
+                return Err(EapError::MalformedPacket);
             }
         }
-        Err(EapError::AuthenticationFailed)
+        if authenticated {
+            self.phase2_authenticated = true;
+            Ok(())
+        } else {
+            Err(EapError::AuthenticationFailed)
+        }
     }
 
     fn build_phase2_avps(&mut self) -> Result<Vec<u8>, EapError> {
         let mut out = encode_avp(AVP_USER_NAME, None, &self.username)?;
         match self.phase2 {
             TtlsPhase2::Pap => {
-                let mut pw_avp = encode_avp(AVP_USER_PASSWORD, None, &self.password)?;
+                // RFC 5281 Section 11.2.2: User-Password AVP is NUL-padded to a non-empty multiple of 16 octets.
+                let padded_len = self.password.len().max(1).div_ceil(16) * 16;
+                let mut padded_pw = Vec::with_capacity(padded_len);
+                padded_pw.extend_from_slice(&self.password);
+                padded_pw.resize(padded_len, 0);
+                let pw_avp_res = encode_avp(AVP_USER_PASSWORD, None, &padded_pw);
+                zeroize_vec(&mut padded_pw);
+                let mut pw_avp = pw_avp_res?;
                 out.extend_from_slice(&pw_avp);
                 zeroize_vec(&mut pw_avp);
             }
@@ -339,12 +351,26 @@ impl EapTtlsClient {
         Ok(out)
     }
 
+    /// Record receipt of the outer `EapCode::Success` packet.
+    ///
+    /// For PAP and CHAP (which have no server-to-client mutual auth AVP in RFC 5281),
+    /// authentication is only completed once Phase-2 credentials have been sent and
+    /// `EapCode::Success` is received.
+    pub fn on_eap_success(&mut self) {
+        if self.tunnel.tls.is_established()
+            && self.phase2_sent
+            && self.phase2 != TtlsPhase2::MschapV2
+        {
+            self.phase2_authenticated = true;
+        }
+    }
+
     pub fn is_established(&self) -> bool {
         self.tunnel.tls.is_established()
     }
 
     /// Returns `true` only after TLS establishment and Phase-2 authentication (including
-    /// MS-CHAP2-Success verification when using `TtlsPhase2::MschapV2`).
+    /// `on_eap_success()` for PAP/CHAP or MS-CHAP2-Success verification for `TtlsPhase2::MschapV2`).
     pub fn is_authenticated(&self) -> bool {
         self.tunnel.tls.is_established() && self.phase2_authenticated
     }
@@ -493,6 +519,9 @@ impl EapTtlsServer {
         let mut user_ok = false;
         let mut challenge_ok = false;
         let mut auth_ok = false;
+        let mut seen_user = false;
+        let mut seen_challenge = false;
+        let mut seen_auth = false;
         let mut ms_success_avp: Option<Vec<u8>> = None;
 
         let mut ttls_ch = self
@@ -500,36 +529,44 @@ impl EapTtlsServer {
             .tls
             .export_keying_material(b"ttls challenge", None, 17)?;
 
+        let fail_auth = |ttls_ch: &mut Vec<u8>, ms_success_avp: &mut Option<Vec<u8>>| -> EapError {
+            zeroize_vec(ttls_ch);
+            if let Some(ref mut avp) = ms_success_avp {
+                zeroize_vec(avp);
+            }
+            EapError::AuthenticationFailed
+        };
+
         for avp in &avps {
             match (avp.vendor_id, avp.code) {
                 (None, AVP_USER_NAME) => {
+                    if seen_user {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
+                    }
+                    seen_user = true;
                     user_ok = ct_eq(avp.data, &self.expected_user);
                 }
                 (None, AVP_USER_PASSWORD) => {
-                    if self.allowed_phase2 != TtlsPhase2::Pap {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::Pap || seen_auth || seen_challenge {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
-                    let trimmed = avp
-                        .data
-                        .iter()
-                        .position(|&b| b == 0)
-                        .map_or(avp.data, |pos| &avp.data[..pos]);
-                    auth_ok = ct_eq(trimmed, &self.expected_pass);
+                    seen_auth = true;
+                    seen_challenge = true;
+                    auth_ok = verify_pap_user_password(avp.data, &self.expected_pass);
                     challenge_ok = true;
                 }
                 (None, AVP_CHAP_CHALLENGE) => {
-                    if self.allowed_phase2 != TtlsPhase2::Chap {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::Chap || seen_challenge {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
+                    seen_challenge = true;
                     challenge_ok = ct_eq(avp.data, &ttls_ch[..16]);
                 }
                 (None, AVP_CHAP_PASSWORD) => {
-                    if self.allowed_phase2 != TtlsPhase2::Chap {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::Chap || seen_auth {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
+                    seen_auth = true;
                     if avp.data.len() == 17 && avp.data[0] == ttls_ch[16] {
                         let mut expected =
                             md5_vector(&[&[ttls_ch[16]], &self.expected_pass, &ttls_ch[..16]]);
@@ -538,17 +575,17 @@ impl EapTtlsServer {
                     }
                 }
                 (Some(VENDOR_MICROSOFT), AVP_MS_CHAP_CHALLENGE) => {
-                    if self.allowed_phase2 != TtlsPhase2::MschapV2 {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::MschapV2 || seen_challenge {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
+                    seen_challenge = true;
                     challenge_ok = ct_eq(avp.data, &ttls_ch[..16]);
                 }
                 (Some(VENDOR_MICROSOFT), AVP_MS_CHAP2_RESPONSE) => {
-                    if self.allowed_phase2 != TtlsPhase2::MschapV2 {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::MschapV2 || seen_auth {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
+                    seen_auth = true;
                     if avp.data.len() == 50 && avp.data[0] == ttls_ch[16] {
                         let mut auth_ch = [0u8; 16];
                         auth_ch.copy_from_slice(&ttls_ch[..16]);
@@ -584,7 +621,15 @@ impl EapTtlsServer {
                         zeroize_bytes(&mut expected_nt);
                     }
                 }
-                _ => {}
+                _ => {
+                    if (avp.flags & AVP_FLAG_MANDATORY) != 0 {
+                        zeroize_vec(&mut ttls_ch);
+                        if let Some(ref mut avp_bytes) = ms_success_avp {
+                            zeroize_vec(avp_bytes);
+                        }
+                        return Err(EapError::MalformedPacket);
+                    }
+                }
             }
         }
 
@@ -606,6 +651,18 @@ impl EapTtlsServer {
             None
         }
     }
+}
+
+/// Validate and compare a PAP `AVP_USER_PASSWORD` payload per RFC 5281 Section 11.2.2.
+fn verify_pap_user_password(data: &[u8], expected_pass: &[u8]) -> bool {
+    if data.is_empty() || !data.len().is_multiple_of(16) {
+        return false;
+    }
+    let (trimmed, padding_ok) = match data.iter().position(|&b| b == 0) {
+        Some(pos) => (&data[..pos], data[pos..].iter().all(|&b| b == 0)),
+        None => (data, true),
+    };
+    padding_ok && ct_eq(trimmed, expected_pass)
 }
 
 #[cfg(test)]
@@ -648,5 +705,27 @@ mod tests {
         assert!(!cd.contains("TtlsPass99"));
         assert!(sd.contains("[REDACTED]"));
         assert!(!sd.contains("TtlsPass99"));
+    }
+
+    #[test]
+    fn pap_user_password_validates_rfc5281_padding() {
+        let mut valid_padded = [0u8; 16];
+        valid_padded[..12].copy_from_slice(b"ttlsSecret42");
+        assert!(verify_pap_user_password(&valid_padded, b"ttlsSecret42"));
+
+        let exact_16 = b"0123456789abcdef";
+        assert!(verify_pap_user_password(exact_16, exact_16));
+
+        let all_zeros = [0u8; 16];
+        assert!(verify_pap_user_password(&all_zeros, b""));
+
+        // Non-NUL byte after first NUL must be rejected.
+        let mut dirty_tail = valid_padded;
+        dirty_tail[15] = b'X';
+        assert!(!verify_pap_user_password(&dirty_tail, b"ttlsSecret42"));
+
+        // Empty or non-16-byte-multiple payloads must be rejected.
+        assert!(!verify_pap_user_password(&[], b""));
+        assert!(!verify_pap_user_password(b"ttlsSecret42", b"ttlsSecret42"));
     }
 }

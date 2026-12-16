@@ -225,7 +225,7 @@ fn test_app_sha256_check() {
     payload_body.resize(payload_body.len() + pad_len - 1, 0u8);
     payload_body.push(xor_chk);
 
-    let valid_digest = Sha256::digest(&payload_body);
+    let valid_digest = Sha256::try_digest(&payload_body).expect("sha256");
 
     // Case A: Corrupt appended SHA-256
     let mut corrupt_payload = payload_body.clone();
@@ -765,7 +765,7 @@ fn build_synthetic_esp_image(entry_addr: u32, segments: &[(u32, &[u8])]) -> Vec<
     image.resize(image.len() + pad_len - 1, 0u8);
     image.push(xor_chk);
 
-    let digest = Sha256::digest(&image);
+    let digest = Sha256::try_digest(&image).expect("sha256");
     image.extend_from_slice(&digest);
     image
 }
@@ -841,19 +841,33 @@ fn test_wrap_esp_image_elf_bootloader_roundtrip() {
             ],
         ),
         (
-            0x4008_0400,
+            0x4007_8400,
             &[0x36, 0x41, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00],
         ),
     ];
-    let syn_bin = build_synthetic_esp_image(0x4008_065C, syn_segments);
+    let syn_bin = build_synthetic_esp_image(0x4007_8400, syn_segments);
     let syn_elf = wrap_esp_image_to_elf(&syn_bin, None).expect("wrap synthetic bin to ELF");
     let (syn_entry, syn_vaddrs) = assert_wrapped_bootloader_elf(&syn_elf);
-    assert_eq!(syn_entry, 0x4008_065C);
-    assert_eq!(syn_vaddrs, vec![0x3FFF_0030, 0x4007_8000, 0x4008_0400]);
+    assert_eq!(syn_entry, 0x4007_8400);
+    assert_eq!(syn_vaddrs, vec![0x3FFF_0030, 0x4007_8000, 0x4007_8400]);
 
     let syn_repacked =
         pack_esp_bootloader_bin(&syn_elf).expect("repack synthetic ELF back to ESP32 bin");
     assert_eq!(syn_repacked, syn_bin);
+
+    // Executable segments overlapping app IRAM (0x4008_0000+) must be rejected by the packer.
+    let oob_bin = build_synthetic_esp_image(
+        0x4008_0400,
+        &[(
+            0x4008_0400,
+            &[0x36, 0x41, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00],
+        )],
+    );
+    let oob_elf = wrap_esp_image_to_elf(&oob_bin, None).expect("wrap oob bin to ELF");
+    assert!(
+        pack_esp_bootloader_bin(&oob_elf).is_err(),
+        "Bootloader packer must reject executable PT_LOAD outside 0x4007_8000..0x4008_0000"
+    );
 
     // 2. Real pure-Rust bootloader round-trip when built artifact is present
     let built_bin = xtask::ota_deploy::repo_root()

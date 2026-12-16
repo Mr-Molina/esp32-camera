@@ -692,17 +692,20 @@ pub fn validate_esp_image_strict(payload: &[u8]) -> Result<EspImageHeader, Strin
         ));
     }
 
-    let calc_digest = Sha256::digest(&payload[..aligned_end]);
+    let calc_digest = Sha256::try_digest(&payload[..aligned_end])
+        .map_err(|_| "SHA-256 input length overflow".to_string())?;
     let appended_digest = &payload[aligned_end..];
     if calc_digest != appended_digest {
         return Err(format!(
             "Appended SHA-256 mismatch: computed {} != appended {}",
-            Sha256::digest_hex(&payload[..aligned_end]),
+            Sha256::try_digest_hex(&payload[..aligned_end])
+                .map_err(|_| "SHA-256 input length overflow".to_string())?,
             format_digest_hex(appended_digest)
         ));
     }
 
-    let sha256_hex = Sha256::digest_hex(payload);
+    let sha256_hex =
+        Sha256::try_digest_hex(payload).map_err(|_| "SHA-256 input length overflow".to_string())?;
 
     Ok(EspImageHeader {
         magic,
@@ -1289,8 +1292,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     if let Some(reported_sha) = post_status.app_sha256 {
         let reported = reported_sha.trim().to_ascii_lowercase();
-        let expected_app_sha = Sha256::digest_hex(&payload[..payload.len() - ESP_IMAGE_DIGEST_LEN]);
-        let full_bin_sha = Sha256::digest_hex(&payload);
+        let expected_app_sha =
+            Sha256::try_digest_hex(&payload[..payload.len() - ESP_IMAGE_DIGEST_LEN])
+                .map_err(|_| "SHA-256 input length overflow".to_string())?;
+        let full_bin_sha = Sha256::try_digest_hex(&payload)
+            .map_err(|_| "SHA-256 input length overflow".to_string())?;
 
         if reported != expected_app_sha && reported != full_bin_sha {
             return Err(format!(

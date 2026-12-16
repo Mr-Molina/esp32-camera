@@ -13,8 +13,6 @@ const SECTOR_BYTES: u32 = 4096;
 
 /// Maximum supported strap hold duration in seconds.
 const MAX_HOLD_SEC: u8 = 60;
-/// Maximum hold-loop iterations (`60 * 1000` ms) for static loop bounds.
-const MAX_HOLD_MS: usize = 60_000;
 /// Maximum sectors erased in a single factory-reset pass (`16 MiB / 4 KiB`).
 const MAX_ERASE_SECTORS: u32 = 4096;
 /// Maximum GPIO pin index supported across ESP32-family `SoCs`.
@@ -178,6 +176,7 @@ pub fn check_long_hold_gpio<G: GpioMmio, W: WdtMmio>(
     hold_sec: u8,
     mut delay_1ms: impl FnMut(),
 ) -> Result<StrapHoldOutcome, StrapError> {
+    const MAX_HOLD_MS: usize = 60_000;
     ensure(
         (1..=MAX_HOLD_SEC).contains(&hold_sec),
         StrapError::InvalidHoldTime,
@@ -239,15 +238,21 @@ fn erase_span_sectors<F: FlashIo, W: WdtMmio>(
     span: PartitionSpan,
 ) -> Result<(), BootError> {
     ensure(
+        span.offset >= crate::partitions::MIN_PARTITION_OFFSET,
+        BootError::HardwareInit,
+    )?;
+    ensure(span.size > 0, BootError::HardwareInit)?;
+    let end = span
+        .offset
+        .checked_add(span.size)
+        .ok_or(BootError::HardwareInit)?;
+    ensure(end <= flash.capacity_bytes(), BootError::HardwareInit)?;
+    ensure(
         span.offset.is_multiple_of(SECTOR_BYTES),
         BootError::HardwareInit,
     )?;
     ensure(
         span.size.is_multiple_of(SECTOR_BYTES),
-        BootError::HardwareInit,
-    )?;
-    ensure(
-        span.offset.checked_add(span.size).is_some(),
         BootError::HardwareInit,
     )?;
     let start_sector = span.offset / SECTOR_BYTES;
@@ -290,8 +295,8 @@ fn label_matches_any(entry_label: &[u8; 16], targets: &[[u8; 16]]) -> bool {
 /// whose label matches `labels`, feeding `RTC_WDT` every `16` sectors.
 ///
 /// # Errors
-/// Returns [`BootError::HardwareInit`] if any target span is unaligned or flash
-/// sector erase fails.
+/// Returns [`BootError::HardwareInit`] if any target span is invalid,
+/// unaligned, out of bounds, or flash sector erase fails.
 pub fn erase_factory_reset_partitions<F: FlashIo, W: WdtMmio>(
     flash: &mut F,
     wdt: &mut W,
@@ -645,6 +650,130 @@ mod tests {
         flash.read(0xB000, &mut buf).expect("read nvs");
         assert_eq!(buf, [0xFF; 4]);
         flash.read(0xD000, &mut buf).expect("read phy");
+        assert_eq!(buf, [0xFF; 4]);
+    }
+
+    #[test]
+    fn erase_factory_reset_rejects_protected_low_offset_and_preserves_flash() {
+        let mut flash = MockFlash::<32>::with_capacity_bytes(128 * 1024);
+        flash.write_raw(0x1000, &[0xAA; 4]).expect("write boot");
+        flash.write_raw(0x8000, &[0xBB; 4]).expect("write table");
+        let mut wdt = CountingWdt { feeds: 0 };
+
+        let mut layout = PartitionLayout::empty();
+        layout.otadata = Some(PartitionSpan {
+            offset: 0x8000,
+            size: 0x1000,
+        });
+        assert_eq!(
+            erase_factory_reset_partitions(
+                &mut flash,
+                &mut wdt,
+                &layout,
+                EraseOtaPolicy::EraseOtadata,
+                &[],
+            ),
+            Err(BootError::HardwareInit)
+        );
+
+        let mut nvs_lbl = [0u8; 16];
+        nvs_lbl[..3].copy_from_slice(b"nvs");
+        let mut data_layout = PartitionLayout::empty();
+        data_layout.data_entries[0].label = nvs_lbl;
+        data_layout.data_entries[0].span = PartitionSpan {
+            offset: 0x1000,
+            size: 0x1000,
+        };
+        data_layout.data_count = 1;
+        assert_eq!(
+            erase_factory_reset_partitions(
+                &mut flash,
+                &mut wdt,
+                &data_layout,
+                EraseOtaPolicy::KeepOtadata,
+                &[nvs_lbl],
+            ),
+            Err(BootError::HardwareInit)
+        );
+
+        let mut buf = [0u8; 4];
+        flash.read(0x1000, &mut buf).expect("read boot");
+        assert_eq!(buf, [0xAA; 4]);
+        flash.read(0x8000, &mut buf).expect("read table");
+        assert_eq!(buf, [0xBB; 4]);
+    }
+
+    #[test]
+    fn erase_factory_reset_rejects_zero_size_overflow_and_exceeding_capacity() {
+        let mut flash = MockFlash::<32>::with_capacity_bytes(64 * 1024);
+        flash.write_raw(0xF000, &[0x5A; 4]).expect("write tail");
+        let mut wdt = CountingWdt { feeds: 0 };
+
+        let mut layout = PartitionLayout::empty();
+        layout.otadata = Some(PartitionSpan {
+            offset: 0x9000,
+            size: 0,
+        });
+        assert_eq!(
+            erase_factory_reset_partitions(
+                &mut flash,
+                &mut wdt,
+                &layout,
+                EraseOtaPolicy::EraseOtadata,
+                &[],
+            ),
+            Err(BootError::HardwareInit)
+        );
+
+        layout.otadata = Some(PartitionSpan {
+            offset: 0x9000,
+            size: u32::MAX,
+        });
+        assert_eq!(
+            erase_factory_reset_partitions(
+                &mut flash,
+                &mut wdt,
+                &layout,
+                EraseOtaPolicy::EraseOtadata,
+                &[],
+            ),
+            Err(BootError::HardwareInit)
+        );
+
+        layout.otadata = Some(PartitionSpan {
+            offset: 0xF000,
+            size: 0x2000,
+        });
+        assert_eq!(
+            erase_factory_reset_partitions(
+                &mut flash,
+                &mut wdt,
+                &layout,
+                EraseOtaPolicy::EraseOtadata,
+                &[],
+            ),
+            Err(BootError::HardwareInit)
+        );
+
+        let mut buf = [0u8; 4];
+        flash.read(0xF000, &mut buf).expect("read tail");
+        assert_eq!(buf, [0x5A; 4]);
+
+        layout.otadata = Some(PartitionSpan {
+            offset: 0xF000,
+            size: 0x1000,
+        });
+        assert_eq!(
+            erase_factory_reset_partitions(
+                &mut flash,
+                &mut wdt,
+                &layout,
+                EraseOtaPolicy::EraseOtadata,
+                &[],
+            ),
+            Ok(())
+        );
+        flash.read(0xF000, &mut buf).expect("read erased tail");
         assert_eq!(buf, [0xFF; 4]);
     }
 }

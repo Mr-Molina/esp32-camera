@@ -711,12 +711,12 @@ mod tests {
                 _block: &[u8; 16],
                 out: &mut [u8; 16],
             ) -> bool {
-                self.aes_calls.fetch_add(1, Ordering::Relaxed);
+                let _ = self.aes_calls.fetch_add(1, Ordering::Relaxed);
                 out.fill(0xA5);
                 true
             }
             fn sha256_digest(&self, _data: &[u8], out: &mut [u8; 32]) -> bool {
-                self.sha256_calls.fetch_add(1, Ordering::Relaxed);
+                let _ = self.sha256_calls.fetch_add(1, Ordering::Relaxed);
                 out.fill(0x5A);
                 true
             }
@@ -750,17 +750,17 @@ mod tests {
                 _block: &[u8; 16],
                 out: &mut [u8; 16],
             ) -> bool {
-                self.aes_calls.fetch_add(1, Ordering::Relaxed);
+                let _ = self.aes_calls.fetch_add(1, Ordering::Relaxed);
                 out.fill(0x3C);
                 true
             }
             fn sha1_digest(&self, _data: &[u8], out: &mut [u8; 20]) -> bool {
-                self.sha1_calls.fetch_add(1, Ordering::Relaxed);
+                let _ = self.sha1_calls.fetch_add(1, Ordering::Relaxed);
                 out.fill(0x7E);
                 true
             }
             fn sha256_digest(&self, _data: &[u8], out: &mut [u8; 32]) -> bool {
-                self.sha256_calls.fetch_add(1, Ordering::Relaxed);
+                let _ = self.sha256_calls.fetch_add(1, Ordering::Relaxed);
                 out.fill(0xC3);
                 true
             }

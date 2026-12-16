@@ -9,8 +9,9 @@ use core::sync::atomic::{fence, Ordering};
 use super::{is_valid_chip_mmio_addr, private, ChipLmacHal, ChipRegOffsets};
 use crate::lmac_mmio::WifiMmioBus;
 
-// Verified against `esp32s2` PAC `SYSCON` (`DR_REG_SYSCON_BASE = 0x3F42_6000`):
-// `WIFI_CLK_EN` is at offset `0x90` and `WIFI_RST_EN` is at offset `0x94`.
+// Verified against `esp32s2` PAC `SYSCON`
+// (`DR_REG_SYSCON_BASE = 0x3F42_6000`): `WIFI_CLK_EN` is at offset `0x90`
+// and `WIFI_RST_EN` is at offset `0x94`.
 const APB_CTRL_WIFI_CLK_EN_REG: u32 = 0x3F42_6090;
 const APB_CTRL_WIFI_RST_EN_REG: u32 = 0x3F42_6094;
 const APB_CTRL_WIFI_CLK_EN_M: u32 = 0x0000_07CF;
@@ -72,26 +73,28 @@ impl ChipLmacHal for Esp32S2Chip {
             0x6003_3CEC,
             0x6003_3CE4,
         ],
+        // Verified against esp-wifi-sys-esp32s2 0.4.0 libpp.a (`mac_tx_set_plcp1`,
+        // `mac_tx_set_duration`, `hal_mac_get_txq_pmd`): slot stride is `-0x3C`.
         tx_plcp1_slots: [
             0x6003_4258,
-            0x6003_4248,
-            0x6003_4238,
-            0x6003_4228,
-            0x6003_4218,
+            0x6003_421C,
+            0x6003_41E0,
+            0x6003_41A4,
+            0x6003_4168,
         ],
         tx_duration_slots: [
             0x6003_4268,
-            0x6003_4258,
-            0x6003_4248,
-            0x6003_4238,
-            0x6003_4228,
+            0x6003_422C,
+            0x6003_41F0,
+            0x6003_41B4,
+            0x6003_4178,
         ],
         tx_pmd_slots: [
             0x6003_4270,
-            0x6003_4260,
-            0x6003_4250,
-            0x6003_4240,
-            0x6003_4230,
+            0x6003_4234,
+            0x6003_41F8,
+            0x6003_41BC,
+            0x6003_4180,
         ],
         tx_plcp2: 0x6003_425C,
 
@@ -170,7 +173,18 @@ impl ChipLmacHal for Esp32S2Chip {
 
     #[inline]
     fn is_valid_mmio_write_addr(addr: u32) -> bool {
-        Self::is_valid_mmio_read_addr(addr)
+        let is_ro = addr == Self::REG_MAP.mac_timer_us
+            || addr == Self::REG_MAP.tsf_lo
+            || addr == Self::REG_MAP.tsf_hi
+            || addr == Self::REG_MAP.int_status
+            || addr == Self::REG_MAP.coex_wifi_status;
+        let is_wifi_clk_or_rst =
+            addr == APB_CTRL_WIFI_CLK_EN_REG || addr == APB_CTRL_WIFI_RST_EN_REG;
+        (addr & 0x3) == 0
+            && !is_ro
+            && ((0x6003_3000..=0x6003_4FFF).contains(&addr)
+                || (0x6003_5000..=0x6003_5FFF).contains(&addr)
+                || is_wifi_clk_or_rst)
     }
 }
 

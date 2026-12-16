@@ -184,6 +184,17 @@ pub const AUTHORITATIVE_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("P4_HP_CORE1_RESET_REG", 0x500E_6024),
     ("P4_HP_CORE1_CLKGATE_REG", 0x500E_6028),
     ("P4_LP_CLKRST_HP_CLK_CTRL_REG", 0x5011_1040),
+    ("P4_EFUSE_MAC_SYS_2_REG", 0x5012_D04C),
+    ("P4_LP_SYS_RNG_DATA_REG", 0x5011_01A4),
+    ("P4_LP_SYS_RNG_CFG_REG", 0x5011_01C0),
+    ("P4_LP_TRNG_CFG_REG", 0x5012_6000),
+    ("P4_LP_TRNG_DATA_REG", 0x5012_6004),
+    ("P4_LP_TRNG_RSTN_REG", 0x5012_6008),
+    ("P4_LP_TRNG_DATE_REG", 0x5012_600C),
+    ("P4_HP_ADC_CLK_DIV_REG", 0x500E_60A4),
+    ("P4_ADC_CTRL2_REG", 0x500D_E004),
+    ("P4_ADC_INT_RAW_REG", 0x500D_E054),
+    ("P4_ADC_INT_CLR_REG", 0x500D_E05C),
     ("S3_SYSTEM_CORE1_CTRL_0_REG", 0x600C_00A8),
     ("S3_SYSTEM_CORE1_CTRL_1_REG", 0x600C_00AC),
     ("S3_DCACHE_CTRL_REG", 0x600C_4000),
@@ -3587,8 +3598,8 @@ mod tests {
     fn test_authoritative_register_count() {
         assert_eq!(
             AUTHORITATIVE_MMIO_REGISTERS.len(),
-            156,
-            "expected 156 authoritative MMIO registers"
+            167,
+            "expected 167 authoritative MMIO registers"
         );
     }
 

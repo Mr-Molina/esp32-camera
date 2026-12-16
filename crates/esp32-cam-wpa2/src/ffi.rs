@@ -1692,12 +1692,14 @@ pub mod driver {
             })
         };
         static PWD_SNAP: UnsafeCell<[u8; 65]> = const { UnsafeCell::new([0; 65]) };
-        static IE_SNAP: UnsafeCell<[u8; 128]> = const { UnsafeCell::new([0; 128]) };
+        static IE_RSN_SNAP: UnsafeCell<[u8; 128]> = const { UnsafeCell::new([0; 128]) };
+        static IE_VENDOR_SNAP: UnsafeCell<[u8; 128]> = const { UnsafeCell::new([0; 128]) };
     }
 
     // JUSTIFICATION: Mock profile SSID query for host unit tests.
     // SAFETY: Copies SSID under MOCK lock into thread-local storage so no raw
-    // pointer escapes `SpinMutex<MockDriver>`.
+    // pointer escapes `SpinMutex<MockDriver>`. Returned pointer is valid only
+    // until the next `esp_wifi_sta_get_prof_ssid_internal` call on this thread.
     pub unsafe extern "C" fn esp_wifi_sta_get_prof_ssid_internal() -> *const WifiSsid {
         let snap = with_mock(|m| m.mock_ssid);
         SSID_SNAP.with(|cell| {
@@ -1743,7 +1745,9 @@ pub mod driver {
 
     // JUSTIFICATION: Mock password query for host unit tests.
     // SAFETY: Copies password under MOCK lock into thread-local storage so no
-    // raw pointer escapes `SpinMutex<MockDriver>`.
+    // raw pointer escapes `SpinMutex<MockDriver>`. Returned pointer is valid
+    // only until the next `esp_wifi_sta_get_prof_password_internal` call on
+    // this thread.
     pub unsafe extern "C" fn esp_wifi_sta_get_prof_password_internal() -> *const u8 {
         let snap = with_mock(|m| m.mock_pwd);
         PWD_SNAP.with(|cell| {
@@ -1769,25 +1773,30 @@ pub mod driver {
                 return -1;
             }
             let len_usize = len as usize;
+            if ie.is_null() {
+                return -1;
+            }
             if ie_type == 3 {
+                if len_usize > m.appie_3_buf.len() {
+                    return -1;
+                }
                 m.appie_3_len = len_usize;
                 m.appie_3_flag = flag;
-                if !ie.is_null() && len_usize <= m.appie_3_buf.len() {
-                    // JUSTIFICATION: Copying appie_3 payload for mock verification.
-                    // SAFETY: ie is non-null and len_usize bounded by buffer size.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(ie, m.appie_3_buf.as_mut_ptr(), len_usize);
-                    }
+                // JUSTIFICATION: Copying appie_3 payload for mock verification.
+                // SAFETY: ie is non-null and len_usize bounded by buffer size.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ie, m.appie_3_buf.as_mut_ptr(), len_usize);
                 }
             } else if ie_type == 4 {
+                if len_usize > m.appie_4_buf.len() {
+                    return -1;
+                }
                 m.appie_4_len = len_usize;
                 m.appie_4_flag = flag;
-                if !ie.is_null() && len_usize <= m.appie_4_buf.len() {
-                    // JUSTIFICATION: Copying appie_4 payload for mock verification.
-                    // SAFETY: ie is non-null and len_usize bounded by buffer size.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(ie, m.appie_4_buf.as_mut_ptr(), len_usize);
-                    }
+                // JUSTIFICATION: Copying appie_4 payload for mock verification.
+                // SAFETY: ie is non-null and len_usize bounded by buffer size.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ie, m.appie_4_buf.as_mut_ptr(), len_usize);
                 }
             }
             0
@@ -1821,8 +1830,10 @@ pub mod driver {
     }
 
     // JUSTIFICATION: Mock cached IE query for host unit tests.
-    // SAFETY: bssid checked non-null; copies IE into thread-local storage so no
-    // raw pointer escapes `SpinMutex<MockDriver>`.
+    // SAFETY: bssid checked non-null; copies IE into per-IE-type thread-local
+    // storage so no raw pointer escapes `SpinMutex<MockDriver>`. Returned
+    // pointer is valid only until the next call for the same `ie_type` on
+    // this thread.
     pub unsafe extern "C" fn esp_wifi_sta_get_ie(bssid: *const u8, ie_type: u8) -> *const u8 {
         if bssid.is_null() || (ie_type != 0x30 && ie_type != 0xDD) {
             return core::ptr::null();
@@ -1834,8 +1845,13 @@ pub mod driver {
                 None
             }
         });
+        let slot = if ie_type == 0x30 {
+            &IE_RSN_SNAP
+        } else {
+            &IE_VENDOR_SNAP
+        };
         match snap {
-            Some(buf) => IE_SNAP.with(|cell| {
+            Some(buf) => slot.with(|cell| {
                 // JUSTIFICATION: Updating thread-local IE snapshot on current thread.
                 // SAFETY: Thread-local slot is exclusively accessed by the current thread.
                 unsafe {

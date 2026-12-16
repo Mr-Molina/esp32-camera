@@ -623,7 +623,7 @@ impl Default for RateController {
 
 impl RateController {
     /// Consecutive successes required to step up transmission rate.
-    pub const SUCCESS_STEP_UP_THRESHOLD: u16 = 10;
+    pub const SUCCESS_STEP_UP_THRESHOLD: u16 = 32;
     /// Consecutive failures that trigger a rate step down.
     pub const FAILURE_STEP_DOWN_THRESHOLD: u16 = 2;
 
@@ -852,8 +852,8 @@ mod tests {
         rc.on_tx_failure();
         assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate12m);
 
-        // 10 successes trigger a step up
-        for _ in 0..10 {
+        // SUCCESS_STEP_UP_THRESHOLD successes trigger a step up
+        for _ in 0..RateController::SUCCESS_STEP_UP_THRESHOLD {
             rc.on_tx_success();
         }
         assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate24m);
