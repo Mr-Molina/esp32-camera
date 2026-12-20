@@ -3993,7 +3993,7 @@ impl StaMacCore {
         let (_, sta_rsn_caps) = self.pmf_params_for_akm(data.key_mgmt);
         let sta_mfpr = (sta_rsn_caps & 0x0040) != 0;
         let sta_mfpc = (sta_rsn_caps & 0x0080) != 0;
-        if (ap_mfpr && !ap_mfpc) || (sta_mfpr && !ap_mfpc) || (ap_mfpr && !sta_mfpc) {
+        if ((ap_mfpr || sta_mfpr) && !ap_mfpc) || (ap_mfpr && !sta_mfpc) {
             return;
         }
 

@@ -702,7 +702,7 @@ impl WpaStaStateMachine {
         let ap_mfpc = (ap_parsed.capabilities & 0x0080) != 0;
         let sta_mfpr = (rsn_caps & 0x0040) != 0;
         let sta_mfpc = (rsn_caps & 0x0080) != 0;
-        if (ap_mfpr && !ap_mfpc) || (sta_mfpr && !ap_mfpc) || (ap_mfpr && !sta_mfpc) {
+        if ((ap_mfpr || sta_mfpr) && !ap_mfpc) || (ap_mfpr && !sta_mfpc) {
             return Err(HandshakeError::BadParam);
         }
 
@@ -753,7 +753,7 @@ impl WpaStaStateMachine {
         let ap_mfpc = (ap_parsed.capabilities & 0x0080) != 0;
         let sta_mfpr = (rsn_caps & 0x0040) != 0;
         let sta_mfpc = (rsn_caps & 0x0080) != 0;
-        if (ap_mfpr && !ap_mfpc) || (sta_mfpr && !ap_mfpc) || (ap_mfpr && !sta_mfpc) {
+        if ((ap_mfpr || sta_mfpr) && !ap_mfpc) || (ap_mfpr && !sta_mfpc) {
             return Err(HandshakeError::BadParam);
         }
 

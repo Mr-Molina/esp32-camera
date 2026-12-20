@@ -842,26 +842,31 @@ impl WifiMmioBus for MockWifiMmioBus {
                 return fixed;
             }
             let seeded = self.reg(regs::WDEV_RND_REG);
+            let mut cur = self.rng_state.load(core::sync::atomic::Ordering::Acquire);
             let mut next = 0u32;
-            let _ = self.rng_state.try_update(
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-                |cur| {
-                    let mut x = cur;
-                    if seeded != 0 && x == 0xA5A5_5A5A {
-                        x = seeded;
-                    }
-                    // xorshift32 for non-stuck varying mock entropy words.
-                    x ^= x << 13;
-                    x ^= x >> 17;
-                    x ^= x << 5;
-                    if x == 0 {
-                        x = 0x6D2B_79F5;
-                    }
-                    next = x;
-                    Some(x)
-                },
-            );
+            for _ in 0..16 {
+                let mut x = cur;
+                if seeded != 0 && x == 0xA5A5_5A5A {
+                    x = seeded;
+                }
+                // xorshift32 for non-stuck varying mock entropy words.
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if x == 0 {
+                    x = 0x6D2B_79F5;
+                }
+                next = x;
+                match self.rng_state.compare_exchange_weak(
+                    cur,
+                    x,
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
+            }
             return next;
         }
 
