@@ -5651,6 +5651,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn fallback_flash_encryption_handles_custom_offsets_and_test_partition() {
         use crate::rom_boundary::MockEfuse;
         let mut flash = SparseFlash::<16>::new();

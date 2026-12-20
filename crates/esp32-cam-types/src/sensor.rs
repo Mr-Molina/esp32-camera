@@ -583,6 +583,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_camera_pid_roundtrip_and_exhaustive_mask_equivalence() {
         let all_pids = [
             CameraPid::OV9650,

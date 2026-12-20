@@ -5905,6 +5905,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn assoc_req_pmf_required_rejects_omitted_rsn_ie() {
         // 1. OWE (always pmf_required): AssocReq with OWE DH IE but omitted RSN IE must be dropped.
         let mut owe_cfg = ApConfig::new(AP_MAC, b"OWE-PMF", 6);
