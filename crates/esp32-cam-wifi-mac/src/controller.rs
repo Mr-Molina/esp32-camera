@@ -1424,7 +1424,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     /// [`WifiIsrContext`](crate::irq::WifiIsrContext) registration without
     /// creating an aliasing `&mut` reference.
     #[must_use]
-    pub fn rx_ring_raw_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+    pub fn rx_ring_raw_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
         self.rx_ring.as_rx_ring_ptr()
     }
 

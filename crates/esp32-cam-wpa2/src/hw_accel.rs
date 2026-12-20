@@ -86,7 +86,7 @@ impl<T> HwSpinMutex<T> {
         let mut spins = 0u32;
         while self
             .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             if spins >= max_spins {

@@ -2123,7 +2123,7 @@ impl Default for WifiDmaBuffers {
 pub trait RxRingStorage {
     /// Returns a raw mutable pointer to the underlying RX DMA ring without
     /// asserting `&mut` aliasing over the ring storage.
-    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600>;
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600>;
     /// Returns a shared reference to the underlying RX DMA ring.
     fn as_rx_ring(&self) -> &WifiRxRing<8, 1600>;
     /// Returns an exclusive reference to the underlying RX DMA ring.
@@ -2132,8 +2132,8 @@ pub trait RxRingStorage {
 
 impl RxRingStorage for WifiRxRing<8, 1600> {
     #[inline]
-    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
-        core::ptr::from_ref(self).cast_mut()
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
+        core::ptr::from_mut(self)
     }
 
     #[inline]
@@ -2149,8 +2149,8 @@ impl RxRingStorage for WifiRxRing<8, 1600> {
 
 impl RxRingStorage for &mut WifiRxRing<8, 1600> {
     #[inline]
-    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
-        core::ptr::from_ref::<WifiRxRing<8, 1600>>(*self).cast_mut()
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
+        core::ptr::from_mut::<WifiRxRing<8, 1600>>(*self)
     }
 
     #[inline]
@@ -2166,7 +2166,7 @@ impl RxRingStorage for &mut WifiRxRing<8, 1600> {
 
 impl RxRingStorage for UnsafeCell<WifiRxRing<8, 1600>> {
     #[inline]
-    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
         self.get()
     }
 
@@ -2207,7 +2207,7 @@ impl<'a> ExternalRxRingPtr<'a> {
 
 impl RxRingStorage for ExternalRxRingPtr<'_> {
     #[inline]
-    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
         self.ptr
     }
 
@@ -2396,8 +2396,8 @@ impl<T: 'static> core::ops::DerefMut for DmaBacking<T> {
 
 impl RxRingStorage for DmaBacking<WifiRxRing<8, 1600>> {
     #[inline]
-    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
-        core::ptr::from_ref(&**self).cast_mut()
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
+        core::ptr::from_mut(&mut **self)
     }
 
     #[inline]
