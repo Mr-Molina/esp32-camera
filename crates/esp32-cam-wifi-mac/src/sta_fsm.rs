@@ -103,7 +103,7 @@ use esp32_cam_wpa2::ie::WPA_KEY_MGMT_PSK_SHA256;
 use esp32_cam_wpa2::ie::WPA_KEY_MGMT_SAE;
 use esp32_cam_wpa2::ie::WPA_KEY_MGMT_SAE_PK;
 use esp32_cam_wpa2::ie::WPA_PROTO_RSN;
-use esp32_cam_wpa2::kdf::pbkdf2_hmac_sha1;
+use esp32_cam_wpa2::kdf::{pbkdf2_hmac_sha1, WPA2_PBKDF2_ITERS};
 use esp32_cam_wpa2::owe::OweState;
 use esp32_cam_wpa2::pmf::{BipCipher, IgtkState, PmfConfig};
 use esp32_cam_wpa2::sae::derive_pwe_h2e;
@@ -5776,7 +5776,7 @@ impl StaMacCore {
         if decode_hex_pmk(pass, &mut pmk) {
             encode_hex_pmk(&pmk, &mut hex_buf);
         } else if (8..=63).contains(&pass.len()) {
-            if pbkdf2_hmac_sha1(pass, ssid, 4096, &mut pmk).is_err() {
+            if pbkdf2_hmac_sha1(pass, ssid, WPA2_PBKDF2_ITERS, &mut pmk).is_err() {
                 volatile_zeroize(&mut pmk);
                 return Err(StaError::Handshake(HandshakeError::BadParam));
             }

@@ -158,6 +158,17 @@ impl HmacSha1Ctx {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KdfError;
 
+/// Default IEEE 802.11i PBKDF2-HMAC-SHA1 iteration count for WPA2-PSK PMK
+/// derivation. Under Miri (`cfg(miri)` only, never on host/Xtensa/release
+/// builds), reduced to 2 rounds so STA/AP handshakes stay identical while
+/// memory-safety checks finish quickly instead of interpreting 4,096 rounds.
+#[cfg(not(miri))]
+pub const WPA2_PBKDF2_ITERS: u32 = 4096;
+
+/// Reduced iteration count used exclusively under Miri (`cfg(miri)`).
+#[cfg(miri)]
+pub const WPA2_PBKDF2_ITERS: u32 = 2;
+
 /// Derives a key using PBKDF2-HMAC-SHA1 (RFC 2898 / IEEE 802.11i).
 ///
 /// # Errors

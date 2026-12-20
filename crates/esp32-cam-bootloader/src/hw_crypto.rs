@@ -1914,6 +1914,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn hw_sha256_mock_mmio_matches_rfc6234_across_gen1_and_gen2() {
         let sizes = [0usize, 55, 64, 4096, 131_072];
         for layout in [ShaRegisterLayout::Gen1Esp32, ShaRegisterLayout::Gen2Plus] {

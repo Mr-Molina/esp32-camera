@@ -147,6 +147,7 @@ fn run_sta_ap_connect(
 }
 
 #[test]
+#[cfg(not(miri))]
 fn test_sta_ap_wpa3_sae_e2e_connects_and_exchanges_encrypted_data() {
     let _phy_guard = HOST_MOCK_TEST_LOCK.lock().expect("lock");
     let mut ap_cfg = ApConfig::new(AP_MAC, TEST_SSID, 1);
@@ -158,6 +159,7 @@ fn test_sta_ap_wpa3_sae_e2e_connects_and_exchanges_encrypted_data() {
 }
 
 #[test]
+#[cfg(not(miri))]
 fn test_sta_ap_wpa3_sae_anticlog_token_reflection() {
     let _phy_guard = HOST_MOCK_TEST_LOCK.lock().expect("lock");
     let mut ap_cfg = ApConfig::new(AP_MAC, TEST_SSID, 1);
@@ -169,6 +171,7 @@ fn test_sta_ap_wpa3_sae_anticlog_token_reflection() {
 }
 
 #[test]
+#[cfg(not(miri))]
 fn test_sta_ap_owe_e2e_connects_without_passphrase() {
     let _phy_guard = HOST_MOCK_TEST_LOCK.lock().expect("lock");
     let mut ap_cfg = ApConfig::new(AP_MAC, TEST_SSID, 1);

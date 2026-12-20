@@ -1636,7 +1636,7 @@ fn compute_confirm_tag(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
 

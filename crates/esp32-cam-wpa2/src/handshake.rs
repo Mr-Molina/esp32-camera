@@ -13,7 +13,7 @@ use crate::ie::{
     WPA_KEY_MGMT_IEEE8021X_SHA256, WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_KEY_MGMT_OWE,
     WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK, WPA_PROTO_RSN, WPA_PROTO_WPA,
 };
-use crate::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk};
+use crate::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, WPA2_PBKDF2_ITERS};
 
 /// TKIP cipher algorithm identifier for driver installation.
 pub const WIFI_WPA_ALG_TKIP: i32 = 2;
@@ -1759,7 +1759,7 @@ pub fn derive_or_decode_pmk(
     if decode_hex_pmk(passphrase_or_psk, out) {
         Ok(true)
     } else if (8..=63).contains(&passphrase_or_psk.len()) {
-        if pbkdf2_hmac_sha1(passphrase_or_psk, ssid, 4096, out).is_err() {
+        if pbkdf2_hmac_sha1(passphrase_or_psk, ssid, WPA2_PBKDF2_ITERS, out).is_err() {
             zeroize_bytes(out);
             return Err(HandshakeError::BadParam);
         }
