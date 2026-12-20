@@ -787,6 +787,7 @@ mod tests {
         0x79, 0x48, 0x11,
     ];
 
+    #[cfg(not(miri))]
     const P384_G_PUBKEY: [u8; 96] = [
         0xaa, 0x87, 0xca, 0x22, 0xbe, 0x8b, 0x05, 0x37, 0x8e, 0xb1, 0xc7, 0x1e, 0xf3, 0x20, 0xad,
         0x74, 0x6e, 0x1d, 0x3b, 0x62, 0x8b, 0xa7, 0x9b, 0x98, 0x59, 0xf7, 0x41, 0xe0, 0x82, 0x54,
@@ -828,6 +829,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn p384_kat_and_malleability_checks() {
         let mut sig = [0u8; 96];
         sig[..48].copy_from_slice(&P384_G_PUBKEY[..48]);
@@ -858,6 +860,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn p192_rfc6979_sha256_kat_verifies_and_rejects_tamper() {
         // RFC 6979 Section A.2.3 (ECDSA, NIST P-192, SHA-256, msg = "sample").
         let mut sha = crate::image_verify::Sha256::new();
@@ -909,6 +912,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn p384_rfc6979_sha384_kat_verifies_and_rejects_tamper() {
         // RFC 6979 Section A.2.6 (ECDSA, NIST P-384, SHA-384, msg = "sample").
         let digest = crate::secure_boot_v1::sha384_digest(b"sample").unwrap();

@@ -13,11 +13,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const UPSTREAM_CRATE_DIR_NAME: &str = "esp-wifi-sys-esp32s3-0.3.0";
+const UPSTREAM_CRATE_DIR_NAME: &str = "esp-wifi-sys-esp32s3-0.4.0";
 
-/// Upstream source files copied from `esp-wifi-sys-esp32s3 0.3.0`, paired with
+/// Upstream source files copied from `esp-wifi-sys-esp32s3 0.4.0`, paired with
 /// their pinned SHA-256 digests from the crates.io package
-/// (`b1e227f3f97c28c6f52bd28758ddb544854fe52d48b3219a5194846ec982fcfb`).
+/// (`e761129ff6192c3a1d479ae4cd3ce3785fce85e22a6eefbdaf727c19cd8f9e7c`).
 const UPSTREAM_SRC_FILES: [(&str, &str); 3] = [
     (
         "c_types.rs",
@@ -29,7 +29,7 @@ const UPSTREAM_SRC_FILES: [(&str, &str); 3] = [
     ),
     (
         "include.rs",
-        "fad16d269e793b380b42398fa762639a2911b7b069b8bbca5453ccc5811d6562",
+        "3913261b4aaf1996be9efa87101ce92133d07b7975684646b553bdecaa441985",
     ),
 ];
 

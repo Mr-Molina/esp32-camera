@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -42,6 +46,17 @@ jobs:
           test -f "$RUNNER_TEMP/esp-wifi-sys-esp32-0.4.0/src/include.rs"
           echo "ESP_WIFI_SYS_ESP32_UPSTREAM_DIR=$RUNNER_TEMP/esp-wifi-sys-esp32-0.4.0" >> "$GITHUB_ENV"
 
+      - name: Stage upstream esp-wifi-sys-esp32s3 0.4.0 sources & 1 retained archive (phy)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CRATE="$RUNNER_TEMP/esp-wifi-sys-esp32s3-0.4.0.crate"
+          curl -fsSL "https://static.crates.io/crates/esp-wifi-sys-esp32s3/esp-wifi-sys-esp32s3-0.4.0.crate" -o "$CRATE"
+          echo "e761129ff6192c3a1d479ae4cd3ce3785fce85e22a6eefbdaf727c19cd8f9e7c  $CRATE" | sha256sum -c -
+          tar -xzf "$CRATE" -C "$RUNNER_TEMP"
+          test -f "$RUNNER_TEMP/esp-wifi-sys-esp32s3-0.4.0/src/include.rs"
+          echo "ESP_WIFI_SYS_ESP32S3_UPSTREAM_DIR=$RUNNER_TEMP/esp-wifi-sys-esp32s3-0.4.0" >> "$GITHUB_ENV"
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -74,6 +89,7 @@ jobs:
   miri:
     name: Miri Undefined Behavior Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # rust-toolchain.toml pins 1.99.1, which has no miri component, and that
     # pin overrides the nightly the step below installs. Select the pinned
     # dated nightly explicitly, as the xtensa job does for `esp`.
@@ -134,6 +150,17 @@ jobs:
           tar -xzf "$CRATE" -C "$RUNNER_TEMP"
           test -f "$RUNNER_TEMP/esp-wifi-sys-esp32-0.4.0/src/include.rs"
           echo "ESP_WIFI_SYS_ESP32_UPSTREAM_DIR=$RUNNER_TEMP/esp-wifi-sys-esp32-0.4.0" >> "$GITHUB_ENV"
+
+      - name: Stage upstream esp-wifi-sys-esp32s3 0.4.0 sources & 1 retained archive (phy)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CRATE="$RUNNER_TEMP/esp-wifi-sys-esp32s3-0.4.0.crate"
+          curl -fsSL "https://static.crates.io/crates/esp-wifi-sys-esp32s3/esp-wifi-sys-esp32s3-0.4.0.crate" -o "$CRATE"
+          echo "e761129ff6192c3a1d479ae4cd3ce3785fce85e22a6eefbdaf727c19cd8f9e7c  $CRATE" | sha256sum -c -
+          tar -xzf "$CRATE" -C "$RUNNER_TEMP"
+          test -f "$RUNNER_TEMP/esp-wifi-sys-esp32s3-0.4.0/src/include.rs"
+          echo "ESP_WIFI_SYS_ESP32S3_UPSTREAM_DIR=$RUNNER_TEMP/esp-wifi-sys-esp32s3-0.4.0" >> "$GITHUB_ENV"
 
       - name: Xtensa Clippy
         run: cargo clippy --locked --target xtensa-esp32-none-elf -Zbuild-std=core,alloc --workspace --release -- -D warnings
