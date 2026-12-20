@@ -87,9 +87,20 @@ jobs:
           command: check
 
   miri:
-    name: Miri Undefined Behavior Checks
+    name: Miri (${{ matrix.crate }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        crate:
+          - esp32-cam-ll
+          - esp32-cam-conversions
+          - esp32-cam-types
+          - esp32-cam-bootloader
+          - esp32-cam-rf-clock
+          - esp32-cam-wpa2
+          - esp32-cam-wifi-mac
     # rust-toolchain.toml pins 1.99.1, which has no miri component, and that
     # pin overrides the nightly the step below installs. Select the pinned
     # dated nightly explicitly, as the xtensa job does for `esp`.
@@ -106,7 +117,7 @@ jobs:
           components: miri
 
       - name: Run Miri tests
-        run: cargo miri test --locked -p esp32-cam-ll -p esp32-cam-conversions -p esp32-cam-types -p esp32-cam-bootloader -p esp32-cam-rf-clock -p esp32-cam-wpa2 -p esp32-cam-wifi-mac
+        run: cargo miri test --locked -p ${{ matrix.crate }}
 
   xtensa:
     name: Xtensa ESP32 Build & Size Gate

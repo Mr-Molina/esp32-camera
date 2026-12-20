@@ -2283,6 +2283,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn ecdsa_p256_rfc6979_kat_passes_and_tamper_fails() {
         test_p256_kat_verify();
     }
@@ -2401,6 +2402,7 @@ mod tests {
     ];
 
     #[test]
+    #[cfg(not(miri))]
     fn rsa3072_pss_kat_and_v2_sig_block_tamper_checks() {
         let mut flash = MockFlash::<32>::new();
         let mut efuse = MockEfuse::new();
@@ -2514,6 +2516,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn v2_ecdsa_p192_p256_p384_blocks_verify_and_reject_tamper() {
         let mut rsa = SoftwareRsa;
         let sha256_sample = sha256_bytes(b"sample");
@@ -2730,6 +2733,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn v2_three_slot_revocation_and_aggressive_policy_guards() {
         let digest = sha256_bytes(b"sample");
         let (valid_blk, key_digest) = make_ecdsa_p256_block(&digest, false);

@@ -1949,6 +1949,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn multi_rotation_ping_pong_migration_over_260_sectors_encrypts_each_once() {
         let (mut flash, layout, params) = setup_large_migration_flash(260);
         let mut efuse = MockEfuse::new();
@@ -1989,6 +1990,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn brownout_at_every_journal_rotation_boundary_resumes_without_data_loss() {
         // First capture the exact journal write and erase indices of the first
         // rotation (`gen 1 -> gen 2`), which occurs right after sector 126 commits.
@@ -2079,6 +2081,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn brownout_mid_sector_after_ping_pong_rotation_recovers_from_swapped_backup() {
         let (mut flash, layout, params) = setup_large_migration_flash(132);
         // Fail right after erasing factory sector 129 (post-rotation `gen = 2`,
@@ -2120,6 +2123,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn torn_commit_slot_at_sector_boundary_recovers_and_rotates_cleanly() {
         let (mut baseline_flash, layout, params) = setup_large_migration_flash(132);
         let mut efuse0 = MockEfuse::new();

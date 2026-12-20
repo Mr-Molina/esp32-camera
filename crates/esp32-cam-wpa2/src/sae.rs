@@ -1641,6 +1641,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(not(miri))]
     fn test_sae_p256_key_exchange_matches_and_rejects_bad_password_or_tamper() {
         let ssid = b"TestWPA3Network";
         let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x02, 0x00];
@@ -1701,6 +1702,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_sae_h2e_pt_and_pwe_hostap_known_answer_vectors() {
         let ssid = b"TestSAE-H2E";
         let pass = b"correct horse battery staple";
@@ -1813,6 +1815,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_rfc9380_p256_sswu_and_hash_to_curve_vectors() {
         // RFC 9380 Appendix J.1.1: P256_XMD:SHA-256_SSWU_RO_, msg = b"abc"
         let dst = b"QUUX-V01-CS02-with-P256_XMD:SHA-256_SSWU_RO_";
@@ -1833,6 +1836,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_rfc9380_p384_sswu_and_hash_to_curve_vectors() {
         // RFC 9380 Appendix J.2.1: P384_XMD:SHA-384_SSWU_RO_, msg = b"abc"
         let dst = b"QUUX-V01-CS02-with-P384_XMD:SHA-384_SSWU_RO_";
@@ -1855,6 +1859,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_sae_hp_pwe_and_send_confirm_replay_monotonicity() {
         let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];

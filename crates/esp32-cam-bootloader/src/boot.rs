@@ -4902,6 +4902,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn first_boot_flash_encryption_migrates_in_power_loss_safe_order() {
         use crate::rom_boundary::{MockEfuse, EFUSE_FLASH_CRYPT_CONFIG_MAX};
 

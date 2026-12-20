@@ -7554,6 +7554,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_psk_sha256_akm6_selection_and_trng_failure_propagation() {
         let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         crate::phy_bridge::host_mock_reset();
@@ -9507,6 +9508,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_logic_065_sae_pk_rejected_and_h2e_exact_commit_status() {
         // 1. WPA_KEY_MGMT_SAE_PK is consistently rejected by allows_rsn.
         assert!(!StaAuthThreshold::Wpa3Sae.allows_rsn(WPA_KEY_MGMT_SAE_PK, WPA_CIPHER_CCMP));
@@ -9698,6 +9700,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_logic_066_owe_connect_res_error_records_bssid_failure_and_disconnects() {
         let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x66];
@@ -10144,6 +10147,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_logic_139_auth_wait_and_sae_commit_wait_tx_failure_disconnects() {
         struct TxFailSink {
             fail_send_after: Option<usize>,

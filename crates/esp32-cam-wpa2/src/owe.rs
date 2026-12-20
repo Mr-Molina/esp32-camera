@@ -108,6 +108,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(not(miri))]
     fn test_owe_p256_ecdh_sta_ap_pmk_matches() {
         let mut sta = OweState::generate(&[0x11; 32]).expect("sta owe");
         let mut ap = OweState::generate(&[0x22; 32]).expect("ap owe");

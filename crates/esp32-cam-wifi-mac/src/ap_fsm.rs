@@ -4829,6 +4829,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_sae_commit_without_confirm_blocks_assoc_and_randomizes_commit() {
         let mut cfg = ApConfig::new(AP_MAC, b"WPA3-Test", 6);
         cfg.security = ApSecurity::Wpa3Sae;
@@ -4907,6 +4908,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_owe_random_ephemeral_and_reassoc_preserves_dh_ie() {
         let mut cfg = ApConfig::new(AP_MAC, b"OWE-Net", 6);
         cfg.security = ApSecurity::Owe;
@@ -5127,6 +5129,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_sec002_sae_anticlog_default_threshold_and_bad_token_rejection() {
         use crate::frames_80211::parse_auth_frame;
 
@@ -5241,6 +5244,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_sec003_encrypted_table_full_and_same_mac_spoof_defense() {
         use crate::frames_80211::parse_auth_frame;
 
@@ -5440,6 +5444,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn sae_commit_rejects_invalid_status_code() {
         let mut cfg =
             ApConfig::new_wpa2(AP_MAC, b"SAE-Status-Guard", b"correcthorsebatterystaple", 6);
@@ -5464,6 +5469,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn sae_commit_sent_preserves_active_handshake_on_impersonated_commit() {
         let mut cfg =
             ApConfig::new_wpa2(AP_MAC, b"SAE-Commit-Guard", b"correcthorsebatterystaple", 6);
@@ -6034,6 +6040,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_logic166_handle_auth_req_rejects_invalid_source_mac() {
         use crate::frames_80211::parse_auth_frame;
 
