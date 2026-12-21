@@ -1265,7 +1265,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     /// Polls RX descriptors, advances asynchronous TX retries/completions,
     /// handles incoming frames, and advances timers.
     pub fn poll(&mut self, now_ms: u64) -> Result<(), DriverError> {
-        self.poll_inner(now_ms, None, None)
+        self.poll_inner(now_ms, None, None::<&crate::irq::IsrRawRxQueue<0>>)
     }
 
     /// Polls RX descriptors and spills overflow decapsulated Ethernet frames
@@ -1275,17 +1275,17 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         now_ms: u64,
         spill: &dyn ExternalRxSpillQueue,
     ) -> Result<(), DriverError> {
-        self.poll_inner(now_ms, Some(spill), None)
+        self.poll_inner(now_ms, Some(spill), None::<&crate::irq::IsrRawRxQueue<0>>)
     }
 
     /// Drains raw MPDUs queued by [`crate::irq::wifi_mac_hard_isr`] through
     /// [`StaMacCore::handle_rx_mpdu_into`] and [`ApMacCore::handle_rx_mpdu`],
     /// spilling overflow decapsulated Ethernet frames into `spill` without
     /// touching `self.rx_ring` (which remains exclusively owned by the ISR).
-    pub fn poll_with_isr_rx(
+    pub fn poll_with_isr_rx<const N: usize>(
         &mut self,
         now_ms: u64,
-        isr_rx: &crate::irq::IsrRawRxQueue,
+        isr_rx: &crate::irq::IsrRawRxQueue<N>,
         spill: Option<&dyn ExternalRxSpillQueue>,
     ) -> Result<(), DriverError> {
         self.poll_inner(now_ms, spill, Some(isr_rx))
@@ -1432,11 +1432,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     // DEVIATION R8-8: Optional `esp-now` Cargo feature branches remain inside `poll_inner` TX/RX dispatch. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R9-1: `esp-now` TX slot completion and retry submission require `unsafe` pinned-DMA slot calls. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R9-6: Trait object `&dyn ExternalRxSpillQueue` preserves zero-recursion external RX spill queue interface. Approved by Jose Molina on 2026-12-14.
-    fn poll_inner(
+    fn poll_inner<const N: usize>(
         &mut self,
         now_ms: u64,
         spill: Option<&dyn ExternalRxSpillQueue>,
-        isr_rx: Option<&crate::irq::IsrRawRxQueue>,
+        isr_rx: Option<&crate::irq::IsrRawRxQueue<N>>,
     ) -> Result<(), DriverError> {
         let prev_sta_connected = {
             let tx = self.tx.get_mut();
@@ -1457,7 +1457,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         let mut rx_drained_empty = true;
         if let Some(isr_queue) = isr_rx {
             let mut mpdu_buf = [0u8; crate::irq::ISR_RAW_MPDU_MAX];
-            for _ in 0..crate::irq::ISR_RAW_RX_CAP {
+            for _ in 0..N.saturating_sub(1) {
                 let Some((ctrl, len)) = isr_queue.pop(&mut mpdu_buf) else {
                     break;
                 };
@@ -3771,7 +3771,8 @@ mod tests {
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
 
-        let raw_queue = Box::new(crate::irq::IsrRawRxQueue::new());
+        let raw_queue =
+            Box::new(crate::irq::IsrRawRxQueue::<{ crate::irq::ISR_RAW_RX_CAP }>::new());
         let spill = Spill64Queue::new_boxed();
         ctrl.set_isr_rx_owned(true);
 
@@ -3828,6 +3829,64 @@ mod tests {
         let (mut sta_dev, _ap_dev) = ctrl.split_devices();
         sta_dev.attach_rx_spill(Some(&*spill));
         assert!(sta_dev.receive(Instant::from_millis(200)).is_none());
+    }
+
+    #[test]
+    fn isr_rx_generic_queue_8_drains_via_poll_with_isr_rx() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let src_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut slot = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
+        let ctrl = WifiController::init_in_place(&mut slot, bus);
+        // JUSTIFICATION: Heap-allocated controller stays pinned for test lifetime.
+        // SAFETY: `slot` is heap-allocated and not moved until drop.
+        let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+
+        let raw_queue = Box::new(crate::irq::IsrRawRxQueue::<8>::new());
+        ctrl.set_isr_rx_owned(true);
+
+        for seq in 0u8..7 {
+            let rx_ring = ctrl.rx_ring_raw_ptr();
+            // SAFETY: ISR is not running yet in this loop iteration; `rx_ring` is valid.
+            let ring_idx = unsafe { (*rx_ring).head_index() };
+            // SAFETY: ISR is not running yet in this loop iteration; `rx_ring` is valid.
+            unsafe {
+                inject_rx_data_frame(&mut *rx_ring, ring_idx, sta_mac, bssid, src_mac, seq);
+            }
+            let tx_state = &mut ctrl.tx;
+            tx_state
+                .get_mut()
+                .lmac
+                .bus_mut()
+                .write_reg(regs::INT_STATUS_REG, regs::INT_RX_MASK);
+            let isr_bus: &dyn crate::irq::IsrMmioBus = tx_state.get_ref().lmac.bus();
+            // SAFETY: `rx_ring`, `raw_queue`, and `isr_bus` remain valid for the ISR call.
+            let mut isr_ctx =
+                unsafe { WifiIsrContext::new(rx_ring, Some(&*raw_queue), Some(isr_bus)) };
+            // SAFETY: `isr_ctx` pointers remain valid for the duration of the ISR call.
+            unsafe {
+                wifi_mac_hard_isr(&mut isr_ctx);
+            }
+        }
+
+        assert_eq!(raw_queue.len(), 7);
+        ctrl.poll_with_isr_rx(200, &raw_queue, None)
+            .expect("poll_with_isr_rx with N=8");
+        assert!(raw_queue.is_empty());
+        assert_eq!(ctrl.diag.rx_popped_total, 7);
     }
 
     #[test]
