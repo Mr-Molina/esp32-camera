@@ -126,6 +126,8 @@ pub struct FwStatsSnapshot {
     pub wifi_tx_mbps_x2: u32,
     pub wifi_tx_primary_ok: u32,
     pub wifi_tx_fallback_ok: u32,
+    pub roam_scans: u32,
+    pub roam_handoffs: u32,
 }
 
 /// Lock-free firmware statistics counters and EWMA estimators.
@@ -152,6 +154,8 @@ pub struct FwStats {
     wifi_tx_mbps_x2: AtomicU32,
     wifi_tx_primary_ok: AtomicU32,
     wifi_tx_fallback_ok: AtomicU32,
+    roam_scans: AtomicU32,
+    roam_handoffs: AtomicU32,
 }
 
 impl FwStats {
@@ -180,6 +184,8 @@ impl FwStats {
             wifi_tx_mbps_x2: AtomicU32::new(0),
             wifi_tx_primary_ok: AtomicU32::new(0),
             wifi_tx_fallback_ok: AtomicU32::new(0),
+            roam_scans: AtomicU32::new(0),
+            roam_handoffs: AtomicU32::new(0),
         }
     }
 
@@ -208,6 +214,8 @@ impl FwStats {
             wifi_tx_mbps_x2: self.wifi_tx_mbps_x2.load(Ordering::Relaxed),
             wifi_tx_primary_ok: self.wifi_tx_primary_ok.load(Ordering::Relaxed),
             wifi_tx_fallback_ok: self.wifi_tx_fallback_ok.load(Ordering::Relaxed),
+            roam_scans: self.roam_scans.load(Ordering::Relaxed),
+            roam_handoffs: self.roam_handoffs.load(Ordering::Relaxed),
         }
     }
 
@@ -356,6 +364,26 @@ impl FwStats {
         self.wifi_tx_fallback_ok
             .store(fallback_ok, Ordering::Relaxed);
     }
+
+    #[inline]
+    pub fn record_roam_scan(&self) {
+        self.roam_scans.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_roam_handoff(&self) {
+        self.roam_handoffs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn roam_scans(&self) -> u32 {
+        self.roam_scans.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn roam_handoffs(&self) -> u32 {
+        self.roam_handoffs.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for FwStats {
@@ -391,6 +419,8 @@ impl FwStatsSnapshot {
             wifi_tx_mbps_x2: 0,
             wifi_tx_primary_ok: 0,
             wifi_tx_fallback_ok: 0,
+            roam_scans: 0,
+            roam_handoffs: 0,
         }
     }
 }
@@ -571,6 +601,8 @@ mod tests {
         stats.inc_send_partial();
         stats.inc_ring_build_failures();
         stats.inc_i2s_stop_timeouts();
+        stats.record_roam_scan();
+        stats.record_roam_handoff();
 
         let snap = stats.snapshot();
         assert_eq!(snap.c1_pushed, 1);
@@ -589,6 +621,10 @@ mod tests {
         assert_eq!(snap.send_partial, 1);
         assert_eq!(snap.ring_build_failures, 1);
         assert_eq!(snap.i2s_stop_timeouts, 1);
+        assert_eq!(snap.roam_scans, 1);
+        assert_eq!(snap.roam_handoffs, 1);
+        assert_eq!(stats.roam_scans(), 1);
+        assert_eq!(stats.roam_handoffs(), 1);
     }
 
     #[test]

@@ -1467,7 +1467,18 @@ pub fn phy_arm_bb_wdt(enable: bool) {
     let _ = phy_arm_bb_wdt_inner(enable, false);
 }
 
-fn phy_arm_bb_wdt_inner(enable: bool, require_session: bool) -> Result<(), PhyBridgeError> {
+fn phy_arm_bb_wdt_inner(
+    #[cfg_attr(
+        all(target_arch = "xtensa", feature = "esp32s3", not(feature = "esp32")),
+        allow(unused_variables)
+    )]
+    enable: bool,
+    #[cfg_attr(
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")),
+        allow(unused_variables)
+    )]
+    require_session: bool,
+) -> Result<(), PhyBridgeError> {
     #[cfg(not(target_os = "none"))]
     {
         with_mmio_rmw_lock(|| {
@@ -1491,7 +1502,6 @@ fn phy_arm_bb_wdt_inner(enable: bool, require_session: bool) -> Result<(), PhyBr
     }
     #[cfg(all(target_arch = "xtensa", feature = "esp32s3", not(feature = "esp32")))]
     {
-        let _ = (enable, require_session);
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);
@@ -1501,7 +1511,6 @@ fn phy_arm_bb_wdt_inner(enable: bool, require_session: bool) -> Result<(), PhyBr
     }
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
-        let _ = require_session;
         let en_val = if enable { 1_u32 } else { 0_u32 };
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
@@ -1533,6 +1542,10 @@ pub fn phy_set_max_tx_power_qdbm(power_qdbm: i8) {
 
 fn phy_set_max_tx_power_qdbm_inner(
     power_qdbm: i8,
+    #[cfg_attr(
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")),
+        allow(unused_variables)
+    )]
     require_session: bool,
 ) -> Result<(), PhyBridgeError> {
     let clamped = power_qdbm.clamp(MIN_TX_POWER_QDBM, MAX_TX_POWER_QDBM);
@@ -1559,7 +1572,6 @@ fn phy_set_max_tx_power_qdbm_inner(
     }
     #[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
     {
-        let _ = require_session;
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);
@@ -1633,7 +1645,14 @@ where
     Ok(())
 }
 
-fn set_bandwidth_inner(bw: WifiBandwidth, require_session: bool) -> Result<(), PhyBridgeError> {
+fn set_bandwidth_inner(
+    bw: WifiBandwidth,
+    #[cfg_attr(
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")),
+        allow(unused_variables)
+    )]
+    require_session: bool,
+) -> Result<(), PhyBridgeError> {
     // DEVIATION R8-8: Target-conditional host mock bandwidth state update. Approved by Jose Molina on 2026-12-14.
     #[cfg(not(target_os = "none"))]
     {
@@ -1660,7 +1679,6 @@ fn set_bandwidth_inner(bw: WifiBandwidth, require_session: bool) -> Result<(), P
     // DEVIATION R8-8: Target-conditional ESP32 hardware bandwidth retune. Approved by Jose Molina on 2026-12-14.
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
-        let _ = require_session;
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);
@@ -1684,7 +1702,6 @@ fn set_bandwidth_inner(bw: WifiBandwidth, require_session: bool) -> Result<(), P
     // DEVIATION R8-8: Target-conditional ESP32-S3 hardware bandwidth retune. Approved by Jose Molina on 2026-12-14.
     #[cfg(all(target_arch = "xtensa", feature = "esp32s3", not(feature = "esp32")))]
     {
-        let _ = require_session;
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);
@@ -1717,7 +1734,13 @@ pub fn phy_disable_11b_low_rate() {
     let _ = phy_disable_11b_low_rate_inner(false);
 }
 
-fn phy_disable_11b_low_rate_inner(require_session: bool) -> Result<(), PhyBridgeError> {
+fn phy_disable_11b_low_rate_inner(
+    #[cfg_attr(
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")),
+        allow(unused_variables)
+    )]
+    require_session: bool,
+) -> Result<(), PhyBridgeError> {
     #[cfg(not(target_os = "none"))]
     {
         with_mmio_rmw_lock(|| {
@@ -1741,7 +1764,6 @@ fn phy_disable_11b_low_rate_inner(require_session: bool) -> Result<(), PhyBridge
     }
     #[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
     {
-        let _ = require_session;
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);
@@ -1770,6 +1792,10 @@ pub fn phy_set_low_rate_enabled(enabled: bool) {
 
 fn phy_set_low_rate_enabled_inner(
     enabled: bool,
+    #[cfg_attr(
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")),
+        allow(unused_variables)
+    )]
     require_session: bool,
 ) -> Result<(), PhyBridgeError> {
     #[cfg(not(target_os = "none"))]
@@ -1796,7 +1822,6 @@ fn phy_set_low_rate_enabled_inner(
     }
     #[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
     {
-        let _ = require_session;
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);
@@ -1826,7 +1851,13 @@ pub fn phy_run_tx_pwctrl_bg() {
     let _ = phy_run_tx_pwctrl_bg_inner(false);
 }
 
-fn phy_run_tx_pwctrl_bg_inner(require_session: bool) -> Result<(), PhyBridgeError> {
+fn phy_run_tx_pwctrl_bg_inner(
+    #[cfg_attr(
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")),
+        allow(unused_variables)
+    )]
+    require_session: bool,
+) -> Result<(), PhyBridgeError> {
     #[cfg(not(target_os = "none"))]
     {
         with_mmio_rmw_lock(|| {
@@ -1849,7 +1880,6 @@ fn phy_run_tx_pwctrl_bg_inner(require_session: bool) -> Result<(), PhyBridgeErro
     }
     #[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
     {
-        let _ = require_session;
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);

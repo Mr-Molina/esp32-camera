@@ -19,7 +19,7 @@ pub const SCAN_ACTIVE_MIN_MS: u64 = 60;
 pub const SCAN_ACTIVE_MAX_MS: u64 = 120;
 
 /// RSSI below which the current link counts as weak, in dBm.
-pub const ROAM_TRIGGER_RSSI_DBM: i8 = -65;
+pub const ROAM_TRIGGER_RSSI_DBM: i8 = -72;
 
 /// Continuous weak-link duration that triggers a roam scan, in milliseconds.
 pub const ROAM_WEAK_DURATION_MS: u64 = 30_000;
@@ -481,7 +481,7 @@ mod tests {
         assert_eq!(SCAN_PASSES, 3);
         assert_eq!(SCAN_ACTIVE_MIN_MS, 60);
         assert_eq!(SCAN_ACTIVE_MAX_MS, 120);
-        assert_eq!(ROAM_TRIGGER_RSSI_DBM, -65);
+        assert_eq!(ROAM_TRIGGER_RSSI_DBM, -72);
         assert_eq!(ROAM_WEAK_DURATION_MS, 30_000);
         assert_eq!(ROAM_CHECK_INTERVAL_MS, 5_000);
         assert_eq!(ROAM_MIN_SCAN_INTERVAL_MS, 120_000);
@@ -650,23 +650,23 @@ mod tests {
     #[test]
     fn weak_timer_accumulates_and_resets() {
         let mut timer = WeakLinkTimer::new();
-        assert_eq!(timer.update(0, -70, ROAM_TRIGGER_RSSI_DBM), 0);
-        assert_eq!(timer.update(10_000, -70, ROAM_TRIGGER_RSSI_DBM), 10_000);
-        assert_eq!(timer.update(30_000, -80, ROAM_TRIGGER_RSSI_DBM), 30_000);
+        assert_eq!(timer.update(0, -77, ROAM_TRIGGER_RSSI_DBM), 0);
+        assert_eq!(timer.update(10_000, -77, ROAM_TRIGGER_RSSI_DBM), 10_000);
+        assert_eq!(timer.update(30_000, -85, ROAM_TRIGGER_RSSI_DBM), 30_000);
         // Exactly at threshold counts as strong and resets.
-        assert_eq!(timer.update(31_000, -65, ROAM_TRIGGER_RSSI_DBM), 0);
-        assert_eq!(timer.update(32_000, -70, ROAM_TRIGGER_RSSI_DBM), 0);
-        assert_eq!(timer.update(39_000, -70, ROAM_TRIGGER_RSSI_DBM), 7_000);
+        assert_eq!(timer.update(31_000, -72, ROAM_TRIGGER_RSSI_DBM), 0);
+        assert_eq!(timer.update(32_000, -77, ROAM_TRIGGER_RSSI_DBM), 0);
+        assert_eq!(timer.update(39_000, -77, ROAM_TRIGGER_RSSI_DBM), 7_000);
         timer.reset();
-        assert_eq!(timer.update(40_000, -70, ROAM_TRIGGER_RSSI_DBM), 0);
-        assert_eq!(timer.update(45_000, -70, ROAM_TRIGGER_RSSI_DBM), 5_000);
+        assert_eq!(timer.update(40_000, -77, ROAM_TRIGGER_RSSI_DBM), 0);
+        assert_eq!(timer.update(45_000, -77, ROAM_TRIGGER_RSSI_DBM), 5_000);
     }
 
     #[test]
     fn weak_timer_clock_going_backwards_saturates() {
         let mut timer = WeakLinkTimer::new();
-        assert_eq!(timer.update(5_000, -90, -65), 0);
-        assert_eq!(timer.update(1_000, -90, -65), 0);
+        assert_eq!(timer.update(5_000, -90, -72), 0);
+        assert_eq!(timer.update(1_000, -90, -72), 0);
     }
 
     #[test]
@@ -759,11 +759,11 @@ mod tests {
     #[test]
     fn test_weak_timer_with_hysteresis() {
         let mut timer = WeakLinkTimer::new();
-        // -70 is below -65 -> weak starts
+        // -77 is below -72 -> weak starts
         assert_eq!(
             timer.update_with_hysteresis(
                 0,
-                -70,
+                -77,
                 ROAM_TRIGGER_RSSI_DBM,
                 ROAM_RECOVERY_HYSTERESIS_DB
             ),
@@ -772,28 +772,28 @@ mod tests {
         assert_eq!(
             timer.update_with_hysteresis(
                 10_000,
-                -70,
+                -77,
                 ROAM_TRIGGER_RSSI_DBM,
                 ROAM_RECOVERY_HYSTERESIS_DB
             ),
             10_000
         );
-        // -64 is above threshold (-65) but below recovery threshold
-        // (-65 + 2 = -63) -> remains weak
+        // -71 is above threshold (-72) but below recovery threshold
+        // (-72 + 2 = -70) -> remains weak
         assert_eq!(
             timer.update_with_hysteresis(
                 20_000,
-                -64,
+                -71,
                 ROAM_TRIGGER_RSSI_DBM,
                 ROAM_RECOVERY_HYSTERESIS_DB
             ),
             20_000
         );
-        // -63 reaches recovery threshold -> resets
+        // -70 reaches recovery threshold -> resets
         assert_eq!(
             timer.update_with_hysteresis(
                 30_000,
-                -63,
+                -70,
                 ROAM_TRIGGER_RSSI_DBM,
                 ROAM_RECOVERY_HYSTERESIS_DB
             ),

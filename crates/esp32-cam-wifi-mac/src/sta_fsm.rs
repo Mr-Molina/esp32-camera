@@ -1798,12 +1798,17 @@ impl StaMacCore {
                                 Some(self.config.ssid_bytes()),
                                 seq,
                             )?;
-                            sink.send_mpdu(
+                            // Broadcast ProbeReq timeout is non-fatal; passive beacons still arrive.
+                            if let Err(e) = sink.send_mpdu(
                                 &self.tx_buf[..len],
                                 self.rate_ctrl.mgmt_rate(),
                                 false,
                                 now_ms,
-                            )?;
+                            ) {
+                                if !matches!(e, StaError::Hardware(LmacError::TxTimeout)) {
+                                    return Err(e);
+                                }
+                            }
                         }
                     } else {
                         self.finish_scan_sweep(now_ms, sink)?;
@@ -1820,12 +1825,17 @@ impl StaMacCore {
                         Some(self.config.ssid_bytes()),
                         seq,
                     )?;
-                    sink.send_mpdu(
+                    // Broadcast ProbeReq timeout is non-fatal; passive beacons still arrive.
+                    if let Err(e) = sink.send_mpdu(
                         &self.tx_buf[..len],
                         self.rate_ctrl.mgmt_rate(),
                         false,
                         now_ms,
-                    )?;
+                    ) {
+                        if !matches!(e, StaError::Hardware(LmacError::TxTimeout)) {
+                            return Err(e);
+                        }
+                    }
                 }
             }
             StaState::AuthWait => {
@@ -2241,7 +2251,11 @@ impl StaMacCore {
 
         if let Some(cand) = self.selected_candidate.as_ref() {
             if parsed.addr2 == cand.bssid {
-                self.last_rssi = rssi;
+                self.last_rssi = if self.last_rssi == 0 || self.last_rssi == -127 {
+                    rssi
+                } else {
+                    (((i32::from(self.last_rssi) * 3) + i32::from(rssi)) / 4) as i8
+                };
             }
         }
 
@@ -2765,12 +2779,17 @@ impl StaMacCore {
                 Some(self.config.ssid_bytes()),
                 seq,
             )?;
-            sink.send_mpdu(
+            // Broadcast ProbeReq timeout on channel 1 is non-fatal; stay in Scanning for beacons.
+            if let Err(e) = sink.send_mpdu(
                 &self.tx_buf[..len],
                 self.rate_ctrl.mgmt_rate(),
                 false,
                 now_ms,
-            )?;
+            ) {
+                if !matches!(e, StaError::Hardware(LmacError::TxTimeout)) {
+                    return Err(e);
+                }
+            }
         }
         self.last_tx_or_rx_ms = now_ms;
         Ok(())
@@ -3163,19 +3182,26 @@ impl StaMacCore {
         if let Err(e) = sink
             .on_channel_switch(candidate.channel)
             .and_then(|()| sink.on_associated_bssid(candidate.bssid))
-            .and_then(|()| {
-                sink.send_mpdu(
-                    &self.tx_buf[..len],
-                    self.rate_ctrl.mgmt_rate(),
-                    true,
-                    now_ms,
-                )
-            })
         {
             self.record_bssid_failure(candidate.bssid);
             let _ = self.handle_disconnection(now_ms, sink);
             return Err(e);
         }
+
+        let initial_tx_ok = match sink.send_mpdu(
+            &self.tx_buf[..len],
+            self.rate_ctrl.mgmt_rate(),
+            true,
+            now_ms,
+        ) {
+            Ok(()) => true,
+            Err(StaError::Hardware(LmacError::TxTimeout | LmacError::TxAckFailed(_))) => false,
+            Err(e) => {
+                self.record_bssid_failure(candidate.bssid);
+                let _ = self.handle_disconnection(now_ms, sink);
+                return Err(e);
+            }
+        };
 
         self.selected_candidate = Some(candidate);
         self.current_channel = candidate.channel;
@@ -3184,7 +3210,12 @@ impl StaMacCore {
         self.assoc_ie_len = assoc_ie_len;
         self.state = StaState::AuthWait;
         self.state_entered_ms = now_ms;
-        self.last_mgmt_tx_ms = now_ms;
+        // On a transient initial TX failure, arm immediate retry on the next retry tick.
+        self.last_mgmt_tx_ms = if initial_tx_ok {
+            now_ms
+        } else {
+            now_ms.saturating_sub(MGMT_RETRY_INTERVAL_MS)
+        };
         self.last_tx_or_rx_ms = now_ms;
         Ok(())
     }
@@ -3382,19 +3413,29 @@ impl StaMacCore {
                                             return Err(StaError::Frame(e));
                                         }
                                     };
-                                    if let Err(e) = sink.send_mpdu(
+                                    let assoc_tx_ok = match sink.send_mpdu(
                                         &self.tx_buf[..len],
                                         self.rate_ctrl.mgmt_rate(),
                                         true,
                                         now_ms,
                                     ) {
-                                        // Secondary disconnect cleanup failure must not mask the primary TX error.
-                                        let _ = self.handle_disconnection(now_ms, sink);
-                                        return Err(e);
-                                    }
+                                        Ok(()) => true,
+                                        Err(StaError::Hardware(
+                                            LmacError::TxTimeout | LmacError::TxAckFailed(_),
+                                        )) => false,
+                                        Err(e) => {
+                                            // Secondary disconnect cleanup failure must not mask the primary TX error.
+                                            let _ = self.handle_disconnection(now_ms, sink);
+                                            return Err(e);
+                                        }
+                                    };
                                     self.state = StaState::AssocWait;
                                     self.state_entered_ms = now_ms;
-                                    self.last_mgmt_tx_ms = now_ms;
+                                    self.last_mgmt_tx_ms = if assoc_tx_ok {
+                                        now_ms
+                                    } else {
+                                        now_ms.saturating_sub(MGMT_RETRY_INTERVAL_MS)
+                                    };
                                     self.last_tx_or_rx_ms = now_ms;
                                 } else {
                                     self.handle_disconnection(now_ms, sink)?;

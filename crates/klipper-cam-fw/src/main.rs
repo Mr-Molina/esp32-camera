@@ -124,7 +124,11 @@ use esp32_cam_wifi_mac::ApConfig;
 #[cfg(target_arch = "xtensa")]
 use esp32_cam_wifi_mac::DriverError;
 #[cfg(target_arch = "xtensa")]
-use esp32_cam_wifi_mac::Esp32StaWifiDriver;
+type FwWifiDriver = esp32_cam_wifi_mac::Esp32StaWifiDriver<
+    esp32_cam_wifi_mac::hal::Esp32Chip,
+    esp32_cam_wifi_mac::lmac_mmio::HardwareWifiMmioBus<esp32_cam_wifi_mac::hal::Esp32Chip>,
+    esp32_cam_wifi_mac::dma_ring::ExternalWifiDma<'static>,
+>;
 #[cfg(target_arch = "xtensa")]
 use esp32_cam_wifi_mac::HardwareWifiMmioBus;
 #[cfg(target_arch = "xtensa")]
@@ -1899,8 +1903,42 @@ fn smol_now() -> smoltcp::time::Instant {
 }
 
 #[cfg(target_arch = "xtensa")]
+fn sta_state_code(state: StaState) -> u8 {
+    match state {
+        StaState::Idle => 0,
+        StaState::Scanning => 1,
+        StaState::AuthWait => 2,
+        StaState::SaeCommitWait => 3,
+        StaState::SaeConfirmWait => 4,
+        StaState::FtAuthWait => 5,
+        StaState::AssocWait => 6,
+        StaState::ReassocWait => 7,
+        StaState::FourWayWait => 8,
+        StaState::Connected => 9,
+        StaState::Disconnected => 10,
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+fn sta_error_code(err: Option<StaError>) -> u16 {
+    match err {
+        None => 0,
+        Some(StaError::InvalidConfig) => 1,
+        Some(StaError::NoSuitableAp) => 2,
+        Some(StaError::Frame(_)) => 3,
+        Some(StaError::Handshake(_)) => 4,
+        Some(StaError::ReplayDetected) => 5,
+        Some(StaError::Hardware(_)) => 6,
+        Some(StaError::Phy(_)) => 7,
+        Some(StaError::NotConnected) => 8,
+        Some(StaError::BufferTooSmall) => 9,
+        Some(_) => 15,
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
 fn send_arp_announce(
-    net_device: &mut Esp32StaWifiDriver,
+    net_device: &mut FwWifiDriver,
     mac: [u8; 6],
     src_ip: [u8; 4],
     target_ip: [u8; 4],
@@ -2016,15 +2054,25 @@ fn enqueue_hdr_and_payload_zero_copy(
 }
 
 #[cfg(target_arch = "xtensa")]
+#[inline]
+fn poll_net_device(net_device: &mut FwWifiDriver, now_ms: u64) -> Result<(), DriverError> {
+    if net_device.is_isr_rx_owned() {
+        net_device.poll_with_isr_rx(now_ms, wifi_mac_isr_opt_in::raw_rx_queue(), None)
+    } else {
+        net_device.poll(now_ms)
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
 fn poll_net_burst(
     iface: &mut smoltcp::iface::Interface,
-    net_device: &mut Esp32StaWifiDriver,
+    net_device: &mut FwWifiDriver,
     sockets: &mut smoltcp::iface::SocketSet<'_>,
 ) {
     let t0 = ccount();
     for _ in 0..16u8 {
         let now = smol_now();
-        let _ = net_device.poll(u64::try_from(now.total_millis()).unwrap_or(0));
+        let _ = poll_net_device(net_device, u64::try_from(now.total_millis()).unwrap_or(0));
         let _ = iface.poll(now, net_device, sockets);
         if iface.poll_delay(now, sockets) != Some(smoltcp::time::Duration::ZERO) {
             break;
@@ -2668,7 +2716,22 @@ fn quiesce_psram_and_software_reset() -> ! {
         esp32_cam_ll::emergency_stop_i2s0_hw();
     }
     release_psram_cs_and_exit_qpi();
-    esp_hal::system::software_reset()
+    extern "C" {
+        fn software_reset() -> !;
+    }
+    // JUSTIFICATION: Invoke ESP32 mask ROM `software_reset` (`0x4000_824C`)
+    // directly so reset never calls flash-resident IROM helpers
+    // (`request_uart0_sclk`) while SPI0 flash cache is disabled.
+    // SAFETY:
+    // 1. Preconditions: Interrupts are masked (`rsil 15`), peer core is
+    //    parked/stalled, I2S0 DMA is halted, and PSRAM QPI is exited.
+    // 2. Alignment & Layout: `software_reset` resolves via `esp32.rom.ld`
+    //    (`PROVIDE(software_reset = 0x4000824c)`) with C calling convention.
+    // 3. Provenance & Lifetime: Mask ROM routine is permanently mapped.
+    // 4. Aliasing: No Rust references cross the FFI boundary.
+    // 5. Volatile/Atomics: Triggers immediate SoC digital system reset.
+    // 6. Panic Safety: Diverges (`-> !`) and never returns or unwinds.
+    unsafe { software_reset() }
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -2728,44 +2791,75 @@ fn log_ap_candidates(tracker: &klipper_cam_fw::ApTracker, passes: u8) {
     }
 }
 
-/// Runs a fresh BSSID-preserving multi-channel scan for `ssid_str` and
-/// evaluates the runtime roam decision against those live candidates.
-///
-/// Candidates are logged; the decision applies `ROAM_HYSTERESIS_DB` to
-/// `current_rssi`. Returns `RoamDecision::Stay` on scan error instead of
-/// falling back to stale boot-time candidates.
+/// Home-channel gap between incremental single-channel roam scans, in ms.
 #[cfg(target_arch = "xtensa")]
-fn roam_scan_decision(
-    net_device: &mut Esp32StaWifiDriver,
-    ssid_str: &str,
-    current_bssid: [u8; 6],
-    current_rssi: i8,
-) -> klipper_cam_fw::RoamDecision {
-    use esp32_cam_wifi_mac::{RoamScanEntry, MAX_DISCOVERED_NETWORKS};
-    use esp_println::println;
-    use klipper_cam_fw::{roam_decision, ApTracker, ROAM_HYSTERESIS_DB};
+const ROAM_HOME_GAP_MS: u64 = 50;
 
-    let mut out = [RoamScanEntry::empty(); MAX_DISCOVERED_NETWORKS];
-    let count = match net_device.scan_roam_candidates(
-        ssid_str.as_bytes(),
-        50,
-        now_millis,
-        feed_rtc_wdt,
-        &mut out,
-    ) {
-        Ok(n) => n,
-        Err(e) => {
-            println!("[KLIPPER-CAM-RS] [ROAM] Refresh scan failed: {:?}", e);
-            return klipper_cam_fw::RoamDecision::Stay;
+/// Per-channel dwell duration for incremental roam scans, in ms.
+#[cfg(target_arch = "xtensa")]
+const ROAM_SINGLE_CH_DWELL_MS: u64 = 35;
+
+/// Incremental 1-channel-per-tick roam scan state machine.
+///
+/// Spreads the 2.4 GHz channel sweep across main-loop iterations with at least
+/// [`ROAM_HOME_GAP_MS`] on the home channel between channels so Port 81 MJPEG
+/// streaming and Core 1 SPSC draining remain responsive.
+#[cfg(target_arch = "xtensa")]
+struct IncrementalRoamScan {
+    active: bool,
+    next_ch: u8,
+    last_ch_done_ms: u64,
+    start_bssid: [u8; 6],
+    count: usize,
+    out: [esp32_cam_wifi_mac::RoamScanEntry; esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS],
+}
+
+#[cfg(target_arch = "xtensa")]
+impl IncrementalRoamScan {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            next_ch: 1,
+            last_ch_done_ms: 0,
+            start_bssid: [0; 6],
+            count: 0,
+            out: [esp32_cam_wifi_mac::RoamScanEntry::empty();
+                esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS],
         }
-    };
-    let mut tracker = ApTracker::new();
-    for entry in &out[..count] {
-        tracker.record(entry.bssid, entry.channel, entry.rssi);
     }
-    tracker.record(current_bssid, net_device.channel(), current_rssi);
-    log_ap_candidates(&tracker, 1);
-    roam_decision(current_bssid, current_rssi, &tracker, ROAM_HYSTERESIS_DB)
+
+    fn start(&mut self, now_ms: u64, current_bssid: [u8; 6]) {
+        for slot in self.out.iter_mut() {
+            *slot = esp32_cam_wifi_mac::RoamScanEntry::empty();
+        }
+        self.active = true;
+        self.next_ch = 1;
+        // Allow channel 1 to start immediately on the next loop pass.
+        self.last_ch_done_ms = now_ms.saturating_sub(ROAM_HOME_GAP_MS);
+        self.start_bssid = current_bssid;
+        self.count = 0;
+    }
+
+    fn cancel(&mut self) {
+        self.active = false;
+    }
+
+    fn finish_decision(
+        &mut self,
+        current_ch: u8,
+        current_rssi: i8,
+    ) -> klipper_cam_fw::RoamDecision {
+        use klipper_cam_fw::{roam_decision, ApTracker, ROAM_HYSTERESIS_DB};
+
+        self.active = false;
+        let mut tracker = ApTracker::new();
+        for entry in &self.out[..self.count] {
+            tracker.record(entry.bssid, entry.channel, entry.rssi);
+        }
+        tracker.record(self.start_bssid, current_ch, current_rssi);
+        log_ap_candidates(&tracker, 1);
+        roam_decision(self.start_bssid, current_rssi, &tracker, ROAM_HYSTERESIS_DB)
+    }
 }
 
 /// Re-associates with `target`: disconnect, BSSID-locked `StaConnectConfig`,
@@ -2775,10 +2869,11 @@ fn roam_scan_decision(
 /// reconnect path in the server loop can recover the link.
 #[cfg(target_arch = "xtensa")]
 fn roam_to_candidate(
-    net_device: &mut Esp32StaWifiDriver,
+    net_device: &mut FwWifiDriver,
     ssid_str: &str,
     pass_str: &str,
     target: &klipper_cam_fw::ApCandidate,
+    mut drain_spsc: impl FnMut(),
 ) -> Option<StaConnectedSummary> {
     use esp_hal::delay::Delay;
     use esp_println::println;
@@ -2795,8 +2890,9 @@ fn roam_to_candidate(
     let start_ms = now_millis();
     loop {
         feed_rtc_wdt();
+        drain_spsc();
         let cur_ms = now_millis();
-        let _ = net_device.poll(cur_ms);
+        let _ = poll_net_device(net_device, cur_ms);
         if net_device.is_connected() {
             phy_set_max_tx_power_qdbm(WIFI_MAX_TX_POWER_QDBM);
             return Some(StaConnectedSummary {
@@ -2831,7 +2927,7 @@ fn roam_to_candidate(
 fn after_sta_associated(
     runtime: &mut FirmwareRuntime,
     static_ip_arp_pending: &mut bool,
-    net_device: &mut Esp32StaWifiDriver,
+    net_device: &mut FwWifiDriver,
     mac: [u8; 6],
     announce_ip: Option<([u8; 4], [u8; 4])>,
     is_static_mode: bool,
@@ -2853,11 +2949,11 @@ fn after_sta_associated(
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 fn connect_strongest_ap(
-    net_device: &mut Esp32StaWifiDriver,
+    net_device: &mut FwWifiDriver,
     ssid_str: &str,
     pass_str: &str,
     timeout_ms: u64,
-) -> Option<StaConnectedSummary> {
+) -> Result<StaConnectedSummary, (StaState, Option<StaError>, u64)> {
     use esp_hal::delay::Delay;
     use esp_println::println;
     use klipper_cam_fw::ApTracker;
@@ -2874,7 +2970,7 @@ fn connect_strongest_ap(
             "[KLIPPER-CAM-RS] [WIFI] warm_pmk_cache('{}') error: {:?}",
             ssid_str, e
         );
-        return None;
+        return Err((prev_state, net_device.take_last_sta_error(), 0));
     }
     feed_rtc_wdt();
     if let Err(e) = net_device.connect(sta_cfg, now_millis()) {
@@ -2882,7 +2978,7 @@ fn connect_strongest_ap(
             "[KLIPPER-CAM-RS] [WIFI] connect('{}') start error: {:?}",
             ssid_str, e
         );
-        return None;
+        return Err((net_device.state(), net_device.take_last_sta_error(), 0));
     }
 
     let start_ms = now_millis();
@@ -2892,7 +2988,7 @@ fn connect_strongest_ap(
     loop {
         feed_rtc_wdt();
         let cur_ms = now_millis();
-        if let Err(e) = net_device.poll(cur_ms) {
+        if let Err(e) = poll_net_device(net_device, cur_ms) {
             if last_poll_err != Some(e) {
                 println!(
                     "[KLIPPER-CAM-RS] [WIFI] poll error (+{}ms): {:?}",
@@ -2968,30 +3064,38 @@ fn connect_strongest_ap(
                 .scan_candidates()
                 .first()
                 .map_or([0; 6], |c| c.bssid);
-            return Some(StaConnectedSummary {
+            return Ok(StaConnectedSummary {
                 bssid: net_device.bssid().unwrap_or(fallback_bssid),
                 channel: net_device.channel(),
                 aid: net_device.aid(),
             });
         }
         if matches!(net_device.state(), StaState::Idle) {
+            let final_state = net_device.state();
+            if let Some(err) = net_device.take_last_sta_error() {
+                last_sta_err = Some(err);
+            }
+            let elapsed_ms = cur_ms.saturating_sub(start_ms);
             println!(
-                "[KLIPPER-CAM-RS] [WIFI] connect('{}') stopped idle",
-                ssid_str
+                "[KLIPPER-CAM-RS] [WIFI] connect('{}') stopped idle (+{}ms, err={:?})",
+                ssid_str, elapsed_ms, last_sta_err
             );
             delay.delay_millis(200);
-            return None;
+            return Err((final_state, last_sta_err, elapsed_ms));
         }
         if cur_ms.saturating_sub(start_ms) >= wait_ms {
+            let final_state = net_device.state();
+            if let Some(err) = net_device.take_last_sta_error() {
+                last_sta_err = Some(err);
+            }
+            let elapsed_ms = cur_ms.saturating_sub(start_ms);
             println!(
-                "[KLIPPER-CAM-RS] [WIFI] connect('{}') timed out ({} ms) state={:?}",
-                ssid_str,
-                wait_ms,
-                net_device.state()
+                "[KLIPPER-CAM-RS] [WIFI] connect('{}') timed out ({} ms) state={:?} err={:?}",
+                ssid_str, wait_ms, final_state, last_sta_err
             );
             let _ = net_device.disconnect(3, cur_ms);
             delay.delay_millis(200);
-            return None;
+            return Err((final_state, last_sta_err, elapsed_ms));
         }
         delay.delay_millis(2);
     }
@@ -4046,9 +4150,9 @@ impl WifiDmaSlot {
 #[cfg(target_arch = "xtensa")]
 fn align_psram_wifi_driver_slot(
     buf: &'static mut [u8],
-) -> Option<&'static mut core::mem::MaybeUninit<Esp32StaWifiDriver>> {
-    let align = core::mem::align_of::<Esp32StaWifiDriver>();
-    let size = core::mem::size_of::<Esp32StaWifiDriver>();
+) -> Option<&'static mut core::mem::MaybeUninit<FwWifiDriver>> {
+    let align = core::mem::align_of::<FwWifiDriver>();
+    let size = core::mem::size_of::<FwWifiDriver>();
     let base = buf.as_mut_ptr();
     let offset = base.align_offset(align);
     if offset == usize::MAX {
@@ -4058,12 +4162,13 @@ fn align_psram_wifi_driver_slot(
     if end > buf.len() {
         return None;
     }
-    // DEVIATION R9-1, R9-2: Cast aligned verified PSRAM byte slice to `&'static mut MaybeUninit<Esp32StaWifiDriver>`. Approved by user on 2026-12-13.
-    // JUSTIFICATION: Places the ~214 KiB CPU-only `Esp32StaWifiDriver` FSM state in
-    // external PSRAM (`0x3F80_0000`) so static internal DRAM0 stays well below `0x3FFE_0000`.
+    // DEVIATION R9-1, R9-2: Cast aligned verified PSRAM byte slice to `&'static mut MaybeUninit<FwWifiDriver>`. Approved by user on 2026-12-13.
+    // JUSTIFICATION: Places the CPU-only `FwWifiDriver` FSM state in
+    // external PSRAM (`0x3F80_0000`) with `StaticWifiDma` so no dead inline RX/TX
+    // DMA ring wastes PSRAM and internal DRAM0 stays well below `0x3FFE_0000`.
     // SAFETY:
     // 1. Preconditions: `offset + size <= buf.len()` verified above with checked arithmetic.
-    // 2. Alignment & Layout: `base.add(offset)` is aligned to `align_of::<Esp32StaWifiDriver>()`.
+    // 2. Alignment & Layout: `base.add(offset)` is aligned to `align_of::<FwWifiDriver>()`.
     // 3. Provenance & Lifetime: Derived from uniquely owned `&'static mut [u8]` carved from PSRAM.
     // 4. Aliasing: `buf` is consumed and never aliased elsewhere.
     // 5. Synchronization: Called once on Core 0 before Wi-Fi starts.
@@ -4071,14 +4176,14 @@ fn align_psram_wifi_driver_slot(
     Some(unsafe {
         &mut *base
             .add(offset)
-            .cast::<core::mem::MaybeUninit<Esp32StaWifiDriver>>()
+            .cast::<core::mem::MaybeUninit<FwWifiDriver>>()
     })
 }
 
 #[cfg(target_arch = "xtensa")]
 const _: fn() = || {
     fn assert_send<T: Send>() {}
-    assert_send::<Esp32StaWifiDriver>();
+    assert_send::<FwWifiDriver>();
     assert_send::<WifiDmaBuffers>();
 };
 
@@ -4108,8 +4213,8 @@ mod wifi_mac_isr_opt_in {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, Ordering};
 
+    use super::FwWifiDriver;
     use esp32_cam_wifi_mac::irq::{wifi_mac_hard_isr, IsrRawRxQueue, WifiIsrContext};
-    use esp32_cam_wifi_mac::Esp32StaWifiDriver;
     use esp_hal::interrupt::{bind_handler, disable, InterruptHandler, Priority};
     use esp_hal::peripherals::Interrupt;
     use esp_hal::system::Cpu;
@@ -4170,7 +4275,7 @@ mod wifi_mac_isr_opt_in {
     ///
     /// Caller must ensure `driver` remains pinned and unmoved for `'static`
     /// and that the Core 0 loop switches to `poll_with_isr_rx` while armed.
-    pub unsafe fn install(driver: &mut Esp32StaWifiDriver) -> Result<(), &'static str> {
+    pub unsafe fn install(driver: &mut FwWifiDriver) -> Result<(), &'static str> {
         if Cpu::current() != Cpu::ProCpu {
             return Err("wifi mac isr must install on Core 0");
         }
@@ -4205,7 +4310,7 @@ mod wifi_mac_isr_opt_in {
 
     /// Disables `Interrupt::WIFI_MAC` on `Cpu::ProCpu`, clears the ISR context,
     /// and returns `rx_ring` ownership to `driver`.
-    pub fn uninstall(driver: &mut Esp32StaWifiDriver) {
+    pub fn uninstall(driver: &mut FwWifiDriver) {
         if Cpu::current() != Cpu::ProCpu {
             return;
         }
@@ -4385,7 +4490,7 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     let (tcp81_rx1, rem) = rem.split_at_mut(4 * 1024);
     let (tcp81_tx1, rem) = rem.split_at_mut(128 * 1024);
     let wifi_driver_psram_bytes =
-        core::mem::size_of::<Esp32StaWifiDriver>() + core::mem::align_of::<Esp32StaWifiDriver>();
+        core::mem::size_of::<FwWifiDriver>() + core::mem::align_of::<FwWifiDriver>();
     if rem.len() < wifi_driver_psram_bytes {
         quiesce_psram_and_software_reset();
     }
@@ -4659,7 +4764,7 @@ impl smoltcp::phy::RxToken for SetupRxToken<'_> {
 /// ARP and TCP Port 80 traffic to the local Setup Mode `smoltcp::Interface`.
 #[cfg(target_arch = "xtensa")]
 struct SetupApNetDevice<'a> {
-    driver: &'a mut Esp32StaWifiDriver,
+    driver: &'a mut FwWifiDriver,
     dhcp: DhcpServer,
     ap_mac: [u8; 6],
     ap_ip: [u8; 4],
@@ -4685,7 +4790,7 @@ impl smoltcp::phy::Device for SetupApNetDevice<'_> {
     where
         Self: 'b;
     type TxToken<'b>
-        = esp32_cam_wifi_mac::StaTxToken<'b>
+        = <FwWifiDriver as smoltcp::phy::Device>::TxToken<'b>
     where
         Self: 'b;
 
@@ -4763,7 +4868,7 @@ struct SetupTcpWorkerState {
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 fn run_provisioning_ap_loop(
-    net_device: &'static mut Esp32StaWifiDriver,
+    net_device: &'static mut FwWifiDriver,
     hw_mac: [u8; 6],
     current_ssid: &str,
     had_saved_creds: bool,
@@ -5177,9 +5282,17 @@ fn run_provisioning_ap_loop(
         if now_u64.saturating_sub(last_rf_diag_ms) >= 15_000 {
             last_rf_diag_ms = now_u64;
             if let Some(st) = setup_net.driver.ap_stats() {
+                // JUSTIFICATION: Read diagnostic breadcrumb written on SoftAP fallback.
+                // SAFETY: `RTC_CNTL_STORE7_REG` is a valid read/write RTC MMIO register.
+                let raw7 = unsafe { core::ptr::read_volatile(RTC_CNTL_STORE7_REG) };
+                let bc_stage = raw7 & 0xFF;
+                let bc_st = (raw7 >> 8) & 0xFF;
+                let bc_rst = (raw7 >> 16) & 0x0F;
+                let bc_err = (raw7 >> 20) & 0x0F;
                 println!(
                     "[SETUP][RF] bcn_ok={} bcn_err={} prb_rx={} prb_tx_ok={} \
-                     prb_tx_err={} rx={} clients={} last_err={:?}",
+                     prb_tx_err={} rx={} clients={} last_err={:?} \
+                     bc_s={} bc_st={} bc_e={} bc_r={}",
                     st.beacons_ok,
                     st.beacons_err,
                     st.probe_req_rx,
@@ -5187,7 +5300,11 @@ fn run_provisioning_ap_loop(
                     st.probe_resp_err,
                     st.rx_frames,
                     assoc_clients,
-                    st.last_tx_err
+                    st.last_tx_err,
+                    bc_stage,
+                    bc_st,
+                    bc_err,
+                    bc_rst
                 );
             }
         }
@@ -5405,7 +5522,7 @@ fn start_p80_zero_copy_snapshot(
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
-    net_device: &'static mut Esp32StaWifiDriver,
+    net_device: &'static mut FwWifiDriver,
     mac: [u8; 6],
     ssid: &'static str,
     pass: &'static str,
@@ -5444,27 +5561,32 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
 
     let mut attempts: u8 = 1;
     let mut boot_connected = connect_strongest_ap(&mut *net_device, ssid, pass, 25_000);
-    if boot_connected.is_none() {
+    if boot_connected.is_err() {
         delay.delay_millis(250);
         attempts = 2;
         boot_connected = connect_strongest_ap(&mut *net_device, ssid, pass, 25_000);
     }
-    if boot_connected.is_none() && cfg!(feature = "provisioning-ap") {
-        let last_sta_err = net_device.take_last_sta_error();
-        let last_sta_state = net_device.state();
-        record_boot_breadcrumb_post_wifi(7, 0, 0);
-        println!(
-            concat!(
-                "[KLIPPER-CAM-RS] [SETUP] STA association failed after {} attempts (~50s, ",
-                "state={:?}, pending_sta_err={:?}); falling back to SoftAP Setup Mode ",
-                "({}s idle retry)"
-            ),
-            attempts,
-            last_sta_state,
-            last_sta_err,
-            AP_FALLBACK_IDLE_RETRY_MS / 1000
-        );
-        run_provisioning_ap_loop(net_device, mac, ssid, true, flash_adapter);
+    if let Err((last_sta_state, last_sta_err, elapsed_ms)) = boot_connected {
+        if cfg!(feature = "provisioning-ap") {
+            let state_code = sta_state_code(last_sta_state);
+            let reset_low = (BOOT_RESET_REASON.load(Ordering::Relaxed) as u8) & 0x0F;
+            let aid_diag = (sta_error_code(last_sta_err) << 4) | u16::from(reset_low);
+            record_boot_breadcrumb_post_wifi(7, state_code, aid_diag);
+            println!(
+                concat!(
+                    "[KLIPPER-CAM-RS] [SETUP] STA association failed after {} attempts ",
+                    "(last_elapsed={}ms, state={:?}, sta_err={:?}, rst={}); ",
+                    "falling back to SoftAP Setup Mode ({}s idle retry)"
+                ),
+                attempts,
+                elapsed_ms,
+                last_sta_state,
+                last_sta_err,
+                reset_low,
+                AP_FALLBACK_IDLE_RETRY_MS / 1000
+            );
+            run_provisioning_ap_loop(net_device, mac, ssid, true, flash_adapter);
+        }
     }
 
     let Some(PsramBuffers {
@@ -5498,9 +5620,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let runtime = &mut runtime_owned;
 
     // BSSID of the current association; drives the runtime roam decision.
-    let mut current_bssid: Option<[u8; 6]> = boot_connected.map(|info| info.bssid);
+    let mut current_bssid: Option<[u8; 6]> = boot_connected.ok().map(|info| info.bssid);
     match boot_connected {
-        Some(info) => {
+        Ok(info) => {
             record_boot_breadcrumb_post_wifi(6, info.channel, info.aid);
             println!(
                 "[KLIPPER-CAM-RS] [WIFI] Connected to AP (channel {}, aid {})",
@@ -5508,9 +5630,18 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             );
             runtime.on_wifi_sta_connected();
         }
-        None => {
-            record_boot_breadcrumb_post_wifi(7, 0, 0);
-            println!("[KLIPPER-CAM-RS] [WIFI] Initial connect warning/timeout; will retry in loop");
+        Err((last_state, last_err, elapsed_ms)) => {
+            let state_code = sta_state_code(last_state);
+            let reset_low = (BOOT_RESET_REASON.load(Ordering::Relaxed) as u8) & 0x0F;
+            let aid_diag = (sta_error_code(last_err) << 4) | u16::from(reset_low);
+            record_boot_breadcrumb_post_wifi(7, state_code, aid_diag);
+            println!(
+                concat!(
+                    "[KLIPPER-CAM-RS] [WIFI] Initial connect warning/timeout ",
+                    "(elapsed={}ms, state={:?}, err={:?}); will retry in loop"
+                ),
+                elapsed_ms, last_state, last_err
+            );
             runtime.on_wifi_sta_disconnected();
         }
     }
@@ -5645,6 +5776,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut last_roam_scan_ms: Option<u64> = None;
     // Spacing between roam scans; grows while scans find no better AP.
     let mut roam_backoff = RoamBackoff::new();
+    let mut roam_scan = IncrementalRoamScan::new();
     let mut spsc_asm = Core0SpscAssembler::new();
     let mut was_connected = net_device.is_connected();
     let mut last_pwctrl_ms: u64 = connect_ms;
@@ -5705,7 +5837,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         let now_u64 = now_millis();
         let now = smoltcp::time::Instant::from_millis(now_u64 as i64);
         let net_poll_t0 = ccount();
-        let _ = net_device.poll(now_u64);
+        let _ = poll_net_device(net_device, now_u64);
         FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(net_poll_t0));
 
         if net_device.is_connected() {
@@ -5715,6 +5847,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 current_bssid = net_device.bssid();
                 weak_link_timer.reset();
                 roam_backoff.reset();
+                roam_scan.cancel();
                 p81_last_tx_progress_ms = connect_ms;
                 println!(
                     "[KLIPPER-CAM-RS] [WIFI] Reconnected to AP (channel {}, aid {})",
@@ -5745,7 +5878,151 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 last_pwctrl_ms = now_u64;
                 phy_run_tx_pwctrl_bg();
             }
-            if now_u64.saturating_sub(last_roam_check_ms) >= ROAM_CHECK_INTERVAL_MS {
+            // Incremental 1-channel-per-tick roam scan with >= 50 ms home-channel gap.
+            const LIVE_ROAM_SCAN_ENABLED: bool = true;
+            if roam_scan.active
+                && now_u64.saturating_sub(roam_scan.last_ch_done_ms) >= ROAM_HOME_GAP_MS
+            {
+                let ch = roam_scan.next_ch;
+                let fs = runtime.server.control_state.framesize;
+                let p81_active = p81_stream_owner.is_some();
+                let step_res = net_device.scan_roam_single_channel(
+                    ch,
+                    ssid.as_bytes(),
+                    ROAM_SINGLE_CH_DWELL_MS,
+                    now_millis,
+                    || {
+                        feed_rtc_wdt();
+                        if !OTA_ONLY_MODE {
+                            drain_core1_spsc_to_triple(
+                                &mut spsc_asm,
+                                triple_fb,
+                                &mut runtime.server.camera,
+                                fs,
+                                p81_active,
+                            );
+                        }
+                    },
+                    &mut roam_scan.out,
+                    &mut roam_scan.count,
+                );
+                p81_last_tx_progress_ms = now_millis();
+                match step_res {
+                    Ok(true) => {
+                        roam_scan.next_ch = ch.saturating_add(1);
+                        roam_scan.last_ch_done_ms = now_millis();
+                    }
+                    Ok(false) => {
+                        roam_scan.next_ch = 15;
+                    }
+                    Err(e) => {
+                        println!(
+                            "[KLIPPER-CAM-RS] [ROAM] Channel {} scan failed: {:?}",
+                            ch, e
+                        );
+                        roam_scan.cancel();
+                        roam_backoff.on_no_better_ap();
+                        weak_link_timer.reset();
+                    }
+                }
+                if roam_scan.active && roam_scan.next_ch > 14 {
+                    let r_cur = net_device.rssi();
+                    cached_wifi_rssi = Some(i32::from(r_cur));
+                    let decision = roam_scan.finish_decision(net_device.channel(), r_cur);
+                    if LIVE_ROAM_SCAN_ENABLED {
+                        if let RoamDecision::Roam(target) = decision {
+                            let tb = target.bssid();
+                            println!(
+                                concat!(
+                                    "[KLIPPER-CAM-RS] [ROAM] Roaming {}dBm -> ",
+                                    "bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ",
+                                    "ch={} avg={}dBm"
+                                ),
+                                r_cur,
+                                tb[0],
+                                tb[1],
+                                tb[2],
+                                tb[3],
+                                tb[4],
+                                tb[5],
+                                target.channel(),
+                                target.rssi_avg()
+                            );
+                            let roam_fs = runtime.server.control_state.framesize;
+                            let roam_p81_active = p81_stream_owner.is_some();
+                            let roam_res =
+                                roam_to_candidate(&mut *net_device, ssid, pass, &target, || {
+                                    if !OTA_ONLY_MODE {
+                                        drain_core1_spsc_to_triple(
+                                            &mut spsc_asm,
+                                            triple_fb,
+                                            &mut runtime.server.camera,
+                                            roam_fs,
+                                            roam_p81_active,
+                                        );
+                                    }
+                                });
+                            match roam_res {
+                                Some(info) => {
+                                    FW_STATS.record_roam_handoff();
+                                    println!(
+                                        concat!(
+                                            "[KLIPPER-CAM-RS] [ROAM] Roamed to AP ",
+                                            "(channel {}, aid {})"
+                                        ),
+                                        info.channel, info.aid
+                                    );
+                                    current_bssid = Some(info.bssid);
+                                    cached_wifi_rssi = Some(i32::from(net_device.rssi()));
+                                    connect_ms = now_millis();
+                                    last_wifi_connected_ms = connect_ms;
+                                    // The roam blocked the loop for seconds;
+                                    // give the port 81 stream a fresh 10 s
+                                    // window instead of aborting it as stalled.
+                                    p81_last_tx_progress_ms = connect_ms;
+                                    let announce_ip = current_ip_octets.zip(current_gw_octets);
+                                    after_sta_associated(
+                                        runtime,
+                                        &mut static_ip_arp_pending,
+                                        &mut *net_device,
+                                        mac,
+                                        announce_ip,
+                                        is_static_mode,
+                                    );
+                                    if announce_ip.is_some() {
+                                        last_arp_announce_ms = connect_ms;
+                                    }
+                                }
+                                None => {
+                                    println!(concat!(
+                                        "[KLIPPER-CAM-RS] [ROAM] Roam failed; ",
+                                        "base config restored, reconnect path will recover"
+                                    ));
+                                    current_bssid = None;
+                                    cached_wifi_rssi = None;
+                                    was_connected = false;
+                                }
+                            }
+                            roam_backoff.reset();
+                        } else {
+                            roam_backoff.on_no_better_ap();
+                            println!(
+                                concat!(
+                                    "[KLIPPER-CAM-RS] [ROAM] No better AP; staying ",
+                                    "(next scan in {} s)"
+                                ),
+                                roam_backoff.interval_ms() / 1000
+                            );
+                        }
+                    } else {
+                        roam_backoff.on_no_better_ap();
+                    }
+                    weak_link_timer.reset();
+                }
+            }
+            if !roam_scan.active
+                && now_u64.saturating_sub(last_roam_check_ms) >= ROAM_CHECK_INTERVAL_MS
+            {
                 last_roam_check_ms = now_u64;
                 let r = net_device.rssi();
                 cached_wifi_rssi = Some(i32::from(r));
@@ -5753,100 +6030,23 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 let scan_allowed = last_roam_scan_ms
                     .is_none_or(|t| now_u64.saturating_sub(t) >= roam_backoff.interval_ms());
                 let stream_blocks_roam = p81_stream_owner.is_some() && r >= -78;
-                // Fresh multi-channel BSSID-preserving refresh scan runs inside
-                // `roam_scan_decision` before `roam_to_candidate` can disconnect.
-                const LIVE_ROAM_SCAN_ENABLED: bool = true;
                 if let Some(bssid) = current_bssid {
                     if weak_ms >= ROAM_WEAK_DURATION_MS && scan_allowed && !stream_blocks_roam {
                         println!(
                             concat!(
                                 "[KLIPPER-CAM-RS] [ROAM] Link weak for {} ms ",
-                                "(rssi={}dBm < {}dBm); scanning for better AP"
+                                "(rssi={}dBm < {}dBm); starting incremental roam scan"
                             ),
                             weak_ms, r, ROAM_TRIGGER_RSSI_DBM
                         );
                         last_roam_scan_ms = Some(now_u64);
-                        let decision = roam_scan_decision(&mut *net_device, ssid, bssid, r);
-                        p81_last_tx_progress_ms = now_millis();
-                        cached_wifi_rssi = Some(i32::from(net_device.rssi()));
-                        if LIVE_ROAM_SCAN_ENABLED {
-                            if let RoamDecision::Roam(target) = decision {
-                                let tb = target.bssid();
-                                println!(
-                                    concat!(
-                                        "[KLIPPER-CAM-RS] [ROAM] Roaming {}dBm -> ",
-                                        "bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ",
-                                        "ch={} avg={}dBm"
-                                    ),
-                                    r,
-                                    tb[0],
-                                    tb[1],
-                                    tb[2],
-                                    tb[3],
-                                    tb[4],
-                                    tb[5],
-                                    target.channel(),
-                                    target.rssi_avg()
-                                );
-                                match roam_to_candidate(&mut *net_device, ssid, pass, &target) {
-                                    Some(info) => {
-                                        println!(
-                                            concat!(
-                                                "[KLIPPER-CAM-RS] [ROAM] Roamed to AP ",
-                                                "(channel {}, aid {})"
-                                            ),
-                                            info.channel, info.aid
-                                        );
-                                        current_bssid = Some(info.bssid);
-                                        cached_wifi_rssi = Some(i32::from(net_device.rssi()));
-                                        connect_ms = now_millis();
-                                        last_wifi_connected_ms = connect_ms;
-                                        // The roam blocked the loop for seconds;
-                                        // give the port 81 stream a fresh 10 s
-                                        // window instead of aborting it as stalled.
-                                        p81_last_tx_progress_ms = connect_ms;
-                                        let announce_ip = current_ip_octets.zip(current_gw_octets);
-                                        after_sta_associated(
-                                            runtime,
-                                            &mut static_ip_arp_pending,
-                                            &mut *net_device,
-                                            mac,
-                                            announce_ip,
-                                            is_static_mode,
-                                        );
-                                        if announce_ip.is_some() {
-                                            last_arp_announce_ms = connect_ms;
-                                        }
-                                    }
-                                    None => {
-                                        println!(concat!(
-                                            "[KLIPPER-CAM-RS] [ROAM] Roam failed; ",
-                                            "base config restored, reconnect path will recover"
-                                        ));
-                                        current_bssid = None;
-                                        cached_wifi_rssi = None;
-                                        was_connected = false;
-                                    }
-                                }
-                                roam_backoff.reset();
-                            } else {
-                                roam_backoff.on_no_better_ap();
-                                println!(
-                                    concat!(
-                                        "[KLIPPER-CAM-RS] [ROAM] No better AP; staying ",
-                                        "(next scan in {} s)"
-                                    ),
-                                    roam_backoff.interval_ms() / 1000
-                                );
-                            }
-                        } else {
-                            roam_backoff.on_no_better_ap();
-                        }
-                        weak_link_timer.reset();
+                        FW_STATS.record_roam_scan();
+                        roam_scan.start(now_u64, bssid);
                     }
                 }
             }
         } else {
+            roam_scan.cancel();
             if was_connected {
                 was_connected = false;
                 current_bssid = None;
@@ -7133,7 +7333,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             });
             let force_expired = now_u64.saturating_sub(sched_ms) >= OTA_REBOOT_FORCE_TIMEOUT_MS;
             if all_flushed || force_expired {
-                let _ = net_device.poll(now_millis());
+                let _ = poll_net_device(net_device, now_millis());
                 let _ = iface.poll(smol_now(), &mut *net_device, &mut sockets);
                 delay.delay_millis(250);
                 if runtime.server.last_ota_target_slot().is_some() {
@@ -7845,6 +8045,7 @@ fn main() -> ! {
     // 6. Release Wi-Fi/RF force power-down, initialize calibrated PHY session,
     //    and bring up pure-Rust Wi-Fi STA MAC driver in static internal DRAM.
     esp_rtc_wifi_force_pd(false);
+    delay.delay_millis(2);
     let phy_session = XtensaPhySession::new();
     core::mem::forget(phy_session);
     feed_rtc_wdt();
@@ -7870,12 +8071,8 @@ fn main() -> ! {
     // SAFETY: `HardwareWifiMmioBus::take()` is never called in this binary and
     // this startup path executes once on Core 0.
     let wifi_bus = unsafe { HardwareWifiMmioBus::new() };
-    let wifi_driver = Esp32StaWifiDriver::init_in_place_with_external_dma(
-        wifi_driver_slot,
-        wifi_bus,
-        &mut dma_bufs.rx_ring,
-        &mut dma_bufs.tx_slot,
-    );
+    let wifi_driver =
+        FwWifiDriver::init_in_place_with_static_dma(wifi_driver_slot, wifi_bus, dma_bufs);
     // JUSTIFICATION: Initialize the permanently pinned PSRAM `Esp32StaWifiDriver`
     // backed by static internal-DRAM `WIFI_DMA_SLOT` (`M-014`, `M-072`) after
     // calibrated PHY session bring-up.

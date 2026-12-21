@@ -693,8 +693,49 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> StaTxSink for DriverTxSink<
         wait_ack: bool,
         now_ms: u64,
     ) -> Result<(), StaError> {
+        const MAX_RETRY_MPDU_LEN: usize = 512;
+        const MAX_ACK_RETRIES: usize = 2;
         let tx_crypto = crate::lmac_mmio::default_tx_crypto(mpdu);
-        self.send_mpdu_with_crypto(mpdu, rate, wait_ack, tx_crypto, now_ms)
+        let first_err = match self.send_mpdu_with_crypto(mpdu, rate, wait_ack, tx_crypto, now_ms) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let can_retry = wait_ack
+            && mpdu.len() <= MAX_RETRY_MPDU_LEN
+            && !matches!(
+                first_err,
+                StaError::Hardware(LmacError::TxBusy | LmacError::TxDrainFailed)
+            );
+        if !can_retry {
+            return Err(first_err);
+        }
+        let mut retry_buf = [0u8; MAX_RETRY_MPDU_LEN];
+        retry_buf[..mpdu.len()].copy_from_slice(mpdu);
+        if mpdu.len() > 1 {
+            retry_buf[1] |= 0x08;
+        }
+        let mut last_err = first_err;
+        for _ in 0..MAX_ACK_RETRIES {
+            match self.send_mpdu_with_crypto(
+                &retry_buf[..mpdu.len()],
+                WifiPhyRate::Rate1mL,
+                true,
+                tx_crypto,
+                now_ms,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(retry_err) => {
+                    last_err = retry_err;
+                    if matches!(
+                        last_err,
+                        StaError::Hardware(LmacError::TxBusy | LmacError::TxDrainFailed)
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn send_mpdu_with_crypto(
@@ -1548,7 +1589,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             self.mark_tx_slot_completed();
             // Record an EWMA failure only once a rate actually failed to deliver
             // (after same-rate retry or on hardware timeout) so a single collided
-            // attempt does not double-penalize the active rate.
+            // attempt does not lock the controller down at `6.5 Mbps` on busy 2.4 GHz links.
             if same_rate_retried || fail_err == LmacError::TxTimeout {
                 self.sta.record_eth_tx_sample(rate, false);
             }
@@ -2065,6 +2106,30 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<crate::hal::Esp32Chip, B, DynamicWifiDma
     /// bound to the specified MMIO bus.
     pub const fn new(bus: B) -> Self {
         Self::new_for_chip(bus)
+    }
+}
+
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus>
+    Esp32StaWifiDriver<C, B, crate::dma_ring::ExternalWifiDma<'static>>
+{
+    /// Initializes an [`Esp32StaWifiDriver`] backed solely by external `'static`
+    /// internal-SRAM [`WifiDmaBuffers`] without allocating dead inline DMA storage
+    /// inside PSRAM.
+    pub fn init_in_place_with_static_dma<'a>(
+        slot: &'a mut MaybeUninit<Self>,
+        bus: B,
+        dma: &'static mut crate::dma_ring::WifiDmaBuffers,
+    ) -> &'a mut Self {
+        let ptr = slot.as_mut_ptr();
+        // JUSTIFICATION: Initializes `Esp32StaWifiDriver` directly inside `slot` without stack temporaries.
+        // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>` and `controller` is initialized before `assume_init_mut`.
+        unsafe {
+            let ctrl_slot = &mut *core::ptr::addr_of_mut!((*ptr).controller).cast::<MaybeUninit<
+                crate::controller::WifiController<C, B, crate::dma_ring::ExternalWifiDma<'static>>,
+            >>();
+            let _ = crate::controller::WifiController::init_in_place_with_dma(ctrl_slot, bus, dma);
+            slot.assume_init_mut()
+        }
     }
 }
 

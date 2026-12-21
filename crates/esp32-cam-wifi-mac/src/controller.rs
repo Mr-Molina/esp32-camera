@@ -2483,6 +2483,205 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         Ok(count)
     }
 
+    /// Scans a single 2.4 GHz channel for `ssid` and merges discovered BSSIDs
+    /// into `out[..*count]`, immediately restoring the active channel, VIF
+    /// BSSID, RX policy, and coexistence state before returning.
+    ///
+    /// Returns `Ok(true)` if `ch` was scanned, or `Ok(false)` if `ch` exceeds
+    /// the active regulatory domain's `max_channel()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_roam_single_channel(
+        &mut self,
+        ch: u8,
+        ssid: &[u8],
+        dwell_ms: u64,
+        mut now_ms_fn: impl FnMut() -> u64,
+        mut feed_wdt_fn: impl FnMut(),
+        out: &mut [RoamScanEntry; MAX_DISCOVERED_NETWORKS],
+        count: &mut usize,
+    ) -> Result<bool, DriverError> {
+        const MAX_CHANNEL_DWELL_POLLS: usize = 10_000;
+        let tx = self.tx.get_mut();
+        if !tx.initialized {
+            return Err(DriverError::NotInitialized);
+        }
+        if ssid.is_empty() || ssid.len() > 32 || ch == 0 {
+            return Ok(false);
+        }
+        let country = tx.sta.country();
+        let scan_max_ch = country
+            .max_channel()
+            .min(crate::phy_bridge::phy_regulatory_domain().max_channel());
+        if ch > scan_max_ch || ch > 14 {
+            return Ok(false);
+        }
+        tx.cancel_pending_tx();
+        let saved_ch = if let Some(ap) = tx.ap_ref() {
+            ap.config().channel
+        } else {
+            tx.sta.channel()
+        };
+        tx.lmac.set_scan_rx_policy();
+        self.coex
+            .set_state_for_chip::<C, B>(tx.lmac.bus_mut(), CoexState::Scan);
+        let sta_mac = tx.sta.sta_mac();
+        let scan_res: Result<(), DriverError> = (|| {
+            feed_wdt_fn();
+            crate::phy_bridge::phy_switch_channel_20mhz(ch)?;
+            if !country.is_passive_channel(ch) {
+                let mut probe_buf = [0u8; 64];
+                if let Ok(len) = crate::frames_80211::build_probe_req(
+                    &mut probe_buf,
+                    sta_mac,
+                    Some(ssid),
+                    u16::from(ch),
+                ) {
+                    // JUSTIFICATION: `scan_roam_single_channel` requires `tx.initialized`,
+                    // which guarantees `tx.tx_slot` remains pinned until `shutdown()`.
+                    // SAFETY: `tx.tx_slot` is never moved while TX DMA is in flight.
+                    let _ = unsafe {
+                        send_mpdu_on_slot(
+                            &mut tx.lmac,
+                            tx.tx_slot.as_tx_slot_mut(),
+                            &probe_buf[..len],
+                            WifiPhyRate::Rate1mL,
+                            false,
+                        )
+                    };
+                }
+            }
+            let ch_start = now_ms_fn();
+            let mut first_pass = true;
+            for _ in 0..MAX_CHANNEL_DWELL_POLLS {
+                if !first_pass && now_ms_fn().saturating_sub(ch_start) >= dwell_ms {
+                    break;
+                }
+                first_pass = false;
+                feed_wdt_fn();
+                if self
+                    .isr_rx_owned
+                    .load(core::sync::atomic::Ordering::Acquire)
+                {
+                    continue;
+                }
+                let mut recycled = 0usize;
+                for _ in 0..MAX_RX_PER_POLL {
+                    let (ctrl, mpdu) = match self.rx_ring.as_rx_ring_mut().pop_received() {
+                        RxPop::Empty => break,
+                        RxPop::Malformed => {
+                            self.diag.rx_malformed_total =
+                                self.diag.rx_malformed_total.saturating_add(1);
+                            if self
+                                .rx_ring
+                                .as_rx_ring_mut()
+                                .recycle_current_scrub(false)
+                                .is_ok()
+                            {
+                                recycled += 1;
+                                if recycled >= RX_DMA_RELOAD_BATCH {
+                                    tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                                    recycled = 0;
+                                }
+                            }
+                            continue;
+                        }
+                        RxPop::Frame(mut ctrl, mpdu) => {
+                            #[cfg(not(any(
+                                feature = "esp32s2",
+                                feature = "esp32s3",
+                                feature = "esp32c2",
+                                feature = "esp32c3",
+                                feature = "esp32c6",
+                            )))]
+                            {
+                                if ctrl.channel == 0 {
+                                    ctrl.channel = ch;
+                                }
+                                if ctrl.noise_floor == 0 {
+                                    ctrl.noise_floor = -95;
+                                }
+                            }
+                            (ctrl, mpdu)
+                        }
+                    };
+                    self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
+                    let payload_no_fcs_len = usize::from(ctrl.sig_len).saturating_sub(4);
+                    if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
+                        let no_fcs = &mpdu[..payload_no_fcs_len];
+                        if let Ok(info) =
+                            crate::frames_80211::parse_beacon_or_probe_resp(no_fcs, ctrl.rssi)
+                        {
+                            if info.ssid == ssid {
+                                let entry_ch = info.channel.unwrap_or(ch);
+                                let cur_count = (*count).min(MAX_DISCOVERED_NETWORKS);
+                                if let Some(existing) =
+                                    out[..cur_count].iter_mut().find(|e| e.bssid == info.bssid)
+                                {
+                                    if info.rssi > existing.rssi {
+                                        existing.rssi = info.rssi;
+                                        existing.channel = entry_ch;
+                                    }
+                                } else if cur_count < MAX_DISCOVERED_NETWORKS {
+                                    out[cur_count] = RoamScanEntry {
+                                        bssid: info.bssid,
+                                        channel: entry_ch,
+                                        rssi: info.rssi,
+                                    };
+                                    *count = cur_count + 1;
+                                }
+                            }
+                        }
+                    }
+                    if self
+                        .rx_ring
+                        .as_rx_ring_mut()
+                        .recycle_current_scrub(false)
+                        .is_ok()
+                    {
+                        recycled += 1;
+                        if recycled >= RX_DMA_RELOAD_BATCH {
+                            tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                            recycled = 0;
+                        }
+                    }
+                }
+                if recycled > 0 {
+                    tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                }
+            }
+            Ok(())
+        })();
+
+        if saved_ch != 0 {
+            let _ = crate::phy_bridge::phy_switch_channel_20mhz(saved_ch);
+        }
+        tx.lmac.set_vif_bssid(VifId::Sta, tx.sta.bssid());
+        if self.promiscuous_enabled {
+            let fcs_fail = self
+                .promiscuous_filter
+                .contains(crate::sniffer::PromiscuousFilter::FCSFAIL);
+            let ctrl_mask = if self
+                .promiscuous_filter
+                .contains(crate::sniffer::PromiscuousFilter::CTRL)
+            {
+                self.promiscuous_ctrl_filter.bits()
+            } else {
+                0
+            };
+            tx.lmac.set_sniffer_mode(true, fcs_fail, ctrl_mask);
+        } else if tx.sta.bssid().is_none()
+            && tx.sta.state() != crate::sta_fsm::StaState::Scanning
+            && !tx.ap_active
+        {
+            tx.lmac.clear_scan_rx_policy();
+        }
+        let post_scan_coex = desired_idle_coex_state(tx.ap_active, tx.sta.is_connected());
+        self.coex
+            .set_state_for_chip::<C, B>(tx.lmac.bus_mut(), post_scan_coex);
+        scan_res?;
+        Ok(true)
+    }
+
     /// Returns the number of Ethernet frames waiting in the active RX queue(s).
     #[must_use]
     pub fn rx_queue_len(&self) -> usize {

@@ -779,7 +779,11 @@ impl RateController {
             } else {
                 self.ht_sgi_20
             };
-            let table = if use_sgi && self.current_index >= DEFAULT_RATE_INDEX {
+            let sgi_allowed = use_sgi
+                && self.current_index >= DEFAULT_RATE_INDEX
+                && (target_mcs < 6
+                    || self.ewma_prob(HT_MCS_RATES[target_mcs]) >= Self::PROBE_UP_MIN_EWMA);
+            let table = if sgi_allowed {
                 &HT_MCS_SGI_RATES
             } else {
                 &HT_MCS_RATES
@@ -1261,9 +1265,9 @@ mod tests {
         }
         assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs0Lgi);
 
-        // Model ~14% transient fallback (1 fallback every 7 frames) with probe-window
-        // recovery and active-rate EWMA gating.
-        for frame in 1u32..=180 {
+        // Model ~14% transient fallback (1 fallback every 7 frames) with 64-frame
+        // probe-window recovery and active-rate EWMA gating (>= 850).
+        for frame in 1u32..=360 {
             let rate = rc.current_data_rate_clamped(0x03FF);
             if frame % 7 == 0 {
                 rc.record_minstrel_sample(rate, false);

@@ -2235,6 +2235,12 @@ impl<'a> ExternalRxRingPtr<'a> {
     }
 }
 
+// JUSTIFICATION: `ExternalRxRingPtr` transfers unique ownership of an
+// externally allocated `WifiRxRing` handle across threads without aliasing.
+// SAFETY: `from_mut` consumes an exclusive `&'a mut WifiRxRing`, `ExternalRxRingPtr`
+// is `!Sync`, and callers guarantee `!isr_rx_owned` before mutating through `self.ptr`.
+unsafe impl Send for ExternalRxRingPtr<'_> where WifiRxRing<DEFAULT_RX_SLOTS, 1600>: Send {}
+
 impl RxRingStorage for ExternalRxRingPtr<'_> {
     #[inline]
     fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
