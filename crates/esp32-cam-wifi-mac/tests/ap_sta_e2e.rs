@@ -20,9 +20,9 @@ use esp32_cam_wpa2::ie::gen_wpa_ie;
 use esp32_cam_wpa2::ie::WPA_CIPHER_CCMP;
 use esp32_cam_wpa2::ie::WPA_KEY_MGMT_PSK;
 use esp32_cam_wpa2::ie::WPA_PROTO_RSN;
-use esp32_cam_wpa2::kdf::pbkdf2_hmac_sha1;
 use esp32_cam_wpa2::kdf::wpa_pmk_to_ptk;
 use esp32_cam_wpa2::kdf::Ptk;
+use esp32_cam_wpa2::kdf::{pbkdf2_hmac_sha1, WPA2_PBKDF2_ITERS};
 use smoltcp::phy::Device;
 use smoltcp::phy::RxToken;
 use smoltcp::phy::TxToken;
@@ -325,7 +325,7 @@ fn ap_sta_dual_smoltcp_devices_route_independently_after_sta_assoc() {
     // 2. Associate STA (VIF 0) with external WPA2-PSK router on channel 6.
     let pass = b"supersecretpsk";
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac_sha1(pass, STA_SSID, 4096, &mut pmk).expect("PMK derive");
+    pbkdf2_hmac_sha1(pass, STA_SSID, WPA2_PBKDF2_ITERS, &mut pmk).expect("PMK derive");
     let mut rsn_ie = [0u8; 32];
     let rsn_len = gen_wpa_ie(
         WPA_PROTO_RSN,

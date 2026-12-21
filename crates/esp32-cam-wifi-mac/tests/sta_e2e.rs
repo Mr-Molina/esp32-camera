@@ -19,10 +19,10 @@ use esp32_cam_wpa2::ie::gen_wpa_ie;
 use esp32_cam_wpa2::ie::WPA_CIPHER_CCMP;
 use esp32_cam_wpa2::ie::WPA_KEY_MGMT_PSK;
 use esp32_cam_wpa2::ie::WPA_PROTO_RSN;
-#[cfg(not(miri))]
-use esp32_cam_wpa2::kdf::pbkdf2_hmac_sha1;
 use esp32_cam_wpa2::kdf::wpa_pmk_to_ptk;
 use esp32_cam_wpa2::kdf::Ptk;
+#[cfg(not(miri))]
+use esp32_cam_wpa2::kdf::{pbkdf2_hmac_sha1, WPA2_PBKDF2_ITERS};
 use smoltcp::phy::Device;
 use smoltcp::phy::RxToken;
 use smoltcp::phy::TxToken;
@@ -57,7 +57,7 @@ fn test_pmk_and_cred() -> ([u8; 32], &'static [u8]) {
 fn test_pmk_and_cred() -> ([u8; 32], &'static [u8]) {
     let pass = b"supersecretpsk";
     let mut pmk = [0u8; 32];
-    let res = pbkdf2_hmac_sha1(pass, SSID, 4096, &mut pmk);
+    let res = pbkdf2_hmac_sha1(pass, SSID, WPA2_PBKDF2_ITERS, &mut pmk);
     assert!(res.is_ok(), "PBKDF2 PMK derivation should succeed: {res:?}");
     (pmk, pass)
 }

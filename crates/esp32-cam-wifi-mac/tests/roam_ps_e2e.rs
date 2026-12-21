@@ -19,9 +19,9 @@ use esp32_cam_wpa2::ie::gen_wpa_ie;
 use esp32_cam_wpa2::ie::WPA_CIPHER_CCMP;
 use esp32_cam_wpa2::ie::WPA_KEY_MGMT_PSK;
 use esp32_cam_wpa2::ie::WPA_PROTO_RSN;
-use esp32_cam_wpa2::kdf::pbkdf2_hmac_sha1;
 use esp32_cam_wpa2::kdf::wpa_pmk_to_ptk;
 use esp32_cam_wpa2::kdf::Ptk;
+use esp32_cam_wpa2::kdf::{pbkdf2_hmac_sha1, WPA2_PBKDF2_ITERS};
 use smoltcp::phy::Device;
 use smoltcp::phy::RxToken;
 use smoltcp::phy::TxToken;
@@ -224,7 +224,7 @@ fn associate_wpa2_sta(
     now: &mut u64,
 ) -> (Ptk, [u8; 16], [u8; 32], usize) {
     let mut pmk = [0u8; 32];
-    let pmk_res = pbkdf2_hmac_sha1(b"supersecretpsk", SSID, 4096, &mut pmk);
+    let pmk_res = pbkdf2_hmac_sha1(b"supersecretpsk", SSID, WPA2_PBKDF2_ITERS, &mut pmk);
     assert!(pmk_res.is_ok(), "PMK: {pmk_res:?}");
 
     let mut ap_rsn = [0u8; 32];
@@ -760,7 +760,7 @@ fn build_phone_eapol_m2_and_ptk(
     let snonce = [0x33u8; 32];
 
     let mut pmk = [0u8; 32];
-    let pmk_res = pbkdf2_hmac_sha1(SOFTAP_PASS, SSID, 4096, &mut pmk);
+    let pmk_res = pbkdf2_hmac_sha1(SOFTAP_PASS, SSID, WPA2_PBKDF2_ITERS, &mut pmk);
     assert!(pmk_res.is_ok(), "PMK: {pmk_res:?}");
     let ptk = wpa_pmk_to_ptk(
         &pmk,
@@ -1120,7 +1120,7 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
 
     // Verify FT-SAE (AKM :9) and FT-PSK (AKM :4) key hierarchy derivation.
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac_sha1(b"password123", b"FtNet", 4096, &mut pmk).expect("PMK");
+    pbkdf2_hmac_sha1(b"password123", b"FtNet", WPA2_PBKDF2_ITERS, &mut pmk).expect("PMK");
     let mdid = [0x12, 0x34];
     let r0kh_id = b"R0KH-TEST";
     let ap2_bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x66];
@@ -1531,7 +1531,7 @@ fn roam_80211r_ft_rejects_unauthenticated_reassoc_resp() {
         .expect("init");
 
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac_sha1(b"password123", b"FtNet", 4096, &mut pmk).expect("PMK");
+    pbkdf2_hmac_sha1(b"password123", b"FtNet", WPA2_PBKDF2_ITERS, &mut pmk).expect("PMK");
     let mdid = [0x12, 0x34];
     let r0kh_id = b"R0KH-TEST";
     let ap2_bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x66];

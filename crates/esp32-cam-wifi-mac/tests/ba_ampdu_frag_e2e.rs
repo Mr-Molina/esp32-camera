@@ -23,9 +23,9 @@ use esp32_cam_wpa2::ie::gen_wpa_ie;
 use esp32_cam_wpa2::ie::WPA_CIPHER_CCMP;
 use esp32_cam_wpa2::ie::WPA_KEY_MGMT_PSK;
 use esp32_cam_wpa2::ie::WPA_PROTO_RSN;
-use esp32_cam_wpa2::kdf::pbkdf2_hmac_sha1;
 use esp32_cam_wpa2::kdf::wpa_pmk_to_ptk;
 use esp32_cam_wpa2::kdf::Ptk;
+use esp32_cam_wpa2::kdf::{pbkdf2_hmac_sha1, WPA2_PBKDF2_ITERS};
 use smoltcp::phy::Device;
 use smoltcp::phy::RxToken;
 use smoltcp::time::Instant;
@@ -243,7 +243,7 @@ fn test_review_focus_1_ba_reorder_and_ccmp_replay_e2e() {
     host_mock_set_phy_enabled(true);
 
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac_sha1(PASS, SSID, 4096, &mut pmk).expect("pbkdf2");
+    pbkdf2_hmac_sha1(PASS, SSID, WPA2_PBKDF2_ITERS, &mut pmk).expect("pbkdf2");
 
     let mut rsn_buf = [0u8; 64];
     let rsn_len = gen_wpa_ie(

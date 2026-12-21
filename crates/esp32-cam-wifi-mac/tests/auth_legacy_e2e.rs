@@ -14,7 +14,7 @@ use esp32_cam_wifi_mac::{
 };
 use esp32_cam_wpa2::crypto::hash::hmac_sha1_vector;
 use esp32_cam_wpa2::ie::{gen_rsn_ie_multi_akm, WPA_CIPHER_TKIP, WPA_KEY_MGMT_PSK};
-use esp32_cam_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk};
+use esp32_cam_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, WPA2_PBKDF2_ITERS};
 
 static HOST_MOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -271,7 +271,7 @@ fn softap_rejects_msg2_rsn_downgrade_and_bad_key_info() {
 
     // Derive real PTK KCK so negative tests carry valid HMAC-SHA1-128 MICs.
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac_sha1(pass, ssid, 4096, &mut pmk).expect("pbkdf2");
+    pbkdf2_hmac_sha1(pass, ssid, WPA2_PBKDF2_ITERS, &mut pmk).expect("pbkdf2");
     let ptk = wpa_pmk_to_ptk(
         &pmk,
         b"Pairwise key expansion",
