@@ -34,7 +34,10 @@ pub mod sta_fsm;
 pub use crate::ampdu_tx::ampdu_delimiter_crc8;
 pub use crate::ampdu_tx::build_ampdu_delimiter;
 pub use crate::ampdu_tx::AmpduTxError;
+pub use crate::ampdu_tx::AmpduTxSlot;
 pub use crate::ampdu_tx::TxBaSession;
+pub use crate::ampdu_tx::AMPDU_MAX_DMA_PAYLOAD;
+pub use crate::ampdu_tx::AMPDU_TX_HW_CERTIFIED;
 
 pub use crate::amsdu_frag::build_espressif_lr_ie;
 pub use crate::amsdu_frag::deaggregate_amsdu;

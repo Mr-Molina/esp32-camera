@@ -17,6 +17,7 @@ use crate::frames_80211::build_addba_req;
 use crate::frames_80211::build_addba_resp;
 use crate::frames_80211::build_assoc_req_ht;
 use crate::frames_80211::build_deauth;
+use crate::frames_80211::build_delba;
 use crate::frames_80211::build_null_data_keepalive;
 use crate::frames_80211::build_open_auth_req;
 use crate::frames_80211::build_probe_req;
@@ -685,6 +686,7 @@ pub struct StaMacCore {
     data_tx_primary_ok: u32,
     data_tx_fallback_ok: u32,
     use_hw_ccmp_tx: bool,
+    ampdu_tx_enabled: bool,
     last_beacon_ms: u64,
     beacon_miss_timeout_ms: u64,
     consecutive_keepalive_failures: u8,
@@ -805,6 +807,7 @@ impl StaMacCore {
                 data_tx_primary_ok: _,
                 data_tx_fallback_ok: _,
                 use_hw_ccmp_tx: _,
+                ampdu_tx_enabled: _,
                 last_beacon_ms: _,
                 beacon_miss_timeout_ms: _,
                 consecutive_keepalive_failures: _,
@@ -928,6 +931,7 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).data_tx_primary_ok).write(0);
             core::ptr::addr_of_mut!((*ptr).data_tx_fallback_ok).write(0);
             core::ptr::addr_of_mut!((*ptr).use_hw_ccmp_tx).write(true);
+            core::ptr::addr_of_mut!((*ptr).ampdu_tx_enabled).write(false);
             core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).beacon_miss_timeout_ms)
                 .write(DEFAULT_BEACON_MISS_TIMEOUT_MS);
@@ -1038,6 +1042,7 @@ impl StaMacCore {
             data_tx_primary_ok: 0,
             data_tx_fallback_ok: 0,
             use_hw_ccmp_tx: true,
+            ampdu_tx_enabled: false,
             last_beacon_ms: 0,
             beacon_miss_timeout_ms: DEFAULT_BEACON_MISS_TIMEOUT_MS,
             consecutive_keepalive_failures: 0,
@@ -2024,6 +2029,156 @@ impl StaMacCore {
         self.send_action_mpdu(len, now_ms, sink)
     }
 
+    /// Enables or disables opt-in A-MPDU TX aggregation and queueing.
+    ///
+    /// Defaults to `false` until Classic ESP32 A-MPDU TX silicon behavior is
+    /// certified ([`crate::ampdu_tx::AMPDU_TX_HW_CERTIFIED`]). Disabling stops
+    /// any active or pending TX BlockAck session so subsequent traffic falls
+    /// back cleanly to single-MPDU TX.
+    pub fn set_ampdu_tx_enabled(&mut self, enabled: bool) {
+        self.ampdu_tx_enabled = enabled;
+        if !enabled {
+            self.tx_ba.stop();
+        }
+    }
+
+    /// Returns whether opt-in A-MPDU TX aggregation is enabled.
+    #[must_use]
+    pub const fn ampdu_tx_enabled(&self) -> bool {
+        self.ampdu_tx_enabled
+    }
+
+    /// Returns `true` if `tid` can currently aggregate data frames into an
+    /// A-MPDU burst (opt-in enabled, connected to an HT AP, active TX BA
+    /// session for `tid`, and an HT data rate is selected).
+    #[must_use]
+    pub fn can_tx_ampdu(&self, tid: u8) -> bool {
+        self.ampdu_tx_enabled
+            && self.state == StaState::Connected
+            && self.tx_ba.is_active()
+            && self.tx_ba.tid() == (tid & 0x0F)
+            && self.selected_candidate.is_some_and(|cand| cand.ht_capable)
+            && self.current_data_rate().is_ht()
+    }
+
+    /// Sends an outgoing `DELBA` Action frame (`initiator = true`) tearing down
+    /// the local TX BlockAck session and clears `self.tx_ba`.
+    pub fn send_delba_tx_ba(
+        &mut self,
+        reason: u16,
+        sink: &mut impl StaTxSink,
+        now_ms: u64,
+    ) -> Result<(), StaError> {
+        if !self.tx_ba.is_active() && !self.tx_ba.is_pending() {
+            return Ok(());
+        }
+        let tid = self.tx_ba.tid();
+        self.tx_ba.stop();
+        if self.state != StaState::Connected {
+            return Ok(());
+        }
+        let Some(cand) = self.selected_candidate else {
+            return Ok(());
+        };
+        let seq = self.next_seq();
+        let len = build_delba(
+            &mut self.tx_buf,
+            cand.bssid,
+            self.sta_mac,
+            cand.bssid,
+            tid,
+            true,
+            reason,
+            seq,
+        )?;
+        self.send_action_mpdu(len, now_ms, sink)
+    }
+
+    /// Encodes an Ethernet-II frame and queues it in the active TX BlockAck
+    /// window when A-MPDU TX is enabled and eligible.
+    ///
+    /// Returns `Ok(true)` if the frame was queued into `self.tx_ba`, or
+    /// `Ok(false)` when the caller must fall back to single-MPDU TX (opt-in
+    /// disabled, BA inactive, TID mismatch, non-HT rate, window full, or MPDU
+    /// larger than `TX_BA_MAX_MPDU`). Checks eligibility and window space
+    /// before allocating a sequence number or CCMP PN.
+    pub fn queue_eth_for_ampdu(
+        &mut self,
+        eth_frame: &[u8],
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<bool, StaError> {
+        let tid = classify_eth_wmm_tid(eth_frame);
+        if !self.can_tx_ampdu(tid) {
+            return Ok(false);
+        }
+        let next_seq = self.tid_seq_num[usize::from(tid & 0x07)];
+        if !self.tx_ba.has_space_for(next_seq) {
+            return Ok(false);
+        }
+        let (bssid, pn, seq) = self.begin_staged_eth_tx_tid(tid, now_ms, sink)?;
+        let len = if let Some(ref tk) = self.ptk_gcmp256 {
+            Self::encode_gcmp256_eth_mpdu_into(
+                tk,
+                &self.sta_mac,
+                (bssid, pn, seq),
+                tid,
+                eth_frame,
+                &mut self.tx_buf,
+            )?
+        } else {
+            #[cfg(feature = "wapi")]
+            let encoded = if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
+                let usk = self.wapi_usk.as_ref().ok_or(StaError::NotConnected)?;
+                Self::encode_wapi_eth_mpdu_into(
+                    usk,
+                    (bssid, pn, seq),
+                    tid,
+                    eth_frame,
+                    &mut self.tx_buf,
+                )?
+            } else {
+                Self::encode_eth_mpdu_into(
+                    self.use_hw_ccmp_tx,
+                    self.ptk.as_ref(),
+                    &self.sta_mac,
+                    (bssid, pn, seq),
+                    tid,
+                    eth_frame,
+                    &mut self.tx_buf,
+                )?
+            };
+            #[cfg(not(feature = "wapi"))]
+            let encoded = Self::encode_eth_mpdu_into(
+                self.use_hw_ccmp_tx,
+                self.ptk.as_ref(),
+                &self.sta_mac,
+                (bssid, pn, seq),
+                tid,
+                eth_frame,
+                &mut self.tx_buf,
+            )?;
+            encoded
+        };
+        if self.tx_ba.queue_frame(seq, &self.tx_buf[..len]).is_ok() {
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Assembles pending A-MPDU subframes into `out` when opt-in A-MPDU TX is
+    /// enabled and the TX BlockAck session is active.
+    pub fn build_pending_ampdu(
+        &self,
+        out: &mut [u8],
+    ) -> Result<(usize, usize), crate::ampdu_tx::AmpduTxError> {
+        if !self.ampdu_tx_enabled {
+            return Err(crate::ampdu_tx::AmpduTxError::SessionInactive);
+        }
+        self.tx_ba.build_ampdu_fitting(out)
+    }
+
     /// Returns a shared reference to the STA TX BlockAck session.
     #[must_use]
     pub const fn tx_ba(&self) -> &TxBaSession<STA_BA_WIN> {
@@ -2108,16 +2263,29 @@ impl StaMacCore {
                 Ok(None)
             }
             FrameType::Control if parsed.subtype == 0x09 && self.state == StaState::Connected => {
-                if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
-                    if self.bssid() == Some(parsed.addr2) && tid == self.tx_ba.tid() {
-                        let _ = self.tx_ba.process_block_ack(start_seq, bitmap);
-                        let mut retry_idx = 0usize;
-                        let rate = self.rate_ctrl.current_data_rate();
-                        while let Some((_seq, len)) =
-                            self.tx_ba.next_retry_frame(retry_idx, &mut self.tx_buf)
-                        {
-                            let _ = sink.send_mpdu(&self.tx_buf[..len], rate, true, now_ms);
-                            retry_idx += 1;
+                if self.tx_ba.is_active() {
+                    if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
+                        if self.bssid() == Some(parsed.addr2) && tid == self.tx_ba.tid() {
+                            let acked = self.tx_ba.process_block_ack(start_seq, bitmap);
+                            if acked > 0 {
+                                self.last_tx_or_rx_ms = now_ms;
+                            }
+                            let mut retry_idx = 0usize;
+                            let supported_mask = self.selected_supported_rates_mask();
+                            let rate = self.rate_ctrl.current_data_rate_clamped(supported_mask);
+                            let tx_crypto = self.data_tx_crypto();
+                            while let Some((_seq, len)) =
+                                self.tx_ba.next_retry_frame(retry_idx, &mut self.tx_buf)
+                            {
+                                let _ = sink.send_mpdu_with_crypto(
+                                    &self.tx_buf[..len],
+                                    rate,
+                                    true,
+                                    tx_crypto,
+                                    now_ms,
+                                );
+                                retry_idx += 1;
+                            }
                         }
                     }
                 }
@@ -5641,7 +5809,10 @@ impl StaMacCore {
                         self.rx_ba.stop();
                         // Hardware RX BA slot 0 teardown error does not block software reorder flush.
                         let _ = sink.on_disable_rx_ba(0);
-                    } else if !initiator && tid == self.tx_ba.tid() {
+                    } else if !initiator
+                        && (self.tx_ba.is_active() || self.tx_ba.is_pending())
+                        && tid == self.tx_ba.tid()
+                    {
                         self.tx_ba.stop();
                     }
                 }
@@ -10543,5 +10714,168 @@ mod tests {
             .expect_err("associated bssid error must propagate");
         assert_eq!(err, StaError::BufferTooSmall);
         assert_eq!(fsm.state(), StaState::Disconnected);
+    }
+
+    #[test]
+    fn test_sta_ampdu_tx_lifecycle_and_single_mpdu_fallback() {
+        struct BaCaptureSink {
+            sent_frames: usize,
+            last_len: usize,
+            last_mpdu: [u8; 256],
+            last_crypto: Option<TxCrypto>,
+        }
+        impl StaTxSink for BaCaptureSink {
+            fn send_mpdu(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                self.sent_frames += 1;
+                let n = mpdu.len().min(self.last_mpdu.len());
+                self.last_mpdu[..n].copy_from_slice(&mpdu[..n]);
+                self.last_len = n;
+                self.last_crypto = None;
+                Ok(())
+            }
+            fn send_mpdu_with_crypto(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                tx_crypto: TxCrypto,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                self.sent_frames += 1;
+                let n = mpdu.len().min(self.last_mpdu.len());
+                self.last_mpdu[..n].copy_from_slice(&mpdu[..n]);
+                self.last_len = n;
+                self.last_crypto = Some(tx_crypto);
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _ch: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0xA5A5_5A5A)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = BaCaptureSink {
+            sent_frames: 0,
+            last_len: 0,
+            last_mpdu: [0u8; 256],
+            last_crypto: None,
+        };
+        fsm.force_open_connected_for_test(bssid);
+        if let Some(ref mut cand) = fsm.selected_candidate {
+            cand.ht_capable = true;
+            cand.supported_rates_mask = 0x0FFF;
+        }
+        fsm.rate_ctrl.set_ht_capable(true, 0xFF);
+        fsm.tid_seq_num[0] = 10;
+        fsm.seq_num = 10;
+
+        // Default-off opt-in: queue_eth_for_ampdu returns Ok(false) and transmit_eth falls back.
+        let mut eth = [0u8; 64];
+        eth[0..6].copy_from_slice(&bssid);
+        eth[6..12].copy_from_slice(&sta_mac);
+        eth[12..14].copy_from_slice(&[0x08, 0x00]);
+        assert!(!fsm.ampdu_tx_enabled());
+        assert!(!fsm.can_tx_ampdu(0));
+        assert_eq!(fsm.queue_eth_for_ampdu(&eth, 100, &mut sink), Ok(false));
+        assert_eq!(fsm.tid_seq_num[0], 10);
+        fsm.transmit_eth(&eth, 110, &mut sink)
+            .expect("single-MPDU fallback");
+        assert_eq!(sink.sent_frames, 1);
+
+        // Opt in and negotiate ADDBA Request -> ADDBA Response on TID 0.
+        fsm.set_ampdu_tx_enabled(true);
+        fsm.seq_num = 20;
+        fsm.tid_seq_num[0] = 20;
+        fsm.initiate_tx_ba(0, &mut sink, 200)
+            .expect("initiate ADDBA req");
+        let (token, ba_param, _timeout, _ssn) =
+            parse_addba_req_body(&sink.last_mpdu[24..sink.last_len]).expect("parse ADDBA req");
+        assert!(fsm.tx_ba().is_pending());
+        assert!(!fsm.tx_ba().is_active());
+
+        let mut addba_resp = [0u8; 64];
+        let resp_len = build_addba_resp(
+            &mut addba_resp,
+            sta_mac,
+            bssid,
+            token,
+            ba_param,
+            0,
+            STA_BA_WIN as u16,
+            1,
+        )
+        .expect("build ADDBA resp");
+        fsm.handle_rx_mpdu(&addba_resp[..resp_len], -45, 210, &mut sink, |_| {})
+            .expect("handle ADDBA resp");
+        assert!(fsm.tx_ba().is_active());
+        assert!(fsm.can_tx_ampdu(0));
+        let start_seq = fsm.tx_ba().win_start();
+        fsm.tid_seq_num[0] = start_seq;
+
+        // Queue 2 Ethernet frames into the active TX BA session and build A-MPDU.
+        assert_eq!(fsm.queue_eth_for_ampdu(&eth, 220, &mut sink), Ok(true));
+        assert_eq!(fsm.queue_eth_for_ampdu(&eth, 221, &mut sink), Ok(true));
+        assert_eq!(fsm.tx_ba().pending_count(), 2);
+
+        let mut ampdu_out = [0u8; 512];
+        let (ampdu_len, subframes) = fsm
+            .build_pending_ampdu(&mut ampdu_out)
+            .expect("build pending A-MPDU");
+        assert_eq!(subframes, 2);
+        assert!(ampdu_len > 0);
+        assert_eq!(ampdu_out[3], crate::ampdu_tx::AMPDU_DELIMITER_SIGNATURE);
+
+        // Compressed BlockAck acknowledging only bit 0 retires first frame and
+        // retries second via send_mpdu_with_crypto with FC Retry bit set.
+        let pre_retry_sent = sink.sent_frames;
+        let mut ba = [0u8; 28];
+        ba[0] = 0x94; // Control | BlockAck
+        ba[4..10].copy_from_slice(&sta_mac);
+        ba[10..16].copy_from_slice(&bssid);
+        ba[16..18].copy_from_slice(&0x0004u16.to_le_bytes()); // Compressed BA, TID 0
+        ba[18..20].copy_from_slice(&(start_seq << 4).to_le_bytes());
+        ba[20..28].copy_from_slice(&0b01u64.to_le_bytes());
+        fsm.handle_rx_mpdu(&ba, -45, 230, &mut sink, |_| {})
+            .expect("handle compressed BlockAck");
+        assert_eq!(fsm.tx_ba().pending_count(), 1);
+        assert_eq!(sink.sent_frames, pre_retry_sent + 1);
+        assert_eq!(sink.last_crypto, Some(fsm.data_tx_crypto()));
+        assert_ne!(sink.last_mpdu[1] & 0x08, 0);
+
+        // Incoming DELBA (initiator = false) tears down TX BA session.
+        let mut delba = [0u8; 32];
+        let delba_len =
+            build_delba(&mut delba, sta_mac, bssid, bssid, 0, false, 39, 2).expect("build DELBA");
+        fsm.handle_rx_mpdu(&delba[..delba_len], -45, 240, &mut sink, |_| {})
+            .expect("handle DELBA");
+        assert!(!fsm.tx_ba().is_active());
+        assert!(!fsm.can_tx_ampdu(0));
+        assert_eq!(fsm.queue_eth_for_ampdu(&eth, 250, &mut sink), Ok(false));
+
+        // Outgoing DELBA helper emits initiator=true and clears active session.
+        fsm.tx_ba_mut().activate(0, 30, 2);
+        fsm.send_delba_tx_ba(37, &mut sink, 260)
+            .expect("send DELBA");
+        assert!(!fsm.tx_ba().is_active());
+        let (d_tid, d_init, d_reason) =
+            parse_delba_body(&sink.last_mpdu[24..sink.last_len]).expect("parse outgoing DELBA");
+        assert_eq!((d_tid, d_init, d_reason), (0, true, 37));
     }
 }

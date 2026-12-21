@@ -2523,6 +2523,83 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         self.tx.get_ref().sta.hw_ccmp_tx()
     }
 
+    /// Enables or disables opt-in A-MPDU TX aggregation for STA data frames.
+    ///
+    /// Defaults to `false` until Classic ESP32 A-MPDU TX silicon behavior is
+    /// certified ([`crate::ampdu_tx::AMPDU_TX_HW_CERTIFIED`]).
+    pub fn set_ampdu_tx_enabled(&mut self, enabled: bool) {
+        self.tx.get_mut().sta.set_ampdu_tx_enabled(enabled);
+    }
+
+    /// Returns `true` when opt-in A-MPDU TX aggregation is enabled.
+    #[must_use]
+    pub fn ampdu_tx_enabled(&self) -> bool {
+        self.tx.get_ref().sta.ampdu_tx_enabled()
+    }
+
+    /// Assembles pending TX BlockAck MPDUs into `ampdu_slot` and submits them
+    /// on hardware TX `slot` when opt-in A-MPDU TX is enabled and eligible.
+    ///
+    /// Returns `Ok(0)` when no frames are pending (or A-MPDU TX falls back to
+    /// single-MPDU TX). Otherwise returns `Ok(subframe_count)`.
+    ///
+    /// # Safety
+    ///
+    /// `ampdu_slot` must remain pinned in internal DMA-capable SRAM
+    /// (`0x3FFA_E000..=0x3FFF_FFFF` on Xtensa) until hardware TX DMA completes
+    /// or is aborted and drained.
+    // JUSTIFICATION: Hardware A-MPDU TX DMA requires a caller-pinned internal
+    // SRAM descriptor/buffer slot outside the default `WifiDmaBuffers`.
+    pub unsafe fn submit_ampdu_burst(
+        &mut self,
+        slot: crate::regs::HwTxSlot,
+        ampdu_slot: &mut crate::ampdu_tx::AmpduTxSlot,
+        dur_us: u16,
+    ) -> Result<usize, DriverError> {
+        let tx = self.tx.get_mut();
+        if !tx.initialized {
+            return Err(DriverError::NotInitialized);
+        }
+        if !tx.sta.ampdu_tx_enabled() || !tx.sta.tx_ba().is_active() {
+            return Ok(0);
+        }
+        let rate = tx.sta.current_data_rate();
+        if !rate.is_ht() {
+            return Ok(0);
+        }
+        let (ampdu_len, subframe_cnt) = match tx.sta.tx_ba().build_ampdu_into_slot(ampdu_slot) {
+            Ok(v) => v,
+            Err(_) => return Ok(0),
+        };
+        if subframe_cnt == 0 || ampdu_len == 0 {
+            return Ok(0);
+        }
+        // JUSTIFICATION: Caller guarantees `ampdu_slot` stays pinned in
+        // internal SRAM while hardware TX DMA is in flight.
+        // SAFETY: Caller upheld the `submit_ampdu_burst` safety contract.
+        let desc_addr =
+            unsafe { ampdu_slot.tx_prepare_in_place(ampdu_len) }.map_err(DriverError::Ring)?;
+        let tx_crypto = tx.sta.data_tx_crypto();
+        if let Err(err) = tx.lmac.submit_ampdu_slot(
+            slot,
+            desc_addr,
+            ampdu_len,
+            rate,
+            dur_us,
+            tx_crypto,
+            crate::lmac_mmio::VifId::Sta,
+        ) {
+            // JUSTIFICATION: `submit_ampdu_slot` failed before triggering TX DMA,
+            // so hardware does not own `ampdu_slot`.
+            // SAFETY: Hardware TX DMA was not started for this descriptor.
+            unsafe {
+                ampdu_slot.mark_completed();
+            }
+            return Err(DriverError::Lmac(err));
+        }
+        Ok(subframe_cnt)
+    }
+
     /// Sets the Wi-Fi TX power in quarter-dBm units (`0.25 dBm` per step).
     pub fn set_tx_power_qdbm(&mut self, qdbm: i8) {
         crate::phy_bridge::set_tx_power_qdbm(qdbm);

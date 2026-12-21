@@ -2848,8 +2848,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     }
 
     /// Programs TX DMA/PLCP registers for an 802.11n A-MPDU burst on `slot`,
-    /// setting `TX_HTSIG1_AGGREGATION` (`1 << 27` in `TX_HTSIG1_REG`) and
-    /// triggering hardware transmission.
+    /// setting `TX_HTSIG1_AGGREGATION` (`1 << 27` in `TX_HTSIG1_REG`,
+    /// `0x3FF7_4260`) and triggering hardware transmission.
+    ///
+    /// Caps `ampdu_len` at [`crate::ampdu_tx::AMPDU_MAX_DMA_PAYLOAD`] (`4088` B)
+    /// so `ampdu_len + 4` (trailing FCS) fits within `MAX_DMA_BUF_LEN` (`0xFFC`).
+    /// See [`crate::ampdu_tx::AMPDU_TX_HW_CERTIFIED`] for the silicon checks
+    /// still required before enabling A-MPDU TX by default.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_ampdu_slot(
         &mut self,
@@ -2888,7 +2893,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         if !C::is_esp32_classic() {
             return Err(LmacError::InvalidParam);
         }
-        let max_len = if is_ampdu { 4091 } else { 1600 };
+        let max_len = if is_ampdu {
+            crate::ampdu_tx::AMPDU_MAX_DMA_PAYLOAD
+        } else {
+            1600
+        };
         ensure_lmac(
             mpdu_len > 0 && mpdu_len <= max_len,
             LmacError::InvalidPayloadLength,
@@ -3546,6 +3555,56 @@ mod tests {
             hal.bus().read_reg(regs::TX_HTSIG1_REG) & regs::TX_HTSIG1_SHORT_GI,
             0
         );
+    }
+
+    #[test]
+    fn test_submit_ampdu_slot_bounds_and_htsig_aggregation() {
+        let mut mock = MockWifiMmioBus::new();
+        mock.auto_tx_done = true;
+        let mut hal = LmacHal::new(mock);
+
+        // Non-HT rates must be rejected.
+        assert_eq!(
+            hal.submit_ampdu_slot(
+                regs::HwTxSlot::AcBe,
+                0x3FFE_1000,
+                256,
+                WifiPhyRate::Rate6m,
+                40,
+                TxCrypto::None,
+                VifId::Sta,
+            ),
+            Err(LmacError::InvalidParam)
+        );
+        // Payloads above AMPDU_MAX_DMA_PAYLOAD (4088 B) must be rejected so +4 FCS <= 0xFFC.
+        assert_eq!(
+            hal.submit_ampdu_slot(
+                regs::HwTxSlot::AcBe,
+                0x3FFE_1000,
+                crate::ampdu_tx::AMPDU_MAX_DMA_PAYLOAD + 1,
+                WifiPhyRate::Mcs7Lgi,
+                200,
+                TxCrypto::None,
+                VifId::Sta,
+            ),
+            Err(LmacError::InvalidPayloadLength)
+        );
+        // Exact maximum payload (4088 B) succeeds and asserts TX_HTSIG1_AGGREGATION.
+        hal.submit_ampdu_slot(
+            regs::HwTxSlot::AcBe,
+            0x3FFE_1000,
+            crate::ampdu_tx::AMPDU_MAX_DMA_PAYLOAD,
+            WifiPhyRate::Mcs7Lgi,
+            200,
+            TxCrypto::None,
+            VifId::Sta,
+        )
+        .expect("4088 B A-MPDU submit");
+        let htsig1 = hal
+            .bus()
+            .read_reg(regs::tx_htsig1_reg(regs::HwTxSlot::AcBe));
+        assert_ne!(htsig1 & regs::TX_HTSIG1_AGGREGATION, 0);
+        assert_eq!((htsig1 >> 8) & 0xFFFF, 4092);
     }
 
     #[test]

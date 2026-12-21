@@ -6,6 +6,36 @@ pub const AMPDU_DELIMITER_SIGNATURE: u8 = 0x4E;
 /// Maximum MPDU size supported in a TX BlockAck window slot.
 pub const TX_BA_MAX_MPDU: usize = 1600;
 
+/// Maximum A-MPDU burst payload length fitting in a single Classic ESP32
+/// `lldesc_t` DMA descriptor (`MAX_DMA_BUF_LEN - 4` FCS = `4092 - 4 = 4088` B).
+pub const AMPDU_MAX_DMA_PAYLOAD: usize = crate::dma_ring::MAX_DMA_BUF_LEN - 4;
+
+/// Whether Classic ESP32 A-MPDU TX hardware submission is certified on silicon.
+///
+/// Remains `false` (default-off behind `ampdu_tx_enabled`) until these
+/// hardware behaviors are confirmed on 172.22.1.55 / `libpp.a`:
+/// 1. Per-subframe FCS vs single trailing FCS when `TX_HTSIG1_AGGREGATION`
+///    (`1 << 27` in `TX_HTSIG1_REG`, `0x3FF7_4260`) is asserted.
+/// 2. `TX_PLCP1_REG[11:0]` (`0x3FF7_4258`) aggregate PSDU length vs first
+///    subframe length during A-MPDU TX.
+/// 3. Single-descriptor `0xFFC` (4092 B) vs chained `SOSF_BIT` scatter-gather
+///    acceptance by Classic ESP32 Wi-Fi TX DMA.
+/// 4. Compressed `BlockAck` RX timing against `TX_PLCP0_WAIT_ACK`, `TX_DONE`,
+///    and `TX_ERR` status latches.
+/// 5. HT Capabilities IE advertisement in Association Request (`frames_80211.rs`)
+///    so APs accept `ADDBA Request`.
+pub const AMPDU_TX_HW_CERTIFIED: bool = false;
+
+/// Opt-in 4-byte-aligned single-descriptor A-MPDU TX DMA slot (`4092` B buffer
+/// = `4088` B payload + `4` B trailing FCS, matching `MAX_DMA_BUF_LEN = 0xFFC`).
+///
+/// Not embedded in [`crate::dma_ring::WifiDmaBuffers`] so default firmware DRAM
+/// overhead stays `0` B until A-MPDU TX is enabled and silicon-certified.
+/// Callers on Xtensa must place this slot in internal DMA-capable SRAM
+/// (`0x3FFA_E000..=0x3FFF_FFFF`), because `TxBaSession` lives in PSRAM when
+/// `WifiController` is PSRAM-backed and cannot be DMA-chained directly.
+pub type AmpduTxSlot = crate::dma_ring::WifiTxSlot<{ crate::dma_ring::MAX_DMA_BUF_LEN }>;
+
 /// Errors returned by [`TxBaSession`] and A-MPDU aggregation helpers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AmpduTxError {
@@ -355,6 +385,100 @@ impl<const WIN: usize> TxBaSession<WIN> {
         Ok((pos, count))
     }
 
+    /// Assembles a contiguous prefix of queued MPDUs starting at `win_start`
+    /// that fits inside `out`, returning `(total_bytes, subframe_count)`.
+    ///
+    /// Stops at the first subframe that would exceed `out.len()` so remaining
+    /// MPDUs stay queued for the next burst without introducing sequence gaps.
+    /// Returns [`AmpduTxError::BufferTooSmall`] if the first queued subframe
+    /// does not fit in `out`.
+    pub fn build_ampdu_fitting(&self, out: &mut [u8]) -> Result<(usize, usize), AmpduTxError> {
+        let () = Self::ASSERT_VALID_WIN;
+        if !self.active {
+            return Err(AmpduTxError::SessionInactive);
+        }
+        let mut pos = 0usize;
+        let mut count = 0usize;
+        for step in 0..u16::from(self.win_size) {
+            let seq = (self.win_start.wrapping_add(step)) & 0x0FFF;
+            let slot_idx = (seq as usize) % WIN;
+            let frame = &self.slots[slot_idx];
+            if frame.occupied {
+                if frame.seq != seq {
+                    continue;
+                }
+                let mpdu_len = frame.len as usize;
+                let subframe_len = ampdu_subframe_padded_len_checked(mpdu_len)
+                    .ok_or(AmpduTxError::MpduTooLarge)?;
+                if pos.saturating_add(subframe_len) > out.len() {
+                    if count == 0 {
+                        return Err(AmpduTxError::BufferTooSmall);
+                    }
+                    break;
+                }
+                let delim =
+                    try_build_ampdu_delimiter(mpdu_len).ok_or(AmpduTxError::MpduTooLarge)?;
+                out[pos..pos + 4].copy_from_slice(&delim);
+                out[pos + 4..pos + 4 + mpdu_len].copy_from_slice(&frame.data[..mpdu_len]);
+                for pad in &mut out[pos + 4 + mpdu_len..pos + subframe_len] {
+                    *pad = 0;
+                }
+                pos += subframe_len;
+                count += 1;
+            }
+        }
+        Ok((pos, count))
+    }
+
+    /// Assembles a contiguous prefix of queued MPDUs into an idle
+    /// [`AmpduTxSlot`], capped at [`AMPDU_MAX_DMA_PAYLOAD`] (`4088` B) to
+    /// reserve 4 trailing bytes for hardware FCS within `MAX_DMA_BUF_LEN`.
+    pub fn build_ampdu_into_slot(
+        &self,
+        slot: &mut AmpduTxSlot,
+    ) -> Result<(usize, usize), AmpduTxError> {
+        let buf = slot
+            .buffer_mut_slice()
+            .ok_or(AmpduTxError::BufferTooSmall)?;
+        let cap = buf.len().min(AMPDU_MAX_DMA_PAYLOAD);
+        self.build_ampdu_fitting(&mut buf[..cap])
+    }
+
+    /// Returns `true` if `seq` falls inside the active TX BA window and its
+    /// target slot is currently unoccupied.
+    #[must_use]
+    pub fn has_space_for(&self, seq: u16) -> bool {
+        let () = Self::ASSERT_VALID_WIN;
+        if !self.active {
+            return false;
+        }
+        let seq12 = seq & 0x0FFF;
+        let offset = (seq12.wrapping_sub(self.win_start)) & 0x0FFF;
+        if offset >= u16::from(self.win_size) {
+            return false;
+        }
+        !self.slots[(seq12 as usize) % WIN].occupied
+    }
+
+    /// Returns a 64-bit bitmap of currently occupied (unacknowledged) frames
+    /// relative to [`Self::win_start`].
+    #[must_use]
+    pub fn pending_bitmap(&self) -> u64 {
+        let () = Self::ASSERT_VALID_WIN;
+        if !self.active {
+            return 0;
+        }
+        let mut bitmap = 0u64;
+        for step in 0..u16::from(self.win_size) {
+            let seq = (self.win_start.wrapping_add(step)) & 0x0FFF;
+            let frame = &self.slots[(seq as usize) % WIN];
+            if frame.occupied && frame.seq == seq {
+                bitmap |= 1u64 << step;
+            }
+        }
+        bitmap
+    }
+
     /// Processes a received compressed `BlockAck` bitmap starting at `start_seq`.
     ///
     /// Frames behind `start_seq` or acknowledged in `bitmap` are retired from
@@ -591,5 +715,65 @@ mod tests {
         let sat = build_ampdu_delimiter(4096);
         let decoded = (u16::from_le_bytes([sat[0], sat[1]]) >> 4) & 0x0FFF;
         assert_eq!(decoded, 0x0FFF);
+    }
+
+    #[test]
+    fn test_ampdu_tx_slot_alignment_bounds_and_fitting_aggregation() {
+        const {
+            assert!(AMPDU_MAX_DMA_PAYLOAD == 4088);
+            assert!(core::mem::align_of::<AmpduTxSlot>() == 4);
+            assert!(!AMPDU_TX_HW_CERTIFIED);
+        }
+
+        let mut slot = AmpduTxSlot::new();
+        assert_eq!(slot.desc_addr() & 0x3, 0);
+
+        let mut session = TxBaSession::<8>::new();
+        session.activate(0, 100, 8);
+        // 4 x 1200 B MPDUs = 4 x 1204 = 4816 B > 4088 B -> only first 3 (3612 B) fit.
+        let mpdu = [0x88u8; 1200];
+        for seq in 100u16..104 {
+            assert!(session.has_space_for(seq));
+            session.queue_frame(seq, &mpdu).expect("queue 1200B");
+        }
+        assert_eq!(session.pending_bitmap(), 0b1111);
+
+        let (burst_len, burst_cnt) = session
+            .build_ampdu_into_slot(&mut slot)
+            .expect("fit prefix into AmpduTxSlot");
+        assert_eq!(burst_cnt, 3);
+        assert_eq!(burst_len, 3 * 1204);
+        assert!(burst_len <= AMPDU_MAX_DMA_PAYLOAD);
+
+        // Verify 4-byte delimiter alignment and signature on each packed subframe.
+        let buf = slot.try_buffer_slice().expect("sw owned slot");
+        for i in 0..3 {
+            let off = i * 1204;
+            assert_eq!(buf[off + 3], AMPDU_DELIMITER_SIGNATURE);
+            assert_eq!(buf[off + 2], ampdu_delimiter_crc8([buf[off], buf[off + 1]]));
+        }
+
+        // First frame alone larger than tiny output buffer must fail with BufferTooSmall.
+        let mut tiny = [0u8; 64];
+        assert_eq!(
+            session.build_ampdu_fitting(&mut tiny),
+            Err(AmpduTxError::BufferTooSmall)
+        );
+
+        // Retiring the first 3 frames advances win_start to 103 and leaves seq 103 pending.
+        let acked = session.process_block_ack(100, 0b0111);
+        assert_eq!(acked, 3);
+        assert_eq!(session.win_start(), 103);
+        assert_eq!(session.pending_bitmap(), 0b1);
+
+        // DELBA/stop clears active flag and pending bitmap.
+        session.stop();
+        assert!(!session.is_active());
+        assert_eq!(session.pending_bitmap(), 0);
+        assert!(!session.has_space_for(103));
+        assert_eq!(
+            session.build_ampdu_into_slot(&mut slot),
+            Err(AmpduTxError::SessionInactive)
+        );
     }
 }
