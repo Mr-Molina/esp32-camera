@@ -2170,6 +2170,41 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage + 'static>
     }
 }
 
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> Esp32StaWifiDriver<C, B, D> {
+    /// Drains raw MPDUs queued by [`crate::irq::wifi_mac_hard_isr`] through the
+    /// underlying [`crate::controller::WifiController`] without touching
+    /// `rx_ring`.
+    pub fn poll_with_isr_rx<const N: usize>(
+        &mut self,
+        now_ms: u64,
+        isr_rx: &crate::irq::IsrRawRxQueue<N>,
+        spill: Option<&dyn ExternalRxSpillQueue>,
+    ) -> Result<(), DriverError> {
+        self.controller.poll_with_isr_rx(now_ms, isr_rx, spill)
+    }
+
+    /// Marks whether [`crate::irq::wifi_mac_hard_isr`] exclusively owns the
+    /// driver's `rx_ring`.
+    pub fn set_isr_rx_owned(&mut self, owned: bool) {
+        self.controller.set_isr_rx_owned(owned);
+    }
+
+    /// Returns `true` when [`crate::irq::wifi_mac_hard_isr`] exclusively owns
+    /// the driver's `rx_ring`.
+    #[must_use]
+    pub fn is_isr_rx_owned(&self) -> bool {
+        self.controller.is_isr_rx_owned()
+    }
+
+    /// Returns the raw pointer to the driver's [`WifiRxRing`](crate::dma_ring::WifiRxRing)
+    /// for [`WifiIsrContext`](crate::irq::WifiIsrContext) registration without
+    /// creating an aliasing `&mut` reference.
+    #[must_use]
+    pub fn rx_ring_raw_ptr(&mut self) -> *mut crate::dma_ring::WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
+        self.controller.rx_ring_raw_ptr()
+    }
+}
+
 impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> core::ops::Deref
     for Esp32StaWifiDriver<C, B, D>
 {
@@ -6237,6 +6272,76 @@ mod tests {
         );
 
         drv.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn esp32_sta_wifi_driver_isr_rx_methods_drain_queue_8() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let src_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+
+        // SAFETY: Test stays pinned inside `drv` and does not move it.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        assert!(!drv_mut.is_isr_rx_owned());
+        drv_mut.set_isr_rx_owned(true);
+        assert!(drv_mut.is_isr_rx_owned());
+
+        let raw_queue = std::boxed::Box::new(crate::irq::IsrRawRxQueue::<8>::new());
+        let mut mpdu = [0u8; 40];
+        mpdu[0] = 0x08;
+        mpdu[1] = 0x02;
+        mpdu[4..10].copy_from_slice(&sta_mac);
+        mpdu[10..16].copy_from_slice(&bssid);
+        mpdu[16..22].copy_from_slice(&src_mac);
+        mpdu[24..30].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        mpdu[30..32].copy_from_slice(&[0x08, 0x00]);
+
+        for seq in 0u8..7 {
+            let rx_ring = drv_mut.rx_ring_raw_ptr();
+            // SAFETY: ISR is not running concurrently in this single-threaded test.
+            let ring_idx = unsafe { (*rx_ring).head_index() };
+            mpdu[22] = seq;
+            sim_hw_rx_slot(drv_mut, ring_idx, 40, 0, 44, 40, &mpdu);
+            drv_mut
+                .lmac_mut()
+                .bus_mut()
+                .write_reg(crate::regs::INT_STATUS_REG, crate::regs::INT_RX_MASK);
+            let isr_bus: &dyn crate::irq::IsrMmioBus = drv_mut.lmac().bus();
+            // SAFETY: `rx_ring`, `raw_queue`, and `isr_bus` remain valid for the ISR call.
+            let mut isr_ctx = unsafe {
+                crate::irq::WifiIsrContext::new(rx_ring, Some(&*raw_queue), Some(isr_bus))
+            };
+            // SAFETY: `isr_ctx` pointers remain valid for the duration of the ISR call.
+            unsafe {
+                crate::irq::wifi_mac_hard_isr(&mut isr_ctx);
+            }
+        }
+
+        assert_eq!(raw_queue.len(), 7);
+        drv_mut
+            .poll_with_isr_rx(200, &raw_queue, None)
+            .expect("poll_with_isr_rx with N=8");
+        assert!(raw_queue.is_empty());
+        assert_eq!(drv_mut.take_rx_diag_snapshot().0, 7);
+
+        drv_mut.set_isr_rx_owned(false);
+        assert!(!drv_mut.is_isr_rx_owned());
+        drv_mut.shutdown();
         crate::phy_bridge::host_mock_reset();
     }
 }

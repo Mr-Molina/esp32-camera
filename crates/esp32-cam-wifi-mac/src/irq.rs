@@ -41,16 +41,100 @@ const MAX_WAKER_SPIN: u32 = 64;
 /// ISRs defer [`Waker::wake`] instead of calling flash-resident vtables/code.
 static FLASH_CACHE_DISABLED: AtomicBool = AtomicBool::new(false);
 
+/// Nesting depth of active [`FlashCacheDisabledGuard`] instances.
+static FLASH_CACHE_DISABLE_DEPTH: AtomicU32 = AtomicU32::new(0);
+
 /// Marks whether SPI flash cache is currently disabled.
 ///
 /// While `true`, [`AtomicWakerSlot::wake`] records a DRAM deferred-wake flag
 /// instead of invoking `Waker::wake()` from `.iram1.text`. Callers must either
 /// mask the Wi-Fi MAC interrupt during flash operations or bracket the critical
-/// section with `set_flash_cache_disabled(true)` / `set_flash_cache_disabled(false)`
-/// followed by [`WifiIrqNotify::drain_deferred_wakes`].
+/// section with [`FlashCacheDisabledGuard::enter`] (or paired
+/// `set_flash_cache_disabled(true)` / `set_flash_cache_disabled(false)` calls
+/// followed by [`WifiIrqNotify::drain_deferred_wakes`]).
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 pub fn set_flash_cache_disabled(disabled: bool) {
     FLASH_CACHE_DISABLED.store(disabled, Ordering::Release);
+}
+
+/// Returns whether SPI flash cache is currently marked disabled.
+#[inline]
+#[must_use]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+pub fn is_flash_cache_disabled() -> bool {
+    FLASH_CACHE_DISABLED.load(Ordering::Acquire)
+}
+
+/// RAII guard that marks SPI flash cache disabled for the scope duration and
+/// drains deferred Wi-Fi IRQ wakes when the outermost guard drops.
+///
+/// Nesting-safe via [`FLASH_CACHE_DISABLE_DEPTH`]: nested guards increment the
+/// depth without clearing `FLASH_CACHE_DISABLED` early when an inner guard
+/// drops.
+///
+/// Callers must only drop the outermost guard after hardware SPI flash cache
+/// has been re-enabled, because [`WifiIrqNotify::drain_deferred_wakes`] may
+/// invoke flash-resident [`Waker`] vtables.
+#[must_use = "FlashCacheDisabledGuard re-enables wakers and drains deferred wakes on drop"]
+pub struct FlashCacheDisabledGuard {
+    active: bool,
+}
+
+impl FlashCacheDisabledGuard {
+    /// Marks SPI flash cache disabled and returns an RAII guard that restores
+    /// normal waking and drains deferred wakes when the outermost guard drops.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn enter() -> Self {
+        let mut prev = FLASH_CACHE_DISABLE_DEPTH.load(Ordering::Acquire);
+        loop {
+            let Some(next) = prev.checked_add(1) else {
+                set_flash_cache_disabled(true);
+                return Self { active: false };
+            };
+            match FLASH_CACHE_DISABLE_DEPTH.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if prev == 0 {
+                        set_flash_cache_disabled(true);
+                    }
+                    return Self { active: true };
+                }
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+}
+
+impl Drop for FlashCacheDisabledGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut cur = FLASH_CACHE_DISABLE_DEPTH.load(Ordering::Acquire);
+        let transitioned_to_zero = loop {
+            if cur == 0 {
+                break false;
+            }
+            let next = cur - 1;
+            match FLASH_CACHE_DISABLE_DEPTH.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next == 0,
+                Err(observed) => cur = observed,
+            }
+        };
+        if transitioned_to_zero {
+            set_flash_cache_disabled(false);
+            WIFI_IRQ_NOTIFY.drain_deferred_wakes();
+        }
+    }
 }
 
 /// Global Wi-Fi MAC IRQ notification state shared between [`on_wifi_mac_isr`]
@@ -1379,6 +1463,7 @@ mod tests {
             {
                 core::hint::spin_loop();
             }
+            FLASH_CACHE_DISABLE_DEPTH.store(0, Ordering::Release);
             set_flash_cache_disabled(false);
             Self
         }
@@ -1386,6 +1471,7 @@ mod tests {
 
     impl Drop for FlashCacheTestGuard {
         fn drop(&mut self) {
+            FLASH_CACHE_DISABLE_DEPTH.store(0, Ordering::Release);
             set_flash_cache_disabled(false);
             WIFI_IRQ_NOTIFY.reset();
             FLASH_CACHE_TEST_LOCK.store(false, Ordering::Release);
@@ -2139,5 +2225,56 @@ mod tests {
         }
         assert!(raw_queue.is_empty());
         WIFI_IRQ_NOTIFY.reset();
+    }
+
+    #[test]
+    fn test_flash_cache_disabled_guard_brackets_and_drains_deferred_wakes() {
+        let _lock = FlashCacheTestGuard::acquire();
+        let global_wakes = AtomicUsize::new(0);
+        let vif_rx_wakes = AtomicUsize::new(0);
+        let global_waker = make_test_waker(&global_wakes);
+        let vif_rx_waker = make_test_waker(&vif_rx_wakes);
+
+        WIFI_IRQ_NOTIFY.register_waker(&global_waker);
+        WIFI_IRQ_NOTIFY.register_vif_rx_waker(VifId::Sta, &vif_rx_waker);
+        assert!(!is_flash_cache_disabled());
+
+        {
+            let _guard = FlashCacheDisabledGuard::enter();
+            assert!(is_flash_cache_disabled());
+            WIFI_IRQ_NOTIFY.wake();
+            WIFI_IRQ_NOTIFY.wake_vif_rx(VifId::Sta);
+            assert_eq!(global_wakes.load(Ordering::SeqCst), 0);
+            assert_eq!(vif_rx_wakes.load(Ordering::SeqCst), 0);
+        }
+
+        assert!(!is_flash_cache_disabled());
+        assert_eq!(global_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(vif_rx_wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_flash_cache_disabled_guard_nesting_only_drains_on_outer_drop() {
+        let _lock = FlashCacheTestGuard::acquire();
+        let wakes = AtomicUsize::new(0);
+        let waker = make_test_waker(&wakes);
+        WIFI_IRQ_NOTIFY.register_waker(&waker);
+
+        let outer = FlashCacheDisabledGuard::enter();
+        assert!(is_flash_cache_disabled());
+        {
+            let _inner = FlashCacheDisabledGuard::enter();
+            assert!(is_flash_cache_disabled());
+            WIFI_IRQ_NOTIFY.wake();
+            assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        }
+
+        // Inner drop must keep flash cache marked disabled and defer draining.
+        assert!(is_flash_cache_disabled());
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        drop(outer);
+        assert!(!is_flash_cache_disabled());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
     }
 }

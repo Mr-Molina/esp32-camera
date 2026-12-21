@@ -1418,6 +1418,7 @@ impl klipper_cam_fw::OtaFlashStorage for EspFlashAdapter<'_> {
         buf: &mut [u8],
     ) -> Result<(), klipper_cam_fw::OtaError> {
         klipper_cam_fw::Core1PauseGuard::with_core1_paused(&XtensaCore1Park, || {
+            let _cache_guard = esp32_cam_wifi_mac::irq::FlashCacheDisabledGuard::enter();
             if !ensure_spi1_flash_cs0_only() {
                 OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
                 return Err(klipper_cam_fw::OtaError::FlashWriteError);
@@ -1441,6 +1442,7 @@ impl klipper_cam_fw::OtaFlashStorage for EspFlashAdapter<'_> {
     fn erase_range(&mut self, from: u32, to: u32) -> Result<(), klipper_cam_fw::OtaError> {
         const ERASE_CHUNK_BYTES: u32 = 64 * 1024;
         klipper_cam_fw::Core1PauseGuard::with_core1_paused(&XtensaCore1Park, || {
+            let _cache_guard = esp32_cam_wifi_mac::irq::FlashCacheDisabledGuard::enter();
             let mut cur = from;
             while cur < to {
                 if !ensure_spi1_flash_cs0_only() {
@@ -1462,6 +1464,7 @@ impl klipper_cam_fw::OtaFlashStorage for EspFlashAdapter<'_> {
 
     fn write_aligned(&mut self, offset: u32, data: &[u8]) -> Result<(), klipper_cam_fw::OtaError> {
         klipper_cam_fw::Core1PauseGuard::with_core1_paused(&XtensaCore1Park, || {
+            let _cache_guard = esp32_cam_wifi_mac::irq::FlashCacheDisabledGuard::enter();
             if !ensure_spi1_flash_cs0_only() {
                 OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
                 return Err(klipper_cam_fw::OtaError::FlashWriteError);
@@ -4081,6 +4084,146 @@ const _: fn() = || {
 
 #[cfg(target_arch = "xtensa")]
 static WIFI_DMA_SLOT: WifiDmaSlot = WifiDmaSlot::new();
+
+/// Opt-in `ETS_WIFI_MAC_INTR_SOURCE` (`esp_hal::peripherals::Interrupt::WIFI_MAC`,
+/// source `0`) interrupt binding for [`esp32_cam_wifi_mac::irq::wifi_mac_hard_isr`].
+///
+/// Reuses `esp_hal::interrupt::bind_handler` / `disable` (which manage
+/// `__INTERRUPTS[0]` and `INTERRUPT_CORE0::core_0_intr_map(0)` with zero raw
+/// MMIO addresses). **Not called in default boot.** Enabling this vector on
+/// hardware requires silicon certification first:
+/// 1. Verify every symbol reachable from `wifi_mac_hard_isr` lives in
+///    `.iram1.text` / DRAM with zero flash-cache misses during SPI flash ops.
+/// 2. Switch the Core 0 loop from `net_device.poll(...)` to
+///    `net_device.poll_with_isr_rx(now_ms, wifi_mac_isr_opt_in::raw_rx_queue(), None)`
+///    while `driver.is_isr_rx_owned()` is `true`.
+/// 3. Verify `Priority::Priority1` routing for `Interrupt::WIFI_MAC` does not
+///    conflict with `libphy.a` and that `INT_HANDLED_MASK` clears all asserted
+///    MAC interrupt bits without storming on live AP traffic.
+/// 4. Measure live internal DRAM headroom with `WIFI_ISR_RAW_RX_QUEUE` linked
+///    (`+13,000 B` for `IsrRawRxQueue<8>`).
+#[cfg(target_arch = "xtensa")]
+#[allow(dead_code)]
+mod wifi_mac_isr_opt_in {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use esp32_cam_wifi_mac::irq::{wifi_mac_hard_isr, IsrRawRxQueue, WifiIsrContext};
+    use esp32_cam_wifi_mac::Esp32StaWifiDriver;
+    use esp_hal::interrupt::{bind_handler, disable, InterruptHandler, Priority};
+    use esp_hal::peripherals::Interrupt;
+    use esp_hal::system::Cpu;
+
+    /// `IsrRawRxQueue<8>` (`7` usable MPDUs, `13,000 B` on 32-bit ESP32).
+    static WIFI_ISR_RAW_RX_QUEUE: IsrRawRxQueue<8> = IsrRawRxQueue::new();
+
+    struct WifiIsrContextCell {
+        ready: AtomicBool,
+        ctx: UnsafeCell<Option<WifiIsrContext>>,
+    }
+
+    // JUSTIFICATION: Share the singleton `WifiIsrContext` between Core 0 setup
+    // and the Core 0 `Interrupt::WIFI_MAC` ISR trampoline.
+    // SAFETY:
+    // 1. Preconditions: Only Core 0 installs/uninstalls and services `WIFI_MAC`.
+    // 2. Alignment & Layout: `Option<WifiIsrContext>` is naturally aligned in `.bss`.
+    // 3. Provenance & Lifetime: Static storage lives for `'static`.
+    // 4. Aliasing: `install`/`uninstall` disable `Interrupt::WIFI_MAC` and mask
+    //    local interrupts (`rsil 15`) while mutating `ctx`; the ISR only reads
+    //    and invokes `wifi_mac_hard_isr` when `ready` is `true`.
+    // 5. Synchronization: `Release` store on `ready` pairs with `Acquire` load.
+    // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
+    unsafe impl Sync for WifiIsrContextCell {}
+
+    static WIFI_ISR_CTX: WifiIsrContextCell = WifiIsrContextCell {
+        ready: AtomicBool::new(false),
+        ctx: UnsafeCell::new(None),
+    };
+
+    /// Returns a shared reference to the static [`IsrRawRxQueue<8>`] drained by
+    /// `Esp32StaWifiDriver::poll_with_isr_rx`.
+    pub fn raw_rx_queue() -> &'static IsrRawRxQueue<8> {
+        &WIFI_ISR_RAW_RX_QUEUE
+    }
+
+    #[esp_hal::ram]
+    extern "C" fn wifi_mac_isr_trampoline() {
+        if !WIFI_ISR_CTX.ready.load(Ordering::Acquire) {
+            return;
+        }
+        // JUSTIFICATION: Invoke IRAM-resident `wifi_mac_hard_isr` with the
+        // initialized Core 0 `WifiIsrContext`.
+        // SAFETY: `WIFI_ISR_CTX.ready` is `true` only after `install` populated
+        // `ctx` with `'static` `rx_ring` and `WIFI_ISR_RAW_RX_QUEUE` pointers;
+        // `uninstall` disables `Interrupt::WIFI_MAC` before clearing `ctx`.
+        unsafe {
+            if let Some(ctx) = (*WIFI_ISR_CTX.ctx.get()).as_mut() {
+                wifi_mac_hard_isr(ctx);
+            }
+        }
+    }
+
+    /// Binds `Interrupt::WIFI_MAC` to `wifi_mac_hard_isr` on `Cpu::ProCpu` and
+    /// transfers `rx_ring` ownership to the ISR.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `driver` remains pinned and unmoved for `'static`
+    /// and that the Core 0 loop switches to `poll_with_isr_rx` while armed.
+    pub unsafe fn install(driver: &mut Esp32StaWifiDriver) -> Result<(), &'static str> {
+        if Cpu::current() != Cpu::ProCpu {
+            return Err("wifi mac isr must install on Core 0");
+        }
+        disable(Cpu::ProCpu, Interrupt::WIFI_MAC);
+        let rx_ring_ptr = driver.rx_ring_raw_ptr();
+        if rx_ring_ptr.is_null() {
+            return Err("rx_ring pointer is null");
+        }
+        // JUSTIFICATION: Mask local interrupts while installing the singleton
+        // `WifiIsrContext` so no Core 0 handler can observe partial state.
+        // SAFETY: `saved_ps` is restored before returning; `rx_ring_ptr` and
+        // `WIFI_ISR_RAW_RX_QUEUE` live for `'static` per caller contract.
+        unsafe {
+            let saved_ps: u32;
+            core::arch::asm!("rsil {0}, 15", out(reg) saved_ps);
+            WIFI_ISR_CTX.ready.store(false, Ordering::Release);
+            *WIFI_ISR_CTX.ctx.get() = Some(WifiIsrContext::new(
+                rx_ring_ptr,
+                Some(&WIFI_ISR_RAW_RX_QUEUE),
+                None,
+            ));
+            driver.set_isr_rx_owned(true);
+            WIFI_ISR_CTX.ready.store(true, Ordering::Release);
+            core::arch::asm!("wsr.ps {0}; rsync", in(reg) saved_ps);
+        }
+        bind_handler(
+            Interrupt::WIFI_MAC,
+            InterruptHandler::new(wifi_mac_isr_trampoline, Priority::Priority1),
+        );
+        Ok(())
+    }
+
+    /// Disables `Interrupt::WIFI_MAC` on `Cpu::ProCpu`, clears the ISR context,
+    /// and returns `rx_ring` ownership to `driver`.
+    pub fn uninstall(driver: &mut Esp32StaWifiDriver) {
+        if Cpu::current() != Cpu::ProCpu {
+            return;
+        }
+        disable(Cpu::ProCpu, Interrupt::WIFI_MAC);
+        // JUSTIFICATION: Mask local interrupts while tearing down the singleton
+        // `WifiIsrContext` and returning `rx_ring` ownership to task context.
+        // SAFETY: `Interrupt::WIFI_MAC` is already disabled on Core 0 and
+        // `saved_ps` is restored before returning.
+        unsafe {
+            let saved_ps: u32;
+            core::arch::asm!("rsil {0}, 15", out(reg) saved_ps);
+            WIFI_ISR_CTX.ready.store(false, Ordering::Release);
+            *WIFI_ISR_CTX.ctx.get() = None;
+            driver.set_isr_rx_owned(false);
+            core::arch::asm!("wsr.ps {0}; rsync", in(reg) saved_ps);
+        }
+    }
+}
 
 #[cfg(target_arch = "xtensa")]
 static WIFI_DRIVER_PSRAM_SLOT: OnceOptionSlot<&'static mut [u8]> = OnceOptionSlot::new();
