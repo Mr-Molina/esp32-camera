@@ -25,7 +25,18 @@ pub const MAX_TX_POLLS: u32 = 1_000_000;
 const MAX_TX_DRAIN_POLLS: u32 = 200;
 
 /// Maximum poll iterations waiting for `RX_CTRL_BIT_RELOAD` to self-clear.
+#[cfg(not(miri))]
 const MAX_RX_RELOAD_POLLS: u32 = 10_000;
+/// Reduced poll bound exclusively under Miri (`cfg(miri)`).
+#[cfg(miri)]
+const MAX_RX_RELOAD_POLLS: u32 = 64;
+
+/// Maximum poll iterations in [`LmacHal::send_raw_80211_frame`].
+#[cfg(not(miri))]
+const RAW_TX_POLL_LIMIT: u32 = 50_000;
+/// Reduced poll bound exclusively under Miri (`cfg(miri)`).
+#[cfg(miri)]
+const RAW_TX_POLL_LIMIT: u32 = 64;
 
 /// Singleton acquisition guard for [`HardwareWifiMmioBus::take`].
 static HW_BUS_TAKEN: AtomicBool = AtomicBool::new(false);
@@ -3196,7 +3207,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         })?;
 
         let dur_us = crate::rate_ctrl::estimate_tx_duration_us(frame.len(), rate);
-        let res = self.submit_and_poll_tx(desc_addr, frame, rate, dur_us, wait_ack, 50_000);
+        let res =
+            self.submit_and_poll_tx(desc_addr, frame, rate, dur_us, wait_ack, RAW_TX_POLL_LIMIT);
         if matches!(res, Err(LmacError::TxDrainFailed)) {
             // Gate MAC clocks and halt DMA before releasing the borrow on
             // `slot` so hardware cannot access a dropped slot after abort failure.
