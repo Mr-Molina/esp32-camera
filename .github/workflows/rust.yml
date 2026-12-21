@@ -87,20 +87,35 @@ jobs:
           command: check
 
   miri:
-    name: Miri (${{ matrix.crate }})
+    name: Miri (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        crate:
-          - esp32-cam-ll
-          - esp32-cam-conversions
-          - esp32-cam-types
-          - esp32-cam-bootloader
-          - esp32-cam-rf-clock
-          - esp32-cam-wpa2
-          - esp32-cam-wifi-mac
+        include:
+          - name: esp32-cam-ll
+            args: "-p esp32-cam-ll"
+          - name: esp32-cam-conversions
+            args: "-p esp32-cam-conversions"
+          - name: esp32-cam-types
+            args: "-p esp32-cam-types"
+          - name: esp32-cam-bootloader
+            args: "-p esp32-cam-bootloader"
+          - name: esp32-cam-rf-clock
+            args: "-p esp32-cam-rf-clock"
+          - name: esp32-cam-wpa2
+            args: "-p esp32-cam-wpa2"
+          - name: wifi-mac (sta_fsm)
+            args: "-p esp32-cam-wifi-mac --lib -- sta_fsm::"
+          - name: wifi-mac (smoltcp_phy)
+            args: "-p esp32-cam-wifi-mac --lib -- smoltcp_phy::"
+          - name: wifi-mac (ctrl+lmac)
+            args: "-p esp32-cam-wifi-mac --lib -- controller:: lmac_mmio::"
+          - name: wifi-mac (other lib)
+            args: "-p esp32-cam-wifi-mac --lib -- --skip sta_fsm:: --skip smoltcp_phy:: --skip controller:: --skip lmac_mmio::"
+          - name: wifi-mac (integration)
+            args: "-p esp32-cam-wifi-mac --tests"
     # rust-toolchain.toml pins 1.99.1, which has no miri component, and that
     # pin overrides the nightly the step below installs. Select the pinned
     # dated nightly explicitly, as the xtensa job does for `esp`.
@@ -117,7 +132,7 @@ jobs:
           components: miri
 
       - name: Run Miri tests
-        run: cargo miri test --locked -p ${{ matrix.crate }}
+        run: cargo miri test --locked ${{ matrix.args }}
 
   xtensa:
     name: Xtensa ESP32 Build & Size Gate
