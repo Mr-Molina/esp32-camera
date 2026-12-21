@@ -607,6 +607,7 @@ pub struct RateController {
     current_index: usize,
     consecutive_success: u16,
     consecutive_failures: u16,
+    frames_since_rate_change: u16,
     ht_capable: bool,
     ht_mcs_mask: u8,
     ht_sgi_20: bool,
@@ -627,11 +628,19 @@ impl RateController {
     /// Minimum HT ladder index (`Mcs0Lgi`, `6.5 Mbps`); indices `2..=9` map 1-to-1 to `MCS0..=MCS7`.
     pub const MIN_HT_DATA_INDEX: usize = 2;
     /// Consecutive successes required to step up transmission rate.
-    pub const SUCCESS_STEP_UP_THRESHOLD: u16 = 16;
+    pub const SUCCESS_STEP_UP_THRESHOLD: u16 = 12;
     /// Consecutive failures that trigger a rate step down.
-    pub const FAILURE_STEP_DOWN_THRESHOLD: u16 = 3;
+    pub const FAILURE_STEP_DOWN_THRESHOLD: u16 = 6;
     /// EWMA success probability (`0..=1000`) below which `step_down_if_ewma_low` steps down.
-    pub const EWMA_STEP_DOWN_THRESHOLD: u16 = 550;
+    ///
+    /// With `alpha = 12.5%` (`prev * 7 / 8`), starting from `750` requires four
+    /// consecutive failed frames (`750 -> 656 -> 574 -> 502 -> 439 < 500`) and
+    /// starting from `1000` requires six (`1000 -> ... -> 447 < 500`).
+    pub const EWMA_STEP_DOWN_THRESHOLD: u16 = 500;
+    /// Frames transmitted at the current rate before allowing EWMA-based upward probing.
+    pub const PROBE_UP_FRAME_INTERVAL: u16 = 24;
+    /// Minimum active-rate EWMA delivery probability (`0..=1000`) to probe upward.
+    pub const PROBE_UP_MIN_EWMA: u16 = 750;
 
     /// Creates a new rate controller starting at the default legacy rate
     /// (24 Mbps 802.11g OFDM).
@@ -641,6 +650,7 @@ impl RateController {
             current_index: DEFAULT_RATE_INDEX,
             consecutive_success: 0,
             consecutive_failures: 0,
+            frames_since_rate_change: 0,
             ht_capable: false,
             ht_mcs_mask: 0,
             ht_sgi_20: false,
@@ -696,12 +706,12 @@ impl RateController {
         }
     }
 
-    /// Updates the Minstrel-HT EWMA success probability (`alpha = 25%`) for `rate`.
+    /// Updates the Minstrel-HT EWMA success probability (`alpha = 12.5%`) for `rate`.
     pub fn record_minstrel_sample(&mut self, rate: WifiPhyRate, success: bool) {
         let slot = Self::minstrel_slot(rate, self.ht_40mhz);
         let sample = if success { 1000u32 } else { 0u32 };
         let prev = u32::from(self.ewma_prob[slot]);
-        self.ewma_prob[slot] = ((prev * 3 + sample) / 4) as u16;
+        self.ewma_prob[slot] = ((prev * 7 + sample) / 8) as u16;
     }
 
     /// Returns the EWMA success probability (`0..=1000`) for `rate`.
@@ -726,6 +736,7 @@ impl RateController {
             self.ewma_prob[slot] = 750;
             self.consecutive_success = 0;
             self.consecutive_failures = 0;
+            self.frames_since_rate_change = 0;
             let min_idx = if self.ht_capable && self.ht_mcs_mask != 0 {
                 Self::MIN_HT_DATA_INDEX
             } else {
@@ -734,6 +745,14 @@ impl RateController {
             if self.current_index > min_idx {
                 self.current_index -= 1;
             }
+        }
+    }
+
+    /// Steps down only when `rate` matches the active clamped data rate, so
+    /// failures on lower fallback rates never cascade extra demotions.
+    pub fn step_down_if_ewma_low_for_active(&mut self, rate: WifiPhyRate, supported_mask: u16) {
+        if rate.hw_code() == self.current_data_rate_clamped(supported_mask).hw_code() {
+            self.step_down_if_ewma_low(rate);
         }
     }
 
@@ -817,8 +836,32 @@ impl RateController {
     pub fn on_tx_success(&mut self) {
         self.consecutive_failures = 0;
         self.consecutive_success = self.consecutive_success.saturating_add(1);
+        self.frames_since_rate_change = self.frames_since_rate_change.saturating_add(1);
         if self.consecutive_success >= Self::SUCCESS_STEP_UP_THRESHOLD {
             self.consecutive_success = 0;
+            self.frames_since_rate_change = 0;
+            if self.current_index + 1 < RATE_LADDER.len() {
+                self.current_index += 1;
+            }
+        }
+    }
+
+    /// Records a successful primary frame transmission and also probes upward
+    /// once [`Self::PROBE_UP_FRAME_INTERVAL`] frames complete with healthy EWMA
+    /// delivery (`>= PROBE_UP_MIN_EWMA`), preventing permanent low-rate lock-in
+    /// under steady `~10–15%` transient 2.4 GHz collisions.
+    pub fn on_tx_success_with_probe(&mut self, supported_mask: u16) {
+        let active_rate = self.current_data_rate_clamped(supported_mask);
+        let active_ewma = self.ewma_prob(active_rate);
+        self.consecutive_failures = 0;
+        self.consecutive_success = self.consecutive_success.saturating_add(1);
+        self.frames_since_rate_change = self.frames_since_rate_change.saturating_add(1);
+        let streak_ready = self.consecutive_success >= Self::SUCCESS_STEP_UP_THRESHOLD;
+        let probe_ready = self.frames_since_rate_change >= Self::PROBE_UP_FRAME_INTERVAL
+            && active_ewma >= Self::PROBE_UP_MIN_EWMA;
+        if streak_ready || probe_ready {
+            self.consecutive_success = 0;
+            self.frames_since_rate_change = 0;
             if self.current_index + 1 < RATE_LADDER.len() {
                 self.current_index += 1;
             }
@@ -829,8 +872,10 @@ impl RateController {
     pub fn on_tx_failure(&mut self) {
         self.consecutive_success /= 2;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.frames_since_rate_change = self.frames_since_rate_change.saturating_add(1);
         if self.consecutive_failures >= Self::FAILURE_STEP_DOWN_THRESHOLD {
             self.consecutive_failures = 0;
+            self.frames_since_rate_change = 0;
             let min_idx = if self.ht_capable && self.ht_mcs_mask != 0 {
                 Self::MIN_HT_DATA_INDEX
             } else {
@@ -847,6 +892,7 @@ impl RateController {
         self.current_index = DEFAULT_RATE_INDEX;
         self.consecutive_success = 0;
         self.consecutive_failures = 0;
+        self.frames_since_rate_change = 0;
         self.ht_capable = false;
         self.ht_mcs_mask = 0;
         self.ht_sgi_20 = false;
@@ -1180,20 +1226,59 @@ mod tests {
     }
 
     #[test]
-    fn test_ewma_step_down_ignores_single_collision_and_demotes_sustained_loss() {
+    fn test_ewma_step_down_ignores_transient_loss_and_demotes_sustained_loss() {
         let mut rc = RateController::new();
         rc.set_ht_capable(true, 0xFF);
         assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs4Lgi);
 
-        // Single collision (750 -> 562) stays above EWMA_STEP_DOWN_THRESHOLD (550).
-        rc.record_minstrel_sample(WifiPhyRate::Mcs4Lgi, false);
-        rc.step_down_if_ewma_low(WifiPhyRate::Mcs4Lgi);
-        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs4Lgi);
+        // First three failures (750 -> 656 -> 574 -> 502) stay above EWMA_STEP_DOWN_THRESHOLD (500).
+        for _ in 0..3 {
+            rc.record_minstrel_sample(WifiPhyRate::Mcs4Lgi, false);
+            rc.step_down_if_ewma_low_for_active(WifiPhyRate::Mcs4Lgi, 0x03FF);
+            assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs4Lgi);
+        }
 
-        // Second failure (562 -> 421 < 550) steps down cleanly to Mcs3Lgi.
+        // Fourth failure (502 -> 439 < 500) steps down cleanly to Mcs3Lgi.
         rc.record_minstrel_sample(WifiPhyRate::Mcs4Lgi, false);
-        rc.step_down_if_ewma_low(WifiPhyRate::Mcs4Lgi);
+        rc.step_down_if_ewma_low_for_active(WifiPhyRate::Mcs4Lgi, 0x03FF);
         assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs3Lgi);
         assert_eq!(rc.ewma_prob(WifiPhyRate::Mcs4Lgi), 750);
+
+        // Fallback-rate EWMA failures must never cascade-demote the active rate.
+        for _ in 0..6 {
+            rc.record_minstrel_sample(WifiPhyRate::Mcs0Lgi, false);
+            rc.step_down_if_ewma_low_for_active(WifiPhyRate::Mcs0Lgi, 0x03FF);
+        }
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs3Lgi);
+    }
+
+    #[test]
+    fn test_rate_controller_recovers_under_moderate_transient_fallback() {
+        let mut rc = RateController::new();
+        rc.set_ht_capable(true, 0xFF);
+        for _ in 0..100 {
+            rc.on_tx_failure();
+        }
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs0Lgi);
+
+        // Model ~14% transient fallback (1 fallback every 7 frames) with probe-window
+        // recovery and active-rate EWMA gating.
+        for frame in 1u32..=180 {
+            let rate = rc.current_data_rate_clamped(0x03FF);
+            if frame % 7 == 0 {
+                rc.record_minstrel_sample(rate, false);
+                rc.step_down_if_ewma_low_for_active(rate, 0x03FF);
+                rc.on_tx_failure();
+            } else {
+                rc.record_minstrel_sample(rate, true);
+                rc.on_tx_success_with_probe(0x03FF);
+            }
+        }
+        assert!(
+            rc.current_data_rate_clamped(0x03FF).to_plcp().mbps_x2
+                >= WifiPhyRate::Mcs4Lgi.to_plcp().mbps_x2,
+            "expected recovery to >= Mcs4Lgi, got {:?}",
+            rc.current_data_rate_clamped(0x03FF)
+        );
     }
 }

@@ -2329,10 +2329,21 @@ impl StaMacCore {
         seq: u16,
         out_mpdu: &mut [u8],
     ) -> Result<usize, StaError> {
+        let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
+        self.encode_eth_mpdu_slice(eth_frame, bssid, pn, seq, out_mpdu)
+    }
+
+    pub(crate) fn encode_eth_mpdu_slice(
+        &self,
+        eth_frame: &[u8],
+        bssid: [u8; 6],
+        pn: u64,
+        seq: u16,
+        out_mpdu: &mut [u8],
+    ) -> Result<usize, StaError> {
         #[cfg(feature = "wapi")]
         if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
             let usk = self.wapi_usk.as_ref().ok_or(StaError::NotConnected)?;
-            let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
             let tid = classify_eth_wmm_tid(eth_frame);
             return Self::encode_wapi_eth_mpdu_into(
                 usk,
@@ -2345,7 +2356,6 @@ impl StaMacCore {
         if self.active_key_mgmt != WPA_KEY_MGMT_NONE && !self.has_ptk() {
             return Err(StaError::NotConnected);
         }
-        let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
         let tid = classify_eth_wmm_tid(eth_frame);
         if let Some(ref tk) = self.ptk_gcmp256 {
             return Self::encode_gcmp256_eth_mpdu_into(
@@ -2371,7 +2381,9 @@ impl StaMacCore {
     pub(crate) fn record_eth_tx_sample(&mut self, rate: WifiPhyRate, ok: bool) {
         self.rate_ctrl.record_minstrel_sample(rate, ok);
         if !ok {
-            self.rate_ctrl.step_down_if_ewma_low(rate);
+            let supported_mask = self.selected_supported_rates_mask();
+            self.rate_ctrl
+                .step_down_if_ewma_low_for_active(rate, supported_mask);
         }
     }
 
@@ -2396,7 +2408,8 @@ impl StaMacCore {
                 self.rate_ctrl.dampen_success_streak();
             } else {
                 self.data_tx_primary_ok = self.data_tx_primary_ok.saturating_add(1);
-                self.rate_ctrl.on_tx_success();
+                let supported_mask = self.selected_supported_rates_mask();
+                self.rate_ctrl.on_tx_success_with_probe(supported_mask);
             }
             self.last_tx_or_rx_ms = now_ms;
         } else {

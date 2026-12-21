@@ -1303,11 +1303,22 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             && !self.tx_slot.as_tx_slot().is_in_flight()
             && self.wmm_tx_queue.is_empty()
         {
-            if let Some(dst) = self.sta.tx_buf_mut().get_mut(..frame.len()) {
-                dst.copy_from_slice(frame);
-                self.transmit_smol_tx_buf_for_vif(vif, frame.len());
-                return;
+            // Fast path: encode directly from caller slice into the TX DMA slot,
+            // avoiding the extra copy into `self.sta.tx_buf`.
+            match vif {
+                crate::lmac_mmio::VifId::Ap => {
+                    if self.transmit_ap_eth_slice(frame) {
+                        self.pending_eth_tx_failures =
+                            self.pending_eth_tx_failures.saturating_add(1);
+                    } else {
+                        self.eth_tx_ok = self.eth_tx_ok.saturating_add(1);
+                    }
+                }
+                crate::lmac_mmio::VifId::Sta => {
+                    self.transmit_sta_eth_slice(frame);
+                }
             }
+            return;
         }
         if let Some(idx) = self.wmm_tx_queue.next_free_slot() {
             self.wmm_tx_queue.push_slice_with_vif(idx, vif, frame);
@@ -1357,6 +1368,32 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             }
             ap.prepare_eth_mpdu(eth_frame, slot_buf)
         };
+        self.finish_ap_eth_tx(mpdu_meta)
+    }
+
+    fn transmit_ap_eth_slice(&mut self, eth_frame: &[u8]) -> bool {
+        if !self.ap_active {
+            return true;
+        }
+        let mpdu_meta = {
+            // JUSTIFICATION: `ap_active` tracks initialization state of `self.ap`.
+            // SAFETY: `self.ap` was initialized via `ApMacCore::init_in_place`.
+            let ap = unsafe { self.ap.assume_init_mut() };
+            let Some(slot_buf) = self.tx_slot.as_tx_slot_mut().buffer_mut_slice() else {
+                return true;
+            };
+            if ap.buffer_eth_if_ps(eth_frame) {
+                return false;
+            }
+            ap.prepare_eth_mpdu(eth_frame, slot_buf)
+        };
+        self.finish_ap_eth_tx(mpdu_meta)
+    }
+
+    fn finish_ap_eth_tx(
+        &mut self,
+        mpdu_meta: Result<(usize, bool), crate::ap_fsm::ApError>,
+    ) -> bool {
         let Ok((mpdu_len, is_group)) = mpdu_meta else {
             return true;
         };
@@ -1508,7 +1545,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 TxPollStatus::Error(err) => err,
             };
             self.mark_tx_slot_completed();
-            self.sta.record_eth_tx_sample(rate, false);
+            // Record an EWMA failure only once a rate actually failed to deliver
+            // (after same-rate retry or on hardware timeout) so a single collided
+            // attempt does not double-penalize the active rate.
+            if same_rate_retried || fail_err == LmacError::TxTimeout {
+                self.sta.record_eth_tx_sample(rate, false);
+            }
             if !same_rate_retried && fail_err != LmacError::TxTimeout {
                 set_tx_retry_bit(self.tx_slot.as_tx_slot_mut());
                 same_rate_retried = true;
@@ -1559,8 +1601,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             TxPollStatus::Error(err) => err,
         };
         self.mark_tx_slot_completed();
-        self.sta.record_eth_tx_sample(pending.rate, false);
         let skip_same_rate = fail_err == LmacError::TxTimeout;
+        if pending.same_rate_retried || skip_same_rate {
+            self.sta.record_eth_tx_sample(pending.rate, false);
+        }
         self.retry_or_fail_pending_tx(pending, fail_err, skip_same_rate);
     }
 
@@ -1648,6 +1692,47 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             }
         }
         reclaim_tx_slot_if_drained(&mut self.lmac, self.tx_slot.as_tx_slot_mut());
+    }
+
+    fn transmit_sta_eth_slice(&mut self, eth_frame: &[u8]) {
+        let (bssid, pn, seq) = {
+            let mut sink = DriverTxSink {
+                lmac: &mut self.lmac,
+                tx_slot: self.tx_slot.as_tx_slot_mut(),
+                tx_pending: None,
+            };
+            match self.sta.begin_staged_eth_tx(self.now_ms, &mut sink) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    self.last_sta_error = Some(e);
+                    self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
+                    return;
+                }
+            }
+        };
+
+        let mpdu_len = {
+            let Some(slot_buf) = self.tx_slot.as_tx_slot_mut().buffer_mut_slice() else {
+                self.last_sta_error = Some(StaError::Hardware(LmacError::TxDrainFailed));
+                self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
+                return;
+            };
+            match self
+                .sta
+                .encode_eth_mpdu_slice(eth_frame, bssid, pn, seq, slot_buf)
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    self.last_sta_error = Some(e);
+                    self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
+                    return;
+                }
+            }
+        };
+
+        let tx_crypto = self.sta.data_tx_crypto();
+        let initial_rate = self.sta.current_data_rate();
+        self.drive_sta_tx_from(mpdu_len, initial_rate, false, false, tx_crypto);
     }
 
     fn transmit_staged_sta_eth(&mut self, len: usize) {

@@ -4755,12 +4755,12 @@ mod tests {
         let mut eth2 = eth1;
         eth2[0..6].copy_from_slice(&sta2);
 
-        // Three consecutive primary failures on sta1 step sta1 down from Rate24m -> Rate12m.
+        // Consecutive primary failures on sta1 step sta1 down from Rate24m -> Rate12m.
         sink.clear();
         sink.fail_all_data = true;
-        ap.transmit_eth(&eth1, &mut sink).expect("retry1");
-        ap.transmit_eth(&eth1, &mut sink).expect("retry2");
-        ap.transmit_eth(&eth1, &mut sink).expect("retry3");
+        for _ in 0..crate::rate_ctrl::RateController::FAILURE_STEP_DOWN_THRESHOLD {
+            ap.transmit_eth(&eth1, &mut sink).expect("retry");
+        }
 
         sink.clear();
         sink.fail_all_data = false;
