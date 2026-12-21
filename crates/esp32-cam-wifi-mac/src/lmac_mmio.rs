@@ -2912,7 +2912,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 let cw_mask = edca.cw_min.max(15);
                 edca.cw_min = rnd & cw_mask;
             }
-            self.configure_edca_slot_locked(slot, edca, 512);
+            let lifetime_tu = if matches!(vif, VifId::Sta) && wait_ack {
+                32
+            } else {
+                512
+            };
+            self.configure_edca_slot_locked(slot, edca, lifetime_tu);
 
             // 2. Program PLCP1 parameters.
             self.bus
@@ -3650,9 +3655,9 @@ mod tests {
             bus.reg(regs::TX_PLCP1_REG) & regs::TX_PLCP1_BANDWIDTH_BIT,
             0
         );
-        // Upper nibble 0xA preserved | AcVo AIFSN=2, randomized backoff 0..=15, timeout=512 (0x200).
+        // Upper nibble 0xA preserved | AcVo AIFSN=2, randomized backoff 0..=15, timeout=32 (0x20).
         let edca_reg = bus.reg(regs::TX_TIMEOUT_EDCA_REG);
-        assert_eq!(edca_reg & 0xFF00_0FFF, 0xA200_0200);
+        assert_eq!(edca_reg & 0xFF00_0FFF, 0xA200_0020);
         assert!(((edca_reg >> 12) & 0x03FF) <= 15);
         assert_eq!(bus.reg(regs::TX_PLCP0_TRIG_REG), 0);
         assert_eq!(

@@ -1639,7 +1639,25 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                         }
                         continue;
                     }
-                    RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
+                    RxPop::Frame(mut ctrl, mpdu) => {
+                        #[cfg(not(any(
+                            feature = "esp32s2",
+                            feature = "esp32s3",
+                            feature = "esp32c2",
+                            feature = "esp32c3",
+                            feature = "esp32c6",
+                        )))]
+                        {
+                            // Classic ESP32 RX DMA leaves software-filled `libpp.a` fields zero.
+                            if ctrl.channel == 0 {
+                                ctrl.channel = tx.sta.channel();
+                            }
+                            if ctrl.noise_floor == 0 {
+                                ctrl.noise_floor = -95;
+                            }
+                        }
+                        (ctrl, mpdu)
+                    }
                 };
                 processed += 1;
                 self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
@@ -1977,6 +1995,19 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         tx.sta.channel()
     }
 
+    /// Returns `true` when the TX DMA slot is idle or `WmmTxQueue` has free space.
+    #[must_use]
+    pub fn can_accept_tx(&self) -> bool {
+        self.tx
+            .try_with_mut(|tx| {
+                tx.initialized
+                    && tx.sta_active
+                    && ((!tx.tx_slot.as_tx_slot().is_in_flight() && tx.tx_pending_idle())
+                        || !tx.wmm_tx_queue.is_full())
+            })
+            .unwrap_or(false)
+    }
+
     /// Returns the last measured RSSI from the associated AP, or -127 dBm.
     #[must_use]
     pub fn rssi(&self) -> i8 {
@@ -2117,7 +2148,25 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                                     }
                                     continue;
                                 }
-                                RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
+                                RxPop::Frame(mut ctrl, mpdu) => {
+                                    #[cfg(not(any(
+                                        feature = "esp32s2",
+                                        feature = "esp32s3",
+                                        feature = "esp32c2",
+                                        feature = "esp32c3",
+                                        feature = "esp32c6",
+                                    )))]
+                                    {
+                                        // Classic ESP32 RX DMA leaves software-filled `libpp.a` fields zero.
+                                        if ctrl.channel == 0 {
+                                            ctrl.channel = tx.sta.channel();
+                                        }
+                                        if ctrl.noise_floor == 0 {
+                                            ctrl.noise_floor = -95;
+                                        }
+                                    }
+                                    (ctrl, mpdu)
+                                }
                             };
                             self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
 
@@ -2418,7 +2467,25 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                                     }
                                     continue;
                                 }
-                                RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
+                                RxPop::Frame(mut ctrl, mpdu) => {
+                                    #[cfg(not(any(
+                                        feature = "esp32s2",
+                                        feature = "esp32s3",
+                                        feature = "esp32c2",
+                                        feature = "esp32c3",
+                                        feature = "esp32c6",
+                                    )))]
+                                    {
+                                        // Classic ESP32 RX DMA leaves software-filled `libpp.a` fields zero.
+                                        if ctrl.channel == 0 {
+                                            ctrl.channel = tx.sta.channel();
+                                        }
+                                        if ctrl.noise_floor == 0 {
+                                            ctrl.noise_floor = -95;
+                                        }
+                                    }
+                                    (ctrl, mpdu)
+                                }
                             };
                             self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
                             let payload_no_fcs_len = usize::from(ctrl.sig_len).saturating_sub(4);

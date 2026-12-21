@@ -630,6 +630,8 @@ impl RateController {
     pub const SUCCESS_STEP_UP_THRESHOLD: u16 = 16;
     /// Consecutive failures that trigger a rate step down.
     pub const FAILURE_STEP_DOWN_THRESHOLD: u16 = 3;
+    /// EWMA success probability (`0..=1000`) below which `step_down_if_ewma_low` steps down.
+    pub const EWMA_STEP_DOWN_THRESHOLD: u16 = 550;
 
     /// Creates a new rate controller starting at the default legacy rate
     /// (24 Mbps 802.11g OFDM).
@@ -706,6 +708,33 @@ impl RateController {
     #[must_use]
     pub const fn ewma_prob(&self, rate: WifiPhyRate) -> u16 {
         self.ewma_prob[Self::minstrel_slot(rate, self.ht_40mhz)]
+    }
+
+    /// Halves the consecutive-success streak on a retried primary frame so
+    /// collision-recovered attempts never push the rate upward.
+    #[inline]
+    pub fn dampen_success_streak(&mut self) {
+        self.consecutive_success /= 2;
+    }
+
+    /// Steps the active rate down when the tracked EWMA success probability for
+    /// `rate` drops below [`Self::EWMA_STEP_DOWN_THRESHOLD`], resetting the slot
+    /// so subsequent failures must accumulate before stepping down again.
+    pub fn step_down_if_ewma_low(&mut self, rate: WifiPhyRate) {
+        let slot = Self::minstrel_slot(rate, self.ht_40mhz);
+        if self.ewma_prob[slot] < Self::EWMA_STEP_DOWN_THRESHOLD {
+            self.ewma_prob[slot] = 750;
+            self.consecutive_success = 0;
+            self.consecutive_failures = 0;
+            let min_idx = if self.ht_capable && self.ht_mcs_mask != 0 {
+                Self::MIN_HT_DATA_INDEX
+            } else {
+                Self::MIN_LEGACY_DATA_INDEX
+            };
+            if self.current_index > min_idx {
+                self.current_index -= 1;
+            }
+        }
     }
 
     /// Returns the active data rate for normal payload transmissions.
@@ -1148,5 +1177,23 @@ mod tests {
             estimate_tx_duration_us(usize::MAX, WifiPhyRate::Mcs7Lgi),
             u16::MAX
         );
+    }
+
+    #[test]
+    fn test_ewma_step_down_ignores_single_collision_and_demotes_sustained_loss() {
+        let mut rc = RateController::new();
+        rc.set_ht_capable(true, 0xFF);
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs4Lgi);
+
+        // Single collision (750 -> 562) stays above EWMA_STEP_DOWN_THRESHOLD (550).
+        rc.record_minstrel_sample(WifiPhyRate::Mcs4Lgi, false);
+        rc.step_down_if_ewma_low(WifiPhyRate::Mcs4Lgi);
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs4Lgi);
+
+        // Second failure (562 -> 421 < 550) steps down cleanly to Mcs3Lgi.
+        rc.record_minstrel_sample(WifiPhyRate::Mcs4Lgi, false);
+        rc.step_down_if_ewma_low(WifiPhyRate::Mcs4Lgi);
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs3Lgi);
+        assert_eq!(rc.ewma_prob(WifiPhyRate::Mcs4Lgi), 750);
     }
 }

@@ -2368,11 +2368,32 @@ impl StaMacCore {
         )
     }
 
+    pub(crate) fn record_eth_tx_sample(&mut self, rate: WifiPhyRate, ok: bool) {
+        self.rate_ctrl.record_minstrel_sample(rate, ok);
+        if !ok {
+            self.rate_ctrl.step_down_if_ewma_low(rate);
+        }
+    }
+
     pub(crate) fn record_eth_tx_outcome(&mut self, ok: bool, used_fallback: bool, now_ms: u64) {
+        self.record_eth_tx_outcome_ext(ok, used_fallback, false, now_ms);
+    }
+
+    pub(crate) fn record_eth_tx_outcome_ext(
+        &mut self,
+        ok: bool,
+        used_fallback: bool,
+        same_rate_retried: bool,
+        now_ms: u64,
+    ) {
         if ok {
             if used_fallback {
                 self.data_tx_fallback_ok = self.data_tx_fallback_ok.saturating_add(1);
                 self.rate_ctrl.on_tx_failure();
+            } else if same_rate_retried {
+                // Collision-recovered primary attempt must not advance rate upward.
+                self.data_tx_primary_ok = self.data_tx_primary_ok.saturating_add(1);
+                self.rate_ctrl.dampen_success_streak();
             } else {
                 self.data_tx_primary_ok = self.data_tx_primary_ok.saturating_add(1);
                 self.rate_ctrl.on_tx_success();
@@ -2476,7 +2497,7 @@ impl StaMacCore {
             }
         }
         if !matches!(res, Err(StaError::Hardware(LmacError::TxBusy))) {
-            self.record_eth_tx_outcome(res.is_ok(), used_fallback, now_ms);
+            self.record_eth_tx_outcome_ext(res.is_ok(), used_fallback, same_rate_retried, now_ms);
         }
         res
     }

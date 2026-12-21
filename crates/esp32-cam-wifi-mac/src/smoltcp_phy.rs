@@ -211,7 +211,7 @@ pub(crate) const TX_ETH_STAGING_MAX: usize = 1536;
 const WMM_TX_QUEUE_CAP: usize = 2;
 /// Capacity of the WMM-prioritized Ethernet TX staging queue.
 #[cfg(not(feature = "compact"))]
-const WMM_TX_QUEUE_CAP: usize = 4;
+const WMM_TX_QUEUE_CAP: usize = 12;
 
 #[inline]
 const fn wmm_ac_rank(ac: WmmAc) -> u8 {
@@ -396,8 +396,8 @@ fn drop_tx_token_with_scratch<R, F: FnOnce(&mut [u8]) -> R>(len: usize, f: F) ->
     }
 }
 
-/// Timeout per asynchronous STA data TX rate attempt (`Rate11mL`, `Rate11mS`,
-/// `Rate6m`) before aborting and stepping down the rate inside `poll()`.
+/// Timeout per asynchronous STA data TX rate attempt before aborting and
+/// stepping down the rate inside `poll()`.
 const ASYNC_TX_ATTEMPT_TIMEOUT_MS: u64 = 15;
 
 /// Hardware `rx_state` (`-0x0b` in `wdev.o`: `wDev_ProcessRxSucData`) emitted
@@ -1358,10 +1358,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
     }
 
     #[inline]
-    fn finish_sta_tx_ok(&mut self, used_fallback: bool) {
+    fn finish_sta_tx_ok(&mut self, used_fallback: bool, same_rate_retried: bool) {
         self.tx_pending = None;
         self.sta
-            .record_eth_tx_outcome(true, used_fallback, self.now_ms);
+            .record_eth_tx_outcome_ext(true, used_fallback, same_rate_retried, self.now_ms);
         self.eth_tx_ok = self.eth_tx_ok.saturating_add(1);
     }
 
@@ -1424,7 +1424,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             let fail_err = match self.lmac.poll_tx_once() {
                 TxPollStatus::Completed => {
                     self.mark_tx_slot_completed();
-                    self.finish_sta_tx_ok(used_fallback);
+                    self.sta.record_eth_tx_sample(rate, true);
+                    self.finish_sta_tx_ok(used_fallback, same_rate_retried);
                     return;
                 }
                 TxPollStatus::Pending => {
@@ -1451,7 +1452,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 TxPollStatus::Error(err) => err,
             };
             self.mark_tx_slot_completed();
-            if !same_rate_retried {
+            self.sta.record_eth_tx_sample(rate, false);
+            if !same_rate_retried && fail_err != LmacError::TxTimeout {
                 set_tx_retry_bit(self.tx_slot.as_tx_slot_mut());
                 same_rate_retried = true;
                 continue;
@@ -1475,7 +1477,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         let fail_err = match self.lmac.poll_tx_once() {
             TxPollStatus::Completed => {
                 self.mark_tx_slot_completed();
-                self.finish_sta_tx_ok(pending.used_fallback);
+                self.sta.record_eth_tx_sample(pending.rate, true);
+                self.finish_sta_tx_ok(pending.used_fallback, pending.same_rate_retried);
                 self.drain_wmm_tx_queue();
                 return;
             }
@@ -1500,7 +1503,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             TxPollStatus::Error(err) => err,
         };
         self.mark_tx_slot_completed();
-        self.retry_or_fail_pending_tx(pending, fail_err);
+        self.sta.record_eth_tx_sample(pending.rate, false);
+        let skip_same_rate = fail_err == LmacError::TxTimeout;
+        self.retry_or_fail_pending_tx(pending, fail_err, skip_same_rate);
     }
 
     fn poll_tx_timeout(&mut self, pending: PendingStaTx) {
@@ -1513,11 +1518,17 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             return;
         }
         self.mark_tx_slot_completed();
-        self.retry_or_fail_pending_tx(pending, err);
+        self.sta.record_eth_tx_sample(pending.rate, false);
+        self.retry_or_fail_pending_tx(pending, err, true);
     }
 
-    fn retry_or_fail_pending_tx(&mut self, pending: PendingStaTx, fail_err: LmacError) {
-        if !pending.same_rate_retried {
+    fn retry_or_fail_pending_tx(
+        &mut self,
+        pending: PendingStaTx,
+        fail_err: LmacError,
+        skip_same_rate: bool,
+    ) {
+        if !pending.same_rate_retried && !skip_same_rate {
             set_tx_retry_bit(self.tx_slot.as_tx_slot_mut());
             self.drive_sta_tx_from(
                 pending.mpdu_len,
@@ -1542,7 +1553,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             match self.lmac.poll_tx_once() {
                 TxPollStatus::Completed => {
                     self.mark_tx_slot_completed();
-                    self.finish_sta_tx_ok(pending.used_fallback);
+                    self.finish_sta_tx_ok(pending.used_fallback, pending.same_rate_retried);
                     return;
                 }
                 TxPollStatus::Error(LmacError::TxDrainFailed) => {
@@ -4950,7 +4961,7 @@ mod tests {
             &rx_enc[..rx_enc_len + 4],
         );
 
-        now_ms += 10;
+        now_ms += 2;
         drv.poll(now_ms).expect("poll while TX pending");
         assert_eq!(drv.rx_queue_len(), 1);
         assert!(drv.tx_slot().is_in_flight());
@@ -4964,23 +4975,10 @@ mod tests {
         });
         assert_eq!(drv.rx_queue_len(), 0);
 
-        // Advance past ASYNC_TX_ATTEMPT_TIMEOUT_MS (50 ms) -> Timeout aborts Rate24m,
-        // performs one same-rate retry at Rate24m with FC1 Retry bit (0x08),
-        // then steps down to Rate12m and Rate6m.
+        // Advance past ASYNC_TX_ATTEMPT_TIMEOUT_MS -> Timeout aborts Rate24m
+        // and immediately steps down to Rate12m (skipping duplicate same-rate retry),
+        // then Rate6m.
         now_ms += 45;
-        drv.poll(now_ms)
-            .expect("poll timeout -> Rate24m same-rate retry");
-        assert!(drv.tx_slot().is_in_flight());
-        assert!(!drv.controller.tx_mut().tx_pending_idle());
-        // JUSTIFICATION: Verifying in-flight retry frame in host mock test.
-        // SAFETY: No hardware TX DMA runs in host unit tests.
-        assert_eq!(unsafe { drv.tx_slot().buffer_slice() }[1] & 0x08, 0x08);
-        assert_eq!(
-            (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
-            u32::from(WifiPhyRate::Rate24m.hw_code())
-        );
-
-        now_ms += 55;
         drv.poll(now_ms).expect("poll timeout -> Rate12m retry");
         assert!(drv.tx_slot().is_in_flight());
         assert!(!drv.controller.tx_mut().tx_pending_idle());
@@ -5331,6 +5329,12 @@ mod tests {
             q.push_with(s2, 20, |b| make_ipv4_dscp(b, 32, b'I')); // Vi
             let s3 = q.next_free_slot().expect("slot 3");
             q.push_with(s3, 20, |b| make_ipv4_dscp(b, 46, b'O')); // Vo
+            for extra in 4..WMM_TX_QUEUE_CAP {
+                let s = q.next_free_slot().expect("extra slot");
+                q.push_with(s, 20, |b| make_ipv4_dscp(b, 8, b'X' + extra as u8));
+                // Lower priority Bk fillers so Vo/Vi/Be/K still pop in order first (except K FIFO).
+                let _ = extra;
+            }
             assert!(q.is_full());
             assert!(q.next_free_slot().is_none());
 
@@ -5342,7 +5346,10 @@ mod tests {
             assert_eq!(q.pop_highest(&mut out), Some(20));
             assert_eq!(out[16], b'E'); // Be third
             assert_eq!(q.pop_highest(&mut out), Some(20));
-            assert_eq!(out[16], b'K'); // Bk fourth
+            assert_eq!(out[16], b'K'); // Bk fourth (oldest Bk)
+            for _ in 4..WMM_TX_QUEUE_CAP {
+                assert_eq!(q.pop_highest(&mut out), Some(20));
+            }
             assert!(q.is_empty());
         }
         #[cfg(feature = "compact")]

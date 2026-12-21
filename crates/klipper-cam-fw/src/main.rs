@@ -1939,13 +1939,13 @@ const PORT81_SOCKET_COUNT: usize = 2;
 const TCP_MSS_BYTES: usize = 1426;
 
 #[cfg(target_arch = "xtensa")]
-const TCP_BATCH_SEGMENTS: usize = 12;
+const TCP_BATCH_SEGMENTS: usize = 24;
 
 #[cfg(target_arch = "xtensa")]
 const TCP_MAX_INFLIGHT_BYTES: usize = TCP_BATCH_SEGMENTS * TCP_MSS_BYTES;
 
 #[cfg(target_arch = "xtensa")]
-const P81_PIPELINE_LOW_WATER_BYTES: usize = 4 * TCP_MSS_BYTES;
+const P81_PIPELINE_LOW_WATER_BYTES: usize = 8 * TCP_MSS_BYTES;
 
 #[cfg(target_arch = "xtensa")]
 fn enqueue_tcp_sliding_window(
@@ -2024,6 +2024,11 @@ fn poll_net_burst(
         let _ = net_device.poll(u64::try_from(now.total_millis()).unwrap_or(0));
         let _ = iface.poll(now, net_device, sockets);
         if iface.poll_delay(now, sockets) != Some(smoltcp::time::Duration::ZERO) {
+            break;
+        }
+        // Avoid spinning all 16 polls when sockets have unsent data but the
+        // driver TX queue is full and no RX frames wait to drain.
+        if !net_device.can_accept_tx() && net_device.rx_queue_len() == 0 {
             break;
         }
     }
@@ -2736,9 +2741,7 @@ fn roam_scan_decision(
     for c in net_device.scan_candidates() {
         tracker.record(c.bssid, c.channel, c.rssi);
     }
-    if tracker.candidates().is_empty() {
-        tracker.record(current_bssid, net_device.channel(), current_rssi);
-    }
+    tracker.record(current_bssid, net_device.channel(), current_rssi);
     log_ap_candidates(&tracker, 1);
     roam_decision(current_bssid, current_rssi, &tracker, ROAM_HYSTERESIS_DB)
 }
@@ -5564,7 +5567,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 net_device.sta_tx_primary_ok(),
                 net_device.sta_tx_fallback_ok(),
             );
-            if now_u64.saturating_sub(last_pwctrl_ms) >= 1_000 {
+            if now_u64.saturating_sub(last_pwctrl_ms) >= 15_000 {
                 last_pwctrl_ms = now_u64;
                 phy_run_tx_pwctrl_bg();
             }
@@ -5575,85 +5578,94 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 let weak_ms = weak_link_timer.update(now_u64, r, ROAM_TRIGGER_RSSI_DBM);
                 let scan_allowed = last_roam_scan_ms
                     .is_none_or(|t| now_u64.saturating_sub(t) >= roam_backoff.interval_ms());
+                let stream_blocks_roam = p81_stream_owner.is_some() && r >= -78;
+                // Guard against blind-roaming onto stale boot-time `scan_candidates()`
+                // (which blocks Core 0 up to 10 s inside `roam_to_candidate`) until a
+                // fresh multi-channel refresh scan is wired in `roam_scan_decision`.
+                const LIVE_ROAM_SCAN_ENABLED: bool = false;
                 if let Some(bssid) = current_bssid {
-                    if weak_ms >= ROAM_WEAK_DURATION_MS && scan_allowed {
+                    if weak_ms >= ROAM_WEAK_DURATION_MS && scan_allowed && !stream_blocks_roam {
                         println!(
                             concat!(
                                 "[KLIPPER-CAM-RS] [ROAM] Link weak for {} ms ",
-                                "(rssi={}dBm < {}dBm); scanning..."
+                                "(rssi={}dBm < {}dBm); logging candidates (roam disabled)"
                             ),
                             weak_ms, r, ROAM_TRIGGER_RSSI_DBM
                         );
                         last_roam_scan_ms = Some(now_u64);
                         let decision = roam_scan_decision(&*net_device, bssid, r);
-                        if let RoamDecision::Roam(target) = decision {
-                            let tb = target.bssid();
-                            println!(
-                                concat!(
-                                    "[KLIPPER-CAM-RS] [ROAM] Roaming {}dBm -> ",
-                                    "bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ",
-                                    "ch={} avg={}dBm"
-                                ),
-                                r,
-                                tb[0],
-                                tb[1],
-                                tb[2],
-                                tb[3],
-                                tb[4],
-                                tb[5],
-                                target.channel(),
-                                target.rssi_avg()
-                            );
-                            match roam_to_candidate(&mut *net_device, ssid, pass, &target) {
-                                Some(info) => {
-                                    println!(
-                                        concat!(
-                                            "[KLIPPER-CAM-RS] [ROAM] Roamed to AP ",
-                                            "(channel {}, aid {})"
-                                        ),
-                                        info.channel, info.aid
-                                    );
-                                    current_bssid = Some(info.bssid);
-                                    cached_wifi_rssi = Some(i32::from(net_device.rssi()));
-                                    connect_ms = now_millis();
-                                    last_wifi_connected_ms = connect_ms;
-                                    // The roam blocked the loop for seconds;
-                                    // give the port 81 stream a fresh 10 s
-                                    // window instead of aborting it as stalled.
-                                    p81_last_tx_progress_ms = connect_ms;
-                                    let announce_ip = current_ip_octets.zip(current_gw_octets);
-                                    after_sta_associated(
-                                        runtime,
-                                        &mut static_ip_arp_pending,
-                                        &mut *net_device,
-                                        mac,
-                                        announce_ip,
-                                        is_static_mode,
-                                    );
-                                    if announce_ip.is_some() {
-                                        last_arp_announce_ms = connect_ms;
+                        if LIVE_ROAM_SCAN_ENABLED {
+                            if let RoamDecision::Roam(target) = decision {
+                                let tb = target.bssid();
+                                println!(
+                                    concat!(
+                                        "[KLIPPER-CAM-RS] [ROAM] Roaming {}dBm -> ",
+                                        "bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ",
+                                        "ch={} avg={}dBm"
+                                    ),
+                                    r,
+                                    tb[0],
+                                    tb[1],
+                                    tb[2],
+                                    tb[3],
+                                    tb[4],
+                                    tb[5],
+                                    target.channel(),
+                                    target.rssi_avg()
+                                );
+                                match roam_to_candidate(&mut *net_device, ssid, pass, &target) {
+                                    Some(info) => {
+                                        println!(
+                                            concat!(
+                                                "[KLIPPER-CAM-RS] [ROAM] Roamed to AP ",
+                                                "(channel {}, aid {})"
+                                            ),
+                                            info.channel, info.aid
+                                        );
+                                        current_bssid = Some(info.bssid);
+                                        cached_wifi_rssi = Some(i32::from(net_device.rssi()));
+                                        connect_ms = now_millis();
+                                        last_wifi_connected_ms = connect_ms;
+                                        // The roam blocked the loop for seconds;
+                                        // give the port 81 stream a fresh 10 s
+                                        // window instead of aborting it as stalled.
+                                        p81_last_tx_progress_ms = connect_ms;
+                                        let announce_ip = current_ip_octets.zip(current_gw_octets);
+                                        after_sta_associated(
+                                            runtime,
+                                            &mut static_ip_arp_pending,
+                                            &mut *net_device,
+                                            mac,
+                                            announce_ip,
+                                            is_static_mode,
+                                        );
+                                        if announce_ip.is_some() {
+                                            last_arp_announce_ms = connect_ms;
+                                        }
+                                    }
+                                    None => {
+                                        println!(concat!(
+                                            "[KLIPPER-CAM-RS] [ROAM] Roam failed; ",
+                                            "base config restored, reconnect path will recover"
+                                        ));
+                                        current_bssid = None;
+                                        cached_wifi_rssi = None;
+                                        was_connected = false;
                                     }
                                 }
-                                None => {
-                                    println!(concat!(
-                                        "[KLIPPER-CAM-RS] [ROAM] Roam failed; ",
-                                        "base config restored, reconnect path will recover"
-                                    ));
-                                    current_bssid = None;
-                                    cached_wifi_rssi = None;
-                                    was_connected = false;
-                                }
+                                roam_backoff.reset();
+                            } else {
+                                roam_backoff.on_no_better_ap();
+                                println!(
+                                    concat!(
+                                        "[KLIPPER-CAM-RS] [ROAM] No better AP; staying ",
+                                        "(next scan in {} s)"
+                                    ),
+                                    roam_backoff.interval_ms() / 1000
+                                );
                             }
-                            roam_backoff.reset();
                         } else {
                             roam_backoff.on_no_better_ap();
-                            println!(
-                                concat!(
-                                    "[KLIPPER-CAM-RS] [ROAM] No better AP; staying ",
-                                    "(next scan in {} s)"
-                                ),
-                                roam_backoff.interval_ms() / 1000
-                            );
                         }
                         weak_link_timer.reset();
                     }
