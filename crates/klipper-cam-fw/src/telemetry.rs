@@ -65,6 +65,42 @@ pub fn ccount() -> u32 {
     HOST_CCOUNT.fetch_add(240, Ordering::Relaxed)
 }
 
+/// Lock-free single-writer 64-bit cycle counter backed by two `AtomicU32`s
+/// (Xtensa ESP32 lacks `AtomicU64`).
+struct SingleWriterCounter64 {
+    hi: AtomicU32,
+    lo: AtomicU32,
+}
+
+impl SingleWriterCounter64 {
+    const fn new() -> Self {
+        Self {
+            hi: AtomicU32::new(0),
+            lo: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn add(&self, delta: u32) {
+        let prev = self.lo.fetch_add(delta, Ordering::Relaxed);
+        if prev.wrapping_add(delta) < prev {
+            self.hi.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> u64 {
+        loop {
+            let hi1 = self.hi.load(Ordering::Acquire);
+            let lo = self.lo.load(Ordering::Relaxed);
+            let hi2 = self.hi.load(Ordering::Acquire);
+            if hi1 == hi2 {
+                return (u64::from(hi1) << 32) | u64::from(lo);
+            }
+        }
+    }
+}
+
 /// Point-in-time snapshot of lock-free firmware metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FwStatsSnapshot {
@@ -75,10 +111,10 @@ pub struct FwStatsSnapshot {
     pub ring_full_events: u32,
     pub soi_miss: u32,
     pub overflow_aborts: u32,
-    pub c0_spsc_cycles: u32,
-    pub c0_net_cycles: u32,
-    pub c0_p80_cycles: u32,
-    pub c0_p81_cycles: u32,
+    pub c0_spsc_cycles: u64,
+    pub c0_net_cycles: u64,
+    pub c0_p80_cycles: u64,
+    pub c0_p81_cycles: u64,
     pub max_loop_latency_us: u32,
     pub p81_frames_sent: u32,
     pub p81_frames_superseded: u32,
@@ -101,10 +137,10 @@ pub struct FwStats {
     ring_full_events: AtomicU32,
     soi_miss: AtomicU32,
     overflow_aborts: AtomicU32,
-    c0_spsc_cycles: AtomicU32,
-    c0_net_cycles: AtomicU32,
-    c0_p80_cycles: AtomicU32,
-    c0_p81_cycles: AtomicU32,
+    c0_spsc_cycles: SingleWriterCounter64,
+    c0_net_cycles: SingleWriterCounter64,
+    c0_p80_cycles: SingleWriterCounter64,
+    c0_p81_cycles: SingleWriterCounter64,
     max_loop_latency_us: AtomicU32,
     p81_frames_sent: AtomicU32,
     p81_frames_superseded: AtomicU32,
@@ -129,10 +165,10 @@ impl FwStats {
             ring_full_events: AtomicU32::new(0),
             soi_miss: AtomicU32::new(0),
             overflow_aborts: AtomicU32::new(0),
-            c0_spsc_cycles: AtomicU32::new(0),
-            c0_net_cycles: AtomicU32::new(0),
-            c0_p80_cycles: AtomicU32::new(0),
-            c0_p81_cycles: AtomicU32::new(0),
+            c0_spsc_cycles: SingleWriterCounter64::new(),
+            c0_net_cycles: SingleWriterCounter64::new(),
+            c0_p80_cycles: SingleWriterCounter64::new(),
+            c0_p81_cycles: SingleWriterCounter64::new(),
             max_loop_latency_us: AtomicU32::new(0),
             p81_frames_sent: AtomicU32::new(0),
             p81_frames_superseded: AtomicU32::new(0),
@@ -157,10 +193,10 @@ impl FwStats {
             ring_full_events: self.ring_full_events.load(Ordering::Relaxed),
             soi_miss: self.soi_miss.load(Ordering::Relaxed),
             overflow_aborts: self.overflow_aborts.load(Ordering::Relaxed),
-            c0_spsc_cycles: self.c0_spsc_cycles.load(Ordering::Relaxed),
-            c0_net_cycles: self.c0_net_cycles.load(Ordering::Relaxed),
-            c0_p80_cycles: self.c0_p80_cycles.load(Ordering::Relaxed),
-            c0_p81_cycles: self.c0_p81_cycles.load(Ordering::Relaxed),
+            c0_spsc_cycles: self.c0_spsc_cycles.load(),
+            c0_net_cycles: self.c0_net_cycles.load(),
+            c0_p80_cycles: self.c0_p80_cycles.load(),
+            c0_p81_cycles: self.c0_p81_cycles.load(),
             max_loop_latency_us: self.max_loop_latency_us.load(Ordering::Relaxed),
             p81_frames_sent: self.p81_frames_sent.load(Ordering::Relaxed),
             p81_frames_superseded: self.p81_frames_superseded.load(Ordering::Relaxed),
@@ -249,23 +285,33 @@ impl FwStats {
     }
 
     #[inline]
+    pub fn c0_spsc_cycles(&self) -> u64 {
+        self.c0_spsc_cycles.load()
+    }
+
+    #[inline]
+    pub fn c0_net_cycles(&self) -> u64 {
+        self.c0_net_cycles.load()
+    }
+
+    #[inline]
     pub fn add_c0_spsc_cycles(&self, val: u32) {
-        self.c0_spsc_cycles.fetch_add(val, Ordering::Relaxed);
+        self.c0_spsc_cycles.add(val);
     }
 
     #[inline]
     pub fn add_c0_net_cycles(&self, val: u32) {
-        self.c0_net_cycles.fetch_add(val, Ordering::Relaxed);
+        self.c0_net_cycles.add(val);
     }
 
     #[inline]
     pub fn add_c0_p80_cycles(&self, val: u32) {
-        self.c0_p80_cycles.fetch_add(val, Ordering::Relaxed);
+        self.c0_p80_cycles.add(val);
     }
 
     #[inline]
     pub fn add_c0_p81_cycles(&self, val: u32) {
-        self.c0_p81_cycles.fetch_add(val, Ordering::Relaxed);
+        self.c0_p81_cycles.add(val);
     }
 
     #[inline]
@@ -475,6 +521,15 @@ mod tests {
         let c1 = ccount();
         let c2 = ccount();
         assert_eq!(c2, c1 + 240);
+    }
+
+    #[test]
+    fn test_single_writer_counter64_carries_across_u32_wrap() {
+        let stats = FwStats::new();
+        stats.add_c0_net_cycles(u32::MAX - 9);
+        stats.add_c0_net_cycles(25);
+        assert_eq!(stats.c0_net_cycles(), u64::from(u32::MAX) + 16);
+        assert_eq!(stats.snapshot().c0_net_cycles, u64::from(u32::MAX) + 16);
     }
 
     #[test]

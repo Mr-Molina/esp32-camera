@@ -326,6 +326,12 @@ impl<'a> SliceWriter<'a> {
         self.write_dec_u32(v, false)
     }
 
+    /// Formats `v` as ASCII decimal directly without `core::fmt::Write`.
+    #[inline]
+    pub fn write_u64(&mut self, v: u64) -> Result<(), HttpError> {
+        self.write_dec_u64(v, false)
+    }
+
     /// Formats `v` as signed ASCII decimal directly without `core::fmt::Write`.
     #[inline]
     pub fn write_i32(&mut self, v: i32) -> Result<(), HttpError> {
@@ -1134,12 +1140,16 @@ const fn i32_decimal_len(v: i32) -> usize {
 }
 
 #[inline]
-const fn i64_decimal_len(v: i64) -> usize {
-    let mag_len = match v.unsigned_abs().checked_ilog10() {
+const fn u64_decimal_len(v: u64) -> usize {
+    match v.checked_ilog10() {
         Some(d) => d as usize + 1,
         None => 1,
-    };
-    mag_len + (v < 0) as usize
+    }
+}
+
+#[inline]
+const fn i64_decimal_len(v: i64) -> usize {
+    u64_decimal_len(v.unsigned_abs()) + (v < 0) as usize
 }
 
 #[inline]
@@ -1154,6 +1164,7 @@ fn sanitized_field_len(field: &str) -> usize {
 trait JsonSink {
     fn put_bytes(&mut self, data: &[u8]) -> Result<(), HttpError>;
     fn put_u32(&mut self, v: u32) -> Result<(), HttpError>;
+    fn put_u64(&mut self, v: u64) -> Result<(), HttpError>;
     fn put_i32(&mut self, v: i32) -> Result<(), HttpError>;
     fn put_i64(&mut self, v: i64) -> Result<(), HttpError>;
     fn put_sanitized_field(&mut self, field: &str) -> Result<(), HttpError>;
@@ -1171,6 +1182,12 @@ impl JsonSink for ByteCounter {
     #[inline]
     fn put_u32(&mut self, v: u32) -> Result<(), HttpError> {
         self.0 += u32_decimal_len(v);
+        Ok(())
+    }
+
+    #[inline]
+    fn put_u64(&mut self, v: u64) -> Result<(), HttpError> {
+        self.0 += u64_decimal_len(v);
         Ok(())
     }
 
@@ -1202,6 +1219,11 @@ impl JsonSink for SliceWriter<'_> {
     #[inline]
     fn put_u32(&mut self, v: u32) -> Result<(), HttpError> {
         self.write_u32(v)
+    }
+
+    #[inline]
+    fn put_u64(&mut self, v: u64) -> Result<(), HttpError> {
+        self.write_u64(v)
     }
 
     #[inline]
@@ -1242,7 +1264,7 @@ fn write_status_u32_fields<S: JsonSink>(
         HttpError::BufferTooSmall,
     )?;
     let st = telemetry.fw_stats;
-    let u32_fields: [(&[u8], u32); 24] = [
+    let prefix_u32_fields: [(&[u8], u32); 9] = [
         (b",\"free_dram\":", telemetry.free_dram),
         (b",\"core1_stack_hwm\":", telemetry.core1_stack_hwm),
         (b",\"sensor_frame_period_us\":", st.sensor_frame_period_us),
@@ -1252,10 +1274,14 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"ring_full_events\":", st.ring_full_events),
         (b",\"soi_miss\":", st.soi_miss),
         (b",\"overflow_aborts\":", st.overflow_aborts),
+    ];
+    let cycle_u64_fields: [(&[u8], u64); 4] = [
         (b",\"c0_spsc_cycles\":", st.c0_spsc_cycles),
         (b",\"c0_net_cycles\":", st.c0_net_cycles),
         (b",\"c0_p80_cycles\":", st.c0_p80_cycles),
         (b",\"c0_p81_cycles\":", st.c0_p81_cycles),
+    ];
+    let suffix_u32_fields: [(&[u8], u32); 11] = [
         (b",\"max_loop_latency_us\":", st.max_loop_latency_us),
         (b",\"p81_frames_sent\":", st.p81_frames_sent),
         (b",\"p81_frames_superseded\":", st.p81_frames_superseded),
@@ -1269,12 +1295,25 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"wifi_tx_fallback_ok\":", st.wifi_tx_fallback_ok),
     ];
     let mut emitted: usize = 0;
-    for (key, val) in u32_fields {
+    for (key, val) in prefix_u32_fields {
         sink.put_bytes(key)?;
         sink.put_u32(val)?;
         emitted += 1;
     }
-    ensure_http(emitted == u32_fields.len(), HttpError::BufferTooSmall)?;
+    for (key, val) in cycle_u64_fields {
+        sink.put_bytes(key)?;
+        sink.put_u64(val)?;
+        emitted += 1;
+    }
+    for (key, val) in suffix_u32_fields {
+        sink.put_bytes(key)?;
+        sink.put_u32(val)?;
+        emitted += 1;
+    }
+    ensure_http(
+        emitted == prefix_u32_fields.len() + cycle_u64_fields.len() + suffix_u32_fields.len(),
+        HttpError::BufferTooSmall,
+    )?;
     sink.put_bytes(b"}\n")
 }
 
@@ -5061,10 +5100,10 @@ mod tests {
                 ring_full_events: u32::MAX,
                 soi_miss: u32::MAX,
                 overflow_aborts: u32::MAX,
-                c0_spsc_cycles: u32::MAX,
-                c0_net_cycles: u32::MAX,
-                c0_p80_cycles: u32::MAX,
-                c0_p81_cycles: u32::MAX,
+                c0_spsc_cycles: u64::MAX,
+                c0_net_cycles: u64::MAX,
+                c0_p80_cycles: u64::MAX,
+                c0_p81_cycles: u64::MAX,
                 max_loop_latency_us: u32::MAX,
                 p81_frames_sent: u32::MAX,
                 p81_frames_superseded: u32::MAX,
@@ -7356,10 +7395,10 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 ring_full_events: u32::MAX,
                 soi_miss: u32::MAX,
                 overflow_aborts: u32::MAX,
-                c0_spsc_cycles: u32::MAX,
-                c0_net_cycles: u32::MAX,
-                c0_p80_cycles: u32::MAX,
-                c0_p81_cycles: u32::MAX,
+                c0_spsc_cycles: u64::MAX,
+                c0_net_cycles: u64::MAX,
+                c0_p80_cycles: u64::MAX,
+                c0_p81_cycles: u64::MAX,
                 max_loop_latency_us: u32::MAX,
                 p81_frames_sent: u32::MAX,
                 p81_frames_superseded: u32::MAX,

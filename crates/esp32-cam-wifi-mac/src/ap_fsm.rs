@@ -4755,11 +4755,12 @@ mod tests {
         let mut eth2 = eth1;
         eth2[0..6].copy_from_slice(&sta2);
 
-        // Two consecutive primary failures on sta1 step sta1 down from Rate24m -> Rate12m.
+        // Three consecutive primary failures on sta1 step sta1 down from Rate24m -> Rate12m.
         sink.clear();
         sink.fail_all_data = true;
         ap.transmit_eth(&eth1, &mut sink).expect("retry1");
         ap.transmit_eth(&eth1, &mut sink).expect("retry2");
+        ap.transmit_eth(&eth1, &mut sink).expect("retry3");
 
         sink.clear();
         sink.fail_all_data = false;

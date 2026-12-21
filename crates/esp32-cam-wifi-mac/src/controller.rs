@@ -4931,6 +4931,7 @@ mod tests {
                 rate: crate::WifiPhyRate::Rate11mL,
                 started_ms: 0,
                 used_fallback: false,
+                same_rate_retried: false,
                 tx_crypto: TxCrypto::None,
             });
             let eth = [0xFFu8; 24];

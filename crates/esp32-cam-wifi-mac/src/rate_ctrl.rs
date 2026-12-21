@@ -403,11 +403,11 @@ pub const fn next_data_fallback_rate(
         | WifiPhyRate::Mcs4Lgi
         | WifiPhyRate::Mcs3Lgi => Some(WifiPhyRate::Mcs2Lgi),
         WifiPhyRate::Mcs3Sgi => Some(WifiPhyRate::Mcs1Lgi),
+        WifiPhyRate::Mcs2Lgi => Some(WifiPhyRate::Mcs1Lgi),
+        WifiPhyRate::Mcs1Lgi => Some(WifiPhyRate::Mcs0Lgi),
+        WifiPhyRate::Mcs0Sgi => Some(WifiPhyRate::Mcs0Lgi),
         WifiPhyRate::Mcs2Sgi | WifiPhyRate::Mcs1Sgi => Some(WifiPhyRate::Mcs0Lgi),
-        WifiPhyRate::Mcs0Sgi
-        | WifiPhyRate::Mcs2Lgi
-        | WifiPhyRate::Mcs1Lgi
-        | WifiPhyRate::Mcs0Lgi => fallback_ofdm_or_cck(ladder_mask, true),
+        WifiPhyRate::Mcs0Lgi => fallback_ofdm_or_cck(ladder_mask, false),
         WifiPhyRate::Rate54m | WifiPhyRate::Rate48m | WifiPhyRate::Rate36m => {
             fallback_ofdm_or_cck(ladder_mask, true)
         }
@@ -475,9 +475,9 @@ pub const fn next_sta_data_fallback_rate_clamped(
 
 /// Ordered ladder of data rates for Station rate adaptation.
 ///
-/// Legacy 802.11b/g only: the Association Request advertises no HT
-/// Capabilities (Tag 45) and data frames are non-QoS, so 802.11n MCS rates
-/// must not be used for data until both are implemented.
+/// Legacy indices `3..=9` cover `11..=54 Mbps` (floor `MIN_LEGACY_DATA_INDEX = 3`,
+/// `Rate11mL`). When `ht_capable` is enabled, indices `2..=9` map 1-to-1 to
+/// 802.11n `MCS0..=MCS7` (`MIN_HT_DATA_INDEX = 2`, `Mcs0Lgi`).
 const RATE_LADDER: [WifiPhyRate; 10] = [
     WifiPhyRate::Rate1mL,
     WifiPhyRate::Rate2mL,
@@ -622,10 +622,14 @@ impl Default for RateController {
 }
 
 impl RateController {
+    /// Minimum legacy ladder index for normal data TX (`Rate11mL`, `11 Mbps`).
+    pub const MIN_LEGACY_DATA_INDEX: usize = 3;
+    /// Minimum HT ladder index (`Mcs0Lgi`, `6.5 Mbps`); indices `2..=9` map 1-to-1 to `MCS0..=MCS7`.
+    pub const MIN_HT_DATA_INDEX: usize = 2;
     /// Consecutive successes required to step up transmission rate.
-    pub const SUCCESS_STEP_UP_THRESHOLD: u16 = 32;
+    pub const SUCCESS_STEP_UP_THRESHOLD: u16 = 16;
     /// Consecutive failures that trigger a rate step down.
-    pub const FAILURE_STEP_DOWN_THRESHOLD: u16 = 2;
+    pub const FAILURE_STEP_DOWN_THRESHOLD: u16 = 3;
 
     /// Creates a new rate controller starting at the default legacy rate
     /// (24 Mbps 802.11g OFDM).
@@ -648,6 +652,14 @@ impl RateController {
     pub fn set_ht_capable(&mut self, capable: bool, mcs_mask: u8) {
         self.ht_capable = capable;
         self.ht_mcs_mask = mcs_mask;
+        let min_idx = if capable && mcs_mask != 0 {
+            Self::MIN_HT_DATA_INDEX
+        } else {
+            Self::MIN_LEGACY_DATA_INDEX
+        };
+        if self.current_index < min_idx {
+            self.current_index = min_idx;
+        }
     }
 
     /// Configures 802.11n SGI (20/40 MHz) and HT40 capability flags.
@@ -710,7 +722,10 @@ impl RateController {
     #[must_use]
     pub fn current_data_rate_clamped(&self, supported_mask: u16) -> WifiPhyRate {
         if self.ht_capable && self.ht_mcs_mask != 0 {
-            let target_mcs = (self.current_index * 7) / (RATE_LADDER.len() - 1);
+            let target_mcs = self
+                .current_index
+                .saturating_sub(Self::MIN_HT_DATA_INDEX)
+                .min(7);
             let use_sgi = if self.ht_40mhz {
                 self.ht_sgi_40
             } else {
@@ -783,11 +798,16 @@ impl RateController {
 
     /// Records a failed frame transmission (e.g. ACK timeout or excessive retries).
     pub fn on_tx_failure(&mut self) {
-        self.consecutive_success = 0;
+        self.consecutive_success /= 2;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= Self::FAILURE_STEP_DOWN_THRESHOLD {
             self.consecutive_failures = 0;
-            if self.current_index > 0 {
+            let min_idx = if self.ht_capable && self.ht_mcs_mask != 0 {
+                Self::MIN_HT_DATA_INDEX
+            } else {
+                Self::MIN_LEGACY_DATA_INDEX
+            };
+            if self.current_index > min_idx {
                 self.current_index -= 1;
             }
         }
@@ -846,9 +866,11 @@ mod tests {
         let mut rc = RateController::new();
         assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate24m);
 
-        // 2 failures trigger a step down
-        rc.on_tx_failure();
-        assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate24m);
+        // FAILURE_STEP_DOWN_THRESHOLD failures trigger a step down
+        for _ in 0..RateController::FAILURE_STEP_DOWN_THRESHOLD - 1 {
+            rc.on_tx_failure();
+            assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate24m);
+        }
         rc.on_tx_failure();
         assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate12m);
 
@@ -927,7 +949,62 @@ mod tests {
         for _ in 0..100 {
             rc.on_tx_failure();
         }
-        assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate1mL);
+        assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate11mL);
+
+        rc.set_ht_capable(true, 0xFF);
+        for _ in 0..100 {
+            rc.on_tx_failure();
+        }
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs0Lgi);
+        // Disable HT while at HT floor: clamps back up to legacy floor (`Rate11mL`).
+        rc.set_ht_capable(false, 0);
+        assert_eq!(rc.current_data_rate(), WifiPhyRate::Rate11mL);
+    }
+
+    #[test]
+    fn test_ht_mcs_monotonic_fallback_and_bijective_step_up() {
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Mcs0Lgi, 0x03FF),
+            Some(WifiPhyRate::Rate6m)
+        );
+        for rate in [
+            WifiPhyRate::Mcs7Lgi,
+            WifiPhyRate::Mcs6Lgi,
+            WifiPhyRate::Mcs5Lgi,
+            WifiPhyRate::Mcs4Lgi,
+            WifiPhyRate::Mcs3Lgi,
+            WifiPhyRate::Mcs2Lgi,
+            WifiPhyRate::Mcs1Lgi,
+            WifiPhyRate::Mcs0Lgi,
+        ] {
+            let next =
+                next_sta_data_fallback_rate_clamped(rate, 0x03FF).expect("HT fallback must exist");
+            assert!(
+                next.to_plcp().mbps_x2 <= rate.to_plcp().mbps_x2,
+                "fallback {next:?} must not exceed primary {rate:?}"
+            );
+        }
+
+        let mut rc = RateController::new();
+        rc.set_ht_capable(true, 0xFF);
+        for _ in 0..100 {
+            rc.on_tx_failure();
+        }
+        assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs0Lgi);
+        for expected in [
+            WifiPhyRate::Mcs1Lgi,
+            WifiPhyRate::Mcs2Lgi,
+            WifiPhyRate::Mcs3Lgi,
+            WifiPhyRate::Mcs4Lgi,
+            WifiPhyRate::Mcs5Lgi,
+            WifiPhyRate::Mcs6Lgi,
+            WifiPhyRate::Mcs7Lgi,
+        ] {
+            for _ in 0..RateController::SUCCESS_STEP_UP_THRESHOLD {
+                rc.on_tx_success();
+            }
+            assert_eq!(rc.current_data_rate_clamped(0x03FF), expected);
+        }
     }
 
     #[test]
@@ -1038,9 +1115,11 @@ mod tests {
         let r2 = next_data_fallback_rate(r1.expect("mcs5 lgi"), 0x03FF);
         assert_eq!(r2, Some(WifiPhyRate::Mcs2Lgi));
         let r3 = next_data_fallback_rate(r2.expect("mcs2 lgi"), 0x03FF);
-        assert_eq!(r3, Some(WifiPhyRate::Rate24m));
-        let r4 = next_data_fallback_rate(r3.expect("rate 24m"), 0x03FF);
-        assert_eq!(r4, Some(WifiPhyRate::Rate6m));
+        assert_eq!(r3, Some(WifiPhyRate::Mcs1Lgi));
+        let r4 = next_data_fallback_rate(r3.expect("mcs1 lgi"), 0x03FF);
+        assert_eq!(r4, Some(WifiPhyRate::Mcs0Lgi));
+        let r5 = next_data_fallback_rate(r4.expect("mcs0 lgi"), 0x03FF);
+        assert_eq!(r5, Some(WifiPhyRate::Rate6m));
     }
 
     #[test]

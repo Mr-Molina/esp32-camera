@@ -39,7 +39,7 @@ esp-println = { version = "0.19.0", features = ["esp32"] }
 esp-storage = { version = "0.11.0", features = ["esp32"] }
 esp32-cam-wifi-mac = { path = "../esp32-cam-wifi-mac" }
 static_cell = "2.1.1"
-smoltcp = { version = "0.13", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4", "iface-max-addr-count-2"] }
+smoltcp = { version = "0.13", default-features = false, features = ["medium-ethernet", "proto-ipv4", "auto-icmp-echo-reply", "socket-tcp", "socket-dhcpv4", "iface-max-addr-count-2"] }
 
 [lints]
 workspace = true

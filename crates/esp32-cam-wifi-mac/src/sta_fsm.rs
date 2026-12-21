@@ -1863,7 +1863,7 @@ impl StaMacCore {
                             &self.assoc_ie[..self.assoc_ie_len],
                             seq,
                             10,
-                            cand.ht_capable,
+                            cand.ht_capable && self.protocol_mode.contains(WifiProtocolMode::N),
                         )?;
                         if sink
                             .send_mpdu(
@@ -2438,6 +2438,7 @@ impl StaMacCore {
         let supported_mask = self.selected_supported_rates_mask();
         let mut rate = self.rate_ctrl.current_data_rate_clamped(supported_mask);
         let mut used_fallback = false;
+        let mut same_rate_retried = false;
         let res;
         loop {
             match sink.send_mpdu_with_crypto(&self.tx_buf[..len], rate, true, tx_crypto, now_ms) {
@@ -2452,6 +2453,13 @@ impl StaMacCore {
                 }
                 Err(e) => {
                     self.rate_ctrl.record_minstrel_sample(rate, false);
+                    if !same_rate_retried {
+                        if let Some(fc1) = self.tx_buf.get_mut(1) {
+                            *fc1 |= 0x08;
+                        }
+                        same_rate_retried = true;
+                        continue;
+                    }
                     let Some(next_rate) = next_sta_data_fallback_rate_clamped(rate, supported_mask)
                     else {
                         res = Err(e);
@@ -3162,7 +3170,8 @@ impl StaMacCore {
                                         &self.assoc_ie[..self.assoc_ie_len],
                                         seq,
                                         10,
-                                        cand.ht_capable,
+                                        cand.ht_capable
+                                            && self.protocol_mode.contains(WifiProtocolMode::N),
                                     ) {
                                         Ok(l) => l,
                                         Err(e) => {
@@ -3348,7 +3357,8 @@ impl StaMacCore {
                                     &self.assoc_ie[..self.assoc_ie_len],
                                     seq,
                                     10,
-                                    cand.ht_capable,
+                                    cand.ht_capable
+                                        && self.protocol_mode.contains(WifiProtocolMode::N),
                                 )?;
                                 sink.send_mpdu(
                                     &self.tx_buf[..len],
@@ -3602,12 +3612,13 @@ impl StaMacCore {
                                     volatile_zeroize(&mut pmk);
                                 }
                                 self.aid = aid;
-                                self.rate_ctrl
-                                    .set_ht_capable(cand.ht_capable, cand.ht_mcs_mask);
+                                let ht_enabled = cand.ht_capable
+                                    && self.protocol_mode.contains(WifiProtocolMode::N);
+                                self.rate_ctrl.set_ht_capable(ht_enabled, cand.ht_mcs_mask);
                                 // `build_assoc_req_ht` advertises HT20-only (`HT_CAPABILITIES_IE` bit 1 = 0)
-                                // and LMAC transmits CBW20 (`ht40_enabled == false`), so keep RF bandwidth on
-                                // the primary 20 MHz channel per IEEE 802.11-2020 section 11.15.2.
-                                self.rate_ctrl.set_ht_options(cand.ht_sgi_20, false, false);
+                                // and LMAC transmits CBW20 (`ht40_enabled == false`). Keep SGI off until
+                                // `TX_HTSIG1_SHORT_GI` (`regs.rs:698-704`) is verified against `libpp.a`.
+                                self.rate_ctrl.set_ht_options(false, false, false);
                                 set_bandwidth(WifiBandwidth::Ht20);
                                 sink.on_associated_bssid(cand.bssid)?;
                                 if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
@@ -6583,32 +6594,37 @@ mod tests {
         eth_frame[12..14].copy_from_slice(&[0x08, 0x00]);
         eth_frame[14..24].copy_from_slice(b"DHCP-DISCO");
 
-        // Fallback chain: Rate24m -> Rate12m -> Rate6m.
+        // Same-rate retry + fallback chain: Rate24m -> Rate24m (retry) -> Rate12m -> Rate6m.
         let mut sink = RetryRecordingSink::new([
             Some(StaError::Hardware(LmacError::TxTimeout)),
             Some(StaError::Hardware(LmacError::TxTimeout)),
-            None,
+            Some(StaError::Hardware(LmacError::TxTimeout)),
             None,
         ]);
         fsm.transmit_eth(&eth_frame, 4_200, &mut sink)
-            .expect("Rate24m and Rate12m failures should retry at Rate6m");
+            .expect("Rate24m, same-rate retry, and Rate12m failures should retry at Rate6m");
 
-        assert_eq!(sink.call_count, 3);
+        assert_eq!(sink.call_count, 4);
         assert_eq!(sink.calls[0].0, WifiPhyRate::Rate24m);
-        assert_eq!(sink.calls[1].0, WifiPhyRate::Rate12m);
-        assert_eq!(sink.calls[2].0, WifiPhyRate::Rate6m);
+        assert_eq!(sink.calls[1].0, WifiPhyRate::Rate24m);
+        assert_eq!(sink.calls[2].0, WifiPhyRate::Rate12m);
+        assert_eq!(sink.calls[3].0, WifiPhyRate::Rate6m);
         assert_eq!(fsm.data_tx_counts(), (0, 1));
 
         let len0 = sink.calls[0].1;
         let len1 = sink.calls[1].1;
         let len2 = sink.calls[2].1;
+        let len3 = sink.calls[3].1;
         assert_eq!(len0, len1);
         assert_eq!(len0, len2);
+        assert_eq!(len0, len3);
         assert_eq!(sink.calls[0].2[1] & 0x08, 0);
         assert_eq!(sink.calls[1].2[1] & 0x08, 0x08);
         assert_eq!(sink.calls[2].2[1] & 0x08, 0x08);
+        assert_eq!(sink.calls[3].2[1] & 0x08, 0x08);
         assert_eq!(sink.calls[0].2[2..len0], sink.calls[1].2[2..len1]);
         assert_eq!(sink.calls[0].2[2..len0], sink.calls[2].2[2..len2]);
+        assert_eq!(sink.calls[0].2[2..len0], sink.calls[3].2[2..len3]);
         assert_eq!(fsm.last_tx_or_rx_ms, 4_200);
 
         let mut plain = [0u8; 128];
@@ -6640,11 +6656,11 @@ mod tests {
         assert_eq!(drain_sink.calls[0].0, WifiPhyRate::Rate24m);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
 
-        // TxDrainFailed on Rate12m must not retry at Rate6m.
+        // TxDrainFailed on Rate12m (after same-rate retry at Rate24m) must not retry at Rate6m.
         let mut drain12m_sink = RetryRecordingSink::new([
             Some(StaError::Hardware(LmacError::TxTimeout)),
+            Some(StaError::Hardware(LmacError::TxTimeout)),
             Some(StaError::Hardware(LmacError::TxDrainFailed)),
-            None,
             None,
         ]);
         let drain12m_res = fsm.transmit_eth(&eth_frame, 4_400, &mut drain12m_sink);
@@ -6652,12 +6668,13 @@ mod tests {
             drain12m_res,
             Err(StaError::Hardware(LmacError::TxDrainFailed))
         );
-        assert_eq!(drain12m_sink.call_count, 2);
+        assert_eq!(drain12m_sink.call_count, 3);
         assert_eq!(drain12m_sink.calls[0].0, WifiPhyRate::Rate24m);
-        assert_eq!(drain12m_sink.calls[1].0, WifiPhyRate::Rate12m);
+        assert_eq!(drain12m_sink.calls[1].0, WifiPhyRate::Rate24m);
+        assert_eq!(drain12m_sink.calls[2].0, WifiPhyRate::Rate12m);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
 
-        // PERF-040: LmacError::TxBusy backpressure on Rate24m or Rate12m must
+        // PERF-040: LmacError::TxBusy backpressure on primary or retry attempt must
         // short-circuit immediately without retrying lower rates or penalizing rate_ctrl.
         let mut busy_sink = RetryRecordingSink::new([
             Some(StaError::Hardware(LmacError::TxBusy)),
@@ -6669,21 +6686,21 @@ mod tests {
         let busy_res = fsm.transmit_eth(&eth_frame, 4_500, &mut busy_sink);
         assert_eq!(busy_res, Err(StaError::Hardware(LmacError::TxBusy)));
         assert_eq!(busy_sink.call_count, 1);
-        assert_eq!(busy_sink.calls[0].0, WifiPhyRate::Rate12m);
+        assert_eq!(busy_sink.calls[0].0, rate_before);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
         assert_eq!(fsm.rate_controller().current_data_rate(), rate_before);
 
-        let mut busy12m_sink = RetryRecordingSink::new([
+        let mut busy_retry_sink = RetryRecordingSink::new([
             Some(StaError::Hardware(LmacError::TxTimeout)),
             Some(StaError::Hardware(LmacError::TxBusy)),
             None,
             None,
         ]);
-        let busy12m_res = fsm.transmit_eth(&eth_frame, 4_600, &mut busy12m_sink);
-        assert_eq!(busy12m_res, Err(StaError::Hardware(LmacError::TxBusy)));
-        assert_eq!(busy12m_sink.call_count, 2);
-        assert_eq!(busy12m_sink.calls[0].0, WifiPhyRate::Rate12m);
-        assert_eq!(busy12m_sink.calls[1].0, WifiPhyRate::Rate6m);
+        let busy_retry_res = fsm.transmit_eth(&eth_frame, 4_600, &mut busy_retry_sink);
+        assert_eq!(busy_retry_res, Err(StaError::Hardware(LmacError::TxBusy)));
+        assert_eq!(busy_retry_sink.call_count, 2);
+        assert_eq!(busy_retry_sink.calls[0].0, rate_before);
+        assert_eq!(busy_retry_sink.calls[1].0, rate_before);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
     }
 
@@ -6973,7 +6990,7 @@ mod tests {
             sink.calls[1],
             (
                 TxCrypto::Hardware { key_slot: 4 },
-                WifiPhyRate::Rate12m,
+                WifiPhyRate::Rate24m,
                 0x49,
                 60
             )
@@ -7051,10 +7068,11 @@ mod tests {
         };
         let res = fsm.transmit_eth(&eth_frame, 1_000, &mut sink);
         assert_eq!(res, Err(StaError::Hardware(LmacError::TxAckFailed(5))));
-        assert_eq!(sink.count, 5);
+        assert_eq!(sink.count, 6);
         assert_eq!(
             &sink.rates[..sink.count],
             &[
+                WifiPhyRate::Rate24m,
                 WifiPhyRate::Rate24m,
                 WifiPhyRate::Rate12m,
                 WifiPhyRate::Rate6m,
@@ -7063,7 +7081,7 @@ mod tests {
             ]
         );
         assert_eq!(sink.fc1_bytes[0] & 0x08, 0);
-        for retry_fc1 in &sink.fc1_bytes[1..5] {
+        for retry_fc1 in &sink.fc1_bytes[1..6] {
             assert_eq!(retry_fc1 & 0x08, 0x08);
         }
         assert_eq!(fsm.data_tx_counts(), (0, 0));

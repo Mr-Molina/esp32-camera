@@ -993,6 +993,7 @@ pub(crate) struct PendingStaTx {
     pub(crate) rate: WifiPhyRate,
     pub(crate) started_ms: u64,
     pub(crate) used_fallback: bool,
+    pub(crate) same_rate_retried: bool,
     pub(crate) tx_crypto: TxCrypto,
 }
 
@@ -1387,6 +1388,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         mpdu_len: usize,
         mut rate: WifiPhyRate,
         mut used_fallback: bool,
+        mut same_rate_retried: bool,
         tx_crypto: TxCrypto,
     ) {
         loop {
@@ -1431,6 +1433,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                         rate,
                         started_ms: self.now_ms,
                         used_fallback,
+                        same_rate_retried,
                         tx_crypto,
                     });
                     return;
@@ -1448,6 +1451,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 TxPollStatus::Error(err) => err,
             };
             self.mark_tx_slot_completed();
+            if !same_rate_retried {
+                set_tx_retry_bit(self.tx_slot.as_tx_slot_mut());
+                same_rate_retried = true;
+                continue;
+            }
             let supported_mask = self.sta.selected_supported_rates_mask();
             if let Some(next_rate) = next_sta_data_fallback_rate_clamped(rate, supported_mask) {
                 set_tx_retry_bit(self.tx_slot.as_tx_slot_mut());
@@ -1509,10 +1517,21 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
     }
 
     fn retry_or_fail_pending_tx(&mut self, pending: PendingStaTx, fail_err: LmacError) {
+        if !pending.same_rate_retried {
+            set_tx_retry_bit(self.tx_slot.as_tx_slot_mut());
+            self.drive_sta_tx_from(
+                pending.mpdu_len,
+                pending.rate,
+                pending.used_fallback,
+                true,
+                pending.tx_crypto,
+            );
+            return;
+        }
         let supported_mask = self.sta.selected_supported_rates_mask();
         if let Some(next_rate) = next_sta_data_fallback_rate_clamped(pending.rate, supported_mask) {
             set_tx_retry_bit(self.tx_slot.as_tx_slot_mut());
-            self.drive_sta_tx_from(pending.mpdu_len, next_rate, true, pending.tx_crypto);
+            self.drive_sta_tx_from(pending.mpdu_len, next_rate, true, true, pending.tx_crypto);
         } else {
             self.finish_sta_tx_err(pending.used_fallback, StaError::Hardware(fail_err));
         }
@@ -1602,7 +1621,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
 
         let tx_crypto = self.sta.data_tx_crypto();
         let initial_rate = self.sta.current_data_rate();
-        self.drive_sta_tx_from(mpdu_len, initial_rate, false, tx_crypto);
+        self.drive_sta_tx_from(mpdu_len, initial_rate, false, false, tx_crypto);
     }
 
     pub(crate) fn transmit_smol_tx_buf(&mut self, len: usize) {
@@ -2122,7 +2141,7 @@ mod tests {
         unsafe {
             let b = &mut (*(*ring_ptr).buffers.get())[idx].0;
             let mut words = [0u32; 7];
-            words[0] = u32::from(rssi_byte);
+            words[0] = u32::from(rssi_byte.wrapping_add(crate::dma_ring::RX_CTRL_RSSI_OFFSET));
             words[6] = (u32::from(rx_state) << 24) | u32::from(sig_len & 0x0FFF);
             for (w_idx, &val) in words.iter().enumerate() {
                 let off = w_idx * 4;
@@ -4945,9 +4964,23 @@ mod tests {
         });
         assert_eq!(drv.rx_queue_len(), 0);
 
-        // Advance past ASYNC_TX_ATTEMPT_TIMEOUT_MS (50 ms) -> Timeout aborts Rate24m
-        // and retries in-place at Rate12m with FC1 Retry bit (0x08), then Rate6m.
+        // Advance past ASYNC_TX_ATTEMPT_TIMEOUT_MS (50 ms) -> Timeout aborts Rate24m,
+        // performs one same-rate retry at Rate24m with FC1 Retry bit (0x08),
+        // then steps down to Rate12m and Rate6m.
         now_ms += 45;
+        drv.poll(now_ms)
+            .expect("poll timeout -> Rate24m same-rate retry");
+        assert!(drv.tx_slot().is_in_flight());
+        assert!(!drv.controller.tx_mut().tx_pending_idle());
+        // JUSTIFICATION: Verifying in-flight retry frame in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(unsafe { drv.tx_slot().buffer_slice() }[1] & 0x08, 0x08);
+        assert_eq!(
+            (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
+            u32::from(WifiPhyRate::Rate24m.hw_code())
+        );
+
+        now_ms += 55;
         drv.poll(now_ms).expect("poll timeout -> Rate12m retry");
         assert!(drv.tx_slot().is_in_flight());
         assert!(!drv.controller.tx_mut().tx_pending_idle());
@@ -5253,6 +5286,7 @@ mod tests {
             rate: WifiPhyRate::Rate11mL,
             started_ms: 0,
             used_fallback: false,
+            same_rate_retried: false,
             tx_crypto: TxCrypto::None,
         });
         for _ in 0..WMM_TX_QUEUE_CAP {

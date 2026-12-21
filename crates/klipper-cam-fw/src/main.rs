@@ -1939,13 +1939,13 @@ const PORT81_SOCKET_COUNT: usize = 2;
 const TCP_MSS_BYTES: usize = 1426;
 
 #[cfg(target_arch = "xtensa")]
-const TCP_BATCH_SEGMENTS: usize = 64;
+const TCP_BATCH_SEGMENTS: usize = 12;
 
 #[cfg(target_arch = "xtensa")]
 const TCP_MAX_INFLIGHT_BYTES: usize = TCP_BATCH_SEGMENTS * TCP_MSS_BYTES;
 
 #[cfg(target_arch = "xtensa")]
-const P81_PIPELINE_LOW_WATER_BYTES: usize = 45_632;
+const P81_PIPELINE_LOW_WATER_BYTES: usize = 4 * TCP_MSS_BYTES;
 
 #[cfg(target_arch = "xtensa")]
 fn enqueue_tcp_sliding_window(
@@ -5527,7 +5527,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         }
         let now_u64 = now_millis();
         let now = smoltcp::time::Instant::from_millis(now_u64 as i64);
+        let net_poll_t0 = ccount();
         let _ = net_device.poll(now_u64);
+        FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(net_poll_t0));
 
         if net_device.is_connected() {
             if !was_connected {
@@ -5690,7 +5692,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             }
         }
 
+        let iface_poll_t0 = ccount();
         let _ = iface.poll(now, &mut *net_device, &mut sockets);
+        FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(iface_poll_t0));
 
         // Apply configured IP mode: pure Static (DHCPv4 disabled) vs pure DHCP
         // (omits hardcoded 172.22.1.52/24, updates active_ip + ARP on lease).
@@ -5907,6 +5911,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         // Port 80 4-Socket Listener Pool (Control / Snapshot / Status / OTA)
         // ============================================================
         let p80_t0 = ccount();
+        let p80_net0 = FW_STATS.c0_net_cycles();
         for idx in 0..PORT80_SOCKET_COUNT {
             let mut did_flash_op = false;
             {
@@ -6866,7 +6871,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 poll_net_burst(&mut iface, net_device, &mut sockets);
             }
         }
-        FW_STATS.add_c0_p80_cycles(ccount().wrapping_sub(p80_t0));
+        let p80_nested = FW_STATS.c0_net_cycles().wrapping_sub(p80_net0);
+        let p80_excl = u64::from(ccount().wrapping_sub(p80_t0)).saturating_sub(p80_nested);
+        FW_STATS.add_c0_p80_cycles(p80_excl.min(u64::from(u32::MAX)) as u32);
         let p81_mid_frame =
             p81_stream_owner.is_some() && (p81_tx_off < p81_tx_len || p81_pinned_slot.is_some());
         if !p81_mid_frame {
@@ -6962,6 +6969,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         // ============================================================
         if !OTA_ONLY_MODE {
             let p81_t0 = ccount();
+            let p81_net0 = FW_STATS.c0_net_cycles();
+            let p81_spsc0 = FW_STATS.c0_spsc_cycles();
+            let mut p81_aborted_this_tick: Option<usize> = None;
             if let Some(owner) = p81_stream_owner {
                 let sock = sockets.get_mut::<TcpSocket>(tcp81_handles[owner]);
                 let cur_q = sock.send_queue();
@@ -6986,6 +6996,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     || tx_stalled;
                 if peer_disconnected {
                     sock.abort();
+                    p81_aborted_this_tick = Some(owner);
                     p81_states[owner] = Port81WorkerState::default();
                     p81_stream_owner = None;
                     p81_hdr_len = 0;
@@ -7003,6 +7014,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             }
 
             for idx in 0..PORT81_SOCKET_COUNT {
+                if p81_aborted_this_tick == Some(idx) {
+                    continue;
+                }
                 if p81_stream_owner == Some(idx) {
                     let mut enqueued_more = false;
                     let all_enqueued = {
@@ -7305,7 +7319,12 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     }
                 }
             }
-            FW_STATS.add_c0_p81_cycles(ccount().wrapping_sub(p81_t0));
+            let p81_nested = FW_STATS
+                .c0_net_cycles()
+                .wrapping_sub(p81_net0)
+                .saturating_add(FW_STATS.c0_spsc_cycles().wrapping_sub(p81_spsc0));
+            let p81_excl = u64::from(ccount().wrapping_sub(p81_t0)).saturating_sub(p81_nested);
+            FW_STATS.add_c0_p81_cycles(p81_excl.min(u64::from(u32::MAX)) as u32);
         }
 
         poll_net_burst(&mut iface, net_device, &mut sockets);

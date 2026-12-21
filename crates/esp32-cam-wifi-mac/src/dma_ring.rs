@@ -18,6 +18,27 @@ use core::sync::atomic::Ordering;
 /// each received 802.11 MPDU buffer by the MAC DMA engine.
 pub const RX_CTRL_LEN: usize = 28;
 
+/// Hardware `rx_ctrl[0]` RSSI offset subtracted by classic ESP32 `libpp.a`
+/// (`wDev_ProcessRxSucData`: `rx_ctrl[0] -= wDevCtrl[46]`, where `wDevCtrl[46] = 0x60 = 96`).
+/// ESP32-S2/S3/C* baseband DMA reports signed dBm directly.
+#[cfg(not(any(
+    feature = "esp32s2",
+    feature = "esp32s3",
+    feature = "esp32c2",
+    feature = "esp32c3",
+    feature = "esp32c6",
+)))]
+pub const RX_CTRL_RSSI_OFFSET: u8 = 96;
+
+#[cfg(any(
+    feature = "esp32s2",
+    feature = "esp32s3",
+    feature = "esp32c2",
+    feature = "esp32c3",
+    feature = "esp32c6",
+))]
+pub const RX_CTRL_RSSI_OFFSET: u8 = 0;
+
 /// Maximum 4-byte aligned DMA buffer length representable in the 12-bit
 /// `lldesc_t` `size` and `length` fields (`0xFFC = 4092`).
 pub const MAX_DMA_BUF_LEN: usize = 0xFFC;
@@ -224,7 +245,7 @@ impl WifiRxCtrl {
     #[must_use]
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     const fn from_words(w0: u32, w1: u32, w2: u32, w3: u32, w5: u32, w6: u32) -> Self {
-        let rssi = (w0 & 0xFF) as u8 as i8;
+        let rssi = ((w0 & 0xFF) as u8).wrapping_sub(RX_CTRL_RSSI_OFFSET) as i8;
         let rate = ((w0 >> 8) & 0x1F) as u8;
         let sig_mode = ((w0 >> 14) & 0x3) as u8;
 
@@ -2455,7 +2476,7 @@ mod tests {
         unsafe {
             let b = &mut (*ring.buffers.get().cast::<DmaBuffer<BUF_LEN>>().add(idx)).0;
             let mut words = [0u32; 7];
-            words[0] = u32::from(rssi_byte);
+            words[0] = u32::from(rssi_byte.wrapping_add(RX_CTRL_RSSI_OFFSET));
             words[6] = sig_len;
             for (w_idx, &val) in words.iter().enumerate() {
                 let off = w_idx * 4;
@@ -2488,7 +2509,7 @@ mod tests {
     #[test]
     fn test_rx_ctrl_parse() {
         let mut words = [0u32; 7];
-        words[0] = 0x0000_8C00 | (0xC4 & 0xFF);
+        words[0] = 0x0000_8C00 | u32::from(0xC4u8.wrapping_add(RX_CTRL_RSSI_OFFSET));
         words[1] = 0x8800_0087;
         words[2] = 0x0016_04A1;
         words[3] = 1_234_567;
@@ -2512,6 +2533,22 @@ mod tests {
         assert_eq!(ctrl.ant, 1);
         assert_eq!(ctrl.sig_len, 500);
         assert_eq!(ctrl.rx_state, 0x01);
+    }
+
+    #[cfg(not(any(
+        feature = "esp32s2",
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c6",
+    )))]
+    #[test]
+    fn test_rx_ctrl_live_silicon_rssi_offset() {
+        let mut words = [0u32; 7];
+        words[0] = 33;
+        assert_eq!(WifiRxCtrl::parse(&words).rssi, -63);
+        words[0] = 38;
+        assert_eq!(WifiRxCtrl::parse(&words).rssi, -58);
     }
 
     #[test]
@@ -2881,7 +2918,7 @@ mod tests {
         unsafe {
             let b = &mut (*ring.buffers.get().cast::<DmaBuffer<1600>>()).0;
             let mut words = [0u32; 7];
-            words[0] = 0xC4;
+            words[0] = u32::from(0xC4u8.wrapping_add(RX_CTRL_RSSI_OFFSET));
             words[6] = 56;
             for (w_idx, &val) in words.iter().enumerate() {
                 let off = w_idx * 4;
