@@ -22,6 +22,7 @@ use crate::dma_ring::WifiDmaStorage;
 use crate::dma_ring::WifiRxCtrl;
 use crate::dma_ring::WifiRxRing;
 use crate::dma_ring::WifiTxSlot;
+use crate::dma_ring::DEFAULT_RX_SLOTS;
 use crate::lmac_mmio::HardwareWifiMmioBus;
 use crate::lmac_mmio::LmacError;
 use crate::lmac_mmio::LmacHal;
@@ -375,7 +376,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, DynamicWif
         slot: &'a mut MaybeUninit<Self>,
         bus: B,
         ext_dma: Option<(
-            &'static mut WifiRxRing<8, 1600>,
+            &'static mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
             &'static mut WifiTxSlot<1600>,
         )>,
     ) -> &'a mut Self {
@@ -386,7 +387,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, DynamicWif
         // properly aligned, and every field is initialized before `assume_init_mut`.
         unsafe {
             let rx_ring_slot = &mut *core::ptr::addr_of_mut!((*ptr).rx_ring)
-                .cast::<MaybeUninit<DmaBacking<WifiRxRing<8, 1600>>>>();
+                .cast::<MaybeUninit<DmaBacking<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>>>();
             let tx_slot = &mut *core::ptr::addr_of_mut!((*ptr).tx)
                 .cast::<MaybeUninit<TxCell<C, B, DynamicWifiDma>>>();
             match ext_dma {
@@ -417,7 +418,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, DynamicWif
     pub fn init_in_place_with_external_dma<'a>(
         slot: &'a mut MaybeUninit<Self>,
         bus: B,
-        rx_ring: &'static mut WifiRxRing<8, 1600>,
+        rx_ring: &'static mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
         tx_slot: &'static mut WifiTxSlot<1600>,
     ) -> &'a mut Self {
         Self::init_in_place_dynamic(slot, bus, Some((rx_ring, tx_slot)))
@@ -1423,7 +1424,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     /// [`WifiIsrContext`](crate::irq::WifiIsrContext) registration without
     /// creating an aliasing `&mut` reference.
     #[must_use]
-    pub fn rx_ring_raw_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
+    pub fn rx_ring_raw_ptr(&mut self) -> *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self.rx_ring.as_rx_ring_ptr()
     }
 
@@ -3609,12 +3610,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     }
 
     #[cfg(test)]
-    pub(crate) fn rx_ring(&self) -> &WifiRxRing<8, 1600> {
+    pub(crate) fn rx_ring(&self) -> &WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self.rx_ring.as_rx_ring()
     }
 
     #[cfg(test)]
-    pub(crate) fn rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+    pub(crate) fn rx_ring_mut(&mut self) -> &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self.rx_ring.as_rx_ring_mut()
     }
 
@@ -3724,7 +3725,7 @@ mod tests {
     }
 
     fn inject_rx_data_frame(
-        ring: &mut WifiRxRing<8, 1600>,
+        ring: &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
         slot_idx: usize,
         sta_mac: [u8; 6],
         bssid: [u8; 6],
@@ -4564,8 +4565,8 @@ mod tests {
         );
 
         assert!(
-            dma_sz <= 16_384,
-            "WifiDmaBuffers ({dma_sz} B) exceeds 16 KiB budget"
+            dma_sz <= 28_672,
+            "WifiDmaBuffers ({dma_sz} B) exceeds 28 KiB budget"
         );
         assert!(
             inline_ctrl_sz.saturating_sub(ext_ctrl_sz) >= 14_000,

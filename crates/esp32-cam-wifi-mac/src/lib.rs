@@ -83,6 +83,7 @@ pub use crate::dma_ring::WifiDmaStorage;
 pub use crate::dma_ring::WifiRxCtrl;
 pub use crate::dma_ring::WifiRxRing;
 pub use crate::dma_ring::WifiTxSlot;
+pub use crate::dma_ring::DEFAULT_RX_SLOTS;
 
 #[cfg(feature = "embassy-net")]
 pub use crate::embassy_driver::EmbassyRxToken;

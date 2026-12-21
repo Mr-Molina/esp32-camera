@@ -21,6 +21,7 @@ use crate::dma_ring::WifiDmaBuffers;
 use crate::dma_ring::WifiDmaStorage;
 use crate::dma_ring::WifiRxCtrl;
 use crate::dma_ring::WifiTxSlot;
+use crate::dma_ring::DEFAULT_RX_SLOTS;
 use crate::lmac_mmio::LmacError;
 use crate::lmac_mmio::LmacHal;
 use crate::lmac_mmio::TxCrypto;
@@ -2073,7 +2074,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Esp32StaWifiDriver<C, B, Dynami
     pub fn init_in_place_with_external_dma<'a>(
         slot: &'a mut MaybeUninit<Self>,
         bus: B,
-        rx_ring: &'static mut crate::dma_ring::WifiRxRing<8, 1600>,
+        rx_ring: &'static mut crate::dma_ring::WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
         tx_slot: &'static mut WifiTxSlot<1600>,
     ) -> &'a mut Self {
         let ptr = slot.as_mut_ptr();
@@ -2251,12 +2252,12 @@ mod tests {
         std::boxed::Box::into_pin(init_box)
     }
 
-    /// Test-only shadow layout matching `#[repr(C, align(4))] WifiRxRing<8, 1600>`
+    /// Test-only shadow layout matching `#[repr(C, align(4))] WifiRxRing<DEFAULT_RX_SLOTS, 1600>`
     /// so driver tests can simulate hardware DMA writes into HW-owned slots.
     #[repr(C, align(4))]
     struct MockRxRingLayout {
-        descs: core::cell::UnsafeCell<[WifiRxDmaDesc; 8]>,
-        buffers: core::cell::UnsafeCell<[DmaBuffer<1600>; 8]>,
+        descs: core::cell::UnsafeCell<[WifiRxDmaDesc; DEFAULT_RX_SLOTS]>,
+        buffers: core::cell::UnsafeCell<[DmaBuffer<1600>; DEFAULT_RX_SLOTS]>,
         head: usize,
         tail: usize,
         armed: bool,
@@ -2272,23 +2273,23 @@ mod tests {
         desc_payload_len: usize,
         body: &[u8],
     ) {
-        assert!(idx < 8);
+        assert!(idx < DEFAULT_RX_SLOTS);
         assert_eq!(
-            core::mem::size_of::<WifiRxRing<8, 1600>>(),
+            core::mem::size_of::<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>(),
             core::mem::size_of::<MockRxRingLayout>()
         );
         assert_eq!(
-            core::mem::align_of::<WifiRxRing<8, 1600>>(),
+            core::mem::align_of::<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>(),
             core::mem::align_of::<MockRxRingLayout>()
         );
         let desc_len = (RX_CTRL_LEN + desc_payload_len) as u32;
         let ring_ptr =
             core::ptr::addr_of_mut!(*driver.controller.rx_ring_mut()).cast::<MockRxRingLayout>();
         // JUSTIFICATION: Driver-level test simulating hardware DMA completion
-        // into an armed `WifiRxRing<8, 1600>` slot via its `#[repr(C, align(4))]`
+        // into an armed `WifiRxRing<DEFAULT_RX_SLOTS, 1600>` slot via its `#[repr(C, align(4))]`
         // `UnsafeCell` storage.
         // SAFETY: `MockRxRingLayout` has identical `#[repr(C, align(4))]` field
-        // order, size, and alignment as `WifiRxRing<8, 1600>`, `idx < 8`, and
+        // order, size, and alignment as `WifiRxRing<DEFAULT_RX_SLOTS, 1600>`, `idx < DEFAULT_RX_SLOTS`, and
         // `driver` is exclusively borrowed in a single-threaded host test.
         unsafe {
             let b = &mut (*(*ring_ptr).buffers.get())[idx].0;
@@ -2497,7 +2498,7 @@ mod tests {
             core::ptr::addr_of_mut!(*driver.controller.rx_ring_mut()).cast::<MockRxRingLayout>();
         // JUSTIFICATION: Host test simulates hardware writing a multi-descriptor
         // SOF-only slot without EOF into `WifiRxRing`.
-        // SAFETY: `MockRxRingLayout` matches `WifiRxRing<8, 1600>` layout.
+        // SAFETY: `MockRxRingLayout` matches `WifiRxRing<DEFAULT_RX_SLOTS, 1600>` layout.
         unsafe {
             let d0 = &mut (*(*ring_ptr).descs.get())[0];
             let word0 = WifiRxDmaDesc::SOF_BIT | ((1600u32 & 0x0FFF) << 12) | (1600u32 & 0x0FFF);
@@ -2990,7 +2991,7 @@ mod tests {
         let ring_ptr =
             core::ptr::addr_of_mut!(*driver.controller.rx_ring_mut()).cast::<MockRxRingLayout>();
         // JUSTIFICATION: Host test injects a multi-descriptor SOF-only slot.
-        // SAFETY: `MockRxRingLayout` matches `WifiRxRing<8, 1600>` layout.
+        // SAFETY: `MockRxRingLayout` matches `WifiRxRing<DEFAULT_RX_SLOTS, 1600>` layout.
         unsafe {
             let d2 = &mut (*(*ring_ptr).descs.get())[2];
             let word0 = WifiRxDmaDesc::SOF_BIT | ((1600u32 & 0x0FFF) << 12) | (1600u32 & 0x0FFF);
@@ -4024,7 +4025,7 @@ mod tests {
         let burst = MAX_RX_PER_POLL.min(AP_RX_ETH_QUEUE_CAP);
         let head = drv.controller.rx_ring_mut().head_index();
         for offset in 0..burst {
-            let slot = (head + offset) % 8;
+            let slot = (head + offset) % DEFAULT_RX_SLOTS;
             let mut eth = [0u8; 24];
             eth[0..6].copy_from_slice(&ap_mac);
             eth[6..12].copy_from_slice(&sta_mac);
@@ -4079,7 +4080,7 @@ mod tests {
             // 5-frame batch -> 5 per-descriptor reloads.
             let head2 = drv.controller.rx_ring_mut().head_index();
             for offset in 0..5usize {
-                let slot = (head2 + offset) % 8;
+                let slot = (head2 + offset) % DEFAULT_RX_SLOTS;
                 let mut eth = [0u8; 20];
                 eth[0..6].copy_from_slice(&ap_mac);
                 eth[6..12].copy_from_slice(&sta_mac);
@@ -4896,7 +4897,7 @@ mod tests {
         // Enqueue an `RX_ETH_QUEUE_CAP`-slot CCMP RX burst starting at current ring head.
         let start_head = drv.controller.rx_ring_mut().head_index();
         for offset in 0..RX_ETH_QUEUE_CAP {
-            let slot = (start_head + offset) % 8;
+            let slot = (start_head + offset) % DEFAULT_RX_SLOTS;
             let pn = (offset + 1) as u64;
             let mut hdr = [0u8; 24];
             hdr[0] = 0x08;
@@ -4938,7 +4939,7 @@ mod tests {
         assert_eq!(drv.rx_queue_len(), RX_ETH_QUEUE_CAP);
         assert_eq!(drv.rx_dropped_overflow(), 0);
         assert_eq!(drv.controller.rx_ring_mut().pop_received(), RxPop::Empty);
-        for slot in 0..8usize {
+        for slot in 0..DEFAULT_RX_SLOTS {
             assert!(drv
                 .controller
                 .rx_ring_mut()
@@ -5585,7 +5586,7 @@ mod tests {
             &mut beacon,
         )
         .expect("beacon");
-        let slot1 = (slot0 + 1) % 8;
+        let slot1 = (slot0 + 1) % DEFAULT_RX_SLOTS;
         sim_hw_rx_slot(
             drv,
             slot1,
@@ -5752,7 +5753,7 @@ mod tests {
         let head = drv.controller.rx_ring_mut().head_index();
         for i in 0..2usize {
             let mpdu = build_tods_data((100 + i) as u8, (100 + i) as u16);
-            sim_hw_rx_slot(drv, (head + i) % 8, 0xD8, 0, 42, 42, &mpdu);
+            sim_hw_rx_slot(drv, (head + i) % DEFAULT_RX_SLOTS, 0xD8, 0, 42, 42, &mpdu);
         }
 
         let spill = FixedSpillQueue::new();

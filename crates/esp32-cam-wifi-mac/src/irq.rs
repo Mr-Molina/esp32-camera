@@ -14,7 +14,7 @@ use core::task::Waker;
 #[cfg(not(target_has_atomic = "32"))]
 use portable_atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize};
 
-use crate::dma_ring::{RxPop, WifiRxCtrl, WifiRxRing};
+use crate::dma_ring::{RxPop, WifiRxCtrl, WifiRxRing, DEFAULT_RX_SLOTS};
 use crate::lmac_mmio::VifId;
 use crate::regs;
 
@@ -896,7 +896,7 @@ pub trait IsrMmioBus: Sync {
 /// Context passed to [`wifi_mac_hard_isr`] for IRAM-only RX DMA draining,
 /// TX slot completion acknowledgement, and interrupt clearing.
 pub struct WifiIsrContext {
-    rx_ring: *mut WifiRxRing<8, 1600>,
+    rx_ring: *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
     raw_rx_ready: AtomicBool,
     raw_rx_queue: Option<RawRxQueueRef>,
     #[cfg_attr(target_os = "none", allow(dead_code))]
@@ -915,7 +915,7 @@ impl WifiIsrContext {
     ///   and any [`wifi_mac_hard_isr`] invocations using it.
     #[must_use]
     pub unsafe fn new<'a, const N: usize>(
-        rx_ring: *mut WifiRxRing<8, 1600>,
+        rx_ring: *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
         raw_rx_queue: Option<&'a IsrRawRxQueue<N>>,
         bus: Option<&'a (dyn IsrMmioBus + 'a)>,
     ) -> Self {
@@ -1129,7 +1129,7 @@ fn pulse_rx_reload_iram(rx_ctrl_reg: u32) -> bool {
 
 #[cfg(target_os = "none")]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-fn reload_rx_dma_iram(ring: &WifiRxRing<8, 1600>) -> bool {
+fn reload_rx_dma_iram(ring: &WifiRxRing<DEFAULT_RX_SLOTS, 1600>) -> bool {
     let map = isr_reg_map();
     crate::phy_bridge::with_mmio_rmw_lock(|| {
         let mut reloaded = pulse_rx_reload_iram(map.rx_ctrl);
@@ -1167,7 +1167,7 @@ fn pulse_rx_reload_bus(bus: &dyn IsrMmioBus) -> bool {
 }
 
 #[cfg(not(target_os = "none"))]
-fn reload_rx_dma_iram(bus: &dyn IsrMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
+fn reload_rx_dma_iram(bus: &dyn IsrMmioBus, ring: &WifiRxRing<DEFAULT_RX_SLOTS, 1600>) -> bool {
     crate::phy_bridge::with_mmio_rmw_lock(|| {
         let mut reloaded = pulse_rx_reload_bus(bus);
         if bus.isr_read_reg(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
@@ -1829,7 +1829,7 @@ mod tests {
     fn test_hard_isr_drops_nonzero_rx_state_and_bounds_reload_timeout() {
         let _guard = FlashCacheTestGuard::acquire();
         WIFI_IRQ_NOTIFY.reset();
-        let mut ring = WifiRxRing::<8, 1600>::new();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
         // SAFETY: `ring` stays pinned on stack for the test lifetime.
         assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
 
@@ -1902,7 +1902,7 @@ mod tests {
     fn test_hard_isr_preserves_tx_done_status_and_latches_timeout() {
         let _guard = FlashCacheTestGuard::acquire();
         WIFI_IRQ_NOTIFY.reset();
-        let mut ring = WifiRxRing::<8, 1600>::new();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
         let expected_done = regs::tx_done_slot_mask(regs::HwTxSlot::AcVo)
             | regs::tx_done_slot_mask(regs::HwTxSlot::AcBe);
         let bus = TxLatchBus {
@@ -1960,7 +1960,7 @@ mod tests {
         let waker = make_test_waker(&wakes);
         WIFI_IRQ_NOTIFY.register_waker(&waker);
 
-        let mut ring = WifiRxRing::<8, 1600>::new();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
         // SAFETY: `ring` stays pinned on stack for the test lifetime.
         assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
 
@@ -2029,7 +2029,7 @@ mod tests {
 
     #[test]
     fn test_reload_rx_dma_iram_pulses_reload_after_rx_base_dscr_restart() {
-        let mut ring = WifiRxRing::<8, 1600>::new();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
         // SAFETY: `ring` stays pinned on stack for the test lifetime.
         assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
 
@@ -2084,7 +2084,7 @@ mod tests {
     fn test_hard_isr_supports_generic_isr_raw_rx_queue_8() {
         let _guard = FlashCacheTestGuard::acquire();
         WIFI_IRQ_NOTIFY.reset();
-        let mut ring = WifiRxRing::<8, 1600>::new();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
         // SAFETY: `ring` stays pinned on stack for the test lifetime.
         assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
 

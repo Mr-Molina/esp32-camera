@@ -18,6 +18,10 @@ use core::sync::atomic::Ordering;
 /// each received 802.11 MPDU buffer by the MAC DMA engine.
 pub const RX_CTRL_LEN: usize = 28;
 
+/// Default number of hardware RX DMA descriptor slots in [`WifiDmaBuffers`],
+/// [`InlineWifiDma`], [`DynamicWifiDma`], and [`crate::controller::WifiController`].
+pub const DEFAULT_RX_SLOTS: usize = 16;
+
 /// Hardware `rx_ctrl[0]` RSSI offset subtracted by classic ESP32 `libpp.a`
 /// (`wDev_ProcessRxSucData`: `rx_ctrl[0] -= wDevCtrl[46]`, where `wDevCtrl[46] = 0x60 = 96`).
 /// ESP32-S2/S3/C* baseband DMA reports signed dBm directly.
@@ -739,8 +743,8 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
                 _pin: _,
             } = s;
         };
-        // JUSTIFICATION: Initializing `WifiRxRing` (~13 KiB) directly inside a
-        // caller-provided `MaybeUninit` slot avoids large stack temporaries.
+        // JUSTIFICATION: Initializing `WifiRxRing` (~25.2 KiB at DEFAULT_RX_SLOTS=16)
+        // directly inside a caller-provided `MaybeUninit` slot avoids large stack temporaries.
         // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, is non-null,
         // properly aligned, and every field is initialized before `assume_init_mut`.
         unsafe {
@@ -2061,7 +2065,7 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> Default for WifiTxRing<SLOT
 }
 
 /// Internal-SRAM DMA descriptor rings and payload buffers required by the ESP32
-/// Wi-Fi LMAC DMA engine (`~14.6 KiB`).
+/// Wi-Fi LMAC DMA engine (`27,432 B` / `~26.8 KiB` with `DEFAULT_RX_SLOTS = 16`).
 ///
 /// On boards with external PSRAM, allocate `WifiDmaBuffers` in internal
 /// DMA-capable SRAM (`0x3FFA_E000..=0x3FFF_FFFF`) and pass it to
@@ -2070,7 +2074,7 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> Default for WifiTxRing<SLOT
 #[repr(C, align(4))]
 pub struct WifiDmaBuffers {
     /// Hardware RX descriptor ring and frame buffers.
-    pub rx_ring: WifiRxRing<8, 1600>,
+    pub rx_ring: WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
     /// Hardware TX descriptor and frame buffer slot.
     pub tx_slot: WifiTxSlot<1600>,
 }
@@ -2086,7 +2090,7 @@ impl WifiDmaBuffers {
     }
 
     /// Initializes a [`WifiDmaBuffers`] directly inside `slot`, avoiding a
-    /// ~14.6 KiB stack temporary on constrained MCU task stacks.
+    /// ~26.8 KiB stack temporary on constrained MCU task stacks.
     pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
         let ptr = slot.as_mut_ptr();
         let _ = |s: &Self| {
@@ -2095,14 +2099,14 @@ impl WifiDmaBuffers {
                 tx_slot: _,
             } = s;
         };
-        // JUSTIFICATION: Initializing `WifiDmaBuffers` (~14.6 KiB) directly
+        // JUSTIFICATION: Initializing `WifiDmaBuffers` (~26.8 KiB) directly
         // inside a caller-provided `MaybeUninit` slot avoids large stack
         // temporaries on constrained MCU task stacks.
         // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, is non-null,
         // properly aligned, and both fields are initialized before `assume_init_mut`.
         unsafe {
             let rx_slot = &mut *ptr::addr_of_mut!((*ptr).rx_ring)
-                .cast::<core::mem::MaybeUninit<WifiRxRing<8, 1600>>>();
+                .cast::<core::mem::MaybeUninit<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>>();
             let _ = WifiRxRing::init_in_place(rx_slot);
             let tx_slot = &mut *ptr::addr_of_mut!((*ptr).tx_slot)
                 .cast::<core::mem::MaybeUninit<WifiTxSlot<1600>>>();
@@ -2114,7 +2118,7 @@ impl WifiDmaBuffers {
     /// Returns a shared reference to the RX DMA ring.
     #[inline]
     #[must_use]
-    pub const fn rx_ring(&self) -> &WifiRxRing<8, 1600> {
+    pub const fn rx_ring(&self) -> &WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         &self.rx_ring
     }
 
@@ -2126,7 +2130,12 @@ impl WifiDmaBuffers {
     }
 
     #[inline]
-    pub(crate) fn split_mut(&mut self) -> (&mut WifiRxRing<8, 1600>, &mut WifiTxSlot<1600>) {
+    pub(crate) fn split_mut(
+        &mut self,
+    ) -> (
+        &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
+        &mut WifiTxSlot<1600>,
+    ) {
         (&mut self.rx_ring, &mut self.tx_slot)
     }
 }
@@ -2138,61 +2147,61 @@ impl Default for WifiDmaBuffers {
     }
 }
 
-/// Borrow access to a [`WifiRxRing<8, 1600>`] stored either inline inside
+/// Borrow access to a [`WifiRxRing<DEFAULT_RX_SLOTS, 1600>`] stored either inline inside
 /// [`crate::controller::WifiController`] or borrowed from external
 /// internal-SRAM [`WifiDmaBuffers`].
 pub trait RxRingStorage {
     /// Returns a raw mutable pointer to the underlying RX DMA ring without
     /// asserting `&mut` aliasing over the ring storage.
-    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600>;
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>;
     /// Returns a shared reference to the underlying RX DMA ring.
-    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600>;
+    fn as_rx_ring(&self) -> &WifiRxRing<DEFAULT_RX_SLOTS, 1600>;
     /// Returns an exclusive reference to the underlying RX DMA ring.
-    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600>;
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>;
 }
 
-impl RxRingStorage for WifiRxRing<8, 1600> {
+impl RxRingStorage for WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
     #[inline]
-    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         core::ptr::from_mut(self)
     }
 
     #[inline]
-    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
+    fn as_rx_ring(&self) -> &WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self
     }
 
     #[inline]
-    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
-        self
-    }
-}
-
-impl RxRingStorage for &mut WifiRxRing<8, 1600> {
-    #[inline]
-    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
-        core::ptr::from_mut::<WifiRxRing<8, 1600>>(*self)
-    }
-
-    #[inline]
-    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
-        self
-    }
-
-    #[inline]
-    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self
     }
 }
 
-impl RxRingStorage for UnsafeCell<WifiRxRing<8, 1600>> {
+impl RxRingStorage for &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
     #[inline]
-    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
+        core::ptr::from_mut::<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>(*self)
+    }
+
+    #[inline]
+    fn as_rx_ring(&self) -> &WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
+        self
+    }
+
+    #[inline]
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
+        self
+    }
+}
+
+impl RxRingStorage for UnsafeCell<WifiRxRing<DEFAULT_RX_SLOTS, 1600>> {
+    #[inline]
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self.get()
     }
 
     #[inline]
-    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
+    fn as_rx_ring(&self) -> &WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         // JUSTIFICATION: Caller guarantees `WifiRxRing` is not concurrently
         // mutated by `wifi_mac_hard_isr` (i.e. `!isr_rx_owned`).
         // SAFETY: `self.get()` points to valid initialized `WifiRxRing`.
@@ -2200,25 +2209,25 @@ impl RxRingStorage for UnsafeCell<WifiRxRing<8, 1600>> {
     }
 
     #[inline]
-    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self.get_mut()
     }
 }
 
-/// Raw-pointer handle to an externally allocated [`WifiRxRing<8, 1600>`]
+/// Raw-pointer handle to an externally allocated [`WifiRxRing<DEFAULT_RX_SLOTS, 1600>`]
 /// that avoids holding an active `&'a mut` reference across [`WifiController`](crate::controller::WifiController)
 /// while [`wifi_mac_hard_isr`](crate::irq::wifi_mac_hard_isr) owns the ring.
 #[derive(Debug)]
 pub struct ExternalRxRingPtr<'a> {
-    ptr: *mut WifiRxRing<8, 1600>,
-    _marker: core::marker::PhantomData<&'a UnsafeCell<WifiRxRing<8, 1600>>>,
+    ptr: *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
+    _marker: core::marker::PhantomData<&'a UnsafeCell<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>>,
 }
 
 impl<'a> ExternalRxRingPtr<'a> {
-    /// Wraps an externally allocated [`WifiRxRing<8, 1600>`] as a raw pointer.
+    /// Wraps an externally allocated [`WifiRxRing<DEFAULT_RX_SLOTS, 1600>`] as a raw pointer.
     #[inline]
     #[must_use]
-    pub fn from_mut(ring: &'a mut WifiRxRing<8, 1600>) -> Self {
+    pub fn from_mut(ring: &'a mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>) -> Self {
         Self {
             ptr: core::ptr::from_mut(ring),
             _marker: core::marker::PhantomData,
@@ -2228,12 +2237,12 @@ impl<'a> ExternalRxRingPtr<'a> {
 
 impl RxRingStorage for ExternalRxRingPtr<'_> {
     #[inline]
-    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self.ptr
     }
 
     #[inline]
-    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
+    fn as_rx_ring(&self) -> &WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         // JUSTIFICATION: Caller guarantees `WifiRxRing` is not concurrently
         // mutated by `wifi_mac_hard_isr` (i.e. `!isr_rx_owned`).
         // SAFETY: `self.ptr` was constructed from a valid `'a` `WifiRxRing`.
@@ -2241,7 +2250,7 @@ impl RxRingStorage for ExternalRxRingPtr<'_> {
     }
 
     #[inline]
-    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         // JUSTIFICATION: Caller guarantees `WifiRxRing` is not concurrently
         // mutated by `wifi_mac_hard_isr` (i.e. `!isr_rx_owned`).
         // SAFETY: `self.ptr` was constructed from a valid `'a` `WifiRxRing`.
@@ -2292,19 +2301,19 @@ pub trait WifiDmaStorage {
     type TxSlot: TxSlotStorage;
 }
 
-/// Default DMA storage strategy embedding [`WifiRxRing<8, 1600>`] and
+/// Default DMA storage strategy embedding [`WifiRxRing<DEFAULT_RX_SLOTS, 1600>`] and
 /// [`WifiTxSlot<1600>`] inline inside [`crate::controller::WifiController`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InlineWifiDma;
 
 impl WifiDmaStorage for InlineWifiDma {
-    type RxRing = UnsafeCell<WifiRxRing<8, 1600>>;
+    type RxRing = UnsafeCell<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>;
     type TxSlot = WifiTxSlot<1600>;
 }
 
 /// External DMA storage strategy borrowing [`WifiDmaBuffers`] allocated in
 /// internal DMA-capable SRAM so [`crate::controller::WifiController`] can live
-/// in external PSRAM without duplicating the ~14.6 KiB DMA buffers inline.
+/// in external PSRAM without duplicating the ~26.8 KiB DMA buffers inline.
 #[derive(Debug, Default)]
 pub struct ExternalWifiDma<'a>(core::marker::PhantomData<&'a mut WifiDmaBuffers>);
 
@@ -2415,19 +2424,19 @@ impl<T: 'static> core::ops::DerefMut for DmaBacking<T> {
     }
 }
 
-impl RxRingStorage for DmaBacking<WifiRxRing<8, 1600>> {
+impl RxRingStorage for DmaBacking<WifiRxRing<DEFAULT_RX_SLOTS, 1600>> {
     #[inline]
-    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_ptr(&mut self) -> *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         core::ptr::from_mut(&mut **self)
     }
 
     #[inline]
-    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
+    fn as_rx_ring(&self) -> &WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self
     }
 
     #[inline]
-    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self
     }
 }
@@ -2449,7 +2458,7 @@ impl TxSlotStorage for DmaBacking<WifiTxSlot<1600>> {
 pub struct DynamicWifiDma;
 
 impl WifiDmaStorage for DynamicWifiDma {
-    type RxRing = DmaBacking<WifiRxRing<8, 1600>>;
+    type RxRing = DmaBacking<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>;
     type TxSlot = DmaBacking<WifiTxSlot<1600>>;
 }
 
@@ -3383,8 +3392,8 @@ mod tests {
     #[test]
     fn test_wifi_dma_buffers_size_and_init_in_place() {
         assert!(
-            core::mem::size_of::<WifiDmaBuffers>() <= 16_384,
-            "WifiDmaBuffers must fit in <= 16 KiB internal SRAM, got {} B",
+            core::mem::size_of::<WifiDmaBuffers>() <= 28_672,
+            "WifiDmaBuffers must fit in <= 28 KiB internal SRAM, got {} B",
             core::mem::size_of::<WifiDmaBuffers>()
         );
         assert!(core::mem::align_of::<WifiDmaBuffers>() >= 4);
@@ -3399,16 +3408,17 @@ mod tests {
 
     #[test]
     fn test_rx_ring_null_terminated_tail_and_append_order() {
-        let mut ring: WifiRxRing<8, 1600> = WifiRxRing::new();
+        let mut ring: WifiRxRing<DEFAULT_RX_SLOTS, 1600> = WifiRxRing::new();
         // JUSTIFICATION: Fixed local test ring remains at a stable stack address.
         // SAFETY: `ring` is not moved or dropped while armed in this host unit test.
         unsafe {
             ring.arm_ring().expect("arm_ring");
         }
-        for i in 0..7 {
+        let last = DEFAULT_RX_SLOTS - 1;
+        for i in 0..last {
             assert_ne!(ring.desc(i).expect("desc").next_desc, 0);
         }
-        assert_eq!(ring.desc(7).expect("desc 7").next_desc, 0);
+        assert_eq!(ring.desc(last).expect("desc last").next_desc, 0);
 
         simulate_hw_rx(
             &ring,
@@ -3422,14 +3432,14 @@ mod tests {
         ring.recycle_current_scrub(true).expect("recycle slot 0");
         assert_eq!(ring.desc(0).expect("desc 0").next_desc, 0);
         assert_eq!(
-            ring.desc(7).expect("desc 7").next_desc,
+            ring.desc(last).expect("desc last").next_desc,
             ring.base_desc_addr()
         );
     }
 
     #[test]
     fn test_rx_ring_disarm_clears_descriptors_and_allows_rearm() {
-        let mut ring: WifiRxRing<8, 1600> = WifiRxRing::new();
+        let mut ring: WifiRxRing<DEFAULT_RX_SLOTS, 1600> = WifiRxRing::new();
         // JUSTIFICATION: Fixed local test ring remains at a stable stack address.
         // SAFETY: `ring` is not moved or dropped while armed in this host unit test.
         unsafe {
@@ -3454,7 +3464,7 @@ mod tests {
             ring.disarm();
         }
         assert!(!ring.is_armed());
-        for i in 0..8 {
+        for i in 0..DEFAULT_RX_SLOTS {
             let d = ring.desc(i).expect("desc");
             assert!(!d.is_owner_hw(), "desc {i} OWNER_HW must be cleared");
             assert!(!d.is_eof(), "desc {i} EOF_BIT must be cleared");
@@ -3472,7 +3482,7 @@ mod tests {
 
     #[test]
     fn test_recycle_skipped_non_eof_head_scrubs_ctrl_and_rechecks_toctou() {
-        let mut ring = WifiRxRing::<8, 1600>::new();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
         if let Some(buf0) = ring.raw_buffer_mut(0) {
             buf0[..RX_CTRL_LEN].fill(0xA5);
         }
