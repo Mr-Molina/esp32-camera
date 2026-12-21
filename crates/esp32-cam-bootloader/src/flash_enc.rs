@@ -1453,11 +1453,14 @@ mod tests {
                 1
             );
             let boot_first = (boot_offset / 0x1000) as usize;
-            for sec in boot_first..(boot_first + 7) {
-                assert_eq!(
-                    flash.boot_sector_encrypt_counts[sec], 1,
-                    "boot_offset={boot_offset:#x} sec={sec}"
-                );
+            for (sec, &count) in flash
+                .boot_sector_encrypt_counts
+                .iter()
+                .enumerate()
+                .skip(boot_first)
+                .take(7)
+            {
+                assert_eq!(count, 1, "boot_offset={boot_offset:#x} sec={sec}");
             }
         }
     }
@@ -1752,8 +1755,12 @@ mod tests {
                 let expected_count = if rewritten_sector == Some(sec) { 2 } else { 1 };
                 assert_eq!(count, expected_count, "sector {sec} encrypt count mismatch");
                 let sec_base = sec * FLASH_SECTOR_SIZE;
-                for i in 0..TEST_HEAD_BYTES {
-                    let dec = Self::encrypt_byte(sec_base + i, self.data_heads[sec][i]);
+                for (i, &head_byte) in self.data_heads[sec]
+                    .iter()
+                    .enumerate()
+                    .take(TEST_HEAD_BYTES)
+                {
+                    let dec = Self::encrypt_byte(sec_base + i, head_byte);
                     let expected = match i {
                         0 => first_byte,
                         1 => (s & 0xFF) as u8,
@@ -1969,8 +1976,8 @@ mod tests {
         flash.verify_decrypted_pattern(data.offset, 6, 0x55, false, None);
         flash.verify_decrypted_pattern(otadata.offset, 2, 0x77, false, None);
         assert_eq!(flash.boot_sector_encrypt_counts[10], 1);
-        for sec in 1..=7 {
-            assert_eq!(flash.boot_sector_encrypt_counts[sec], 1);
+        for &count in flash.boot_sector_encrypt_counts.iter().skip(1).take(7) {
+            assert_eq!(count, 1);
         }
 
         // Verify both reserved sectors (8 and 9) participated as journal sectors.

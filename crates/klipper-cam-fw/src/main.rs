@@ -5057,7 +5057,8 @@ fn run_provisioning_ap_loop(
             )
         {
             println!(
-                "[SETUP] SoftAP fallback idle for 180s with 0 clients; rebooting to retry STA..."
+                "[SETUP] SoftAP fallback idle for {}s with 0 clients; rebooting to retry STA...",
+                AP_FALLBACK_IDLE_RETRY_MS / 1000
             );
             feed_rtc_wdt();
             delay.delay_millis(100);
@@ -5298,16 +5299,27 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     );
     let _ = FIRMWARE_RUNTIME.with_mut(FirmwareRuntime::on_wifi_sta_start);
 
+    let mut attempts: u8 = 1;
     let mut boot_connected = connect_strongest_ap(&mut *net_device, ssid, pass, 25_000);
     if boot_connected.is_none() {
         delay.delay_millis(250);
+        attempts = 2;
         boot_connected = connect_strongest_ap(&mut *net_device, ssid, pass, 25_000);
     }
     if boot_connected.is_none() && cfg!(feature = "provisioning-ap") {
+        let last_sta_err = net_device.take_last_sta_error();
+        let last_sta_state = net_device.state();
         record_boot_breadcrumb_post_wifi(7, 0, 0);
         println!(
-            "[KLIPPER-CAM-RS] [SETUP] STA association failed after ~30s; \
-             falling back to SoftAP Setup Mode (180s idle retry)"
+            concat!(
+                "[KLIPPER-CAM-RS] [SETUP] STA association failed after {} attempts (~50s, ",
+                "state={:?}, pending_sta_err={:?}); falling back to SoftAP Setup Mode ",
+                "({}s idle retry)"
+            ),
+            attempts,
+            last_sta_state,
+            last_sta_err,
+            AP_FALLBACK_IDLE_RETRY_MS / 1000
         );
         run_provisioning_ap_loop(net_device, mac, ssid, true, flash_adapter);
     }
