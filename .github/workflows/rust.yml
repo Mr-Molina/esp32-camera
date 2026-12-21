@@ -115,7 +115,7 @@ jobs:
           - name: wifi-mac (other lib)
             args: "-p esp32-cam-wifi-mac --lib -- --skip sta_fsm:: --skip smoltcp_phy:: --skip controller:: --skip lmac_mmio::"
           - name: wifi-mac (integration)
-            args: "-p esp32-cam-wifi-mac --tests"
+            args: "-p esp32-cam-wifi-mac --test '*'"
     # rust-toolchain.toml pins 1.99.1, which has no miri component, and that
     # pin overrides the nightly the step below installs. Select the pinned
     # dated nightly explicitly, as the xtensa job does for `esp`.

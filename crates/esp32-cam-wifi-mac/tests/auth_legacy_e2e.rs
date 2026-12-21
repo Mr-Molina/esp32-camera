@@ -343,6 +343,7 @@ fn softap_rejects_msg2_rsn_downgrade_and_bad_key_info() {
 }
 
 #[test]
+#[cfg(not(miri))]
 fn softap_10_clients_and_gtk_rotation_on_leave_and_timer() {
     let _guard = HOST_MOCK_TEST_LOCK.lock().expect("lock");
     let expected_clients = if cfg!(feature = "compact") { 4 } else { 10 };

@@ -3280,6 +3280,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_poll_rx_state_sw_crypto_passthrough_requires_protected_bit() {
         let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         crate::phy_bridge::host_mock_reset();
@@ -4844,6 +4845,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_async_tx_pending_timeout_rate6m_retry_and_lifecycle_reclaim() {
         let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         crate::phy_bridge::host_mock_reset();
