@@ -151,6 +151,29 @@ pub struct DiscoveredNetwork {
     pub encrypted: bool,
 }
 
+/// Per-BSSID roam scan entry returned by [`Esp32StaWifiDriver::scan_roam_candidates`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoamScanEntry {
+    /// Access point BSSID.
+    pub bssid: [u8; 6],
+    /// Advertised or observed 20 MHz channel (`1..=14`).
+    pub channel: u8,
+    /// Peak observed RSSI in dBm.
+    pub rssi: i8,
+}
+
+impl RoamScanEntry {
+    /// Returns an empty placeholder roam scan entry.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            bssid: [0u8; 6],
+            channel: 0,
+            rssi: -127,
+        }
+    }
+}
+
 impl DiscoveredNetwork {
     /// Returns an empty placeholder network entry.
     #[must_use]
@@ -619,7 +642,37 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
 pub(crate) struct DriverTxSink<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> {
     pub(crate) lmac: &'a mut LmacHal<C, B>,
     pub(crate) tx_slot: &'a mut WifiTxSlot<1600>,
-    pub(crate) tx_pending_active: bool,
+    pub(crate) tx_pending: Option<&'a mut Option<PendingStaTx>>,
+}
+
+impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxSink<'a, C, B> {
+    #[inline]
+    fn tx_pending_active(&self) -> bool {
+        self.tx_pending.as_ref().is_some_and(|p| p.is_some())
+    }
+
+    /// Aborts any queued async STA TX before installing a new PTK or clearing
+    /// STA keys so stale-PN / old-key frames cannot be retried under new keys.
+    fn quiesce_pending_tx_for_key_change(&mut self) {
+        let Some(slot_ref) = self.tx_pending.as_deref_mut() else {
+            return;
+        };
+        if slot_ref.take().is_none() {
+            return;
+        }
+        let drained = match self.lmac.poll_tx_once() {
+            TxPollStatus::Completed | TxPollStatus::Timeout => true,
+            TxPollStatus::Pending => self.lmac.abort_tx_timeout() != LmacError::TxDrainFailed,
+            TxPollStatus::Error(err) => err != LmacError::TxDrainFailed,
+        };
+        if drained {
+            // JUSTIFICATION: LMAC confirmed TX finished or abort drained DMA.
+            // SAFETY: Hardware TX DMA is quiescent before key rotation/clear.
+            unsafe {
+                self.tx_slot.mark_completed();
+            }
+        }
+    }
 }
 
 // DEVIATION R5-1: File-wide assertion ratio in smoltcp_phy.rs is below 2.0 under S-5, and ensure_driver_sta is the assertion helper itself. Approved by Jose Molina on 2026-12-14.
@@ -651,7 +704,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> StaTxSink for DriverTxSink<
         tx_crypto: TxCrypto,
         _now_ms: u64,
     ) -> Result<(), StaError> {
-        if self.tx_pending_active {
+        if self.tx_pending_active() {
             return Err(StaError::Hardware(LmacError::TxBusy));
         }
         // JUSTIFICATION: `DriverTxSink` is only created on an initialized
@@ -690,6 +743,9 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> StaTxSink for DriverTxSink<
         bssid: [u8; 6],
         key: &[u8; 16],
     ) -> Result<(), StaError> {
+        if slot == crate::sta_fsm::STA_PTK_KEY_SLOT {
+            self.quiesce_pending_tx_for_key_change();
+        }
         self.lmac.install_vif_ccmp_key(
             crate::lmac_mmio::VifId::Sta,
             slot,
@@ -702,6 +758,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> StaTxSink for DriverTxSink<
 
     // DEVIATION R5-1: File-wide assertion ratio in smoltcp_phy.rs is below 2.0 because S-5 forbids modifying untouched functions. Approved by Jose Molina on 2026-12-14.
     fn on_clear_crypto_keys(&mut self) -> Result<(), StaError> {
+        self.quiesce_pending_tx_for_key_change();
         // Slot 0 is always a valid RX BA slot index during STA key teardown.
         let _ = self
             .lmac
@@ -1212,14 +1269,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         &mut LmacHal<C, B>,
         &mut WifiTxSlot<1600>,
         &mut StaMacCore,
-        bool,
+        &mut Option<PendingStaTx>,
     ) {
-        let pending = self.tx_pending.is_some();
         (
             &mut self.lmac,
             self.tx_slot.as_tx_slot_mut(),
             &mut self.sta,
-            pending,
+            &mut self.tx_pending,
         )
     }
 
@@ -1599,7 +1655,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             let mut sink = DriverTxSink {
                 lmac: &mut self.lmac,
                 tx_slot: self.tx_slot.as_tx_slot_mut(),
-                tx_pending_active: self.tx_pending.is_some(),
+                tx_pending: None,
             };
             match self.sta.begin_staged_eth_tx(self.now_ms, &mut sink) {
                 Ok(meta) => meta,
@@ -2428,7 +2484,7 @@ mod tests {
         let mut sink = DriverTxSink {
             lmac: &mut tx.lmac,
             tx_slot: &mut tx.tx_slot,
-            tx_pending_active: false,
+            tx_pending: None,
         };
         let frame1 = [0xAAu8; 24];
         let err1 = sink.send_mpdu(&frame1, WifiPhyRate::Rate1mL, false, 100);
@@ -2445,7 +2501,7 @@ mod tests {
         let mut sink2 = DriverTxSink {
             lmac: &mut tx.lmac,
             tx_slot: &mut tx.tx_slot,
-            tx_pending_active: false,
+            tx_pending: None,
         };
         let frame2 = [0x55u8; 24];
         let err2 = sink2.send_mpdu(&frame2, WifiPhyRate::Rate1mL, false, 101);
@@ -2470,7 +2526,7 @@ mod tests {
         let mut sink3 = DriverTxSink {
             lmac: &mut tx.lmac,
             tx_slot: &mut tx.tx_slot,
-            tx_pending_active: false,
+            tx_pending: None,
         };
         assert_eq!(
             sink3.send_mpdu(&frame2, WifiPhyRate::Rate1mL, false, 103),
@@ -2516,7 +2572,7 @@ mod tests {
             let mut sink = DriverTxSink {
                 lmac: &mut tx.lmac,
                 tx_slot: &mut tx.tx_slot,
-                tx_pending_active: false,
+                tx_pending: None,
             };
             assert_eq!(
                 sink.send_mpdu(&frame1, WifiPhyRate::Rate1mL, false, 10),
@@ -2537,7 +2593,7 @@ mod tests {
             let mut sink2 = DriverTxSink {
                 lmac: &mut tx.lmac,
                 tx_slot: &mut tx.tx_slot,
-                tx_pending_active: false,
+                tx_pending: None,
             };
             assert_eq!(
                 sink2.send_mpdu(&frame2, WifiPhyRate::Rate1mL, false, 20),
@@ -2559,7 +2615,7 @@ mod tests {
             let mut sink3 = DriverTxSink {
                 lmac: &mut tx.lmac,
                 tx_slot: &mut tx.tx_slot,
-                tx_pending_active: false,
+                tx_pending: None,
             };
             assert_eq!(
                 sink3.send_mpdu(&frame1, WifiPhyRate::Rate1mL, false, 30),
@@ -5426,7 +5482,7 @@ mod tests {
                 &mut DriverTxSink {
                     lmac: &mut tx.lmac,
                     tx_slot: &mut tx.tx_slot,
-                    tx_pending_active: false,
+                    tx_pending: None,
                 },
             )
             .expect("start_connect");
@@ -5901,5 +5957,200 @@ mod tests {
             "TX_TIMEOUT_EDCA_REG[11:0] must use 512 TU (0x200) matching libpp.a::lmacSetTxFrame"
         );
         ctrl.shutdown();
+    }
+
+    #[test]
+    fn test_rekey_ptk_install_and_clear_quiesce_pending_tx() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut drv_box = std::boxed::Box::new(Esp32StaWifiDriver::new(bus));
+        // JUSTIFICATION: `drv_box` is never moved out of its heap allocation.
+        // SAFETY: Pinned reference holds until `drv.shutdown()`.
+        let mut drv_pin = unsafe { core::pin::Pin::new_unchecked(&mut *drv_box) };
+        // SAFETY: `drv_pin` stays pinned on the heap for the full test lifetime.
+        let drv = unsafe { drv_pin.as_mut().get_unchecked_mut() };
+        // SAFETY: `drv` stays pinned until `drv.shutdown()`.
+        let _ = unsafe { drv.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])) }.expect("init");
+
+        let pending_sample = PendingStaTx {
+            mpdu_len: 40,
+            rate: WifiPhyRate::Mcs0Lgi,
+            used_fallback: false,
+            same_rate_retried: false,
+            started_ms: 100,
+            tx_crypto: TxCrypto::None,
+        };
+
+        // Case 1: PTK install on STA_PTK_KEY_SLOT clears pending TX and unblocks send_mpdu.
+        drv.controller.tx_mut().tx_pending = Some(pending_sample);
+        {
+            let tx = drv.controller.tx_mut();
+            let (lmac, tx_slot, _, tx_pending) = tx.sta_sink_and_core();
+            let mut sink = DriverTxSink {
+                lmac,
+                tx_slot,
+                tx_pending: Some(tx_pending),
+            };
+            sink.on_install_ccmp_key(
+                crate::sta_fsm::STA_PTK_KEY_SLOT,
+                0,
+                [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+                &[0x42u8; 16],
+            )
+            .expect("ptk install");
+        }
+        assert!(drv.controller.tx_mut().tx_pending_idle());
+
+        // Case 2: Non-PTK (GTK) slot install leaves pending TX untouched.
+        drv.controller.tx_mut().tx_pending = Some(pending_sample);
+        {
+            let tx = drv.controller.tx_mut();
+            let (lmac, tx_slot, _, tx_pending) = tx.sta_sink_and_core();
+            let mut sink = DriverTxSink {
+                lmac,
+                tx_slot,
+                tx_pending: Some(tx_pending),
+            };
+            sink.on_install_ccmp_key(1, 1, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF], &[0x24u8; 16])
+                .expect("gtk install");
+        }
+        assert!(!drv.controller.tx_mut().tx_pending_idle());
+
+        // Case 3: Clearing STA crypto keys clears pending TX.
+        {
+            let tx = drv.controller.tx_mut();
+            let (lmac, tx_slot, _, tx_pending) = tx.sta_sink_and_core();
+            let mut sink = DriverTxSink {
+                lmac,
+                tx_slot,
+                tx_pending: Some(tx_pending),
+            };
+            sink.on_clear_crypto_keys().expect("clear keys");
+        }
+        assert!(drv.controller.tx_mut().tx_pending_idle());
+
+        drv.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn test_scan_roam_candidates_preserves_same_ssid_bssids_and_restores_policy() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid_weak = [0x02, 0xAA, 0xBB, 0x00, 0x00, 0x01];
+        let bssid_strong = [0x02, 0xAA, 0xBB, 0x00, 0x00, 0x02];
+        let bssid_other = [0x02, 0xCC, 0xDD, 0x00, 0x00, 0x03];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut drv_box = std::boxed::Box::new(Esp32StaWifiDriver::new(bus));
+        // JUSTIFICATION: `drv_box` is never moved out of its heap allocation.
+        // SAFETY: Pinned reference holds until `drv.shutdown()`.
+        let mut drv_pin = unsafe { core::pin::Pin::new_unchecked(&mut *drv_box) };
+        // SAFETY: `drv_pin` stays pinned on the heap for the full test lifetime.
+        let drv = unsafe { drv_pin.as_mut().get_unchecked_mut() };
+        // SAFETY: `drv` stays pinned until `drv.shutdown()`.
+        let _ = unsafe { drv.init(Some(sta_mac)) }.expect("init");
+        drv.controller
+            .tx_mut()
+            .sta
+            .force_open_connected_for_test(bssid_weak);
+
+        let mut b_weak = [0u8; 128];
+        let len_weak = crate::frames_80211::build_beacon(
+            &bssid_weak,
+            b"HomeWiFi",
+            1,
+            100,
+            10_000,
+            0,
+            &mut b_weak,
+        )
+        .expect("beacon weak");
+        let mut b_strong = [0u8; 128];
+        let len_strong = crate::frames_80211::build_beacon(
+            &bssid_strong,
+            b"HomeWiFi",
+            6,
+            100,
+            10_000,
+            0,
+            &mut b_strong,
+        )
+        .expect("beacon strong");
+        let mut b_other = [0u8; 128];
+        let len_other = crate::frames_80211::build_beacon(
+            &bssid_other,
+            b"NeighborNet",
+            11,
+            100,
+            10_000,
+            0,
+            &mut b_other,
+        )
+        .expect("beacon other");
+
+        // Classic ESP32 raw DMA RSSI byte subtracts 96 (20 -> -76 dBm, 36 -> -60 dBm, 46 -> -50 dBm).
+        sim_hw_rx_slot(
+            drv,
+            0,
+            20,
+            0,
+            (len_weak + 4) as u16,
+            len_weak,
+            &b_weak[..len_weak],
+        );
+        sim_hw_rx_slot(
+            drv,
+            1,
+            36,
+            0,
+            (len_strong + 4) as u16,
+            len_strong,
+            &b_strong[..len_strong],
+        );
+        sim_hw_rx_slot(
+            drv,
+            2,
+            46,
+            0,
+            (len_other + 4) as u16,
+            len_other,
+            &b_other[..len_other],
+        );
+
+        let mut out = [RoamScanEntry::empty(); MAX_DISCOVERED_NETWORKS];
+        let count = drv
+            .controller
+            .scan_roam_candidates(b"HomeWiFi", 0, || 0, || {}, &mut out)
+            .expect("scan_roam_candidates");
+        assert_eq!(count, 2);
+        assert_eq!(out[0].bssid, bssid_strong);
+        assert_eq!(out[0].channel, 6);
+        assert_eq!(out[1].bssid, bssid_weak);
+        assert_eq!(out[1].channel, 1);
+        assert!(out[0].rssi > out[1].rssi);
+        assert_eq!(
+            drv.lmac_mut()
+                .bus()
+                .read_reg(crate::regs::RX_POLICY_BASE_REG)
+                & crate::regs::RX_POLICY_PROMISC_BYPASS,
+            0,
+            "connected roam scan must clear RX_POLICY_PROMISC_BYPASS via set_vif_bssid"
+        );
+
+        drv.shutdown();
+        crate::phy_bridge::host_mock_reset();
     }
 }

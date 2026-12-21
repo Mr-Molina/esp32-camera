@@ -142,6 +142,7 @@ pub use crate::regs::WifiPhyRate;
 
 pub use crate::smoltcp_phy::DiscoveredNetwork;
 pub use crate::smoltcp_phy::DriverError;
+pub use crate::smoltcp_phy::RoamScanEntry;
 
 pub use crate::smoltcp_phy::Esp32StaWifiDriver;
 pub use crate::smoltcp_phy::StaRxToken;

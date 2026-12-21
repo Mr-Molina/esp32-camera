@@ -2725,21 +2725,40 @@ fn log_ap_candidates(tracker: &klipper_cam_fw::ApTracker, passes: u8) {
     }
 }
 
-/// Evaluates runtime roam decision against cached scan candidates.
+/// Runs a fresh BSSID-preserving multi-channel scan for `ssid_str` and
+/// evaluates the runtime roam decision against those live candidates.
 ///
 /// Candidates are logged; the decision applies `ROAM_HYSTERESIS_DB` to
-/// `current_rssi`.
+/// `current_rssi`. Returns `RoamDecision::Stay` on scan error instead of
+/// falling back to stale boot-time candidates.
 #[cfg(target_arch = "xtensa")]
 fn roam_scan_decision(
-    net_device: &Esp32StaWifiDriver,
+    net_device: &mut Esp32StaWifiDriver,
+    ssid_str: &str,
     current_bssid: [u8; 6],
     current_rssi: i8,
 ) -> klipper_cam_fw::RoamDecision {
+    use esp32_cam_wifi_mac::{RoamScanEntry, MAX_DISCOVERED_NETWORKS};
+    use esp_println::println;
     use klipper_cam_fw::{roam_decision, ApTracker, ROAM_HYSTERESIS_DB};
 
+    let mut out = [RoamScanEntry::empty(); MAX_DISCOVERED_NETWORKS];
+    let count = match net_device.scan_roam_candidates(
+        ssid_str.as_bytes(),
+        50,
+        now_millis,
+        feed_rtc_wdt,
+        &mut out,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("[KLIPPER-CAM-RS] [ROAM] Refresh scan failed: {:?}", e);
+            return klipper_cam_fw::RoamDecision::Stay;
+        }
+    };
     let mut tracker = ApTracker::new();
-    for c in net_device.scan_candidates() {
-        tracker.record(c.bssid, c.channel, c.rssi);
+    for entry in &out[..count] {
+        tracker.record(entry.bssid, entry.channel, entry.rssi);
     }
     tracker.record(current_bssid, net_device.channel(), current_rssi);
     log_ap_candidates(&tracker, 1);
@@ -5579,21 +5598,22 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 let scan_allowed = last_roam_scan_ms
                     .is_none_or(|t| now_u64.saturating_sub(t) >= roam_backoff.interval_ms());
                 let stream_blocks_roam = p81_stream_owner.is_some() && r >= -78;
-                // Guard against blind-roaming onto stale boot-time `scan_candidates()`
-                // (which blocks Core 0 up to 10 s inside `roam_to_candidate`) until a
-                // fresh multi-channel refresh scan is wired in `roam_scan_decision`.
-                const LIVE_ROAM_SCAN_ENABLED: bool = false;
+                // Fresh multi-channel BSSID-preserving refresh scan runs inside
+                // `roam_scan_decision` before `roam_to_candidate` can disconnect.
+                const LIVE_ROAM_SCAN_ENABLED: bool = true;
                 if let Some(bssid) = current_bssid {
                     if weak_ms >= ROAM_WEAK_DURATION_MS && scan_allowed && !stream_blocks_roam {
                         println!(
                             concat!(
                                 "[KLIPPER-CAM-RS] [ROAM] Link weak for {} ms ",
-                                "(rssi={}dBm < {}dBm); logging candidates (roam disabled)"
+                                "(rssi={}dBm < {}dBm); scanning for better AP"
                             ),
                             weak_ms, r, ROAM_TRIGGER_RSSI_DBM
                         );
                         last_roam_scan_ms = Some(now_u64);
-                        let decision = roam_scan_decision(&*net_device, bssid, r);
+                        let decision = roam_scan_decision(&mut *net_device, ssid, bssid, r);
+                        p81_last_tx_progress_ms = now_millis();
+                        cached_wifi_rssi = Some(i32::from(net_device.rssi()));
                         if LIVE_ROAM_SCAN_ENABLED {
                             if let RoamDecision::Roam(target) = decision {
                                 let tb = target.bssid();
