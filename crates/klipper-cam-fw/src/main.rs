@@ -4026,7 +4026,7 @@ impl WifiDmaSlot {
             return None;
         }
         // DEVIATION R9-1, R9-2: Claim sole static internal-DRAM DMA slot and initialize in place without stack temporary. Approved by user on 2026-12-13.
-        // JUSTIFICATION: Initializes `WifiDmaBuffers` (~14.6 KiB) directly inside static
+        // JUSTIFICATION: Initializes `WifiDmaBuffers` (~26.8 KiB) directly inside static
         // internal DRAM `.bss` after single-shot Core 0 atomic CAS.
         // SAFETY:
         // 1. Preconditions: `Cpu::ProCpu` verified and CAS succeeded once.
