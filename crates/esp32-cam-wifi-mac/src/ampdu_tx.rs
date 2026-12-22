@@ -24,6 +24,11 @@ pub const AMPDU_MAX_DMA_PAYLOAD: usize = crate::dma_ring::MAX_DMA_BUF_LEN - 4;
 ///    and `TX_ERR` status latches.
 /// 5. HT Capabilities IE advertisement in Association Request (`frames_80211.rs`)
 ///    so APs accept `ADDBA Request`.
+///
+/// Protocol correctness is verified on ESP32-WROVER (`hw_delim_u32` +
+/// `SOSF_BIT` + `AGG=1` + `TX_PLCP0_WAIT_BA` + advancing `TX_BA_*` SSN/bitmap,
+/// `20/20` ping). Kept `false` until multi-subframe tuning beats the
+/// single-MPDU baseline (`995.1 kbps` vs `624.1 kbps` at 2 subframes).
 pub const AMPDU_TX_HW_CERTIFIED: bool = false;
 
 /// Opt-in 4-byte-aligned single-descriptor A-MPDU TX DMA slot (`4092` B buffer
@@ -69,6 +74,23 @@ pub const fn ampdu_delimiter_crc8(header: [u8; 2]) -> u8 {
         byte_idx += 1;
     }
     crc ^ 0xFF
+}
+
+/// Computes the IEEE 802.11 32-bit FCS CRC-32 (`0xEDB8_8320` reflected polynomial).
+#[must_use]
+pub fn ieee80211_fcs_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFF
 }
 
 /// Builds a 4-byte IEEE 802.11-2020 Clause 9.7.3 A-MPDU subframe delimiter,
@@ -393,6 +415,19 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// Returns [`AmpduTxError::BufferTooSmall`] if the first queued subframe
     /// does not fit in `out`.
     pub fn build_ampdu_fitting(&self, out: &mut [u8]) -> Result<(usize, usize), AmpduTxError> {
+        self.build_ampdu_fitting_with_fcs(out, false)
+    }
+
+    /// Assembles a contiguous prefix of queued MPDUs starting at `win_start`
+    /// that fits inside `out`, optionally appending a 4-byte little-endian
+    /// software IEEE 802.11 FCS CRC-32 to each subframe.
+    ///
+    /// Returns `(total_bytes, subframe_count)`.
+    pub fn build_ampdu_fitting_with_fcs(
+        &self,
+        out: &mut [u8],
+        append_sw_fcs: bool,
+    ) -> Result<(usize, usize), AmpduTxError> {
         let () = Self::ASSERT_VALID_WIN;
         if !self.active {
             return Err(AmpduTxError::SessionInactive);
@@ -408,7 +443,12 @@ impl<const WIN: usize> TxBaSession<WIN> {
                     continue;
                 }
                 let mpdu_len = frame.len as usize;
-                let subframe_len = ampdu_subframe_padded_len_checked(mpdu_len)
+                let mpdu_wire_len = if append_sw_fcs {
+                    mpdu_len.checked_add(4).ok_or(AmpduTxError::MpduTooLarge)?
+                } else {
+                    mpdu_len
+                };
+                let subframe_len = ampdu_subframe_padded_len_checked(mpdu_wire_len)
                     .ok_or(AmpduTxError::MpduTooLarge)?;
                 if pos.saturating_add(subframe_len) > out.len() {
                     if count == 0 {
@@ -417,10 +457,14 @@ impl<const WIN: usize> TxBaSession<WIN> {
                     break;
                 }
                 let delim =
-                    try_build_ampdu_delimiter(mpdu_len).ok_or(AmpduTxError::MpduTooLarge)?;
+                    try_build_ampdu_delimiter(mpdu_wire_len).ok_or(AmpduTxError::MpduTooLarge)?;
                 out[pos..pos + 4].copy_from_slice(&delim);
                 out[pos + 4..pos + 4 + mpdu_len].copy_from_slice(&frame.data[..mpdu_len]);
-                for pad in &mut out[pos + 4 + mpdu_len..pos + subframe_len] {
+                if append_sw_fcs {
+                    let fcs = ieee80211_fcs_crc32(&frame.data[..mpdu_len]).to_le_bytes();
+                    out[pos + 4 + mpdu_len..pos + 4 + mpdu_wire_len].copy_from_slice(&fcs);
+                }
+                for pad in &mut out[pos + 4 + mpdu_wire_len..pos + subframe_len] {
                     *pad = 0;
                 }
                 pos += subframe_len;
@@ -437,11 +481,37 @@ impl<const WIN: usize> TxBaSession<WIN> {
         &self,
         slot: &mut AmpduTxSlot,
     ) -> Result<(usize, usize), AmpduTxError> {
+        self.build_ampdu_into_slot_with_fcs(slot, false)
+    }
+
+    /// Assembles a contiguous prefix of queued MPDUs into an idle
+    /// [`AmpduTxSlot`], optionally appending per-subframe software CRC-32 FCS.
+    pub fn build_ampdu_into_slot_with_fcs(
+        &self,
+        slot: &mut AmpduTxSlot,
+        append_sw_fcs: bool,
+    ) -> Result<(usize, usize), AmpduTxError> {
         let buf = slot
             .buffer_mut_slice()
             .ok_or(AmpduTxError::BufferTooSmall)?;
         let cap = buf.len().min(AMPDU_MAX_DMA_PAYLOAD);
-        self.build_ampdu_fitting(&mut buf[..cap])
+        self.build_ampdu_fitting_with_fcs(&mut buf[..cap], append_sw_fcs)
+    }
+
+    /// Aligns `win_start` and `next_seq` to `next_seq & 0x0FFF` when the
+    /// window has no pending unacknowledged frames.
+    pub fn sync_window_start(&mut self, next_seq: u16) {
+        if self.pending_count() == 0 {
+            let seq12 = next_seq & 0x0FFF;
+            self.win_start = seq12;
+            self.next_seq = seq12;
+        }
+    }
+
+    /// Clears all pending occupied slots and advances `win_start` to `next_seq`.
+    pub fn clear_pending_and_advance(&mut self) {
+        self.clear_slots_in_place();
+        self.win_start = self.next_seq;
     }
 
     /// Returns `true` if `seq` falls inside the active TX BA window and its
@@ -551,6 +621,28 @@ impl<const WIN: usize> TxBaSession<WIN> {
     #[must_use]
     pub fn pending_count(&self) -> usize {
         self.slots.iter().filter(|s| s.occupied).count()
+    }
+
+    /// Returns slices for the first two occupied subframes starting at `win_start`.
+    #[must_use]
+    pub fn first_two_pending_slices(&self) -> Option<(&[u8], &[u8])> {
+        let () = Self::ASSERT_VALID_WIN;
+        if !self.active {
+            return None;
+        }
+        let mut first: Option<&[u8]> = None;
+        for step in 0..u16::from(self.win_size) {
+            let seq = (self.win_start.wrapping_add(step)) & 0x0FFF;
+            let frame = &self.slots[(seq as usize) % WIN];
+            if frame.occupied && frame.seq == seq {
+                let slice = &frame.data[..frame.len as usize];
+                if let Some(m0) = first {
+                    return Some((m0, slice));
+                }
+                first = Some(slice);
+            }
+        }
+        None
     }
 }
 

@@ -414,7 +414,7 @@ fn hil_check_jpeg_pool_and_http_ota() -> bool {
         return false;
     }
 
-    let mut resp_buf = [0u8; 1024];
+    let mut resp_buf = [0u8; klipper_cam_fw::http::STATUS_JSON_BUF_LEN];
     let status_resp = match runtime.server.handle_raw_request(
         ServerPort::Control,
         b"GET /status HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
@@ -4190,6 +4190,10 @@ const _: fn() = || {
 #[cfg(target_arch = "xtensa")]
 static WIFI_DMA_SLOT: WifiDmaSlot = WifiDmaSlot::new();
 
+#[cfg(target_arch = "xtensa")]
+static WIFI_AMPDU_TX_SLOT: Core0TakeCell<esp32_cam_wifi_mac::AmpduTxSlot> =
+    Core0TakeCell::new(esp32_cam_wifi_mac::AmpduTxSlot::new());
+
 /// Opt-in `ETS_WIFI_MAC_INTR_SOURCE` (`esp_hal::peripherals::Interrupt::WIFI_MAC`,
 /// source `0`) interrupt binding for [`esp32_cam_wifi_mac::irq::wifi_mac_hard_isr`].
 ///
@@ -5780,6 +5784,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut spsc_asm = Core0SpscAssembler::new();
     let mut was_connected = net_device.is_connected();
     let mut last_pwctrl_ms: u64 = connect_ms;
+    let mut last_addba_attempt_ms: u64 = 0;
+    let mut addba_attempts: u8 = 0;
+    let mut last_logged_addba_st: Option<u16> = None;
+    let mut last_logged_ba_active: bool = false;
+    let mut last_ampdu_log_ms: u64 = 0;
     let mut cached_wifi_rssi: Option<i32>;
     let mut core1_stack_base: *const u8 = core::ptr::null();
     let mut core1_stack_len: usize = 0;
@@ -5848,6 +5857,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 weak_link_timer.reset();
                 roam_backoff.reset();
                 roam_scan.cancel();
+                last_addba_attempt_ms = 0;
+                addba_attempts = 0;
+                last_logged_addba_st = None;
+                last_logged_ba_active = false;
                 p81_last_tx_progress_ms = connect_ms;
                 println!(
                     "[KLIPPER-CAM-RS] [WIFI] Reconnected to AP (channel {}, aid {})",
@@ -5874,6 +5887,32 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 net_device.sta_tx_primary_ok(),
                 net_device.sta_tx_fallback_ok(),
             );
+            let ampdu_diag = net_device.ampdu_diag();
+            FW_STATS.update_ampdu_stats(ampdu_diag);
+            if net_device.ampdu_tx_enabled() {
+                let (ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked) = ampdu_diag;
+                if ba_active != last_logged_ba_active
+                    || addba_st != last_logged_addba_st
+                    || (a_fail > 0 && now_u64.saturating_sub(last_ampdu_log_ms) >= 5_000)
+                {
+                    last_logged_ba_active = ba_active;
+                    last_logged_addba_st = addba_st;
+                    last_ampdu_log_ms = now_u64;
+                    let hw_ba = net_device.read_tx_blockack();
+                    println!(
+                        "[KLIPPER-CAM-RS] [AMPDU] ba={} st={:?} ok={} fail={} sub={} ba_rx={} ba_ack={} hw_ba={:x?}",
+                        ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked, hw_ba
+                    );
+                }
+                if !ba_active
+                    && addba_attempts < 5
+                    && now_u64.saturating_sub(last_addba_attempt_ms) >= 5_000
+                {
+                    last_addba_attempt_ms = now_u64;
+                    addba_attempts = addba_attempts.saturating_add(1);
+                    let _ = net_device.initiate_tx_ba(0, now_u64);
+                }
+            }
             if now_u64.saturating_sub(last_pwctrl_ms) >= 15_000 {
                 last_pwctrl_ms = now_u64;
                 phy_run_tx_pwctrl_bg();
@@ -8094,6 +8133,20 @@ fn main() -> ! {
             quiesce_psram_and_software_reset();
         }
     };
+    // JUSTIFICATION: Enable certified Core 0 `Interrupt::WIFI_MAC` RX drain into
+    // `WIFI_ISR_RAW_RX_QUEUE<8>` so RX frames are harvested during TX bursts.
+    // SAFETY: `wifi_driver` is pinned in PSRAM for `'static`, its DMA ring lives
+    // in static internal DRAM (`WIFI_DMA_SLOT`), and all 5 Core 0 poll sites
+    // route through `poll_net_device` (`poll_with_isr_rx` when owned).
+    match unsafe { wifi_mac_isr_opt_in::install(wifi_driver) } {
+        Ok(()) => println!("[KLIPPER-CAM-RS] [WIFI-ISR] Interrupt::WIFI_MAC installed (Priority1)"),
+        Err(e) => println!("[KLIPPER-CAM-RS] [WIFI-ISR] install skipped: {e}"),
+    }
+    if let Some(ampdu_slot) = WIFI_AMPDU_TX_SLOT.take() {
+        wifi_driver.set_ampdu_slot(ampdu_slot);
+        wifi_driver.set_ampdu_tx_enabled(false);
+        println!("[KLIPPER-CAM-RS] [AMPDU] TX slot installed (opt-in disabled)");
+    }
     feed_rtc_wdt();
     // JUSTIFICATION: Wrap FlashStorage with multicore_ignore; Core1PauseGuard
     // parks APP_CPU in IRAM before every flash cache disable.

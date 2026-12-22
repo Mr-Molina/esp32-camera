@@ -642,6 +642,60 @@ impl WifiTxDmaDesc {
         }
         Ok(())
     }
+
+    /// Prepares a Classic ESP32 A-MPDU subframe descriptor matching
+    /// `libpp.a::ppProcTxSecFrame` and `ppCalSubFrameLength`:
+    /// - `ctrl[11:0]` = `size` (`mpdu_len + 4` FCS bytes)
+    /// - `ctrl[18:12]` = `empty_delims` (`0..=127`, NOT `mpdu_len`)
+    /// - `ctrl[21:19]` = `0`
+    pub fn prepare_ampdu_subframe(
+        &mut self,
+        buf_addr: u32,
+        size: u16,
+        empty_delims: u8,
+        flags: u32,
+        next_desc: u32,
+    ) -> Result<(), DmaRingError> {
+        if (flags & !Self::VALID_FLAGS_MASK) != 0 {
+            return Err(DmaRingError::InvalidFlags);
+        }
+        let size_usize = usize::from(size);
+        if size_usize == 0 {
+            return Err(DmaRingError::BufferTooShort);
+        }
+        if size_usize > MAX_DMA_BUF_LEN || empty_delims > 0x7F {
+            return Err(DmaRingError::BufferTooLarge);
+        }
+        if buf_addr == 0 {
+            return Err(DmaRingError::InvalidDmaAddress);
+        }
+        if (buf_addr & 0x3) != 0 || (next_desc != 0 && (next_desc & 0x3) != 0) {
+            return Err(DmaRingError::InvalidAlignment);
+        }
+        #[cfg(target_arch = "xtensa")]
+        if !crate::regs::is_valid_xtensa_dma_addr(buf_addr)
+            || (next_desc != 0 && !crate::regs::is_valid_xtensa_dma_addr(next_desc))
+        {
+            return Err(DmaRingError::InvalidDmaAddress);
+        }
+        let ctrl_word = flags | (u32::from(empty_delims) << 12) | u32::from(size);
+        // JUSTIFICATION: Hardware TX DMA reads `buf_ptr` and `next_desc`
+        // immediately upon seeing `OWNER_HW` in `ctrl`; volatile writes ordered
+        // by a Release barrier guarantee pointer visibility before handoff.
+        // SAFETY: Fields belong to uniquely borrowed `self`, 4-byte aligned.
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!(self.buf_ptr), buf_addr);
+            ptr::write_volatile(ptr::addr_of_mut!(self.next_desc), next_desc);
+        }
+        dma_release_barrier();
+        // JUSTIFICATION: Final volatile publish of TX descriptor control word
+        // with OWNER_HW after payload and pointer writes are ordered.
+        // SAFETY: `self.ctrl` is a valid 4-byte aligned field of `self`.
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!(self.ctrl), ctrl_word);
+        }
+        Ok(())
+    }
 }
 
 impl Default for WifiTxDmaDesc {
@@ -1677,6 +1731,137 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
         // JUSTIFICATION: Forward pinned-address contract to `tx_prepare_common`.
         // SAFETY: No external source pointer; bytes `0..len` are already in `self.buffer`.
         unsafe { self.tx_prepare_common(None, len) }
+    }
+
+    /// Prepares a 2-subframe Classic ESP32 hardware A-MPDU `lldesc_t` chain
+    /// matching `libpp.a::ppCalTxAMPDULength` and `ppAssembleAMPDU`.
+    ///
+    /// Layout inside `self.buffer` (4-byte aligned throughout):
+    /// - `[0..f0]`: `mpdu0` + 4 zero FCS bytes (`f0 = mpdu0.len() + 4`)
+    /// - `[off_d1..off_d1 + 12]`: secondary `WifiTxDmaDesc` (`desc1`, `OWNER_HW | EOF`)
+    /// - `[off_b1..off_b1 + f1]`: `mpdu1` + 4 zero FCS bytes (`f1 = mpdu1.len() + 4`)
+    ///
+    /// `self.desc` (`desc0`) is armed with `OWNER_HW` (`EOF = 0`) pointing to `desc1`.
+    /// Returns `(desc0_addr, mpdu0.len(), total_ampdu_len)` where `total_ampdu_len`
+    /// is `align4(4 + f0) + (4 + f1)` for `TX_HTSIG1_REG[23:8]`.
+    ///
+    /// # Safety
+    /// Caller must ensure `self` stays pinned in internal DMA-capable SRAM until
+    /// `mark_completed()` runs after hardware TX finishes or drains cleanly.
+    pub unsafe fn tx_prepare_ampdu_pair(
+        &mut self,
+        mpdu0: &[u8],
+        _mpdu1: &[u8],
+    ) -> Result<(u32, usize, usize), DmaRingError> {
+        if BUF_LEN > MAX_DMA_BUF_LEN || (BUF_LEN & 0x3) != 0 {
+            return Err(DmaRingError::InvalidAlignment);
+        }
+        if self.in_flight && self.desc_is_owner_hw() {
+            return Err(DmaRingError::TxBusy);
+        }
+        if self.in_flight {
+            dma_acquire_barrier();
+            self.in_flight = false;
+        } else if self.desc_is_owner_hw() {
+            return Err(DmaRingError::TxBusy);
+        }
+        if mpdu0.is_empty() {
+            return Err(DmaRingError::BufferTooShort);
+        }
+        let f0 = mpdu0
+            .len()
+            .checked_add(4)
+            .ok_or(DmaRingError::BufferTooLarge)?;
+        let f1 = _mpdu1
+            .len()
+            .checked_add(4)
+            .ok_or(DmaRingError::BufferTooLarge)?;
+        if _mpdu1.is_empty() {
+            return Err(DmaRingError::BufferTooShort);
+        }
+        let sub0_len = f0.checked_add(4).ok_or(DmaRingError::BufferTooLarge)?;
+        let sub1_len = f1.checked_add(4).ok_or(DmaRingError::BufferTooLarge)?;
+        let desc_sz = core::mem::size_of::<WifiTxDmaDesc>();
+        let off_d1 = (sub0_len + 3) & !3;
+        let off_b1 = off_d1
+            .checked_add(desc_sz)
+            .ok_or(DmaRingError::BufferTooLarge)?;
+        let buf_end = off_b1
+            .checked_add(sub1_len)
+            .ok_or(DmaRingError::BufferTooLarge)?;
+        if buf_end > BUF_LEN {
+            return Err(DmaRingError::BufferTooLarge);
+        }
+        let f0_u16 = u16::try_from(f0).map_err(|_| DmaRingError::BufferTooLarge)?;
+        let f1_u16 = u16::try_from(f1).map_err(|_| DmaRingError::BufferTooLarge)?;
+        let sub0_u16 = u16::try_from(sub0_len).map_err(|_| DmaRingError::BufferTooLarge)?;
+        let sub1_u16 = u16::try_from(sub1_len).map_err(|_| DmaRingError::BufferTooLarge)?;
+        let seq0 = if mpdu0.len() >= 24 {
+            (u16::from_le_bytes([mpdu0[22], mpdu0[23]]) >> 4) as u8
+        } else {
+            0
+        };
+        let seq1 = if _mpdu1.len() >= 24 {
+            (u16::from_le_bytes([_mpdu1[22], _mpdu1[23]]) >> 4) as u8
+        } else {
+            0
+        };
+        // Classic ESP32 `libpp.a` 4-byte hardware A-MPDU subframe header:
+        // [11:0] = size (mpdu_len + 4 FCS), [18:12] = empty_delims (0),
+        // [21:20] = 0, [31:24] = seq_num & 0xFF (`ppProcTxSecFrame` + `ppTxProtoProc`).
+        let hw_delim0 = (u32::from(seq0) << 24) | u32::from(f0_u16 & 0x0FFF);
+        let hw_delim1 = (u32::from(seq1) << 24) | u32::from(f1_u16 & 0x0FFF);
+        let total_ampdu_len = off_d1
+            .checked_add(sub1_len)
+            .ok_or(DmaRingError::BufferTooLarge)?;
+        let base_addr = validate_dma_ptr(self.buffer.get() as usize)?;
+        let desc0_addr = validate_dma_ptr(self.desc.get() as usize)?;
+        let desc1_addr = base_addr
+            .checked_add(off_d1 as u32)
+            .ok_or(DmaRingError::BufferTooLarge)?;
+        let buf1_addr = base_addr
+            .checked_add(off_b1 as u32)
+            .ok_or(DmaRingError::BufferTooLarge)?;
+
+        // JUSTIFICATION: True 2-subframe Classic ESP32 hardware A-MPDU `lldesc_t`
+        // chain matching `libpp.a::ppProcTxSecFrame`, `ppTxProtoProc`,
+        // `ppAdd2AMPDUTail`, and `ppCalTxAMPDULength`.
+        // SAFETY: `buf_end <= BUF_LEN`, `off_d1` and `off_b1` are 4-byte aligned,
+        // and neither `mpdu0` nor `_mpdu1` aliases `self.buffer`.
+        unsafe {
+            let base = self.buffer.get().cast::<u8>();
+            ptr::copy_nonoverlapping(hw_delim0.to_le_bytes().as_ptr(), base, 4);
+            ptr::copy_nonoverlapping(mpdu0.as_ptr(), base.add(4), mpdu0.len());
+            ptr::write_bytes(base.add(4 + mpdu0.len()), 0, 4);
+            if off_d1 > sub0_len {
+                ptr::write_bytes(base.add(sub0_len), 0, off_d1 - sub0_len);
+            }
+
+            let d1_ptr = base.add(off_d1).cast::<WifiTxDmaDesc>();
+            ptr::write_bytes(base.add(off_d1), 0, desc_sz);
+            let b1 = base.add(off_b1);
+            ptr::copy_nonoverlapping(hw_delim1.to_le_bytes().as_ptr(), b1, 4);
+            ptr::copy_nonoverlapping(_mpdu1.as_ptr(), b1.add(4), _mpdu1.len());
+            ptr::write_bytes(b1.add(4 + _mpdu1.len()), 0, 4);
+
+            (*d1_ptr).prepare_with_flags(
+                buf1_addr,
+                sub1_u16,
+                sub1_u16,
+                WifiTxDmaDesc::OWNER_HW_BIT | WifiTxDmaDesc::EOF_BIT | WifiTxDmaDesc::SOSF_BIT,
+                0,
+            )?;
+            let desc0 = &mut *self.desc.get();
+            desc0.prepare_with_flags(
+                base_addr,
+                sub0_u16,
+                sub0_u16,
+                WifiTxDmaDesc::OWNER_HW_BIT | WifiTxDmaDesc::SOSF_BIT,
+                desc1_addr,
+            )?;
+        }
+        self.in_flight = true;
+        Ok((desc0_addr, 4 + mpdu0.len(), total_ampdu_len))
     }
 
     /// Checks if the TX slot is ready to accept a new packet.

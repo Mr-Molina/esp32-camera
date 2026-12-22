@@ -128,6 +128,13 @@ pub struct FwStatsSnapshot {
     pub wifi_tx_fallback_ok: u32,
     pub roam_scans: u32,
     pub roam_handoffs: u32,
+    pub ampdu_ba_active: u32,
+    pub ampdu_addba_st: u32,
+    pub ampdu_tx_ok: u32,
+    pub ampdu_tx_fail: u32,
+    pub ampdu_subframes_tx: u32,
+    pub ba_acks_rx: u32,
+    pub ba_subframes_acked: u32,
 }
 
 /// Lock-free firmware statistics counters and EWMA estimators.
@@ -156,6 +163,13 @@ pub struct FwStats {
     wifi_tx_fallback_ok: AtomicU32,
     roam_scans: AtomicU32,
     roam_handoffs: AtomicU32,
+    ampdu_ba_active: AtomicU32,
+    ampdu_addba_st: AtomicU32,
+    ampdu_tx_ok: AtomicU32,
+    ampdu_tx_fail: AtomicU32,
+    ampdu_subframes_tx: AtomicU32,
+    ba_acks_rx: AtomicU32,
+    ba_subframes_acked: AtomicU32,
 }
 
 impl FwStats {
@@ -186,6 +200,13 @@ impl FwStats {
             wifi_tx_fallback_ok: AtomicU32::new(0),
             roam_scans: AtomicU32::new(0),
             roam_handoffs: AtomicU32::new(0),
+            ampdu_ba_active: AtomicU32::new(0),
+            ampdu_addba_st: AtomicU32::new(999),
+            ampdu_tx_ok: AtomicU32::new(0),
+            ampdu_tx_fail: AtomicU32::new(0),
+            ampdu_subframes_tx: AtomicU32::new(0),
+            ba_acks_rx: AtomicU32::new(0),
+            ba_subframes_acked: AtomicU32::new(0),
         }
     }
 
@@ -216,6 +237,13 @@ impl FwStats {
             wifi_tx_fallback_ok: self.wifi_tx_fallback_ok.load(Ordering::Relaxed),
             roam_scans: self.roam_scans.load(Ordering::Relaxed),
             roam_handoffs: self.roam_handoffs.load(Ordering::Relaxed),
+            ampdu_ba_active: self.ampdu_ba_active.load(Ordering::Relaxed),
+            ampdu_addba_st: self.ampdu_addba_st.load(Ordering::Relaxed),
+            ampdu_tx_ok: self.ampdu_tx_ok.load(Ordering::Relaxed),
+            ampdu_tx_fail: self.ampdu_tx_fail.load(Ordering::Relaxed),
+            ampdu_subframes_tx: self.ampdu_subframes_tx.load(Ordering::Relaxed),
+            ba_acks_rx: self.ba_acks_rx.load(Ordering::Relaxed),
+            ba_subframes_acked: self.ba_subframes_acked.load(Ordering::Relaxed),
         }
     }
 
@@ -366,6 +394,19 @@ impl FwStats {
     }
 
     #[inline]
+    pub fn update_ampdu_stats(&self, diag: (bool, Option<u16>, u32, u32, u32, u32, u32)) {
+        self.ampdu_ba_active
+            .store(u32::from(diag.0), Ordering::Relaxed);
+        self.ampdu_addba_st
+            .store(diag.1.map_or(999, u32::from), Ordering::Relaxed);
+        self.ampdu_tx_ok.store(diag.2, Ordering::Relaxed);
+        self.ampdu_tx_fail.store(diag.3, Ordering::Relaxed);
+        self.ampdu_subframes_tx.store(diag.4, Ordering::Relaxed);
+        self.ba_acks_rx.store(diag.5, Ordering::Relaxed);
+        self.ba_subframes_acked.store(diag.6, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn record_roam_scan(&self) {
         self.roam_scans.fetch_add(1, Ordering::Relaxed);
     }
@@ -421,6 +462,13 @@ impl FwStatsSnapshot {
             wifi_tx_fallback_ok: 0,
             roam_scans: 0,
             roam_handoffs: 0,
+            ampdu_ba_active: 0,
+            ampdu_addba_st: 999,
+            ampdu_tx_ok: 0,
+            ampdu_tx_fail: 0,
+            ampdu_subframes_tx: 0,
+            ba_acks_rx: 0,
+            ba_subframes_acked: 0,
         }
     }
 }

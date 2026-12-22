@@ -2736,6 +2736,50 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         self.tx.get_ref().sta.ampdu_tx_enabled()
     }
 
+    /// Installs a `'static` internal-SRAM [`crate::ampdu_tx::AmpduTxSlot`] for
+    /// live A-MPDU TX bursts drained from the WMM TX queue.
+    pub fn set_ampdu_slot(&mut self, slot: &'static mut crate::ampdu_tx::AmpduTxSlot) {
+        self.tx.get_mut().ampdu_slot = Some(slot);
+    }
+
+    /// Selects whether per-subframe software CRC-32 FCS is appended when
+    /// assembling A-MPDU TX bursts.
+    pub fn set_ampdu_sw_fcs(&mut self, enabled: bool) {
+        self.tx.get_mut().ampdu_sw_fcs = enabled;
+    }
+
+    /// Initiates an 802.11n TX BlockAck (`ADDBA Request`) session for `tid`.
+    pub fn initiate_tx_ba(&mut self, tid: u8, now_ms: u64) -> Result<(), StaError> {
+        let tx = self.tx.get_mut();
+        if !tx.initialized {
+            return Err(StaError::Hardware(LmacError::TxHardwareError));
+        }
+        let (lmac, tx_slot, sta, tx_pending) = tx.sta_sink_and_core();
+        let mut sink = DriverTxSink {
+            lmac,
+            tx_slot,
+            tx_pending: Some(tx_pending),
+        };
+        sta.initiate_tx_ba(tid, &mut sink, now_ms)
+    }
+
+    /// Returns A-MPDU TX and BlockAck diagnostics:
+    /// `(ba_active, last_addba_status, tx_ok, tx_fail, subframes_tx, ba_acks_rx, ba_subframes_acked)`.
+    #[must_use]
+    pub fn ampdu_diag(&self) -> (bool, Option<u16>, u32, u32, u32, u32, u32) {
+        let tx = self.tx.get_ref();
+        let (ba_active, addba_st, ba_acks_rx, ba_subframes_acked) = tx.sta.tx_ba_diag();
+        (
+            ba_active,
+            addba_st,
+            tx.ampdu_tx_ok,
+            tx.ampdu_tx_fail,
+            tx.ampdu_subframes_tx,
+            ba_acks_rx,
+            ba_subframes_acked,
+        )
+    }
+
     /// Assembles pending TX BlockAck MPDUs into `ampdu_slot` and submits them
     /// on hardware TX `slot` when opt-in A-MPDU TX is enabled and eligible.
     ///
@@ -3408,6 +3452,16 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     /// Returns and clears the most recent hardware TX error register snapshot.
     pub fn take_last_tx_err_diag(&mut self) -> Option<[u32; 8]> {
         self.tx.get_mut().lmac.take_last_tx_err_diag()
+    }
+
+    /// Reads the Classic ESP32 hardware BlockAck latch for slot 0 (`AcVo`):
+    /// `(tid, ssn, bitmap_lo, bitmap_hi)`.
+    #[must_use]
+    pub fn read_tx_blockack(&self) -> (u8, u16, u32, u32) {
+        self.tx
+            .get_ref()
+            .lmac
+            .read_tx_blockack(crate::regs::HwTxSlot::AcVo)
     }
 
     /// Reads current `[err_status, tx_pmd, tx_plcp0, tx_plcp1, int_status, coex_prio, coex_slot, coex_bt]`.

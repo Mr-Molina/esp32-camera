@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(stream_view.content_type, Some(MJPEG_CONTENT_TYPE));
         assert!(stream_view.body.ends_with(&captured_jpeg[..captured_len]));
 
-        let mut status_buf = [0u8; 1024];
+        let mut status_buf = [0u8; crate::http::STATUS_JSON_BUF_LEN];
         let status_resp = runtime
             .server
             .handle_raw_request(

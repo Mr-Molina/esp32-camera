@@ -1281,7 +1281,7 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"c0_p80_cycles\":", st.c0_p80_cycles),
         (b",\"c0_p81_cycles\":", st.c0_p81_cycles),
     ];
-    let suffix_u32_fields: [(&[u8], u32); 13] = [
+    let suffix_u32_fields: [(&[u8], u32); 20] = [
         (b",\"max_loop_latency_us\":", st.max_loop_latency_us),
         (b",\"p81_frames_sent\":", st.p81_frames_sent),
         (b",\"p81_frames_superseded\":", st.p81_frames_superseded),
@@ -1295,6 +1295,13 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"wifi_tx_fallback_ok\":", st.wifi_tx_fallback_ok),
         (b",\"roam_scans\":", st.roam_scans),
         (b",\"roam_handoffs\":", st.roam_handoffs),
+        (b",\"ampdu_ba_active\":", st.ampdu_ba_active),
+        (b",\"ampdu_addba_st\":", st.ampdu_addba_st),
+        (b",\"ampdu_tx_ok\":", st.ampdu_tx_ok),
+        (b",\"ampdu_tx_fail\":", st.ampdu_tx_fail),
+        (b",\"ampdu_subframes_tx\":", st.ampdu_subframes_tx),
+        (b",\"ba_acks_rx\":", st.ba_acks_rx),
+        (b",\"ba_subframes_acked\":", st.ba_subframes_acked),
     ];
     let mut emitted: usize = 0;
     for (key, val) in prefix_u32_fields {
@@ -5022,7 +5029,10 @@ mod tests {
             \"c0_validation_failures\":0,\"sccb_errors\":0,\"send_partial\":0,\
             \"ring_build_failures\":0,\"i2s_stop_timeouts\":0,\
             \"wifi_tx_mbps_x2\":0,\"wifi_tx_primary_ok\":0,\
-            \"wifi_tx_fallback_ok\":0,\"roam_scans\":0,\"roam_handoffs\":0}}\n"
+            \"wifi_tx_fallback_ok\":0,\"roam_scans\":0,\"roam_handoffs\":0,\
+            \"ampdu_ba_active\":0,\"ampdu_addba_st\":999,\"ampdu_tx_ok\":0,\
+            \"ampdu_tx_fail\":0,\"ampdu_subframes_tx\":0,\"ba_acks_rx\":0,\
+            \"ba_subframes_acked\":0}}\n"
         );
         assert_eq!(body_str, expected_json);
 
@@ -5119,6 +5129,13 @@ mod tests {
                 wifi_tx_fallback_ok: u32::MAX,
                 roam_scans: u32::MAX,
                 roam_handoffs: u32::MAX,
+                ampdu_ba_active: u32::MAX,
+                ampdu_addba_st: u32::MAX,
+                ampdu_tx_ok: u32::MAX,
+                ampdu_tx_fail: u32::MAX,
+                ampdu_subframes_tx: u32::MAX,
+                ba_acks_rx: u32::MAX,
+                ba_subframes_acked: u32::MAX,
             },
         };
 
@@ -7416,6 +7433,13 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 wifi_tx_fallback_ok: u32::MAX,
                 roam_scans: u32::MAX,
                 roam_handoffs: u32::MAX,
+                ampdu_ba_active: u32::MAX,
+                ampdu_addba_st: u32::MAX,
+                ampdu_tx_ok: u32::MAX,
+                ampdu_tx_fail: u32::MAX,
+                ampdu_subframes_tx: u32::MAX,
+                ba_acks_rx: u32::MAX,
+                ba_subframes_acked: u32::MAX,
             },
         };
         let mut status_buf = [0u8; STATUS_JSON_BUF_LEN];

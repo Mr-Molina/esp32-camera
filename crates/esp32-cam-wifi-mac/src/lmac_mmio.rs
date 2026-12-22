@@ -1389,6 +1389,29 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         self.last_tx_err_diag.take()
     }
 
+    /// Restores a previously captured TX error diagnostic snapshot.
+    pub(crate) fn set_last_tx_err_diag(&mut self, snap: [u32; 8]) {
+        self.last_tx_err_diag = Some(snap);
+    }
+
+    /// Reads the Classic ESP32 hardware BlockAck latch for `slot`, matching
+    /// `libpp.a::hal_mac_tx_get_blockack` (`(tid, ssn, bitmap_lo, bitmap_hi)`).
+    #[must_use]
+    pub fn read_tx_blockack(&self, slot: regs::HwTxSlot) -> (u8, u16, u32, u32) {
+        if !C::is_esp32_classic() {
+            return (0, 0, 0, 0);
+        }
+        let tid_ssn = self.bus.read_reg(regs::tx_ba_tid_ssn_reg(slot));
+        let bm_lo = self.bus.read_reg(regs::tx_ba_bitmap_lo_reg(slot));
+        let bm_hi = self.bus.read_reg(regs::tx_ba_bitmap_hi_reg(slot));
+        (
+            ((tid_ssn >> 12) & 0x0F) as u8,
+            (tid_ssn & 0x0FFF) as u16,
+            bm_lo,
+            bm_hi,
+        )
+    }
+
     /// Enables or disables 40 MHz (HT40) TX PLCP/HT-SIG bandwidth signaling.
     #[inline]
     pub fn set_ht40(&mut self, enable: bool) {
@@ -2843,7 +2866,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         vif: VifId,
     ) -> Result<(), LmacError> {
         self.submit_tx_slot_inner(
-            slot, desc_addr, mpdu_len, rate, dur_us, wait_ack, tx_crypto, vif, false,
+            slot, desc_addr, mpdu_len, rate, dur_us, wait_ack, tx_crypto, vif, false, None,
         )
     }
 
@@ -2870,11 +2893,44 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             return Err(LmacError::InvalidParam);
         }
         self.submit_tx_slot_inner(
-            slot, desc_addr, ampdu_len, rate, dur_us, true, tx_crypto, vif, true,
+            slot, desc_addr, ampdu_len, rate, dur_us, true, tx_crypto, vif, true, None,
         )
     }
 
-    // DEVIATION R10-8: 9-parameter private slot helper preserves untouched public `submit_tx_slot` and `submit_ampdu_slot` callers under S-5. Approved by Jose Molina on 2026-12-14.
+    /// Submits a Classic ESP32 chained `lldesc_t` A-MPDU burst matching
+    /// `libpp.a::mac_tx_set_plcp1` and `mac_tx_set_htsig`:
+    /// - `TX_PLCP1_REG[11:0]` = `first_mpdu_len + 4`
+    /// - `TX_HTSIG1_REG[27]` = `1` (`TX_HTSIG1_AGGREGATION`)
+    /// - `TX_HTSIG1_REG[23:8]` = `total_ampdu_len`
+    /// - `TX_HTSIG2_REG[15:0]` = `first_mpdu_len + 4`
+    /// - `TX_HTSIG2_REG[19:16]` = `0x9`
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_ampdu_chain_slot(
+        &mut self,
+        slot: regs::HwTxSlot,
+        desc_addr: u32,
+        first_mpdu_len: usize,
+        total_ampdu_len: usize,
+        rate: WifiPhyRate,
+        dur_us: u16,
+        tx_crypto: TxCrypto,
+        vif: VifId,
+    ) -> Result<(), LmacError> {
+        self.submit_tx_slot_inner(
+            slot,
+            desc_addr,
+            first_mpdu_len,
+            rate,
+            dur_us,
+            true,
+            tx_crypto,
+            vif,
+            true,
+            Some(total_ampdu_len),
+        )
+    }
+
+    // DEVIATION R10-8: 10-parameter private slot helper preserves untouched public `submit_tx_slot` and `submit_ampdu_slot` callers under S-5. Approved by Jose Molina on 2026-12-14.
     #[allow(clippy::too_many_arguments)]
     // DEVIATION R4-2: Sequential single-slot LMAC PLCP/HT-SIG/trigger MMIO setup exceeds 60 lines with zero loops or recursion. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 because untouched non-Result methods cannot be altered under S-5. Approved by Jose Molina on 2026-12-14.
@@ -2889,6 +2945,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         tx_crypto: TxCrypto,
         vif: VifId,
         is_ampdu: bool,
+        chain_total_len: Option<usize>,
     ) -> Result<(), LmacError> {
         if !C::is_esp32_classic() {
             return Err(LmacError::InvalidParam);
@@ -2904,8 +2961,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         )?;
         // M-073: Validate alignment and ESP32 internal DRAM bounds on Xtensa.
         validate_dma_desc_addr::<C>(desc_addr)?;
+        let plcp1_mpdu_len = if is_ampdu {
+            chain_total_len.map_or(mpdu_len, |t| t.saturating_sub(4))
+        } else {
+            mpdu_len
+        };
         let plcp1 = build_tx_plcp1(
-            mpdu_len,
+            plcp1_mpdu_len,
             rate,
             tx_crypto,
             vif as u8,
@@ -2945,7 +3007,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
 
             // 5. If 802.11n HT rate, program HT-SIG1 and HT-SIG2.
             if rate.is_ht() {
-                let psdu_len = (mpdu_len as u32).saturating_add(4);
+                let first_psdu_len = (mpdu_len as u32).saturating_add(4);
+                let agg_psdu_len = chain_total_len.map_or(first_psdu_len, |t| t as u32);
                 let sgi_htsig = if rate.is_sgi() {
                     regs::TX_HTSIG1_SHORT_GI
                 } else {
@@ -2965,11 +3028,16 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                     | agg_htsig
                     | cbw40_htsig
                     | sgi_htsig
-                    | ((psdu_len & 0xFFFF) << 8)
+                    | ((agg_psdu_len & 0xFFFF) << 8)
                     | u32::from(rate.hw_code() & 0x07);
                 self.bus.write_reg(regs::tx_htsig1_reg(slot), htsig1);
 
-                let htsig2 = (psdu_len & 0xFFFF) | regs::TX_HTSIG2_FIXED;
+                let htsig2_ctrl = if chain_total_len.is_some_and(|t| t > first_psdu_len as usize) {
+                    0x0009_0000
+                } else {
+                    regs::TX_HTSIG2_FIXED
+                };
+                let htsig2 = (first_psdu_len & 0xFFFF) | htsig2_ctrl;
                 self.bus.write_reg(regs::tx_htsig2_reg(slot), htsig2);
             }
 
@@ -2992,7 +3060,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             } else {
                 regs::TX_PLCP0_MODE_LEGACY
             };
-            let ack = if wait_ack {
+            let ack = if is_ampdu && wait_ack {
+                regs::TX_PLCP0_WAIT_BA
+            } else if wait_ack {
                 regs::TX_PLCP0_WAIT_ACK
             } else {
                 regs::TX_PLCP0_NO_ACK

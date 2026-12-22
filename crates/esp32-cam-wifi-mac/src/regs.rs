@@ -629,6 +629,27 @@ pub const fn tx_pmd_reg(slot: HwTxSlot) -> u32 {
     TX_PMD_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
 }
 
+/// Returns `TX_BA_BITMAP_HI_REG` for `slot` (`0x3FF7_4274 - 0x3C * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_ba_bitmap_hi_reg(slot: HwTxSlot) -> u32 {
+    TX_BA_BITMAP_HI_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
+}
+
+/// Returns `TX_BA_BITMAP_LO_REG` for `slot` (`0x3FF7_4278 - 0x3C * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_ba_bitmap_lo_reg(slot: HwTxSlot) -> u32 {
+    TX_BA_BITMAP_LO_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
+}
+
+/// Returns `TX_BA_TID_SSN_REG` for `slot` (`0x3FF7_4284 - 0x3C * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_ba_tid_ssn_reg(slot: HwTxSlot) -> u32 {
+    TX_BA_TID_SSN_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
+}
+
 /// Returns the `TX_DONE_STATUS_REG` / `TX_DONE_CLEAR_REG` bit mask for `slot`.
 #[inline]
 #[must_use]
@@ -650,6 +671,9 @@ pub const TX_PLCP0_MODE_HT: u32 = 0x0020_0000;
 pub const TX_PLCP0_MODE_LEGACY: u32 = 0x0060_0000;
 /// Wait ACK flag for unicast transmission (`0x0100_0000`).
 pub const TX_PLCP0_WAIT_ACK: u32 = 0x0100_0000;
+/// Wait BlockAck flag for Classic ESP32 A-MPDU bursts (`0x0200_0000`,
+/// verified from `libpp.a::ppAssembleAMPDU` + `mac_tx_set_plcp0`).
+pub const TX_PLCP0_WAIT_BA: u32 = 0x0200_0000;
 /// No-ACK flag for broadcast, multicast, and probe request transmission
 /// (`0x0000_0000`; leaving bits 25:24 clear disables `WAIT_FOR_ACK`).
 pub const TX_PLCP0_NO_ACK: u32 = 0x0000_0000;
@@ -708,6 +732,12 @@ pub const TX_HTSIG2_FIXED: u32 = 0x0005_0000;
 pub const TX_DURATION_REG: u32 = 0x3FF7_4268;
 /// TX PMD parameter register.
 pub const TX_PMD_REG: u32 = 0x3FF7_4270;
+/// TX hardware BlockAck bitmap high word register (`libpp.a::hal_mac_tx_get_blockack`).
+pub const TX_BA_BITMAP_HI_REG: u32 = 0x3FF7_4274;
+/// TX hardware BlockAck bitmap low word register (`libpp.a::hal_mac_tx_get_blockack`).
+pub const TX_BA_BITMAP_LO_REG: u32 = 0x3FF7_4278;
+/// TX hardware BlockAck TID `[15:12]` and SSN `[11:0]` register (`libpp.a::hal_mac_tx_get_blockack`).
+pub const TX_BA_TID_SSN_REG: u32 = 0x3FF7_4284;
 
 /// TX transmission error status register.
 pub const TX_ERR_STATUS_REG: u32 = 0x3FF7_3CC0;

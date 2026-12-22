@@ -63,6 +63,7 @@ pub fn set_flash_cache_disabled(disabled: bool) {
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 pub fn is_flash_cache_disabled() -> bool {
     FLASH_CACHE_DISABLED.load(Ordering::Acquire)
+        || FLASH_CACHE_DISABLE_DEPTH.load(Ordering::Acquire) != 0
 }
 
 /// RAII guard that marks SPI flash cache disabled for the scope duration and
@@ -241,8 +242,8 @@ impl AtomicWakerSlot {
             }
         };
 
-        let deferred = !FLASH_CACHE_DISABLED.load(Ordering::Acquire)
-            && self.deferred_wake.swap(false, Ordering::AcqRel);
+        let deferred =
+            !is_flash_cache_disabled() && self.deferred_wake.swap(false, Ordering::AcqRel);
 
         if !deferred
             && self
@@ -264,7 +265,7 @@ impl AtomicWakerSlot {
         // arrived while we held `STATE_REGISTERING`. If flash cache is disabled
         // and no reset is pending, keep the registered waker in `self.slot` and
         // mark `deferred_wake` so `drain_deferred_wake()` can wake it later.
-        if FLASH_CACHE_DISABLED.load(Ordering::Acquire)
+        if is_flash_cache_disabled()
             && (self.state.load(Ordering::Acquire) & STATE_RESET_PENDING) == 0
         {
             guard.disarm();
@@ -291,7 +292,7 @@ impl AtomicWakerSlot {
             if (final_state & STATE_RESET_PENDING) != 0 {
                 drop(w);
             } else if deferred || (final_state & STATE_WAKING) != 0 {
-                if FLASH_CACHE_DISABLED.load(Ordering::Acquire) {
+                if is_flash_cache_disabled() {
                     self.restore_deferred_waker(w);
                 } else {
                     w.wake();
@@ -350,7 +351,7 @@ impl AtomicWakerSlot {
     /// DRAM vtables.
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn wake(&self) {
-        if FLASH_CACHE_DISABLED.load(Ordering::Acquire) {
+        if is_flash_cache_disabled() {
             self.deferred_wake.store(true, Ordering::Release);
             return;
         }
@@ -376,9 +377,7 @@ impl AtomicWakerSlot {
 
     /// Delivers any wake deferred while SPI flash cache was disabled.
     pub fn drain_deferred_wake(&self) {
-        if !FLASH_CACHE_DISABLED.load(Ordering::Acquire)
-            && self.deferred_wake.swap(false, Ordering::AcqRel)
-        {
+        if !is_flash_cache_disabled() && self.deferred_wake.swap(false, Ordering::AcqRel) {
             self.wake();
         }
     }
@@ -1316,7 +1315,9 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
     let status = {
         let map = isr_reg_map();
         let st = isr_mmio_read(map.int_status);
-        let handled = st & regs::INT_HANDLED_MASK;
+        // Clear every enabled operational bit so unhandled bits in
+        // `INT_ENABLE_OPERATIONAL` cannot trigger a persistent Core 0 IRQ storm.
+        let handled = st & (regs::INT_HANDLED_MASK | regs::INT_ENABLE_OPERATIONAL);
         if handled != 0 {
             isr_mmio_write(map.int_clear, handled);
             isr_mmio_barrier();

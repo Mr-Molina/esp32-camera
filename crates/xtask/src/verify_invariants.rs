@@ -814,6 +814,9 @@ pub const REA_PROVEN_WIFI_MAC_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("TX_HTSIG2_REG", 0x3FF7_4264),
     ("TX_DURATION_REG", 0x3FF7_4268),
     ("TX_PMD_REG", 0x3FF7_4270),
+    ("TX_BA_BITMAP_HI_REG", 0x3FF7_4274),
+    ("TX_BA_BITMAP_LO_REG", 0x3FF7_4278),
+    ("TX_BA_TID_SSN_REG", 0x3FF7_4284),
     ("KEY_TABLE_BASE_REG", 0x3FF7_4400),
     ("TSF_CTRL_REG", 0x3FF7_5010),
     ("TSF_LO_REG", 0x3FF7_5014),
@@ -3607,8 +3610,8 @@ mod tests {
     fn test_rea_proven_wifi_mac_register_count() {
         assert_eq!(
             REA_PROVEN_WIFI_MAC_MMIO_REGISTERS.len(),
-            80,
-            "expected 80 REA-proven Wi-Fi MAC MMIO registers"
+            83,
+            "expected 83 REA-proven Wi-Fi MAC MMIO registers"
         );
     }
 

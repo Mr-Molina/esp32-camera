@@ -687,6 +687,9 @@ pub struct StaMacCore {
     data_tx_fallback_ok: u32,
     use_hw_ccmp_tx: bool,
     ampdu_tx_enabled: bool,
+    last_addba_resp_status: Option<u16>,
+    ba_acks_rx: u32,
+    ba_subframes_acked: u32,
     last_beacon_ms: u64,
     beacon_miss_timeout_ms: u64,
     consecutive_keepalive_failures: u8,
@@ -808,6 +811,9 @@ impl StaMacCore {
                 data_tx_fallback_ok: _,
                 use_hw_ccmp_tx: _,
                 ampdu_tx_enabled: _,
+                last_addba_resp_status: _,
+                ba_acks_rx: _,
+                ba_subframes_acked: _,
                 last_beacon_ms: _,
                 beacon_miss_timeout_ms: _,
                 consecutive_keepalive_failures: _,
@@ -932,6 +938,9 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).data_tx_fallback_ok).write(0);
             core::ptr::addr_of_mut!((*ptr).use_hw_ccmp_tx).write(true);
             core::ptr::addr_of_mut!((*ptr).ampdu_tx_enabled).write(false);
+            core::ptr::addr_of_mut!((*ptr).last_addba_resp_status).write(None);
+            core::ptr::addr_of_mut!((*ptr).ba_acks_rx).write(0);
+            core::ptr::addr_of_mut!((*ptr).ba_subframes_acked).write(0);
             core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).beacon_miss_timeout_ms)
                 .write(DEFAULT_BEACON_MISS_TIMEOUT_MS);
@@ -1043,6 +1052,9 @@ impl StaMacCore {
             data_tx_fallback_ok: 0,
             use_hw_ccmp_tx: true,
             ampdu_tx_enabled: false,
+            last_addba_resp_status: None,
+            ba_acks_rx: 0,
+            ba_subframes_acked: 0,
             last_beacon_ms: 0,
             beacon_miss_timeout_ms: DEFAULT_BEACON_MISS_TIMEOUT_MS,
             consecutive_keepalive_failures: 0,
@@ -1158,6 +1170,9 @@ impl StaMacCore {
         self.assoc_ie_len = 0;
         self.data_tx_primary_ok = 0;
         self.data_tx_fallback_ok = 0;
+        self.last_addba_resp_status = None;
+        self.ba_acks_rx = 0;
+        self.ba_subframes_acked = 0;
         self.last_beacon_ms = 0;
         self.beacon_miss_timeout_ms = DEFAULT_BEACON_MISS_TIMEOUT_MS;
         self.consecutive_keepalive_failures = 0;
@@ -2023,7 +2038,7 @@ impl StaMacCore {
         }
         let seq = self.next_seq();
         let dialog_token = (seq as u8) | 1;
-        let start_seq = self.seq_num;
+        let start_seq = self.tid_seq_num[usize::from(tid & 0x07)];
         self.tx_ba.start_negotiation(tid, dialog_token, start_seq);
         let len = build_addba_req(
             &mut self.tx_buf,
@@ -2118,6 +2133,27 @@ impl StaMacCore {
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<bool, StaError> {
+        self.queue_eth_for_ampdu_inner(eth_frame, now_ms, sink, self.use_hw_ccmp_tx)
+    }
+
+    /// Encodes an Ethernet-II frame with independent software CCMP encryption
+    /// and queues it in the active TX BlockAck window for A-MPDU TX.
+    pub fn queue_eth_for_ampdu_sw_ccmp(
+        &mut self,
+        eth_frame: &[u8],
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<bool, StaError> {
+        self.queue_eth_for_ampdu_inner(eth_frame, now_ms, sink, false)
+    }
+
+    fn queue_eth_for_ampdu_inner(
+        &mut self,
+        eth_frame: &[u8],
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+        use_hw_ccmp_tx: bool,
+    ) -> Result<bool, StaError> {
         let tid = classify_eth_wmm_tid(eth_frame);
         if !self.can_tx_ampdu(tid) {
             return Ok(false);
@@ -2149,7 +2185,7 @@ impl StaMacCore {
                 )?
             } else {
                 Self::encode_eth_mpdu_into(
-                    self.use_hw_ccmp_tx,
+                    use_hw_ccmp_tx,
                     self.ptk.as_ref(),
                     &self.sta_mac,
                     (bssid, pn, seq),
@@ -2160,7 +2196,7 @@ impl StaMacCore {
             };
             #[cfg(not(feature = "wapi"))]
             let encoded = Self::encode_eth_mpdu_into(
-                self.use_hw_ccmp_tx,
+                use_hw_ccmp_tx,
                 self.ptk.as_ref(),
                 &self.sta_mac,
                 (bssid, pn, seq),
@@ -2175,6 +2211,38 @@ impl StaMacCore {
         } else {
             Ok(false)
         }
+    }
+
+    /// Returns the next 12-bit QoS sequence number for `tid` (`0..=7`).
+    #[must_use]
+    pub const fn current_tid_seq_num(&self, tid: u8) -> u16 {
+        self.tid_seq_num[(tid & 0x07) as usize]
+    }
+
+    /// Records hardware-confirmed TX BlockAck completions observed on Classic
+    /// ESP32 `TX_BA_*` registers.
+    pub fn record_hw_ba_ack(&mut self, subframes_acked: u32) {
+        self.ba_acks_rx = self.ba_acks_rx.saturating_add(1);
+        self.ba_subframes_acked = self.ba_subframes_acked.saturating_add(subframes_acked);
+    }
+
+    /// Returns TX BlockAck diagnostics: `(ba_active, last_addba_resp_status,
+    /// ba_acks_rx, ba_subframes_acked)`.
+    #[must_use]
+    pub const fn tx_ba_diag(&self) -> (bool, Option<u16>, u32, u32) {
+        (
+            self.tx_ba.is_active(),
+            self.last_addba_resp_status,
+            self.ba_acks_rx,
+            self.ba_subframes_acked,
+        )
+    }
+
+    /// Copies the `index`-th pending TX BlockAck MPDU directly into `self.tx_buf`.
+    pub(crate) fn copy_tx_ba_frame_to_tx_buf(&mut self, index: usize) -> Option<usize> {
+        self.tx_ba
+            .next_retry_frame(index, &mut self.tx_buf)
+            .map(|(_seq, len)| len)
     }
 
     /// Assembles pending A-MPDU subframes into `out` when opt-in A-MPDU TX is
@@ -2281,6 +2349,9 @@ impl StaMacCore {
                     if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
                         if self.bssid() == Some(parsed.addr2) && tid == self.tx_ba.tid() {
                             let acked = self.tx_ba.process_block_ack(start_seq, bitmap);
+                            self.ba_acks_rx = self.ba_acks_rx.saturating_add(1);
+                            self.ba_subframes_acked =
+                                self.ba_subframes_acked.saturating_add(acked as u32);
                             if acked > 0 {
                                 self.last_tx_or_rx_ms = now_ms;
                             }
@@ -5840,6 +5911,7 @@ impl StaMacCore {
         {
             if let Some(cand) = self.selected_candidate {
                 if addr2 == cand.bssid {
+                    self.last_addba_resp_status = Some(status);
                     let _ = self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
                 }
             }
