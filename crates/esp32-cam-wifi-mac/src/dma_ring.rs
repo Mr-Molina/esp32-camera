@@ -490,6 +490,300 @@ impl Default for WifiRxDmaDesc {
     }
 }
 
+/// One internal-SRAM A-MPDU TX DMA chain entry (`WifiTxDmaDesc` + 1600 B buffer).
+#[repr(C, align(4))]
+struct AmpduChainEntry {
+    desc: UnsafeCell<WifiTxDmaDesc>,
+    buffer: UnsafeCell<[u8; 1600]>,
+}
+
+impl AmpduChainEntry {
+    const fn new() -> Self {
+        Self {
+            desc: UnsafeCell::new(WifiTxDmaDesc::new()),
+            buffer: UnsafeCell::new([0u8; 1600]),
+        }
+    }
+
+    #[inline]
+    fn desc_is_owner_hw(&self) -> bool {
+        let dptr = self.desc.get();
+        // JUSTIFICATION: Hardware DMA clears `OWNER_HW_BIT` asynchronously.
+        // SAFETY: `dptr` points to a valid, 4-byte aligned `WifiTxDmaDesc`.
+        unsafe {
+            (ptr::read_volatile(ptr::addr_of!((*dptr).ctrl)) & WifiTxDmaDesc::OWNER_HW_BIT) != 0
+        }
+    }
+}
+
+/// Multi-subframe Classic ESP32 hardware A-MPDU TX DMA descriptor pool.
+///
+/// Each entry holds one 4-byte-aligned `lldesc_t` (`WifiTxDmaDesc`) and one
+/// `1600` B packet buffer in internal SRAM so up to `N` full-MTU subframes can
+/// be chained via `SOSF_BIT` inside a single TX burst. DMA-shared storage is
+/// wrapped in `UnsafeCell` and marked `!Unpin` (`PhantomPinned`) to prevent
+/// accidental relocation while a chain transmission is in flight.
+#[repr(C, align(4))]
+pub struct AmpduChainPool<const N: usize = 8> {
+    entries: [AmpduChainEntry; N],
+    in_flight: bool,
+    active_cnt: usize,
+    _pin: PhantomPinned,
+}
+
+// JUSTIFICATION: Placed in static internal SRAM under `Core0TakeCell` for
+// exclusive Core 0 ownership prior to DMA arming.
+// SAFETY: Moving `AmpduChainPool<N>` across threads is sound only while
+// `!in_flight` and all descriptors are SW-owned; `_pin: PhantomPinned`
+// prevents safe relocation once pinned, and `tx_prepare_chain` requires
+// callers to keep `self` pinned until `mark_completed()` runs.
+unsafe impl<const N: usize> Send for AmpduChainPool<N> {}
+
+impl<const N: usize> Default for AmpduChainPool<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> AmpduChainPool<N> {
+    /// Initializes an `AmpduChainPool` directly inside `slot`, avoiding a
+    /// large stack allocation (`~12.9 KiB` for `N = 8`) at runtime.
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        const {
+            assert!(N >= 2, "AmpduChainPool requires at least 2 subframes");
+        }
+        let ptr = slot.as_mut_ptr();
+        let _ = |s: &Self| {
+            let Self {
+                entries: _,
+                in_flight: _,
+                active_cnt: _,
+                _pin: _,
+            } = s;
+        };
+        // JUSTIFICATION: Initializing `AmpduChainPool<N>` directly inside a
+        // caller-provided `MaybeUninit` slot avoids large stack temporaries.
+        // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, is non-null,
+        // properly aligned, and every field is initialized before `assume_init_mut`.
+        unsafe {
+            let entries_ptr = ptr::addr_of_mut!((*ptr).entries).cast::<AmpduChainEntry>();
+            for i in 0..N {
+                let entry_ptr = entries_ptr.add(i);
+                ptr::addr_of_mut!((*entry_ptr).desc)
+                    .cast::<WifiTxDmaDesc>()
+                    .write(WifiTxDmaDesc::new());
+                ptr::addr_of_mut!((*entry_ptr).buffer).write_bytes(0, 1);
+            }
+            ptr::addr_of_mut!((*ptr).in_flight).write(false);
+            ptr::addr_of_mut!((*ptr).active_cnt).write(0);
+            ptr::addr_of_mut!((*ptr)._pin).write(PhantomPinned);
+            slot.assume_init_mut()
+        }
+    }
+
+    /// Creates an idle A-MPDU TX chain pool with `N` entries.
+    #[must_use]
+    pub const fn new() -> Self {
+        const {
+            assert!(N >= 2, "AmpduChainPool requires at least 2 subframes");
+        }
+        Self {
+            entries: [const { AmpduChainEntry::new() }; N],
+            in_flight: false,
+            active_cnt: 0,
+            _pin: PhantomPinned,
+        }
+    }
+
+    /// Returns `true` if a chained A-MPDU transmission is currently in flight.
+    #[inline]
+    #[must_use]
+    pub const fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Returns `true` if any active descriptor still has `OWNER_HW_BIT` set.
+    #[inline]
+    #[must_use]
+    pub fn has_owner_hw(&self) -> bool {
+        let cnt = self.active_cnt.min(N);
+        self.entries[..cnt]
+            .iter()
+            .any(AmpduChainEntry::desc_is_owner_hw)
+    }
+
+    /// Reclaims descriptor ownership after hardware TX finishes or drains.
+    ///
+    /// # Safety
+    /// Caller must ensure hardware TX DMA is quiescent (`TX_ACTIVE == 0` or
+    /// `TX_DONE` observed) before calling this method.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub(crate) unsafe fn mark_completed(&mut self) {
+        let cnt = self.active_cnt.min(N);
+        for entry in &self.entries[..cnt] {
+            let dptr = entry.desc.get();
+            // JUSTIFICATION: Volatile clear reclaims descriptor after DMA quiesce.
+            // SAFETY: `dptr` is valid, 4-byte aligned, and DMA is quiescent.
+            unsafe {
+                let ctrl = ptr::read_volatile(ptr::addr_of!((*dptr).ctrl));
+                ptr::write_volatile(
+                    ptr::addr_of_mut!((*dptr).ctrl),
+                    ctrl & !WifiTxDmaDesc::OWNER_HW_BIT,
+                );
+            }
+        }
+        dma_acquire_barrier();
+        self.in_flight = false;
+        self.active_cnt = 0;
+    }
+
+    /// Prepares a `2..=N` subframe Classic ESP32 hardware A-MPDU `lldesc_t` chain.
+    ///
+    /// Returns `(desc0_addr, mpdus[0].len(), total_ampdu_len)` where
+    /// `mpdus[0].len()` is the raw first MPDU length (without the 4-byte
+    /// hardware delimiter or FCS) so `TX_PLCP1_REG[11:0]` and `TX_HTSIG2[15:0]`
+    /// receive `first_mpdu_len + 4`. Rejects `empty_delims > 0x7F` and
+    /// `total_ampdu_len > u16::MAX` with [`DmaRingError::BufferTooLarge`].
+    /// Note: default live tuning uses `empty_delims = 0`; `total_ampdu_len`
+    /// excludes `4 * empty_delims` padding bytes until hardware accounting for
+    /// non-zero `empty_delims` is verified on silicon.
+    ///
+    /// # Safety
+    /// Caller must keep `self` pinned in internal DMA-capable SRAM until
+    /// `mark_completed()` runs after hardware TX finishes or drains cleanly.
+    pub unsafe fn tx_prepare_chain(
+        &mut self,
+        mpdus: &[&[u8]],
+        empty_delims: u8,
+    ) -> Result<(u32, usize, usize), DmaRingError> {
+        let cnt = mpdus.len();
+        if cnt < 2 {
+            return Err(DmaRingError::BufferTooShort);
+        }
+        if cnt > N {
+            return Err(DmaRingError::BufferTooLarge);
+        }
+        if empty_delims > 0x7F {
+            return Err(DmaRingError::BufferTooLarge);
+        }
+        if self.in_flight {
+            let prev_cnt = self.active_cnt.min(N);
+            if self.entries[..prev_cnt]
+                .iter()
+                .any(AmpduChainEntry::desc_is_owner_hw)
+            {
+                return Err(DmaRingError::TxBusy);
+            }
+            dma_acquire_barrier();
+            self.in_flight = false;
+            self.active_cnt = 0;
+        } else if self.entries.iter().any(AmpduChainEntry::desc_is_owner_hw) {
+            return Err(DmaRingError::TxBusy);
+        }
+
+        let mut total_ampdu_len = 0usize;
+        let mut desc_addrs = [0u32; N];
+        let mut buf_addrs = [0u32; N];
+        let mut sub_lens = [0u16; N];
+        let mut hw_delims = [0u32; N];
+
+        for (i, mpdu) in mpdus.iter().enumerate() {
+            if mpdu.is_empty() {
+                return Err(DmaRingError::BufferTooShort);
+            }
+            let f_len = mpdu
+                .len()
+                .checked_add(4)
+                .ok_or(DmaRingError::BufferTooLarge)?;
+            let sub_len = f_len.checked_add(4).ok_or(DmaRingError::BufferTooLarge)?;
+            if sub_len > 1600 {
+                return Err(DmaRingError::BufferTooLarge);
+            }
+            let f_u16 = u16::try_from(f_len).map_err(|_| DmaRingError::BufferTooLarge)?;
+            let sub_u16 = u16::try_from(sub_len).map_err(|_| DmaRingError::BufferTooLarge)?;
+            let seq = if mpdu.len() >= 24 {
+                (u16::from_le_bytes([mpdu[22], mpdu[23]]) >> 4) as u8
+            } else {
+                0
+            };
+            hw_delims[i] = (u32::from(seq) << 24)
+                | (u32::from(empty_delims) << 12)
+                | u32::from(f_u16 & 0x0FFF);
+
+            let entry = &self.entries[i];
+            buf_addrs[i] = validate_dma_ptr(entry.buffer.get() as usize)?;
+            desc_addrs[i] = validate_dma_ptr(entry.desc.get() as usize)?;
+            sub_lens[i] = sub_u16;
+
+            let add_len = if i + 1 < cnt {
+                (sub_len + 3) & !3
+            } else {
+                sub_len
+            };
+            total_ampdu_len = total_ampdu_len
+                .checked_add(add_len)
+                .ok_or(DmaRingError::BufferTooLarge)?;
+            if total_ampdu_len > usize::from(u16::MAX) {
+                return Err(DmaRingError::BufferTooLarge);
+            }
+        }
+
+        for (i, mpdu) in mpdus.iter().enumerate() {
+            let entry = &self.entries[i];
+            // JUSTIFICATION: Exclusive SW ownership and all subframe bounds were
+            // verified above; copy delimiter + MPDU + zero FCS into SRAM buffer.
+            // SAFETY: `mpdu.len() + 8 <= 1600`, and `mpdu` cannot alias `self.entries`.
+            unsafe {
+                let base = entry.buffer.get().cast::<u8>();
+                ptr::copy_nonoverlapping(hw_delims[i].to_le_bytes().as_ptr(), base, 4);
+                ptr::copy_nonoverlapping(mpdu.as_ptr(), base.add(4), mpdu.len());
+                ptr::write_bytes(base.add(4 + mpdu.len()), 0, 4);
+            }
+        }
+
+        // Link descriptors tail-to-head so `desc0` publishes `OWNER_HW` last.
+        for i in (0..cnt).rev() {
+            let is_last = i + 1 == cnt;
+            let flags = if is_last {
+                WifiTxDmaDesc::OWNER_HW_BIT | WifiTxDmaDesc::SOSF_BIT | WifiTxDmaDesc::EOF_BIT
+            } else {
+                WifiTxDmaDesc::OWNER_HW_BIT | WifiTxDmaDesc::SOSF_BIT
+            };
+            let next_desc = if is_last { 0 } else { desc_addrs[i + 1] };
+            // JUSTIFICATION: Exclusive SW ownership verified above; `prepare_with_flags`
+            // enforces write ordering and Release barrier before setting `OWNER_HW`.
+            // SAFETY: `self.entries[i].desc` is valid, aligned, and SW-owned.
+            let res = unsafe {
+                let dptr = &mut *self.entries[i].desc.get();
+                dptr.prepare_with_flags(buf_addrs[i], sub_lens[i], sub_lens[i], flags, next_desc)
+            };
+            if let Err(err) = res {
+                // `desc0` was never published; clear `OWNER_HW_BIT` on already-armed entries.
+                for entry in &self.entries[(i + 1)..cnt] {
+                    let dptr = entry.desc.get();
+                    // JUSTIFICATION: `desc0` was never published to hardware DMA,
+                    // so clearing `OWNER_HW_BIT` restores SW ownership cleanly.
+                    // SAFETY: `dptr` points to a valid, 4-byte aligned `WifiTxDmaDesc`.
+                    unsafe {
+                        let ctrl = ptr::read_volatile(ptr::addr_of!((*dptr).ctrl));
+                        ptr::write_volatile(
+                            ptr::addr_of_mut!((*dptr).ctrl),
+                            ctrl & !WifiTxDmaDesc::OWNER_HW_BIT,
+                        );
+                    }
+                }
+                dma_release_barrier();
+                return Err(err);
+            }
+        }
+
+        self.in_flight = true;
+        self.active_cnt = cnt;
+        Ok((desc_addrs[0], mpdus[0].len(), total_ampdu_len))
+    }
+}
+
 /// 4-byte aligned hardware TX DMA descriptor (12 bytes).
 ///
 /// Matches the ESP32 Wi-Fi MAC TX DMA descriptor memory layout:
@@ -1270,59 +1564,63 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             (word0 & WifiRxDmaDesc::EOF_BIT) == 0 && (word0 & WifiRxDmaDesc::OWNER_HW) != 0;
         ensure_dma(!still_hw_armed, DmaRingError::RingEmpty)?;
 
-        if scrub {
-            const MAX_SCRUB_WORDS: usize = MAX_DMA_BUF_LEN / 4;
-            // Scrub the consumed region (at least RX_CTRL_LEN) to prevent stale
-            // frame disclosure if a future descriptor reports a short length.
-            let prev_len = ((word0 >> 12) & 0xFFF) as usize;
-            let scrub_len = prev_len.max(RX_CTRL_LEN).min(BUF_LEN);
-            let scrub_words = scrub_len.div_ceil(4);
-            let mut scrubbed = 0usize;
-            // JUSTIFICATION: Volatile 32-bit word scrubbing prevents dead-store
-            // elimination of buffer sanitization before re-arming the slot for DMA
-            // while avoiding byte-by-byte volatile stores.
-            // SAFETY: `curr < N`, `DmaBuffer<BUF_LEN>` and `WifiRxRing` are
-            // `#[repr(C, align(4))]`, and `(BUF_LEN & 0x3) == 0` is verified above,
-            // so `scrub_len <= BUF_LEN` implies `scrub_words * 4 <= BUF_LEN`. Slot
-            // `curr` is either hardware-completed (`EOF_BIT == 1` / `has_data`) or
-            // SW-owned (`OWNER_HW == 0`), so DMA will not write until `EOF_BIT` is
-            // cleared.
-            unsafe {
-                let wptr = self
-                    .buffers
-                    .get()
-                    .cast::<DmaBuffer<BUF_LEN>>()
-                    .add(curr)
-                    .cast::<u32>();
-                for w in 0..MAX_SCRUB_WORDS {
-                    if w >= scrub_words {
-                        break;
-                    }
-                    ptr::write_volatile(wptr.add(w), 0u32);
-                    scrubbed += 1;
-                }
-            }
-            ensure_dma(scrubbed == scrub_words, DmaRingError::BufferTooLarge)?;
-        }
-
         let cap = BUF_LEN as u32;
         let armed_word0 = WifiRxDmaDesc::OWNER_HW | (cap << 12) | cap;
-        dma_release_barrier();
         let dptr = self.desc_ptr(curr);
         let curr_addr = dptr as usize as u32;
-        // JUSTIFICATION: Null-terminate `next_desc` before publishing `OWNER_HW`
-        // with `EOF_BIT = 0` so hardware DMA stops cleanly at the new tail slot.
-        // SAFETY: `curr < N` and `dptr` is a valid, 4-byte aligned descriptor.
-        unsafe {
-            ptr::write_volatile(ptr::addr_of_mut!((*dptr).next_desc), 0);
-            dma_release_barrier();
-            ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), armed_word0);
-        }
-        // Drain the descriptor writes out of the Xtensa write buffer (`memw`)
-        // before appending `curr_addr` onto the previous tail descriptor.
-        dma_release_barrier();
 
-        crate::phy_bridge::with_mmio_rmw_lock(|| {
+        // Run scrubbing, descriptor re-arm, and tail linking inside the
+        // non-blocking ISR lock so contention returns `Err(RingBusy)` with
+        // `buffers[curr]`, `desc[curr]`, `self.head`, and `self.tail` intact.
+        let locked_res = crate::phy_bridge::try_with_mmio_rmw_lock_isr(|| {
+            if scrub {
+                const MAX_SCRUB_WORDS: usize = MAX_DMA_BUF_LEN / 4;
+                // Scrub the consumed region (at least RX_CTRL_LEN) to prevent stale
+                // frame disclosure if a future descriptor reports a short length.
+                let prev_len = ((word0 >> 12) & 0xFFF) as usize;
+                let scrub_len = prev_len.max(RX_CTRL_LEN).min(BUF_LEN);
+                let scrub_words = scrub_len.div_ceil(4);
+                let mut scrubbed = 0usize;
+                // JUSTIFICATION: Volatile 32-bit word scrubbing prevents dead-store
+                // elimination of buffer sanitization before re-arming the slot for DMA
+                // while avoiding byte-by-byte volatile stores.
+                // SAFETY: `curr < N`, `DmaBuffer<BUF_LEN>` and `WifiRxRing` are
+                // `#[repr(C, align(4))]`, and `(BUF_LEN & 0x3) == 0` is verified above,
+                // so `scrub_len <= BUF_LEN` implies `scrub_words * 4 <= BUF_LEN`. Slot
+                // `curr` is either hardware-completed (`EOF_BIT == 1` / `has_data`) or
+                // SW-owned (`OWNER_HW == 0`), so DMA will not write until `EOF_BIT` is
+                // cleared.
+                unsafe {
+                    let wptr = self
+                        .buffers
+                        .get()
+                        .cast::<DmaBuffer<BUF_LEN>>()
+                        .add(curr)
+                        .cast::<u32>();
+                    for w in 0..MAX_SCRUB_WORDS {
+                        if w >= scrub_words {
+                            break;
+                        }
+                        ptr::write_volatile(wptr.add(w), 0u32);
+                        scrubbed += 1;
+                    }
+                }
+                ensure_dma(scrubbed == scrub_words, DmaRingError::BufferTooLarge)?;
+            }
+
+            dma_release_barrier();
+            // JUSTIFICATION: Null-terminate `next_desc` before publishing `OWNER_HW`
+            // with `EOF_BIT = 0` so hardware DMA stops cleanly at the new tail slot.
+            // SAFETY: `curr < N` and `dptr` is a valid, 4-byte aligned descriptor.
+            unsafe {
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).next_desc), 0);
+                dma_release_barrier();
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), armed_word0);
+            }
+            // Drain the descriptor writes out of the Xtensa write buffer (`memw`)
+            // before appending `curr_addr` onto the previous tail descriptor.
+            dma_release_barrier();
+
             if self.tail != curr {
                 let tail_ptr = self.desc_ptr(self.tail);
                 // JUSTIFICATION: Link the newly re-armed null-terminated slot
@@ -1335,8 +1633,9 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
                 self.tail = curr;
             }
             self.head = (curr + 1) % N;
+            Ok(())
         });
-        Ok(())
+        locked_res.unwrap_or(Err(DmaRingError::RingBusy))
     }
 
     /// Returns the physical address of the next armed RX descriptor after
@@ -1861,7 +2160,7 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
             )?;
         }
         self.in_flight = true;
-        Ok((desc0_addr, 4 + mpdu0.len(), total_ampdu_len))
+        Ok((desc0_addr, mpdu0.len(), total_ampdu_len))
     }
 
     /// Checks if the TX slot is ready to accept a new packet.
@@ -3719,5 +4018,228 @@ mod tests {
             buf0[..RX_CTRL_LEN].iter().all(|&b| b == 0),
             "RX_CTRL_LEN bytes of recycled skipped head must be scrubbed to zero"
         );
+    }
+
+    #[test]
+    fn test_ampdu_chain_pool_links_eight_subframes_and_bounds() {
+        let mut slot = core::mem::MaybeUninit::<AmpduChainPool<8>>::uninit();
+        let pool = AmpduChainPool::init_in_place(&mut slot);
+        let mut frames = [[0u8; 64]; 8];
+        for (i, frame) in frames.iter_mut().enumerate() {
+            frame[0] = 0x88;
+            frame[1] = 0x01;
+            let seq = (10u16 + i as u16) << 4;
+            frame[22..24].copy_from_slice(&seq.to_le_bytes());
+            frame[24..].fill(i as u8);
+        }
+        let slices: [&[u8]; 8] = core::array::from_fn(|i| frames[i].as_slice());
+
+        // Reject fewer than 2 subframes.
+        assert_eq!(
+            // JUSTIFICATION: Host test validates error path without arming DMA.
+            // SAFETY: Host test pool stays pinned for the duration of this call.
+            unsafe { pool.tx_prepare_chain(&slices[..1], 0) },
+            Err(DmaRingError::BufferTooShort)
+        );
+        // Reject oversized MPDU (> 1592 B + 4 delim + 4 FCS = 1600 B).
+        let big = [0x88u8; 1593];
+        assert_eq!(
+            // JUSTIFICATION: Host test validates error path without arming DMA.
+            // SAFETY: Host test pool stays pinned for the duration of this call.
+            unsafe { pool.tx_prepare_chain(&[slices[0], &big], 0) },
+            Err(DmaRingError::BufferTooLarge)
+        );
+
+        // Prepare an 8-subframe chain and check descriptor flags, links, pointers, and payload.
+        // JUSTIFICATION: Host test exercises 8-subframe A-MPDU descriptor setup.
+        // SAFETY: Host test pool stays pinned and idle until `mark_completed()`.
+        let (desc0_addr, first_mpdu_len, total_len) =
+            unsafe { pool.tx_prepare_chain(&slices, 2) }.expect("8-subframe chain");
+        assert!(pool.is_in_flight());
+        assert_eq!(desc0_addr & 3, 0);
+        assert_eq!(desc0_addr, pool.entries[0].desc.get() as usize as u32);
+        assert_eq!(first_mpdu_len, 64);
+        assert_eq!(total_len, 8 * (4 + 64 + 4));
+
+        for (i, frame) in frames.iter().enumerate() {
+            // JUSTIFICATION: Host test inspects descriptors after preparation.
+            // SAFETY: Host test exclusively owns `pool` with no hardware DMA running.
+            let desc = unsafe { ptr::read_volatile(pool.entries[i].desc.get()) };
+            assert_eq!(desc.buf_ptr & 3, 0);
+            assert_eq!(desc.buf_ptr, pool.entries[i].buffer.get() as usize as u32);
+            assert_eq!(desc.ctrl & 0x0FFF, 72);
+            assert_eq!((desc.ctrl >> 12) & 0x0FFF, 72);
+            assert_ne!(desc.ctrl & WifiTxDmaDesc::OWNER_HW_BIT, 0);
+            assert_ne!(desc.ctrl & WifiTxDmaDesc::SOSF_BIT, 0);
+            if i == 7 {
+                assert_ne!(desc.ctrl & WifiTxDmaDesc::EOF_BIT, 0);
+                assert_eq!(desc.next_desc, 0);
+            } else {
+                assert_eq!(desc.ctrl & WifiTxDmaDesc::EOF_BIT, 0);
+                assert_eq!(
+                    desc.next_desc,
+                    pool.entries[i + 1].desc.get() as usize as u32
+                );
+            }
+            // JUSTIFICATION: Host test verifies delimiter, MPDU payload, and zero FCS bytes.
+            // SAFETY: Host test exclusively owns `pool` with no hardware DMA running.
+            let buf = unsafe { (*pool.entries[i].buffer.get()).as_slice() };
+            let delim = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            assert_eq!(delim & 0x0FFF, 68);
+            assert_eq!((delim >> 12) & 0x7F, 2);
+            assert_eq!((delim >> 24) as u8, (10 + i) as u8);
+            assert_eq!(&buf[4..68], frame.as_slice());
+            assert_eq!(&buf[68..72], &[0u8; 4]);
+        }
+
+        // Reject re-preparation while active descriptors still hold OWNER_HW_BIT.
+        assert_eq!(
+            // JUSTIFICATION: Host test verifies TxBusy rejection while in flight.
+            // SAFETY: Host test pool stays pinned for the duration of this call.
+            unsafe { pool.tx_prepare_chain(&slices[..2], 0) },
+            Err(DmaRingError::TxBusy)
+        );
+
+        // JUSTIFICATION: Host test simulates DMA completion on single-threaded pool.
+        // SAFETY: Host test confirms no hardware DMA owns `pool`.
+        unsafe { pool.mark_completed() };
+        assert!(!pool.is_in_flight());
+        for i in 0..8 {
+            // JUSTIFICATION: Host test verifies OWNER_HW_BIT cleared across all entries.
+            // SAFETY: Host test exclusively owns `pool`.
+            let desc = unsafe { ptr::read_volatile(pool.entries[i].desc.get()) };
+            assert_eq!(desc.ctrl & WifiTxDmaDesc::OWNER_HW_BIT, 0);
+        }
+    }
+
+    #[test]
+    fn test_ampdu_chain_pool_errors_odd_padding_and_partial_reclaim() {
+        let mut slot = core::mem::MaybeUninit::<AmpduChainPool<8>>::uninit();
+        let pool = AmpduChainPool::init_in_place(&mut slot);
+        let mut odd = [0x5Au8; 65];
+        odd[0] = 0x88;
+        odd[1] = 0x01;
+        let seq = 20u16 << 4;
+        odd[22..24].copy_from_slice(&seq.to_le_bytes());
+
+        // Reject cnt > N.
+        let nine: [&[u8]; 9] = [odd.as_slice(); 9];
+        assert_eq!(
+            // JUSTIFICATION: Host test validates cnt > N error path.
+            // SAFETY: Host test pool stays pinned for the duration of this call.
+            unsafe { pool.tx_prepare_chain(&nine, 0) },
+            Err(DmaRingError::BufferTooLarge)
+        );
+
+        // Reject empty_delims > 0x7F without arming descriptors or mutating buffers.
+        assert_eq!(
+            // JUSTIFICATION: Host test validates empty_delims > 0x7F rejection.
+            // SAFETY: Host test pool stays pinned for the duration of this call.
+            unsafe { pool.tx_prepare_chain(&[odd.as_slice(), odd.as_slice()], 0x80) },
+            Err(DmaRingError::BufferTooLarge)
+        );
+        assert!(!pool.is_in_flight());
+
+        // Reject empty MPDU in non-first position without mutating entries[0].
+        assert_eq!(
+            // JUSTIFICATION: Host test validates empty MPDU rejection.
+            // SAFETY: Host test pool stays pinned for the duration of this call.
+            unsafe { pool.tx_prepare_chain(&[odd.as_slice(), &[]], 0) },
+            Err(DmaRingError::BufferTooShort)
+        );
+        // JUSTIFICATION: Host test checks entries[0] buffer remained zeroed.
+        // SAFETY: Host test exclusively owns `pool` with no hardware DMA running.
+        let buf0_after_err = unsafe { (*pool.entries[0].buffer.get()).as_slice() };
+        assert!(buf0_after_err[..73].iter().all(|&b| b == 0));
+
+        // Reject idle pool when a non-zero entry retains OWNER_HW_BIT.
+        // JUSTIFICATION: Host test simulates stale OWNER_HW_BIT on entry 1.
+        // SAFETY: Host test exclusively owns `pool` with no hardware DMA running.
+        unsafe {
+            let d1 = pool.entries[1].desc.get();
+            ptr::write_volatile(ptr::addr_of_mut!((*d1).ctrl), WifiTxDmaDesc::OWNER_HW_BIT);
+        }
+        assert_eq!(
+            // JUSTIFICATION: Host test verifies idle check covers all entries.
+            // SAFETY: Host test pool stays pinned for the duration of this call.
+            unsafe { pool.tx_prepare_chain(&[odd.as_slice(), odd.as_slice()], 0) },
+            Err(DmaRingError::TxBusy)
+        );
+        // JUSTIFICATION: Host test clears simulated stale OWNER_HW_BIT on entry 1.
+        // SAFETY: Host test exclusively owns `pool` with no hardware DMA running.
+        unsafe {
+            let d1 = pool.entries[1].desc.get();
+            ptr::write_volatile(ptr::addr_of_mut!((*d1).ctrl), 0);
+        }
+
+        // Verify odd-length MPDU padding and partial-chain (3-subframe) mark_completed().
+        let subframes = [odd.as_slice(), odd.as_slice(), odd.as_slice()];
+        // JUSTIFICATION: Host test exercises 3-subframe odd-length chain setup.
+        // SAFETY: Host test pool stays pinned and idle until `mark_completed()`.
+        let (desc0_addr, first_mpdu_len, total_len) =
+            unsafe { pool.tx_prepare_chain(&subframes, 0) }.expect("3-subframe odd chain");
+        assert_eq!(desc0_addr & 3, 0);
+        assert_eq!(first_mpdu_len, 65);
+        // Intermediate subframes (4 + 65 + 4 = 73 B) pad to 76 B; final subframe stays 73 B.
+        assert_eq!(total_len, 76 + 76 + 73);
+        for i in 0..3 {
+            // JUSTIFICATION: Host test verifies odd-length descriptor and buffer layout.
+            // SAFETY: Host test exclusively owns `pool` with no hardware DMA running.
+            let desc = unsafe { ptr::read_volatile(pool.entries[i].desc.get()) };
+            assert_eq!(desc.ctrl & 0x0FFF, 73);
+            assert_eq!((desc.ctrl >> 12) & 0x0FFF, 73);
+            assert_eq!(desc.buf_ptr, pool.entries[i].buffer.get() as usize as u32);
+            // JUSTIFICATION: Host test verifies odd-length delimiter, payload, and FCS.
+            // SAFETY: Host test exclusively owns `pool` with no hardware DMA running.
+            let buf = unsafe { (*pool.entries[i].buffer.get()).as_slice() };
+            let delim = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            assert_eq!(delim & 0x0FFF, 69);
+            assert_eq!(&buf[4..69], odd.as_slice());
+            assert_eq!(&buf[69..73], &[0u8; 4]);
+        }
+
+        // JUSTIFICATION: Host test simulates DMA completion for partial 3-subframe chain.
+        // SAFETY: Host test confirms no hardware DMA owns `pool`.
+        unsafe { pool.mark_completed() };
+        assert!(!pool.is_in_flight());
+        for i in 0..8 {
+            // JUSTIFICATION: Host test checks all entries remain SW-owned after partial reclaim.
+            // SAFETY: Host test exclusively owns `pool`.
+            let desc = unsafe { ptr::read_volatile(pool.entries[i].desc.get()) };
+            assert_eq!(desc.ctrl & WifiTxDmaDesc::OWNER_HW_BIT, 0);
+        }
+    }
+
+    #[test]
+    fn test_recycle_current_scrub_returns_ring_busy_on_lock_contention() {
+        let mut contend_ring = WifiRxRing::<2, 64>::new();
+        // JUSTIFICATION: Host test arms a local single-threaded mock RX ring.
+        // SAFETY: No hardware DMA is running in host unit tests.
+        unsafe { contend_ring.arm_ring() }.expect("arm contend ring");
+        simulate_hw_rx(
+            &contend_ring,
+            0,
+            WifiRxDmaDesc::OWNER_HW | WifiRxDmaDesc::EOF_BIT,
+            12,
+            40,
+            1,
+            &[0xA5u8; 12],
+        );
+        let word0_before = contend_ring.read_desc_word0(0);
+        let contended =
+            crate::phy_bridge::with_mmio_rmw_lock(|| contend_ring.recycle_current_scrub(true));
+        assert_eq!(contended, Err(DmaRingError::RingBusy));
+        assert_eq!(contend_ring.head_index(), 0);
+        assert_eq!(contend_ring.tail, 1);
+        assert_eq!(contend_ring.read_desc_word0(0), word0_before);
+        // JUSTIFICATION: Host test verifies buffer byte was not scrubbed on contention.
+        // SAFETY: Test owns `contend_ring` exclusively with no hardware DMA running.
+        let b0 = unsafe { (*contend_ring.buffers.get().cast::<DmaBuffer<64>>()).0 };
+        assert_eq!(b0[RX_CTRL_LEN], 0xA5);
+        // JUSTIFICATION: Host test disarms the local mock RX ring before drop.
+        // SAFETY: Test owns `contend_ring` exclusively with no hardware DMA running.
+        unsafe {
+            contend_ring.disarm();
+        }
     }
 }

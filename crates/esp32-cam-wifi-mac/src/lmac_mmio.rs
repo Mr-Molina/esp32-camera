@@ -46,7 +46,10 @@ static HW_BUS_TAKEN: AtomicBool = AtomicBool::new(false);
 pub enum LmacError {
     /// MAC reset timed out waiting for register 0x3D24 bit 0 ready signal.
     MacResetTimeout,
-    /// Transmission payload length was zero or exceeded maximum 1600 bytes.
+    /// Transmission payload length was zero or out of bounds (`1..=1600` for
+    /// single MPDUs and chained A-MPDU `first_mpdu_len`, `1..=4088` for
+    /// single-descriptor A-MPDU bursts, and `first_psdu_len + 1..=u16::MAX` for
+    /// chained `total_ampdu_len`).
     InvalidPayloadLength,
     /// Hardware transmission error status was asserted.
     TxHardwareError,
@@ -1396,14 +1399,33 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
 
     /// Reads the Classic ESP32 hardware BlockAck latch for `slot`, matching
     /// `libpp.a::hal_mac_tx_get_blockack` (`(tid, ssn, bitmap_lo, bitmap_hi)`).
+    ///
+    /// Performs a bounded double-read across the 3 registers so a concurrent
+    /// BlockAck latch update cannot return a torn snapshot.
     #[must_use]
     pub fn read_tx_blockack(&self, slot: regs::HwTxSlot) -> (u8, u16, u32, u32) {
         if !C::is_esp32_classic() {
             return (0, 0, 0, 0);
         }
-        let tid_ssn = self.bus.read_reg(regs::tx_ba_tid_ssn_reg(slot));
-        let bm_lo = self.bus.read_reg(regs::tx_ba_bitmap_lo_reg(slot));
-        let bm_hi = self.bus.read_reg(regs::tx_ba_bitmap_hi_reg(slot));
+        const MAX_SNAPSHOT_RETRIES: usize = 4;
+        let tid_ssn_reg = regs::tx_ba_tid_ssn_reg(slot);
+        let bm_lo_reg = regs::tx_ba_bitmap_lo_reg(slot);
+        let bm_hi_reg = regs::tx_ba_bitmap_hi_reg(slot);
+
+        let mut tid_ssn = self.bus.read_reg(tid_ssn_reg);
+        let mut bm_lo = self.bus.read_reg(bm_lo_reg);
+        let mut bm_hi = self.bus.read_reg(bm_hi_reg);
+        for _ in 0..MAX_SNAPSHOT_RETRIES {
+            let tid_ssn2 = self.bus.read_reg(tid_ssn_reg);
+            let bm_lo2 = self.bus.read_reg(bm_lo_reg);
+            let bm_hi2 = self.bus.read_reg(bm_hi_reg);
+            if tid_ssn2 == tid_ssn && bm_lo2 == bm_lo && bm_hi2 == bm_hi {
+                break;
+            }
+            tid_ssn = tid_ssn2;
+            bm_lo = bm_lo2;
+            bm_hi = bm_hi2;
+        }
         (
             ((tid_ssn >> 12) & 0x0F) as u8,
             (tid_ssn & 0x0FFF) as u16,
@@ -2669,6 +2691,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
 
     // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 under S-5, and bool drain helper cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     fn abort_and_drain_tx_slots(&mut self, slots: &[regs::HwTxSlot]) -> bool {
+        if !C::is_esp32_classic() {
+            return false;
+        }
+
         crate::phy_bridge::with_mmio_rmw_lock(|| {
             for &slot in slots {
                 let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
@@ -2679,10 +2705,6 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             self.bus.mem_barrier();
         });
 
-        if !C::is_esp32_classic() {
-            return false;
-        }
-
         let mut drained = false;
         for _ in 0..MAX_TX_DRAIN_POLLS {
             if (self.bus.read_reg(regs::MAC_CLK_RST_REG) & regs::MAC_CLK_RST_BIT_TX_ACTIVE) == 0 {
@@ -2692,9 +2714,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             self.bus.delay_us(1);
         }
 
-        if !drained {
+        let escalated_global_reset = !drained;
+        if escalated_global_reset {
             // Pulse TX/MAC abort reset (matching `deinit_mac`) and re-verify
-            // `TX_ACTIVE == 0` before reporting drain success.
+            // `TX_ACTIVE == 0` in a short bounded loop before reporting drain success.
             crate::phy_bridge::with_mmio_rmw_lock(|| {
                 let r3c58 = self.bus.read_reg(regs::MAC_INIT_REG_3C58);
                 self.bus
@@ -2709,14 +2732,37 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 self.bus.mem_barrier();
             });
 
-            drained =
-                (self.bus.read_reg(regs::MAC_CLK_RST_REG) & regs::MAC_CLK_RST_BIT_TX_ACTIVE) == 0;
+            const MAX_POST_RESET_POLLS: u32 = 10;
+            for _ in 0..MAX_POST_RESET_POLLS {
+                if (self.bus.read_reg(regs::MAC_CLK_RST_REG) & regs::MAC_CLK_RST_BIT_TX_ACTIVE) == 0
+                {
+                    drained = true;
+                    break;
+                }
+                self.bus.delay_us(1);
+            }
         }
 
+        // The global `MAC_INIT_REG_3C58` reset aborts every hardware TX slot, so
+        // clear trigger bits, completion/error latches, and IRQ notifications for
+        // `HwTxSlot::ALL` when escalated.
+        let clear_slots: &[regs::HwTxSlot] = if escalated_global_reset {
+            &regs::HwTxSlot::ALL
+        } else {
+            slots
+        };
         crate::phy_bridge::with_mmio_rmw_lock(|| {
+            if escalated_global_reset {
+                for &slot in clear_slots {
+                    let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
+                    let r_trig = self.bus.read_reg(trig_reg);
+                    self.bus
+                        .write_reg(trig_reg, r_trig & !regs::TX_PLCP0_TRIGGER_BITS);
+                }
+            }
             let mut err_mask = 0u32;
             let mut done_mask = 0u32;
-            for &slot in slots {
+            for &slot in clear_slots {
                 err_mask |= regs::tx_err_slot_mask(slot);
                 done_mask |= regs::tx_done_slot_mask(slot);
             }
@@ -2725,7 +2771,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 .write_reg(regs::TX_ERR_CLEAR_REG, (r_err_clr & 0xF800_F800) | err_mask);
             self.bus.write_reg(regs::TX_DONE_CLEAR_REG, done_mask);
             self.bus.mem_barrier();
-            for &slot in slots {
+            for &slot in clear_slots {
                 let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
             }
             let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
@@ -2916,6 +2962,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         tx_crypto: TxCrypto,
         vif: VifId,
     ) -> Result<(), LmacError> {
+        if !rate.is_ht() {
+            return Err(LmacError::InvalidParam);
+        }
         self.submit_tx_slot_inner(
             slot,
             desc_addr,
@@ -2930,6 +2979,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         )
     }
 
+    /// Programs TX registers for `slot` and asserts `TX_PLCP0_TRIGGER_BITS`.
+    ///
+    /// Returns [`LmacError::TxBusy`] if `TX_PLCP0_TRIGGER_BITS` is already armed
+    /// on `slot`. Because `INT_TX_TIMEOUT` is a single shared latch across all
+    /// hardware TX slots, callers relying on hardware timeout detection MUST
+    /// keep at most one hardware TX slot in flight at a time; this routine skips
+    /// clearing `INT_TX_TIMEOUT` while another slot remains armed.
     // DEVIATION R10-8: 10-parameter private slot helper preserves untouched public `submit_tx_slot` and `submit_ampdu_slot` callers under S-5. Approved by Jose Molina on 2026-12-14.
     #[allow(clippy::too_many_arguments)]
     // DEVIATION R4-2: Sequential single-slot LMAC PLCP/HT-SIG/trigger MMIO setup exceeds 60 lines with zero loops or recursion. Approved by Jose Molina on 2026-12-14.
@@ -2950,7 +3006,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         if !C::is_esp32_classic() {
             return Err(LmacError::InvalidParam);
         }
-        let max_len = if is_ampdu {
+        let max_len = if is_ampdu && chain_total_len.is_none() {
             crate::ampdu_tx::AMPDU_MAX_DMA_PAYLOAD
         } else {
             1600
@@ -2959,15 +3015,24 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             mpdu_len > 0 && mpdu_len <= max_len,
             LmacError::InvalidPayloadLength,
         )?;
+        let first_psdu_len = mpdu_len
+            .checked_add(4)
+            .ok_or(LmacError::InvalidPayloadLength)?;
+        let first_psdu_len_u16 =
+            u16::try_from(first_psdu_len).map_err(|_| LmacError::InvalidPayloadLength)?;
+        let validated_chain_total_len: Option<u16> = match chain_total_len {
+            Some(total) => {
+                if total <= first_psdu_len {
+                    return Err(LmacError::InvalidPayloadLength);
+                }
+                Some(u16::try_from(total).map_err(|_| LmacError::InvalidPayloadLength)?)
+            }
+            None => None,
+        };
         // M-073: Validate alignment and ESP32 internal DRAM bounds on Xtensa.
         validate_dma_desc_addr::<C>(desc_addr)?;
-        let plcp1_mpdu_len = if is_ampdu {
-            chain_total_len.map_or(mpdu_len, |t| t.saturating_sub(4))
-        } else {
-            mpdu_len
-        };
         let plcp1 = build_tx_plcp1(
-            plcp1_mpdu_len,
+            mpdu_len,
             rate,
             tx_crypto,
             vif as u8,
@@ -2975,13 +3040,24 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         )?;
 
         crate::phy_bridge::with_mmio_rmw_lock(|| {
-            // 1. Program EDCA 512 TU lifetime (`libpp.a::lmacSetTxFrame`) and
-            // randomized backoff slot count (`libpp.a::lmacTxFrame` `hal_random() & cw`).
+            let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
+            if (self.bus.read_reg(trig_reg) & regs::TX_PLCP0_TRIGGER_BITS) != 0 {
+                return Err(LmacError::TxBusy);
+            }
+
+            // 1. Program EDCA MSDU lifetime: 32 TU (32.768 ms) for ACK-waiting
+            // STA frames (note: slightly below `smoltcp_phy.rs`'s 35 ms software
+            // `ampdu_timeout_ms` floor), else 512 TU (`libpp.a::lmacSetTxFrame`).
+            // Tradeoff (silicon soak evaluation pending): TID 0 A-MPDU bursts submit
+            // on `HwTxSlot::AcVo` (`AIFSN=2`, `cw_min=3`), and `cw_max`/TXOP (1504 us)
+            // are not yet programmed; preserved for current throughput baseline.
+            // Randomized backoff `edca.cw_min &= rnd` (`libpp.a::lmacTxFrame`)
+            // relies on `EdcaParams::for_slot` returning `2^k - 1` bounds and reads
+            // unconditioned `WDEV_RND_REG` (stuck-at-0 yields `cw_min = 0`).
             let mut edca = regs::EdcaParams::for_slot(slot);
             if C::REG_MAP.coex_pta_prio == regs::COEX_PTA_PRIO_REG {
                 let rnd = (self.bus.read_reg(regs::WDEV_RND_REG) & 0xFFFF) as u16;
-                let cw_mask = edca.cw_min.max(15);
-                edca.cw_min = rnd & cw_mask;
+                edca.cw_min &= rnd;
             }
             let lifetime_tu = if matches!(vif, VifId::Sta) && wait_ack {
                 32
@@ -3007,8 +3083,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
 
             // 5. If 802.11n HT rate, program HT-SIG1 and HT-SIG2.
             if rate.is_ht() {
-                let first_psdu_len = (mpdu_len as u32).saturating_add(4);
-                let agg_psdu_len = chain_total_len.map_or(first_psdu_len, |t| t as u32);
+                let first_psdu_len_u32 = u32::from(first_psdu_len_u16);
+                let agg_psdu_len = validated_chain_total_len.map_or(first_psdu_len_u32, u32::from);
                 let sgi_htsig = if rate.is_sgi() {
                     regs::TX_HTSIG1_SHORT_GI
                 } else {
@@ -3032,27 +3108,40 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                     | u32::from(rate.hw_code() & 0x07);
                 self.bus.write_reg(regs::tx_htsig1_reg(slot), htsig1);
 
-                let htsig2_ctrl = if chain_total_len.is_some_and(|t| t > first_psdu_len as usize) {
-                    0x0009_0000
+                let htsig2_ctrl = if validated_chain_total_len.is_some() {
+                    regs::TX_HTSIG2_AMPDU_CHAIN_CTRL
                 } else {
                     regs::TX_HTSIG2_FIXED
                 };
-                let htsig2 = (first_psdu_len & 0xFFFF) | htsig2_ctrl;
+                let htsig2 = (first_psdu_len_u32 & 0xFFFF) | htsig2_ctrl;
                 self.bus.write_reg(regs::tx_htsig2_reg(slot), htsig2);
             }
 
-            // 6. Clear stale slot TX_ERR/TX_DONE/TX_TIMEOUT before arming trigger (M-074).
+            // 6. Clear stale slot TX_ERR/TX_DONE before arming trigger (M-074);
+            // avoid clearing shared `INT_TX_TIMEOUT` if another slot is armed.
             let err_mask = regs::tx_err_slot_mask(slot);
             let r_err_clr = self.bus.read_reg(regs::TX_ERR_CLEAR_REG);
             self.bus
                 .write_reg(regs::TX_ERR_CLEAR_REG, (r_err_clr & 0xF800_F800) | err_mask);
             self.bus
                 .write_reg(regs::TX_DONE_CLEAR_REG, regs::tx_done_slot_mask(slot));
-            self.bus
-                .write_reg(C::REG_MAP.int_clear, regs::INT_TX_TIMEOUT);
+            let other_slot_active = regs::HwTxSlot::ALL.iter().any(|&other| {
+                other != slot
+                    && (self
+                        .bus
+                        .read_reg(C::REG_MAP.tx_plcp0_trig_slots[other.index()])
+                        & regs::TX_PLCP0_TRIGGER_BITS)
+                        != 0
+            });
+            if !other_slot_active {
+                self.bus
+                    .write_reg(C::REG_MAP.int_clear, regs::INT_TX_TIMEOUT);
+            }
             self.bus.mem_barrier();
             let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
-            let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
+            if !other_slot_active {
+                let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
+            }
 
             // 7. Build PLCP0 base command word.
             let mode = if rate.is_ht() {
@@ -3070,14 +3159,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             let base = (desc_addr & 0x000F_FFFF) | mode | ack;
 
             // Write descriptor base address, barrier, then assert trigger bits.
-            let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
             self.bus.write_reg(trig_reg, base);
             self.bus.mem_barrier();
             self.bus
                 .write_reg(trig_reg, base | regs::TX_PLCP0_TRIGGER_BITS);
             self.bus.mem_barrier();
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Performs a single non-blocking check of slot-0 hardware TX status.
@@ -3172,6 +3260,17 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// and returns [`LmacError::TxTimeout`] or [`LmacError::TxDrainFailed`].
     pub fn abort_tx_timeout(&mut self) -> LmacError {
         if !self.abort_and_drain_tx() {
+            LmacError::TxDrainFailed
+        } else {
+            LmacError::TxTimeout
+        }
+    }
+
+    /// Aborts a timed-out in-flight transmission on a single `slot`, drains
+    /// `TX_ACTIVE == 0`, and returns [`LmacError::TxTimeout`] or
+    /// [`LmacError::TxDrainFailed`].
+    pub fn abort_tx_slot_timeout(&mut self, slot: regs::HwTxSlot) -> LmacError {
+        if !self.abort_and_drain_tx_slot(slot) {
             LmacError::TxDrainFailed
         } else {
             LmacError::TxTimeout
@@ -4466,6 +4565,7 @@ mod tests {
             | ((4 << regs::TX_PLCP1_KEY_SLOT_SHIFT) & regs::TX_PLCP1_KEY_SLOT_MASK);
         assert_eq!(expected, 0x0008_7068);
         assert_eq!(hal.bus().reg(regs::TX_PLCP1_REG), 0x0008_7068);
+        assert_eq!(hal.poll_tx_once(), TxPollStatus::Completed);
 
         assert_eq!(
             hal.submit_and_poll_tx_with_crypto(
@@ -5295,5 +5395,330 @@ mod tests {
             hal.bus().reg(reg_map.tsf_ctrl),
             0x0000_0001 | regs::TSF_CTRL_LATCH_STA
         );
+    }
+
+    #[test]
+    fn test_submit_ampdu_chain_slot_validation_and_htsig_regs() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        let mut mock = MockWifiMmioBus::new();
+        mock.auto_tx_done = true;
+        let mut hal = LmacHal::new(mock);
+
+        // Non-HT rates must be rejected.
+        assert_eq!(
+            hal.submit_ampdu_chain_slot(
+                regs::HwTxSlot::AcVo,
+                0x3FFE_1000,
+                1400,
+                11_264,
+                WifiPhyRate::Rate54m,
+                200,
+                TxCrypto::None,
+                VifId::Sta,
+            ),
+            Err(LmacError::InvalidParam)
+        );
+        // `first_mpdu_len` must be in 1..=1600.
+        assert_eq!(
+            hal.submit_ampdu_chain_slot(
+                regs::HwTxSlot::AcVo,
+                0x3FFE_1000,
+                0,
+                2000,
+                WifiPhyRate::Mcs7Lgi,
+                200,
+                TxCrypto::None,
+                VifId::Sta,
+            ),
+            Err(LmacError::InvalidPayloadLength)
+        );
+        assert_eq!(
+            hal.submit_ampdu_chain_slot(
+                regs::HwTxSlot::AcVo,
+                0x3FFE_1000,
+                1601,
+                4096,
+                WifiPhyRate::Mcs7Lgi,
+                200,
+                TxCrypto::None,
+                VifId::Sta,
+            ),
+            Err(LmacError::InvalidPayloadLength)
+        );
+        // `total_ampdu_len` must be strictly greater than `first_mpdu_len + 4` and <= u16::MAX.
+        for bad_total in [0usize, 1404usize, 0x1_0000usize] {
+            assert_eq!(
+                hal.submit_ampdu_chain_slot(
+                    regs::HwTxSlot::AcVo,
+                    0x3FFE_1000,
+                    1400,
+                    bad_total,
+                    WifiPhyRate::Mcs7Lgi,
+                    200,
+                    TxCrypto::None,
+                    VifId::Sta,
+                ),
+                Err(LmacError::InvalidPayloadLength),
+                "bad total_ampdu_len={bad_total}"
+            );
+        }
+
+        // Valid 8-subframe chain (> 4095 B, <= 12800 B) writes first_psdu_len to PLCP1 and
+        // total_ampdu_len + TX_HTSIG2_AMPDU_CHAIN_CTRL to HT-SIG1/HT-SIG2.
+        let first_mpdu_len = 1400usize;
+        let first_psdu_len = (first_mpdu_len + 4) as u32;
+        let total_ampdu_len = 11_264usize;
+        hal.submit_ampdu_chain_slot(
+            regs::HwTxSlot::AcVo,
+            0x3FFE_1000,
+            first_mpdu_len,
+            total_ampdu_len,
+            WifiPhyRate::Mcs7Lgi,
+            1500,
+            TxCrypto::None,
+            VifId::Sta,
+        )
+        .expect("8-subframe chained A-MPDU submit");
+
+        let plcp1 = hal.bus().read_reg(regs::tx_plcp1_reg(regs::HwTxSlot::AcVo));
+        assert_eq!(plcp1 & regs::TX_PLCP1_LEN_MASK, first_psdu_len);
+
+        let htsig1 = hal
+            .bus()
+            .read_reg(regs::tx_htsig1_reg(regs::HwTxSlot::AcVo));
+        assert_eq!(
+            htsig1,
+            regs::TX_HTSIG1_FIXED
+                | regs::TX_HTSIG1_AGGREGATION
+                | ((total_ampdu_len as u32) << 8)
+                | u32::from(WifiPhyRate::Mcs7Lgi.hw_code() & 0x07)
+        );
+
+        let htsig2 = hal
+            .bus()
+            .read_reg(regs::tx_htsig2_reg(regs::HwTxSlot::AcVo));
+        assert_eq!(htsig2, first_psdu_len | regs::TX_HTSIG2_AMPDU_CHAIN_CTRL);
+        assert_ne!(
+            hal.bus().last_tx_plcp0_triggered & regs::TX_PLCP0_WAIT_BA,
+            0
+        );
+    }
+
+    #[test]
+    fn test_submit_tx_slot_busy_guard_and_shared_timeout_preservation() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        let mut mock = MockWifiMmioBus::new();
+        mock.set_reg(
+            regs::tx_plcp0_trig_reg(regs::HwTxSlot::AcVo),
+            0x000E_1000 | regs::TX_PLCP0_TRIGGER_BITS,
+        );
+        mock.set_reg(regs::tx_plcp1_reg(regs::HwTxSlot::AcVo), 0xDEAD_BEEF);
+        mock.set_reg(regs::INT_STATUS_REG, regs::INT_TX_TIMEOUT);
+        let mut hal = LmacHal::new(mock);
+
+        // Armed slot must reject overwrite with TxBusy and leave slot registers intact.
+        assert_eq!(
+            hal.submit_tx_slot(
+                regs::HwTxSlot::AcVo,
+                0x3FFE_2000,
+                64,
+                WifiPhyRate::Mcs7Lgi,
+                40,
+                true,
+                TxCrypto::None,
+                VifId::Sta,
+            ),
+            Err(LmacError::TxBusy)
+        );
+        assert_eq!(
+            hal.bus().reg(regs::tx_plcp1_reg(regs::HwTxSlot::AcVo)),
+            0xDEAD_BEEF
+        );
+
+        // Submitting on another slot while AcVo is armed must preserve shared INT_TX_TIMEOUT.
+        hal.submit_tx_slot(
+            regs::HwTxSlot::AcBe,
+            0x3FFE_2000,
+            64,
+            WifiPhyRate::Rate24m,
+            40,
+            true,
+            TxCrypto::None,
+            VifId::Sta,
+        )
+        .expect("AcBe submit while AcVo armed");
+        assert_ne!(
+            hal.bus().reg(regs::INT_STATUS_REG) & regs::INT_TX_TIMEOUT,
+            0
+        );
+
+        // Once AcVo is cleared, submitting on AcBk clears stale INT_TX_TIMEOUT.
+        hal.bus_mut()
+            .set_reg(regs::tx_plcp0_trig_reg(regs::HwTxSlot::AcVo), 0);
+        hal.bus_mut()
+            .set_reg(regs::tx_plcp0_trig_reg(regs::HwTxSlot::AcBe), 0);
+        hal.submit_tx_slot(
+            regs::HwTxSlot::AcBk,
+            0x3FFE_3000,
+            64,
+            WifiPhyRate::Rate24m,
+            40,
+            true,
+            TxCrypto::None,
+            VifId::Sta,
+        )
+        .expect("AcBk submit with no other slot armed");
+        assert_eq!(
+            hal.bus().reg(regs::INT_STATUS_REG) & regs::INT_TX_TIMEOUT,
+            0
+        );
+    }
+
+    #[test]
+    fn test_abort_and_drain_tx_slots_non_classic_and_global_reset_clears_all() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+
+        // Non-classic chip must return false without mutating trigger registers.
+        let c3_trig = <crate::hal::Esp32C3Chip as crate::hal::ChipLmacHal>::REG_MAP
+            .tx_plcp0_trig_slots[regs::HwTxSlot::AcVo.index()];
+        let mut c3_bus = MockWifiMmioBus::new();
+        c3_bus.set_reg(c3_trig, regs::TX_PLCP0_TRIGGER_BITS);
+        let mut c3_hal: LmacHal<crate::hal::Esp32C3Chip, MockWifiMmioBus> =
+            LmacHal::new_for_chip(c3_bus);
+        assert!(!c3_hal.abort_and_drain_tx_slot(regs::HwTxSlot::AcVo));
+        assert_eq!(c3_hal.bus().reg(c3_trig), regs::TX_PLCP0_TRIGGER_BITS);
+
+        // Escalating a single slot abort to global reset clears triggers and latches for ALL slots.
+        let mut bus = MockWifiMmioBus::new();
+        bus.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        bus.auto_clear_tx_active_on_abort_reset = true;
+        bus.set_reg(
+            regs::tx_plcp0_trig_reg(regs::HwTxSlot::AcVo),
+            regs::TX_PLCP0_TRIGGER_BITS,
+        );
+        bus.set_reg(
+            regs::tx_plcp0_trig_reg(regs::HwTxSlot::AcBe),
+            regs::TX_PLCP0_TRIGGER_BITS,
+        );
+        bus.set_reg(
+            regs::TX_DONE_STATUS_REG,
+            regs::tx_done_slot_mask(regs::HwTxSlot::AcBe),
+        );
+        bus.set_reg(
+            regs::TX_ERR_STATUS_REG,
+            regs::tx_err_slot_mask(regs::HwTxSlot::AcBe),
+        );
+        let mut hal = LmacHal::new(bus);
+        assert!(hal.abort_and_drain_tx_slot(regs::HwTxSlot::AcVo));
+        assert_eq!(
+            hal.bus().reg(regs::tx_plcp0_trig_reg(regs::HwTxSlot::AcBe))
+                & regs::TX_PLCP0_TRIGGER_BITS,
+            0
+        );
+        assert_eq!(
+            hal.bus().reg(regs::TX_DONE_STATUS_REG) & regs::tx_done_slot_mask(regs::HwTxSlot::AcBe),
+            0
+        );
+        assert_eq!(
+            hal.bus().reg(regs::TX_ERR_STATUS_REG) & regs::tx_err_slot_mask(regs::HwTxSlot::AcBe),
+            0
+        );
+
+        // Delayed post-reset TX_ACTIVE release succeeds within the bounded post-reset poll loop.
+        struct DelayedResetBus {
+            inner: MockWifiMmioBus,
+            reset_released: bool,
+            post_reset_reads: core::cell::Cell<u32>,
+        }
+
+        impl WifiMmioBus for DelayedResetBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                if addr == regs::MAC_CLK_RST_REG && self.reset_released {
+                    let n = self.post_reset_reads.get() + 1;
+                    self.post_reset_reads.set(n);
+                    return if n < 3 {
+                        regs::MAC_CLK_RST_BIT_TX_ACTIVE
+                    } else {
+                        0
+                    };
+                }
+                self.inner.read_reg(addr)
+            }
+
+            fn write_reg(&mut self, addr: u32, val: u32) {
+                if addr == regs::MAC_INIT_REG_3C58 && (val & 0x0003_0000) == 0 {
+                    self.reset_released = true;
+                }
+                self.inner.write_reg(addr, val);
+            }
+
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+
+            fn mem_barrier(&mut self) {
+                self.inner.mem_barrier();
+            }
+        }
+
+        let mut delayed_inner = MockWifiMmioBus::new();
+        delayed_inner.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        let mut delayed_hal = LmacHal::new(DelayedResetBus {
+            inner: delayed_inner,
+            reset_released: false,
+            post_reset_reads: core::cell::Cell::new(0),
+        });
+        assert!(delayed_hal.abort_and_drain_tx_slot(regs::HwTxSlot::AcVo));
+        assert_eq!(delayed_hal.bus().post_reset_reads.get(), 3);
+    }
+
+    #[test]
+    fn test_read_tx_blockack_retries_torn_snapshot() {
+        use core::cell::Cell;
+
+        struct TornBaBus {
+            reads: Cell<usize>,
+        }
+
+        impl WifiMmioBus for TornBaBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                let n = self.reads.get();
+                self.reads.set(n + 1);
+                // First snapshot (reads 0..=2) is torn; reads 3..=8 return stable second snapshot.
+                let tid_ssn_reg = regs::tx_ba_tid_ssn_reg(regs::HwTxSlot::AcVo);
+                let bm_lo_reg = regs::tx_ba_bitmap_lo_reg(regs::HwTxSlot::AcVo);
+                let bm_hi_reg = regs::tx_ba_bitmap_hi_reg(regs::HwTxSlot::AcVo);
+                if n < 3 {
+                    if addr == tid_ssn_reg {
+                        0x0000_1010
+                    } else if addr == bm_lo_reg {
+                        0x0000_000F
+                    } else if addr == bm_hi_reg {
+                        0xAAAA_0000
+                    } else {
+                        0
+                    }
+                } else if addr == tid_ssn_reg {
+                    0x0000_3042
+                } else if addr == bm_lo_reg {
+                    0x1234_5678
+                } else if addr == bm_hi_reg {
+                    0x9ABC_DEF0
+                } else {
+                    0
+                }
+            }
+
+            fn write_reg(&mut self, _addr: u32, _val: u32) {}
+            fn delay_us(&mut self, _us: u32) {}
+            fn mem_barrier(&mut self) {}
+        }
+
+        let hal = LmacHal::new(TornBaBus {
+            reads: Cell::new(0),
+        });
+        let ba = hal.read_tx_blockack(regs::HwTxSlot::AcVo);
+        assert_eq!(ba, (0x3, 0x042, 0x1234_5678, 0x9ABC_DEF0));
+        assert_eq!(hal.bus().reads.get(), 9);
     }
 }

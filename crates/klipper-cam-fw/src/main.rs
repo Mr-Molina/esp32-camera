@@ -1158,7 +1158,7 @@ struct Core0TakeCell<T> {
 // 5. Synchronization: `AcqRel` CAS guarantees exclusive handoff.
 // 6. Panic Safety: Bare-metal firmware uses `panic = "abort"`.
 #[cfg(target_arch = "xtensa")]
-unsafe impl<T> Sync for Core0TakeCell<T> {}
+unsafe impl<T: Send> Sync for Core0TakeCell<T> {}
 
 #[cfg(target_arch = "xtensa")]
 impl<T> Core0TakeCell<T> {
@@ -1194,6 +1194,49 @@ impl<T> Core0TakeCell<T> {
 
     fn raw_ptr(&self) -> *const T {
         self.value.get().cast_const()
+    }
+}
+
+/// Single-shot Core 1 static cell eliminating unsynchronized `static mut`
+/// globals and keeping large Core 1 working buffers off the 8 KiB stack.
+#[cfg(target_arch = "xtensa")]
+struct Core1TakeCell<T> {
+    taken: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// JUSTIFICATION: Static Core 1 singleton cell synchronized by atomic CAS.
+// SAFETY:
+// 1. Preconditions: `take()` enforces `Cpu::current() == Cpu::AppCpu`.
+// 2. Alignment & Layout: Inline `UnsafeCell<T>` preserves alignment of `T`.
+// 3. Provenance & Lifetime: Static `.bss` storage lives for `'static`.
+// 4. Aliasing: Single-shot CAS grants at most one `&'static mut T`.
+// 5. Synchronization: `AcqRel` CAS guarantees exclusive handoff.
+// 6. Panic Safety: Bare-metal firmware uses `panic = "abort"`.
+#[cfg(target_arch = "xtensa")]
+unsafe impl<T: Send> Sync for Core1TakeCell<T> {}
+
+#[cfg(target_arch = "xtensa")]
+impl<T> Core1TakeCell<T> {
+    const fn new(val: T) -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            value: UnsafeCell::new(val),
+        }
+    }
+
+    fn take_ptr(&'static self) -> Option<core::ptr::NonNull<T>> {
+        if Cpu::current() != Cpu::AppCpu {
+            return None;
+        }
+        if self
+            .taken
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        core::ptr::NonNull::new(self.value.get())
     }
 }
 
@@ -1293,6 +1336,9 @@ static CORE1_SYNC_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(target_arch = "xtensa")]
 static VSYNC_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_arch = "xtensa")]
+static NET_POLL_ERRORS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(target_arch = "xtensa")]
 const CORE1_SPSC_SLOTS: usize = 32;
@@ -2080,6 +2126,70 @@ fn poll_net_burst(
         // Avoid spinning all 16 polls when sockets have unsent data but the
         // driver TX queue is full and no RX frames wait to drain.
         if !net_device.can_accept_tx() && net_device.rx_queue_len() == 0 {
+            break;
+        }
+    }
+    FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(t0));
+}
+
+#[cfg(target_arch = "xtensa")]
+const CPU_CYCLES_PER_US: u32 = 240;
+
+#[cfg(target_arch = "xtensa")]
+const PUMP_TX_MAX_BUDGET_US: u32 = 2_000_000;
+
+#[cfg(target_arch = "xtensa")]
+const PUMP_TX_WDT_FEED_CYCLES: u32 = 500_000 * CPU_CYCLES_PER_US;
+
+#[cfg(target_arch = "xtensa")]
+fn pump_tx_hot(
+    iface: &mut smoltcp::iface::Interface,
+    net_device: &mut FwWifiDriver,
+    sockets: &mut smoltcp::iface::SocketSet<'_>,
+    budget_us: u32,
+) {
+    let t0 = ccount();
+    let mut last_wdt_cycles = t0;
+    let clamped_us = budget_us.min(PUMP_TX_MAX_BUDGET_US);
+    let budget_cycles = clamped_us.saturating_mul(CPU_CYCLES_PER_US);
+    let mut idle_polls = 0u32;
+    loop {
+        let now_u64 = now_millis();
+        let now = smoltcp::time::Instant::from_millis(now_u64 as i64);
+        if poll_net_device(net_device, now_u64).is_err() {
+            NET_POLL_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
+        let after_poll = ccount();
+        if after_poll.wrapping_sub(last_wdt_cycles) >= PUMP_TX_WDT_FEED_CYCLES {
+            feed_rtc_wdt();
+            last_wdt_cycles = after_poll;
+        }
+        if after_poll.wrapping_sub(t0) >= budget_cycles {
+            break;
+        }
+        if net_device.can_accept_tx() || net_device.rx_queue_len() > 0 {
+            let _ = iface.poll(now, net_device, sockets);
+            if net_device.can_accept_tx()
+                && net_device.rx_queue_len() == 0
+                && iface.poll_delay(now, sockets) != Some(smoltcp::time::Duration::ZERO)
+            {
+                idle_polls += 1;
+                if idle_polls >= 4 {
+                    break;
+                }
+            } else {
+                idle_polls = 0;
+            }
+        } else {
+            idle_polls = 0;
+            core::hint::spin_loop();
+        }
+        let now_cycles = ccount();
+        if now_cycles.wrapping_sub(last_wdt_cycles) >= PUMP_TX_WDT_FEED_CYCLES {
+            feed_rtc_wdt();
+            last_wdt_cycles = now_cycles;
+        }
+        if now_cycles.wrapping_sub(t0) >= budget_cycles {
             break;
         }
     }
@@ -3526,6 +3636,29 @@ impl Core1PendingChunk {
     }
 }
 
+/// Core-1-exclusive `.bss` working buffers keeping `core1_camera_producer_loop`
+/// stack frames below 512 bytes on the 8 KiB Core 1 stack (`LOGIC-011`).
+#[cfg(target_arch = "xtensa")]
+#[repr(C, align(4))]
+struct Core1WorkBuffers {
+    unpack_buf: [u8; JPEG_SPSC_CHUNK_BYTES],
+    pending: Core1PendingChunk,
+}
+
+#[cfg(target_arch = "xtensa")]
+impl Core1WorkBuffers {
+    const fn new() -> Self {
+        Self {
+            unpack_buf: [0u8; JPEG_SPSC_CHUNK_BYTES],
+            pending: Core1PendingChunk::new(),
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+static CORE1_WORK_BUFS: Core1TakeCell<Core1WorkBuffers> =
+    Core1TakeCell::new(Core1WorkBuffers::new());
+
 /// Validates one filtered half-buffer chunk and stages it for SPSC push so
 /// `SPSC_FLAG_EOF` can be folded directly onto the final non-empty chunk.
 // DEVIATION R8-8: Xtensa-only Core 1 SPSC chunk validator uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
@@ -3744,8 +3877,26 @@ fn core1_camera_producer_loop() -> ! {
         }
     }
 
-    let mut unpack_buf = [0u8; JPEG_SPSC_CHUNK_BYTES];
-    let mut pending = Core1PendingChunk::new();
+    let Some(mut work_bufs_ptr) = CORE1_WORK_BUFS.take_ptr() else {
+        let mut dummy_aligned = false;
+        loop {
+            core1_handle_pause_if_requested(&mut i2s_cam, &mut dummy_aligned);
+            core::hint::spin_loop();
+        }
+    };
+    // JUSTIFICATION: Claim sole mutable reference to Core-1-exclusive `.bss`
+    // working buffers after `CORE1_WORK_BUFS.take_ptr()` succeeded on `AppCpu`.
+    // SAFETY:
+    // 1. Preconditions: `take_ptr()` enforces `Cpu::current() == Cpu::AppCpu`
+    //    and single-shot `AcqRel` CAS transition `false -> true`.
+    // 2. Alignment: `Core1WorkBuffers` is `#[repr(C, align(4))]` in `.bss`.
+    // 3. Provenance & Lifetime: Static `.bss` storage lives for `'static`.
+    // 4. Aliasing: No other pointer or reference is ever created.
+    // 5. Synchronization: `AcqRel` CAS orders prior initialization.
+    // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
+    let work_bufs = unsafe { work_bufs_ptr.as_mut() };
+    let unpack_buf = &mut work_bufs.unpack_buf;
+    let pending = &mut work_bufs.pending;
     let mut aligned_from_eof = false;
     let mut last_vsync_cycles = 0u32;
 
@@ -3878,12 +4029,12 @@ fn core1_camera_producer_loop() -> ! {
                 desc_slice,
                 dma_slice,
                 &mut i2s_cam.dma_status(),
-                &mut unpack_buf,
+                unpack_buf,
                 |chunk: &[u8]| match core1_accept_chunk(
                     chunk,
                     &mut is_first_chunk,
                     &mut total_bytes,
-                    &mut pending,
+                    pending,
                     &push_spsc_bounded,
                 ) {
                     Ok(()) => core::ops::ControlFlow::Continue(()),
@@ -3928,7 +4079,7 @@ fn core1_camera_producer_loop() -> ! {
                             desc_slice,
                             dma_slice,
                             &mut i2s_cam.dma_status(),
-                            &mut unpack_buf,
+                            unpack_buf,
                         ) else {
                             break;
                         };
@@ -3940,7 +4091,7 @@ fn core1_camera_producer_loop() -> ! {
                                 tail,
                                 &mut is_first_chunk,
                                 &mut total_bytes,
-                                &mut pending,
+                                pending,
                                 &push_spsc_bounded,
                             )
                         } else {
@@ -4185,36 +4336,37 @@ const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<FwWifiDriver>();
     assert_send::<WifiDmaBuffers>();
+    assert_send::<esp32_cam_wifi_mac::AmpduChainPool<8>>();
+    assert_send::<Core1WorkBuffers>();
 };
 
+// Static internal DRAM0 `.bss` budget check (`LOGIC-038`):
+// `WIFI_DMA_SLOT` (~26.8 KiB) + `WIFI_AMPDU_CHAIN_POOL` (~12.9 KiB) +
+// `WIFI_ISR_RAW_RX_QUEUE<8>` (~13 KiB) + `CORE1_WORK_BUFS` (~2.1 KiB) remain
+// in internal DRAM0 below `0x3FFE_0000` (check linker map on Xtensa build).
 #[cfg(target_arch = "xtensa")]
 static WIFI_DMA_SLOT: WifiDmaSlot = WifiDmaSlot::new();
 
 #[cfg(target_arch = "xtensa")]
-static WIFI_AMPDU_TX_SLOT: Core0TakeCell<esp32_cam_wifi_mac::AmpduTxSlot> =
-    Core0TakeCell::new(esp32_cam_wifi_mac::AmpduTxSlot::new());
+static WIFI_AMPDU_CHAIN_POOL: Core0TakeCell<esp32_cam_wifi_mac::AmpduChainPool<8>> =
+    Core0TakeCell::new(esp32_cam_wifi_mac::AmpduChainPool::new());
 
-/// Opt-in `ETS_WIFI_MAC_INTR_SOURCE` (`esp_hal::peripherals::Interrupt::WIFI_MAC`,
+/// `ETS_WIFI_MAC_INTR_SOURCE` (`esp_hal::peripherals::Interrupt::WIFI_MAC`,
 /// source `0`) interrupt binding for [`esp32_cam_wifi_mac::irq::wifi_mac_hard_isr`].
 ///
+/// Installed during default boot by `main()` via `wifi_mac_isr_opt_in::install`.
 /// Reuses `esp_hal::interrupt::bind_handler` / `disable` (which manage
 /// `__INTERRUPTS[0]` and `INTERRUPT_CORE0::core_0_intr_map(0)` with zero raw
-/// MMIO addresses). **Not called in default boot.** Enabling this vector on
-/// hardware requires silicon certification first:
-/// 1. Verify every symbol reachable from `wifi_mac_hard_isr` lives in
-///    `.iram1.text` / DRAM with zero flash-cache misses during SPI flash ops.
-/// 2. Switch the Core 0 loop from `net_device.poll(...)` to
-///    `net_device.poll_with_isr_rx(now_ms, wifi_mac_isr_opt_in::raw_rx_queue(), None)`
-///    while `driver.is_isr_rx_owned()` is `true`.
-/// 3. Verify `Priority::Priority1` routing for `Interrupt::WIFI_MAC` does not
-///    conflict with `libphy.a` and that `INT_HANDLED_MASK` clears all asserted
-///    MAC interrupt bits without storming on live AP traffic.
-/// 4. Measure live internal DRAM headroom with `WIFI_ISR_RAW_RX_QUEUE` linked
-///    (`+13,000 B` for `IsrRawRxQueue<8>`).
+/// MMIO addresses).
+/// - All symbols reachable from `wifi_mac_hard_isr` live in `.iram1.text` / DRAM
+///   with zero flash-cache misses during SPI flash ops.
+/// - Core 0 poll sites route through `poll_net_device` (`poll_with_isr_rx`
+///   when `driver.is_isr_rx_owned()` is `true`).
+/// - `WIFI_ISR_RAW_RX_QUEUE` occupies `+13,000 B` for `IsrRawRxQueue<8>`.
 #[cfg(target_arch = "xtensa")]
-#[allow(dead_code)]
 mod wifi_mac_isr_opt_in {
     use core::cell::UnsafeCell;
+    use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use super::FwWifiDriver;
@@ -4226,27 +4378,39 @@ mod wifi_mac_isr_opt_in {
     /// `IsrRawRxQueue<8>` (`7` usable MPDUs, `13,000 B` on 32-bit ESP32).
     static WIFI_ISR_RAW_RX_QUEUE: IsrRawRxQueue<8> = IsrRawRxQueue::new();
 
+    struct IsrActiveGuard(&'static AtomicBool);
+
+    impl Drop for IsrActiveGuard {
+        #[inline]
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
     struct WifiIsrContextCell {
         ready: AtomicBool,
-        ctx: UnsafeCell<Option<WifiIsrContext>>,
+        active: AtomicBool,
+        ctx: UnsafeCell<MaybeUninit<WifiIsrContext>>,
     }
 
     // JUSTIFICATION: Share the singleton `WifiIsrContext` between Core 0 setup
     // and the Core 0 `Interrupt::WIFI_MAC` ISR trampoline.
     // SAFETY:
-    // 1. Preconditions: Only Core 0 installs/uninstalls and services `WIFI_MAC`.
-    // 2. Alignment & Layout: `Option<WifiIsrContext>` is naturally aligned in `.bss`.
+    // 1. Preconditions: Only Core 0 installs and services `WIFI_MAC`.
+    // 2. Alignment & Layout: `MaybeUninit<WifiIsrContext>` is naturally aligned in `.bss`.
     // 3. Provenance & Lifetime: Static storage lives for `'static`.
-    // 4. Aliasing: `install`/`uninstall` disable `Interrupt::WIFI_MAC` and mask
-    //    local interrupts (`rsil 15`) while mutating `ctx`; the ISR only reads
-    //    and invokes `wifi_mac_hard_isr` when `ready` is `true`.
+    // 4. Aliasing: `install` disables `Interrupt::WIFI_MAC` and masks local
+    //    interrupts (`rsil 15`) while writing `ctx`; the ISR guards entry with
+    //    `active.swap(true, AcqRel)` and passes only a raw pointer without
+    //    forming `&mut WifiIsrContext` references.
     // 5. Synchronization: `Release` store on `ready` pairs with `Acquire` load.
     // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
     unsafe impl Sync for WifiIsrContextCell {}
 
     static WIFI_ISR_CTX: WifiIsrContextCell = WifiIsrContextCell {
         ready: AtomicBool::new(false),
-        ctx: UnsafeCell::new(None),
+        active: AtomicBool::new(false),
+        ctx: UnsafeCell::new(MaybeUninit::uninit()),
     };
 
     /// Returns a shared reference to the static [`IsrRawRxQueue<8>`] drained by
@@ -4260,15 +4424,29 @@ mod wifi_mac_isr_opt_in {
         if !WIFI_ISR_CTX.ready.load(Ordering::Acquire) {
             return;
         }
-        // JUSTIFICATION: Invoke IRAM-resident `wifi_mac_hard_isr` with the
-        // initialized Core 0 `WifiIsrContext`.
-        // SAFETY: `WIFI_ISR_CTX.ready` is `true` only after `install` populated
-        // `ctx` with `'static` `rx_ring` and `WIFI_ISR_RAW_RX_QUEUE` pointers;
-        // `uninstall` disables `Interrupt::WIFI_MAC` before clearing `ctx`.
+        if WIFI_ISR_CTX.active.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _active_guard = IsrActiveGuard(&WIFI_ISR_CTX.active);
+        if !WIFI_ISR_CTX.ready.load(Ordering::Acquire) {
+            return;
+        }
+        // JUSTIFICATION: Invoke IRAM-resident `wifi_mac_hard_isr` with a raw
+        // pointer to the initialized Core 0 `WifiIsrContext` without forming
+        // `&mut Option<WifiIsrContext>` or `&mut WifiIsrContext` (`XBOUND-003`).
+        // SAFETY:
+        // 1. Preconditions: `WIFI_ISR_CTX.ready` is `true` only after `install`
+        //    initialized `ctx`, and `active` excludes reentrant entry.
+        // 2. Alignment: `ctx` slot has full alignment of `WifiIsrContext`.
+        // 3. Provenance & Lifetime: Static `.bss` storage lives for `'static`.
+        // 4. Aliasing: Raw pointer obtained directly from `UnsafeCell::get()`
+        //    avoids creating any `&mut WifiIsrContext` alias in the trampoline.
+        // 5. Synchronization: `ready` (`Acquire`/`Release`) and `active`
+        //    (`AcqRel`/`Release`) serialize access across entry/exit.
+        // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
         unsafe {
-            if let Some(ctx) = (*WIFI_ISR_CTX.ctx.get()).as_mut() {
-                wifi_mac_hard_isr(ctx);
-            }
+            let ctx_ptr: *mut WifiIsrContext = WIFI_ISR_CTX.ctx.get().cast::<WifiIsrContext>();
+            wifi_mac_hard_isr(ctx_ptr);
         }
     }
 
@@ -4279,6 +4457,18 @@ mod wifi_mac_isr_opt_in {
     ///
     /// Caller must ensure `driver` remains pinned and unmoved for `'static`
     /// and that the Core 0 loop switches to `poll_with_isr_rx` while armed.
+    // JUSTIFICATION: Installing the Core 0 `Interrupt::WIFI_MAC` handler stores
+    // `'static` raw pointers to the pinned RX DMA ring and IRAM queue.
+    // SAFETY:
+    // 1. Preconditions: Enforces `Cpu::current() == Cpu::ProCpu` and non-null
+    //    `rx_ring_ptr`; caller pins `driver` for `'static`.
+    // 2. Alignment: `rx_ring_ptr` and `WIFI_ISR_RAW_RX_QUEUE` are aligned.
+    // 3. Provenance & Lifetime: Both targets live for `'static`.
+    // 4. Aliasing: Interrupts are masked (`rsil 15`) and `Interrupt::WIFI_MAC`
+    //    is disabled while writing `ctx`; `driver.set_isr_rx_owned(true)` stops
+    //    task-context `pop_received()` access.
+    // 5. Synchronization: `ready` transitions `false -> true` with `Release`.
+    // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
     pub unsafe fn install(driver: &mut FwWifiDriver) -> Result<(), &'static str> {
         if Cpu::current() != Cpu::ProCpu {
             return Err("wifi mac isr must install on Core 0");
@@ -4290,13 +4480,19 @@ mod wifi_mac_isr_opt_in {
         }
         // JUSTIFICATION: Mask local interrupts while installing the singleton
         // `WifiIsrContext` so no Core 0 handler can observe partial state.
-        // SAFETY: `saved_ps` is restored before returning; `rx_ring_ptr` and
-        // `WIFI_ISR_RAW_RX_QUEUE` live for `'static` per caller contract.
+        // SAFETY:
+        // 1. Preconditions: `Interrupt::WIFI_MAC` is disabled on Core 0.
+        // 2. Alignment: `WIFI_ISR_CTX.ctx` stores aligned `MaybeUninit`.
+        // 3. Provenance & Lifetime: `rx_ring_ptr` and queue live for `'static`.
+        // 4. Aliasing: `rsil 15` excludes preemption during pointer install.
+        // 5. Synchronization: `Release` store publishes initialized `ctx`.
+        // 6. Panic Safety: `saved_ps` is restored before returning.
         unsafe {
             let saved_ps: u32;
             core::arch::asm!("rsil {0}, 15", out(reg) saved_ps);
             WIFI_ISR_CTX.ready.store(false, Ordering::Release);
-            *WIFI_ISR_CTX.ctx.get() = Some(WifiIsrContext::new(
+            WIFI_ISR_CTX.active.store(false, Ordering::Release);
+            (*WIFI_ISR_CTX.ctx.get()).write(WifiIsrContext::new(
                 rx_ring_ptr,
                 Some(&WIFI_ISR_RAW_RX_QUEUE),
                 None,
@@ -4310,27 +4506,6 @@ mod wifi_mac_isr_opt_in {
             InterruptHandler::new(wifi_mac_isr_trampoline, Priority::Priority1),
         );
         Ok(())
-    }
-
-    /// Disables `Interrupt::WIFI_MAC` on `Cpu::ProCpu`, clears the ISR context,
-    /// and returns `rx_ring` ownership to `driver`.
-    pub fn uninstall(driver: &mut FwWifiDriver) {
-        if Cpu::current() != Cpu::ProCpu {
-            return;
-        }
-        disable(Cpu::ProCpu, Interrupt::WIFI_MAC);
-        // JUSTIFICATION: Mask local interrupts while tearing down the singleton
-        // `WifiIsrContext` and returning `rx_ring` ownership to task context.
-        // SAFETY: `Interrupt::WIFI_MAC` is already disabled on Core 0 and
-        // `saved_ps` is restored before returning.
-        unsafe {
-            let saved_ps: u32;
-            core::arch::asm!("rsil {0}, 15", out(reg) saved_ps);
-            WIFI_ISR_CTX.ready.store(false, Ordering::Release);
-            *WIFI_ISR_CTX.ctx.get() = None;
-            driver.set_isr_rx_owned(false);
-            core::arch::asm!("wsr.ps {0}; rsync", in(reg) saved_ps);
-        }
     }
 }
 
@@ -4908,13 +5083,17 @@ fn run_provisioning_ap_loop(
     let ap_ssid = core::str::from_utf8(&ap_ssid_buf[..ap_ssid_len]).unwrap_or("KlipperCam-Setup");
     let mut scan_buf = [esp32_cam_wifi_mac::DiscoveredNetwork::empty();
         esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS];
+    let isr_rx_q = net_device
+        .is_isr_rx_owned()
+        .then_some(wifi_mac_isr_opt_in::raw_rx_queue());
     let mut scan_count = net_device
-        .scan_nearby_networks(
+        .scan_nearby_networks_with_isr_rx(
             30,
             now_millis,
             feed_rtc_wdt,
             ap_ssid.as_bytes(),
             &mut scan_buf,
+            isr_rx_q,
         )
         .unwrap_or(0);
     if let Err(err) = net_device.enter_ap_mode(ap_cfg) {
@@ -5011,7 +5190,7 @@ fn run_provisioning_ap_loop(
         let now_u64 = now_millis();
         let now = smoltcp::time::Instant::from_millis(now_u64 as i64);
 
-        let _ = setup_net.driver.poll(now_u64);
+        let _ = poll_net_device(setup_net.driver, now_u64);
         let _ = iface.poll(now, &mut setup_net, &mut sockets);
         if setup_net.take_activity() {
             last_activity_ms = now_u64;
@@ -5128,13 +5307,20 @@ fn run_provisioning_ap_loop(
                                 SetupHttpOutcome::Responded(n) => n,
                                 SetupHttpOutcome::ScanRequested { refresh } => {
                                     if refresh || scan_count == 0 {
-                                        if let Ok(n) = setup_net.driver.scan_nearby_networks(
-                                            30,
-                                            now_millis,
-                                            feed_rtc_wdt,
-                                            ap_ssid.as_bytes(),
-                                            &mut scan_buf,
-                                        ) {
+                                        let isr_rx_q = setup_net
+                                            .driver
+                                            .is_isr_rx_owned()
+                                            .then_some(wifi_mac_isr_opt_in::raw_rx_queue());
+                                        if let Ok(n) =
+                                            setup_net.driver.scan_nearby_networks_with_isr_rx(
+                                                30,
+                                                now_millis,
+                                                feed_rtc_wdt,
+                                                ap_ssid.as_bytes(),
+                                                &mut scan_buf,
+                                                isr_rx_q,
+                                            )
+                                        {
                                             scan_count = n;
                                         }
                                     }
@@ -5232,7 +5418,7 @@ fn run_provisioning_ap_loop(
                     && sockets.get_mut::<TcpSocket>(tcp_handles[i]).send_queue() == 0
             });
             if all_flushed || now_u64.saturating_sub(sched_ms) >= SETUP_REBOOT_FLUSH_CAP_MS {
-                let _ = setup_net.driver.poll(now_millis());
+                let _ = poll_net_device(setup_net.driver, now_millis());
                 let _ = iface.poll(smol_now(), &mut setup_net, &mut sockets);
                 feed_rtc_wdt();
                 delay.delay_millis(150);
@@ -5786,8 +5972,12 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut last_pwctrl_ms: u64 = connect_ms;
     let mut last_addba_attempt_ms: u64 = 0;
     let mut addba_attempts: u8 = 0;
+    let mut addba_refused: bool = false;
+    let mut last_addba_err_log_ms: u64 = 0;
     let mut last_logged_addba_st: Option<u16> = None;
     let mut last_logged_ba_active: bool = false;
+    let mut last_logged_a_fail: u32 = 0;
+    let mut has_logged_ampdu: bool = false;
     let mut last_ampdu_log_ms: u64 = 0;
     let mut cached_wifi_rssi: Option<i32>;
     let mut core1_stack_base: *const u8 = core::ptr::null();
@@ -5859,9 +6049,13 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 roam_scan.cancel();
                 last_addba_attempt_ms = 0;
                 addba_attempts = 0;
+                addba_refused = false;
                 last_logged_addba_st = None;
                 last_logged_ba_active = false;
                 p81_last_tx_progress_ms = connect_ms;
+                // Keep CoexState::Connect pinned for Wi-Fi-only throughput;
+                // assumes Bluetooth coexistence remains inactive (`LOGIC-062`).
+                net_device.set_coex_state(esp32_cam_wifi_mac::CoexState::Connect);
                 println!(
                     "[KLIPPER-CAM-RS] [WIFI] Reconnected to AP (channel {}, aid {})",
                     net_device.channel(),
@@ -5889,28 +6083,50 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             );
             let ampdu_diag = net_device.ampdu_diag();
             FW_STATS.update_ampdu_stats(ampdu_diag);
+            FW_STATS.update_ampdu_fail_buckets(net_device.ampdu_fail_buckets());
+            FW_STATS.update_wifi_rx_recycle_err(
+                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_recycle_errors(),
+            );
             if net_device.ampdu_tx_enabled() {
                 let (ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked) = ampdu_diag;
-                if ba_active != last_logged_ba_active
+                let state_changed = ba_active != last_logged_ba_active
                     || addba_st != last_logged_addba_st
-                    || (a_fail > 0 && now_u64.saturating_sub(last_ampdu_log_ms) >= 5_000)
-                {
+                    || a_fail != last_logged_a_fail;
+                let rate_ok =
+                    !has_logged_ampdu || now_u64.saturating_sub(last_ampdu_log_ms) >= 30_000;
+                if state_changed && rate_ok {
                     last_logged_ba_active = ba_active;
                     last_logged_addba_st = addba_st;
+                    last_logged_a_fail = a_fail;
+                    has_logged_ampdu = true;
                     last_ampdu_log_ms = now_u64;
                     let hw_ba = net_device.read_tx_blockack();
+                    let (a_part, a_miss) = net_device.ampdu_ext_diag();
                     println!(
-                        "[KLIPPER-CAM-RS] [AMPDU] ba={} st={:?} ok={} fail={} sub={} ba_rx={} ba_ack={} hw_ba={:x?}",
-                        ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked, hw_ba
+                        "[KLIPPER-CAM-RS] [AMPDU] ba={} st={:?} ok={} fail={} sub={} ba_rx={} ba_ack={} part={} miss={} hw_ba={:x?}",
+                        ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked, a_part, a_miss, hw_ba
                     );
                 }
+                if addba_attempts > 0 && matches!(addba_st, Some(st) if st != 0) {
+                    addba_refused = true;
+                }
                 if !ba_active
+                    && !addba_refused
                     && addba_attempts < 5
                     && now_u64.saturating_sub(last_addba_attempt_ms) >= 5_000
                 {
                     last_addba_attempt_ms = now_u64;
-                    addba_attempts = addba_attempts.saturating_add(1);
-                    let _ = net_device.initiate_tx_ba(0, now_u64);
+                    match net_device.initiate_tx_ba(0, now_u64) {
+                        Ok(()) => {
+                            addba_attempts = addba_attempts.saturating_add(1);
+                        }
+                        Err(err) => {
+                            if now_u64.saturating_sub(last_addba_err_log_ms) >= 30_000 {
+                                last_addba_err_log_ms = now_u64;
+                                println!("[KLIPPER-CAM-RS] [AMPDU] initiate_tx_ba err={err:?}");
+                            }
+                        }
+                    }
                 }
             }
             if now_u64.saturating_sub(last_pwctrl_ms) >= 15_000 {
@@ -5925,12 +6141,14 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 let ch = roam_scan.next_ch;
                 let fs = runtime.server.control_state.framesize;
                 let p81_active = p81_stream_owner.is_some();
-                let step_res = net_device.scan_roam_single_channel(
+                let isr_rx_q = net_device
+                    .is_isr_rx_owned()
+                    .then_some(wifi_mac_isr_opt_in::raw_rx_queue());
+                let step_res = net_device.scan_roam_single_channel_with_isr_rx(
                     ch,
                     ssid.as_bytes(),
                     ROAM_SINGLE_CH_DWELL_MS,
-                    now_millis,
-                    || {
+                    (now_millis, || {
                         feed_rtc_wdt();
                         if !OTA_ONLY_MODE {
                             drain_core1_spsc_to_triple(
@@ -5941,9 +6159,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                 p81_active,
                             );
                         }
-                    },
-                    &mut roam_scan.out,
-                    &mut roam_scan.count,
+                    }),
+                    (&mut roam_scan.out, &mut roam_scan.count),
+                    isr_rx_q,
                 );
                 p81_last_tx_progress_ms = now_millis();
                 match step_res {
@@ -7476,7 +7694,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     }
 
                     if enqueued_more {
-                        poll_net_burst(&mut iface, net_device, &mut sockets);
+                        feed_rtc_wdt();
+                        pump_tx_hot(&mut iface, net_device, &mut sockets, 6_000);
+                        feed_rtc_wdt();
                         drain_core1_spsc_to_triple(
                             &mut spsc_asm,
                             triple_fb,
@@ -7990,7 +8210,15 @@ fn main() -> ! {
     let peripherals = esp_hal::init(config);
     arm_rtc_wdt_15s();
     // Keep UART0 at 115200 baud for 80 MHz APB regardless of bootloader clock fallback.
-    // SAFETY: Single-core init before any UART0 console writes; 80_000_000 / 115_200 = 694 + 7/16.
+    // JUSTIFICATION: Direct UART0 clkdiv register write guarantees 115200 baud
+    // telemetry immediately after clock setup before any console printing.
+    // SAFETY:
+    // 1. Preconditions: Runs during single-core init before console writes.
+    // 2. Alignment: `UART0::regs()` returns the aligned MMIO register block.
+    // 3. Provenance & Lifetime: Static ESP32 UART0 peripheral register space.
+    // 4. Aliasing: Exclusive single-core access before interrupts/Core 1 start.
+    // 5. Volatile Semantics: Register PAC methods emit volatile MMIO accesses.
+    // 6. Panic Safety: Non-panicking arithmetic (`80_000_000 / 115_200 = 694 + 7/16`).
     unsafe {
         let uart0 = esp_hal::peripherals::UART0::regs();
         while uart0.status().read().txfifo_cnt().bits() > 0 {}
@@ -8107,11 +8335,17 @@ fn main() -> ! {
     // DEVIATION R9-1: Construct singleton hardware Wi-Fi MMIO bus once during Core 0 startup. Approved by user on 2026-12-13.
     // JUSTIFICATION: Single-shot construction of the zero-sized Wi-Fi MMIO bus
     // handle for the sole `Esp32StaWifiDriver` instance.
-    // SAFETY: `HardwareWifiMmioBus::take()` is never called in this binary and
-    // this startup path executes once on Core 0.
+    // SAFETY:
+    // 1. Preconditions: `HardwareWifiMmioBus::take()` is never called here.
+    // 2. Alignment: Zero-sized handle requires alignment 1.
+    // 3. Provenance & Lifetime: Targets static ESP32 Wi-Fi MMIO space.
+    // 4. Aliasing: Sole driver instance owns the bus for `'static`.
+    // 5. Synchronization: Executes once on Core 0 before Core 1/IRQs start.
+    // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
     let wifi_bus = unsafe { HardwareWifiMmioBus::new() };
     let wifi_driver =
         FwWifiDriver::init_in_place_with_static_dma(wifi_driver_slot, wifi_bus, dma_bufs);
+    feed_rtc_wdt();
     // JUSTIFICATION: Initialize the permanently pinned PSRAM `Esp32StaWifiDriver`
     // backed by static internal-DRAM `WIFI_DMA_SLOT` (`M-014`, `M-072`) after
     // calibrated PHY session bring-up.
@@ -8133,19 +8367,48 @@ fn main() -> ! {
             quiesce_psram_and_software_reset();
         }
     };
+    feed_rtc_wdt();
     // JUSTIFICATION: Enable certified Core 0 `Interrupt::WIFI_MAC` RX drain into
     // `WIFI_ISR_RAW_RX_QUEUE<8>` so RX frames are harvested during TX bursts.
-    // SAFETY: `wifi_driver` is pinned in PSRAM for `'static`, its DMA ring lives
-    // in static internal DRAM (`WIFI_DMA_SLOT`), and all 5 Core 0 poll sites
-    // route through `poll_net_device` (`poll_with_isr_rx` when owned).
+    // SAFETY:
+    // 1. Preconditions: `wifi_driver.init` succeeded on Core 0 before Core 1.
+    // 2. Alignment: `WIFI_DMA_SLOT` and `WIFI_ISR_RAW_RX_QUEUE` are aligned.
+    // 3. Provenance & Lifetime: `wifi_driver` is pinned in PSRAM for `'static`.
+    // 4. Aliasing: All 8 Core 0 poll sites route through `poll_net_device`
+    //    (`poll_with_isr_rx` when owned) and all 3 scan sites pass
+    //    `WIFI_ISR_RAW_RX_QUEUE` via `*_with_isr_rx` when owned, avoiding
+    //    task-context `pop_received()`.
+    // 5. Synchronization: `install` disables `WIFI_MAC` and uses `rsil 15`.
+    // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
     match unsafe { wifi_mac_isr_opt_in::install(wifi_driver) } {
         Ok(()) => println!("[KLIPPER-CAM-RS] [WIFI-ISR] Interrupt::WIFI_MAC installed (Priority1)"),
         Err(e) => println!("[KLIPPER-CAM-RS] [WIFI-ISR] install skipped: {e}"),
     }
-    if let Some(ampdu_slot) = WIFI_AMPDU_TX_SLOT.take() {
-        wifi_driver.set_ampdu_slot(ampdu_slot);
-        wifi_driver.set_ampdu_tx_enabled(false);
-        println!("[KLIPPER-CAM-RS] [AMPDU] TX slot installed (opt-in disabled)");
+    if let Some(ampdu_pool) = WIFI_AMPDU_CHAIN_POOL.take() {
+        match wifi_driver.try_set_ampdu_chain(ampdu_pool) {
+            Ok(()) => {
+                wifi_driver.set_ampdu_tuning(8, 0);
+                wifi_driver.set_ampdu_tx_enabled(true);
+                if !esp32_cam_wifi_mac::AMPDU_TX_HW_CERTIFIED {
+                    println!(
+                        "[KLIPPER-CAM-RS] [AMPDU] WARNING: AMPDU_TX_HW_CERTIFIED=false (uncertified-soak field trial active)"
+                    );
+                }
+                println!(
+                    "[KLIPPER-CAM-RS] [AMPDU] chain pool<8> installed (max=8, delims=0, certified={})",
+                    esp32_cam_wifi_mac::AMPDU_TX_HW_CERTIFIED
+                );
+            }
+            Err(err) => {
+                println!(
+                    "[KLIPPER-CAM-RS] [AMPDU] WARNING: try_set_ampdu_chain failed: {err:?}; A-MPDU TX disabled"
+                );
+            }
+        }
+    } else {
+        println!(
+            "[KLIPPER-CAM-RS] [AMPDU] WARNING: WIFI_AMPDU_CHAIN_POOL already taken; A-MPDU TX disabled"
+        );
     }
     feed_rtc_wdt();
     // JUSTIFICATION: Wrap FlashStorage with multicore_ignore; Core1PauseGuard

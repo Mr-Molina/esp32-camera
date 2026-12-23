@@ -76,8 +76,8 @@ pub const MJPEG_CONTENT_TYPE: &str =
 /// `APP-013`).
 pub const MAX_URL_QUERY_LEN: usize = 256;
 
-/// Stack buffer size for `GET /status` JSON serialization (`1536` bytes).
-pub const STATUS_JSON_BUF_LEN: usize = 1536;
+/// Stack buffer size for `GET /status` JSON serialization (`1792` bytes).
+pub const STATUS_JSON_BUF_LEN: usize = 1792;
 
 /// Stack buffer size for `GET /control` JSON serialization (`512` bytes).
 pub const CONTROL_JSON_BUF_LEN: usize = 512;
@@ -534,24 +534,75 @@ fn parse_header_line<'a>(
     Ok((name, &header_block[val_start..val_end]))
 }
 
+/// Maximum HTTP `Host` / authority header length (`253` DNS + `:` + `5` port
+/// digits = `259` bytes).
+const MAX_HOST_AUTHORITY_LEN: usize = 259;
+
+/// Optional build-time CORS `Access-Control-Allow-Origin` override set via
+/// `KLIPPER_CAM_CORS_ALLOW_ORIGIN`.
+///
+/// - `None`: preserves `*` on read endpoints (`/`, `/status`, `/snapshot`,
+///   `/stream`, `GET /control`, `/panel`) for Mainsail/Fluidd compatibility.
+/// - `Some("")`: omits `Access-Control-Allow-Origin` on read endpoints.
+/// - `Some(origin)`: emits the validated single origin (plus `Vary: Origin`).
+pub const BUILD_CORS_ALLOW_ORIGIN: Option<&'static str> =
+    option_env!("KLIPPER_CAM_CORS_ALLOW_ORIGIN");
+
+/// Returns `true` if `origin` is safe to emit in `Access-Control-Allow-Origin`.
+/// Allows `""` (disable CORS), `"*"`, or a single `http://`/`https://` origin
+/// matching strict `host[:port]` authority syntax with no path, query, fragment,
+/// whitespace, or control bytes.
+fn is_valid_cors_origin(origin: &str) -> bool {
+    if origin.is_empty() || origin == "*" {
+        return true;
+    }
+    if origin.len() > MAX_HOST_AUTHORITY_LEN + 8 {
+        return false;
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if authority.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    parse_http_host_port(authority).is_some()
+}
+
+/// Writes the configured `Access-Control-Allow-Origin` header on read endpoints.
+/// Fails closed (omits the header) if a non-default origin fails validation.
+fn write_cors_header(
+    writer: &mut SliceWriter<'_>,
+    cors_origin: Option<&str>,
+) -> Result<(), HttpError> {
+    match cors_origin {
+        None | Some("*") => writer.write_bytes(b"Access-Control-Allow-Origin: *\r\n"),
+        Some("") => Ok(()),
+        Some(origin) if is_valid_cors_origin(origin) => {
+            writer.write_bytes(b"Access-Control-Allow-Origin: ")?;
+            writer.write_bytes(origin.as_bytes())?;
+            writer.write_bytes(b"\r\nVary: Origin\r\n")
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// Parses an RFC 9110 §7.2 `host[:port]` authority into `(host, Option<port>)`.
 ///
-/// Rejects userinfo (`@`), paths (`/`), queries (`?`), fragments (`#`),
+/// Rejects authorities over [`MAX_HOST_AUTHORITY_LEN`] bytes, malformed IPv6
+/// literals, userinfo (`@`), paths (`/`), queries (`?`), fragments (`#`),
 /// whitespace, empty labels, leading/trailing hyphens, port `0`, or ports
 /// exceeding `65535`.
 fn parse_http_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
-    if authority.is_empty() {
+    if authority.is_empty() || authority.len() > MAX_HOST_AUTHORITY_LEN {
         return None;
     }
     if authority.starts_with('[') {
         let close_idx = authority.find(']')?;
         let inner = &authority[1..close_idx];
-        if inner.is_empty()
-            || !inner.contains(':')
-            || !inner
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
+        if inner.parse::<core::net::Ipv6Addr>().is_err() {
             return None;
         }
         let host_part = &authority[..=close_idx];
@@ -620,7 +671,6 @@ pub fn is_valid_http_host(host: &str) -> bool {
 /// Rejects missing/empty values, CR/LF, whitespace, `/`, `@`, `?`, `#`,
 /// control bytes, or any non-RFC host syntax with [`HttpError::MalformedRequest`].
 pub fn sanitize_redirect_host(host: Option<&str>) -> Result<&str, HttpError> {
-    const MAX_HOST_AUTHORITY_LEN: usize = 259;
     ensure_http(host.is_some(), HttpError::MalformedRequest)?;
     let Some(raw) = host else {
         return Err(HttpError::MalformedRequest);
@@ -646,8 +696,7 @@ pub fn sanitize_redirect_host(host: Option<&str>) -> Result<&str, HttpError> {
 
 fn write_stream_redirect_307<'b>(host: &str, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
     const PREFIX: &[u8] = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://";
-    const SUFFIX: &[u8] =
-        b":81/stream\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    const SUFFIX: &[u8] = b":81/stream\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
     ensure_http(!host.is_empty(), HttpError::MalformedRequest)?;
     let total_len = PREFIX
@@ -1281,7 +1330,7 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"c0_p80_cycles\":", st.c0_p80_cycles),
         (b",\"c0_p81_cycles\":", st.c0_p81_cycles),
     ];
-    let suffix_u32_fields: [(&[u8], u32); 20] = [
+    let suffix_u32_fields: [(&[u8], u32); 26] = [
         (b",\"max_loop_latency_us\":", st.max_loop_latency_us),
         (b",\"p81_frames_sent\":", st.p81_frames_sent),
         (b",\"p81_frames_superseded\":", st.p81_frames_superseded),
@@ -1302,6 +1351,12 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"ampdu_subframes_tx\":", st.ampdu_subframes_tx),
         (b",\"ba_acks_rx\":", st.ba_acks_rx),
         (b",\"ba_subframes_acked\":", st.ba_subframes_acked),
+        (b",\"ampdu_fail_no_ba\":", st.ampdu_fail_no_ba),
+        (b",\"ampdu_fail_timeout\":", st.ampdu_fail_timeout),
+        (b",\"ampdu_fail_hw_err\":", st.ampdu_fail_hw_err),
+        (b",\"ampdu_fail_drain\":", st.ampdu_fail_drain),
+        (b",\"ampdu_fail_submit\":", st.ampdu_fail_submit),
+        (b",\"wifi_rx_recycle_err\":", st.wifi_rx_recycle_err),
     ];
     let mut emitted: usize = 0;
     for (key, val) in prefix_u32_fields {
@@ -2002,7 +2057,9 @@ const _: () = {
 
 const SNAPSHOT_HDR_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n\
 Content-Disposition: inline; filename=capture.jpg\r\n\
-Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
+Access-Control-Allow-Origin: *\r\n\
+X-Content-Type-Options: nosniff\r\n\
+Connection: close\r\n\
 Cache-Control: no-store\r\n\
 Content-Length: ";
 const SNAPSHOT_HDR_SUFFIX: &[u8] = b"\r\n\r\n";
@@ -2050,6 +2107,34 @@ pub fn write_snapshot_headers(content_len: usize, out_buf: &mut [u8]) -> Result<
         SNAPSHOT_HDR_SUFFIX,
         out_buf,
     )
+}
+
+/// Formats HTTP 200 `/snapshot` headers with an optional `cors_origin` override
+/// (`None` preserves `*`; `Some("")` omits CORS; `Some(origin)` emits the
+/// validated origin with `Vary: Origin`).
+pub fn write_snapshot_headers_with_cors<'b>(
+    content_len: usize,
+    cors_origin: Option<&str>,
+    out_buf: &'b mut [u8],
+) -> Result<&'b [u8], HttpError> {
+    if cors_origin.is_none() {
+        return write_snapshot_headers(content_len, out_buf);
+    }
+    let mut writer = SliceWriter::new(out_buf);
+    writer.write_bytes(
+        b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n\
+        Content-Disposition: inline; filename=capture.jpg\r\n",
+    )?;
+    write_cors_header(&mut writer, cors_origin)?;
+    writer.write_bytes(
+        b"X-Content-Type-Options: nosniff\r\n\
+        Connection: close\r\n\
+        Cache-Control: no-store\r\n\
+        Content-Length: ",
+    )?;
+    writer.write_usize(content_len)?;
+    writer.write_bytes(SNAPSHOT_HDR_SUFFIX)?;
+    Ok(writer.into_bytes())
 }
 
 /// Formats an MJPEG multipart frame boundary header into a 128-byte stack
@@ -2286,6 +2371,31 @@ impl<'a> StreamSessionGuard<'a> {
         write_static_bytes(out_buf, STREAM_HEADERS_BYTES)
     }
 
+    /// Writes the initial Port 81 MJPEG HTTP response headers using an optional
+    /// `cors_origin` override (`None` preserves `*`; `Some("")` omits CORS;
+    /// `Some(origin)` emits the validated origin with `Vary: Origin`).
+    pub fn write_stream_headers_with_cors<'b>(
+        &self,
+        cors_origin: Option<&str>,
+        out_buf: &'b mut [u8],
+    ) -> Result<&'b [u8], HttpError> {
+        if cors_origin.is_none() {
+            return self.write_stream_headers(out_buf);
+        }
+        let mut writer = SliceWriter::new(out_buf);
+        writer.write_bytes(
+            b"HTTP/1.1 200 OK\r\nContent-Type: \
+            multipart/x-mixed-replace;boundary=123456789000000000000987654321\r\n",
+        )?;
+        write_cors_header(&mut writer, cors_origin)?;
+        writer.write_bytes(
+            b"Cache-Control: no-store\r\n\
+            Connection: close\r\n\
+            X-Content-Type-Options: nosniff\r\n\r\n",
+        )?;
+        Ok(writer.into_bytes())
+    }
+
     /// Formats only the MJPEG multipart boundary header for a frame of
     /// `content_len` bytes directly into `out_buf` without copying the JPEG
     /// payload (`PERF-019` / `PERF-020` / `PERF-046`).
@@ -2405,6 +2515,7 @@ pub struct KlipperCamServer<'a> {
     reboot_scheduled: bool,
     active_ip: Option<Ipv4Addr>,
     device_mac: [u8; 6],
+    cors_allow_origin: Option<&'a str>,
 }
 
 /// Pre-formatted static `HTTP/1.1 200 OK` response for successful `POST /update`
@@ -2567,6 +2678,7 @@ impl<'a> KlipperCamServer<'a> {
             reboot_scheduled: false,
             active_ip: None,
             device_mac: [0u8; 6],
+            cors_allow_origin: BUILD_CORS_ALLOW_ORIGIN,
         }
     }
 
@@ -2608,6 +2720,25 @@ impl<'a> KlipperCamServer<'a> {
     #[inline]
     pub const fn device_mac(&self) -> [u8; 6] {
         self.device_mac
+    }
+
+    /// Configures an optional `Access-Control-Allow-Origin` override for read
+    /// endpoints (`/`, `/status`, `/snapshot`, `/stream`, `GET /control`,
+    /// `/panel`). Pass `None` to preserve `*` compatibility for Mainsail/Fluidd,
+    /// `Some("")` to omit CORS headers, or `Some("http://host[:port]")` to
+    /// restrict reads to one validated origin (`C1A8-SEC-02`).
+    pub fn set_cors_allow_origin(&mut self, origin: Option<&'a str>) -> Result<(), HttpError> {
+        if let Some(val) = origin {
+            ensure_http(is_valid_cors_origin(val), HttpError::MalformedRequest)?;
+        }
+        self.cors_allow_origin = origin;
+        Ok(())
+    }
+
+    /// Returns the configured `Access-Control-Allow-Origin` override if set.
+    #[inline]
+    pub const fn cors_allow_origin(&self) -> Option<&'a str> {
+        self.cors_allow_origin
     }
 
     /// Returns `true` if `host` (from the HTTP `Host` header) is permitted for
@@ -2959,7 +3090,8 @@ impl<'a> KlipperCamServer<'a> {
 
     /// Redirects legacy Port 80 stream requests (`GET /stream`,
     /// `GET /?action=stream`) to `http://<sanitized-host>:81/stream` with
-    /// `307 Temporary Redirect`, rejecting invalid or missing `Host` with `400`.
+    /// `307 Temporary Redirect`, rejecting invalid or missing `Host` with `400`
+    /// and syntactically valid unallowed `Host` values with `403` (`C1A8-SEC-01`).
     fn handle_stream_redirect_p80<'b>(
         &self,
         req: &HttpRequest<'_>,
@@ -2976,16 +3108,28 @@ impl<'a> KlipperCamServer<'a> {
                 false,
             );
         }
-        match sanitize_redirect_host(req.host) {
-            Ok(host_only) => write_stream_redirect_307(host_only, out_buf),
-            Err(_) => write_http_error(
+        let host_only = match sanitize_redirect_host(req.host) {
+            Ok(h) => h,
+            Err(_) => {
+                return write_http_error(
+                    out_buf,
+                    400,
+                    "Bad Request",
+                    "Invalid or missing Host header\n",
+                    false,
+                );
+            }
+        };
+        if !self.is_allowed_host(req.host) {
+            return write_http_error(
                 out_buf,
-                400,
-                "Bad Request",
-                "Invalid or missing Host header\n",
+                403,
+                "Forbidden",
+                "Host header not allowed for /stream\n",
                 false,
-            ),
+            );
         }
+        write_stream_redirect_307(host_only, out_buf)
     }
 
     /// Handles `GET /` on Port 80, including `?action=snapshot` delegation and
@@ -3016,10 +3160,10 @@ impl<'a> KlipperCamServer<'a> {
         }
 
         let mut writer = SliceWriter::new(out_buf);
+        writer.write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n")?;
+        write_cors_header(&mut writer, self.cors_allow_origin)?;
         writer.write_bytes(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
-            Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
-            Content-Length: ",
+            b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
         )?;
         writer.write_usize(KLIPPER_ROOT_STATUS_PAGE.len())?;
         writer.write_bytes(b"\r\n\r\n")?;
@@ -3037,7 +3181,7 @@ impl<'a> KlipperCamServer<'a> {
         content_len: usize,
         out_buf: &'b mut [u8],
     ) -> Result<&'b [u8], HttpError> {
-        write_snapshot_headers(content_len, out_buf)
+        write_snapshot_headers_with_cors(content_len, self.cors_allow_origin, out_buf)
     }
 
     /// Handles `GET /snapshot` on Port 80 (`klipper_cam.c` lines 170-194).
@@ -3050,7 +3194,7 @@ impl<'a> KlipperCamServer<'a> {
                     500,
                     "Internal Server Error",
                     "Camera busy",
-                    true,
+                    false,
                 );
             }
             Err(_) => {
@@ -3059,23 +3203,19 @@ impl<'a> KlipperCamServer<'a> {
                     500,
                     "Internal Server Error",
                     "Camera snapshot capture failed",
-                    true,
+                    false,
                 );
             }
         };
 
-        let hdr_len = framed_header_len(
-            SNAPSHOT_HDR_PREFIX.len(),
-            frame.len(),
-            SNAPSHOT_HDR_SUFFIX.len(),
-        );
-        let total_len = hdr_len
+        let written_hdr =
+            write_snapshot_headers_with_cors(frame.len(), self.cors_allow_origin, out_buf)?.len();
+        let total_len = written_hdr
             .checked_add(frame.len())
             .ok_or(HttpError::BufferTooSmall)?;
         if out_buf.len() < total_len {
             return Err(HttpError::BufferTooSmall);
         }
-        let written_hdr = write_snapshot_headers(frame.len(), out_buf)?.len();
         out_buf[written_hdr..total_len].copy_from_slice(frame);
         Ok(&out_buf[..total_len])
     }
@@ -3104,10 +3244,10 @@ impl<'a> KlipperCamServer<'a> {
         let json_len = counter.0;
 
         let mut writer = SliceWriter::new(out_buf);
+        writer.write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")?;
+        write_cors_header(&mut writer, self.cors_allow_origin)?;
         writer.write_bytes(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-            Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
-            Content-Length: ",
+            b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
         )?;
         writer.write_usize(json_len)?;
         writer.write_bytes(b"\r\n\r\n")?;
@@ -3284,10 +3424,11 @@ impl<'a> KlipperCamServer<'a> {
 
         let mut writer = SliceWriter::new(out_buf);
         writer.write_bytes(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+            Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
         )?;
         if cors {
-            writer.write_bytes(b"Access-Control-Allow-Origin: *\r\n")?;
+            write_cors_header(&mut writer, self.cors_allow_origin)?;
         }
         writer.write_bytes(b"Connection: close\r\nContent-Length: ")?;
         writer.write_usize(json_len)?;
@@ -3392,14 +3533,19 @@ impl<'a> KlipperCamServer<'a> {
 
     /// Handles `GET /panel` on Port 80, serving the dark-mode Camera Control & Live
     /// Preview dashboard.
+    ///
+    /// Note (`C1A8-HTTP-02`): `'unsafe-inline'` remains scoped to `/panel`'s
+    /// static inline script/style/event attributes until external `.js`/`.css`
+    /// assets are split out in a dedicated UI wave.
     fn handle_panel_get<'b>(&self, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
         let mut writer = SliceWriter::new(out_buf);
+        writer.write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n")?;
+        write_cors_header(&mut writer, self.cors_allow_origin)?;
         writer.write_bytes(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
-            Access-Control-Allow-Origin: *\r\n\
-            X-Frame-Options: DENY\r\n\
+            b"X-Frame-Options: DENY\r\n\
             Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; \
             style-src 'unsafe-inline'; img-src 'self' http: https: data:; \
+            object-src 'none'; base-uri 'none'; form-action 'self'; \
             frame-ancestors 'none'\r\n\
             X-Content-Type-Options: nosniff\r\n\
             Cache-Control: no-store\r\n\
@@ -3473,7 +3619,8 @@ xhr.send(file);}</script></body></html>";
             b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
             X-Frame-Options: DENY\r\n\
             Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; \
-            style-src 'unsafe-inline'; frame-ancestors 'none'\r\n\
+            style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; \
+            form-action 'self'; frame-ancestors 'none'\r\n\
             X-Content-Type-Options: nosniff\r\n\
             Cache-Control: no-store\r\n\
             Connection: close\r\nContent-Length: ",
@@ -3502,6 +3649,10 @@ xhr.send(file);}</script></body></html>";
     ///    validation, plus pre-flash `out_buf` capacity check (`M-043`).
     /// 5. Write to passive OTA slot + `otadata` CRC32 update + reboot flag
     ///    (`FW-NET-12`).
+    ///
+    /// Security note (`C1A8-SEC-03`): HTTP/1.1 carries `X-OTA-Token` and the
+    /// firmware image in cleartext; deploy only on a WPA2/WPA3-protected LAN
+    /// until TLS termination or asymmetric image signing is added.
     fn handle_ota_post<'b, F: OtaFlashStorage>(
         &mut self,
         req: &HttpRequest<'_>,
@@ -3776,7 +3927,8 @@ xhr.send(file);}</script></body></html>";
                 // Write HTTP 200 multipart headers + initial MJPEG frame chunk for single-
                 // request inspection
                 let hdr_len = {
-                    let hdr_bytes = session.write_stream_headers(out_buf)?;
+                    let hdr_bytes =
+                        session.write_stream_headers_with_cors(self.cors_allow_origin, out_buf)?;
                     hdr_bytes.len()
                 };
                 let frame_len = {
@@ -3961,7 +4113,7 @@ fn write_control_method_not_allowed(out_buf: &mut [u8]) -> Result<&[u8], HttpErr
     let mut writer = SliceWriter::new(out_buf);
     writer.write_bytes(
         b"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: text/plain\r\n\
-        Connection: close\r\nContent-Length: ",
+        X-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
     )?;
     writer.write_usize(body.len())?;
     writer.write_bytes(b"\r\n\r\n")?;
@@ -3983,7 +4135,7 @@ pub fn write_http_error<'a>(
     writer.write_u16(status_code)?;
     writer.write_bytes(b" ")?;
     writer.write_bytes(reason.as_bytes())?;
-    writer.write_bytes(b"\r\nContent-Type: text/plain\r\n")?;
+    writer.write_bytes(b"\r\nContent-Type: text/plain\r\nX-Content-Type-Options: nosniff\r\n")?;
     if include_cors {
         writer.write_bytes(b"Access-Control-Allow-Origin: *\r\n")?;
     }
@@ -3999,7 +4151,9 @@ pub fn write_http_error<'a>(
 pub const MAX_SETUP_FORM_BODY_LEN: usize = 512;
 
 /// Content-Security-Policy header applied to `/setup` HTML responses.
-const SETUP_HTML_CSP: &str = "default-src 'self' 'unsafe-inline'; frame-ancestors 'none'";
+/// `'unsafe-inline'` remains scoped to `/setup`'s inline scripts/styles/event
+/// handlers until external static assets are split out (`C1A8-HTTP-02`).
+const SETUP_HTML_CSP: &str = "default-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'";
 
 /// Shared mobile-friendly dark-mode HTML prefix for SoftAP and STA `/setup`.
 const SETUP_HTML_PREFIX: &str = "\
@@ -5032,7 +5186,10 @@ mod tests {
             \"wifi_tx_fallback_ok\":0,\"roam_scans\":0,\"roam_handoffs\":0,\
             \"ampdu_ba_active\":0,\"ampdu_addba_st\":999,\"ampdu_tx_ok\":0,\
             \"ampdu_tx_fail\":0,\"ampdu_subframes_tx\":0,\"ba_acks_rx\":0,\
-            \"ba_subframes_acked\":0}}\n"
+            \"ba_subframes_acked\":0,\"ampdu_fail_no_ba\":0,\
+            \"ampdu_fail_timeout\":0,\"ampdu_fail_hw_err\":0,\
+            \"ampdu_fail_drain\":0,\"ampdu_fail_submit\":0,\
+            \"wifi_rx_recycle_err\":0}}\n"
         );
         assert_eq!(body_str, expected_json);
 
@@ -5136,6 +5293,12 @@ mod tests {
                 ampdu_subframes_tx: u32::MAX,
                 ba_acks_rx: u32::MAX,
                 ba_subframes_acked: u32::MAX,
+                ampdu_fail_no_ba: u32::MAX,
+                ampdu_fail_timeout: u32::MAX,
+                ampdu_fail_hw_err: u32::MAX,
+                ampdu_fail_drain: u32::MAX,
+                ampdu_fail_submit: u32::MAX,
+                wifi_rx_recycle_err: u32::MAX,
             },
         };
 
@@ -7062,9 +7225,17 @@ Content-Length: \x0b10\r\n\r\n";
             "camera.local:8080",
             "[::1]",
             "[::1]:8080",
+            "[::]",
+            "[2001:db8::1]:8080",
         ] {
             assert!(is_valid_http_host(valid_host), "valid: {valid_host}");
         }
+
+        let overlong_host = alloc::format!("{}.local", "a".repeat(254));
+        assert!(!is_valid_http_host(&overlong_host));
+        assert!(!is_valid_http_host("[:::]"));
+        assert!(!is_valid_http_host("[1:2:3:4:5:6:7:8:9]"));
+        assert!(!is_valid_http_host("[1:2::3::4]"));
 
         for bad_host in [
             "",
@@ -7440,6 +7611,12 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 ampdu_subframes_tx: u32::MAX,
                 ba_acks_rx: u32::MAX,
                 ba_subframes_acked: u32::MAX,
+                ampdu_fail_no_ba: u32::MAX,
+                ampdu_fail_timeout: u32::MAX,
+                ampdu_fail_hw_err: u32::MAX,
+                ampdu_fail_drain: u32::MAX,
+                ampdu_fail_submit: u32::MAX,
+                wifi_rx_recycle_err: u32::MAX,
             },
         };
         let mut status_buf = [0u8; STATUS_JSON_BUF_LEN];
@@ -8290,7 +8467,9 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             let expected_snap = alloc::format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n\
                 Content-Disposition: inline; filename=capture.jpg\r\n\
-                Access-Control-Allow-Origin: *\r\nConnection: close\r\n\
+                Access-Control-Allow-Origin: *\r\n\
+                X-Content-Type-Options: nosniff\r\n\
+                Connection: close\r\n\
                 Cache-Control: no-store\r\n\
                 Content-Length: {}\r\n\r\n",
                 len
@@ -8623,6 +8802,24 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 view.status_line
             );
             assert_eq!(view.location, Some("http://172.22.1.52:81/stream"));
+            assert!(view.headers_raw.contains("X-Content-Type-Options: nosniff"));
+        }
+
+        // C1A8-SEC-01: Reject syntactically valid unallowed Host headers with 403.
+        for foreign_host in ["evil.example", "10.0.0.99:80"] {
+            let mut req_buf = [0u8; 128];
+            let mut w = SliceWriter::new(&mut req_buf);
+            w.write_bytes(b"GET /stream HTTP/1.1\r\nHost: ")
+                .expect("hdr");
+            w.write_bytes(foreign_host.as_bytes()).expect("host");
+            w.write_bytes(b"\r\n\r\n").expect("crlf");
+            let resp = server
+                .handle_raw_request(ServerPort::Control, w.into_bytes(), &mut resp_buf)
+                .expect("403 response");
+            let view = HttpResponseView::parse(resp).expect("parse 403");
+            assert_eq!(view.status_code, 403, "foreign_host={foreign_host}");
+            assert_eq!(view.location, None, "foreign_host={foreign_host}");
+            assert!(view.headers_raw.contains("X-Content-Type-Options: nosniff"));
         }
 
         // Reject missing Host, CR/LF injection, and invalid host chars with 400 Bad Request.
@@ -8656,6 +8853,119 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             let view = HttpResponseView::parse(resp).expect("parse 400");
             assert_eq!(view.status_code, 400, "bad_host={bad_host:?}");
         }
+    }
+
+    #[test]
+    fn test_wavea_cors_allow_origin_and_nosniff() {
+        let mut server = test_server();
+        let mut resp_buf = alloc::boxed::Box::new([0u8; 5120]);
+
+        // Reject unsafe or malformed CORS origins.
+        assert_eq!(
+            server.set_cors_allow_origin(Some("http://evil.example\r\nX-Inject: 1")),
+            Err(HttpError::MalformedRequest)
+        );
+        assert_eq!(
+            server.set_cors_allow_origin(Some("http://evil.example/path")),
+            Err(HttpError::MalformedRequest)
+        );
+        assert_eq!(server.cors_allow_origin(), BUILD_CORS_ALLOW_ORIGIN);
+
+        // Restrict CORS to a single explicit origin.
+        server
+            .set_cors_allow_origin(Some("http://mainsail.local"))
+            .expect("valid origin");
+        for (port, raw_req) in [
+            (
+                ServerPort::Control,
+                b"GET / HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            ),
+            (
+                ServerPort::Control,
+                b"GET /status HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            ),
+            (
+                ServerPort::Control,
+                b"GET /snapshot HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            ),
+            (
+                ServerPort::Control,
+                b"GET /control HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            ),
+            (
+                ServerPort::Control,
+                b"GET /panel HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            ),
+            (
+                ServerPort::Stream,
+                b"GET /stream HTTP/1.1\r\nHost: 172.22.1.52:81\r\n\r\n".as_slice(),
+            ),
+        ] {
+            let resp = server
+                .handle_raw_request(port, raw_req, &mut *resp_buf)
+                .expect("read ok");
+            let view = HttpResponseView::parse(resp).expect("parse ok");
+            assert_eq!(view.status_code, 200);
+            assert_eq!(
+                view.access_control_allow_origin,
+                Some("http://mainsail.local")
+            );
+            assert!(view.headers_raw.contains("Vary: Origin\r\n"));
+            assert!(view.headers_raw.contains("X-Content-Type-Options: nosniff"));
+        }
+
+        // Disable CORS completely with Some("").
+        server
+            .set_cors_allow_origin(Some(""))
+            .expect("disable cors");
+        let snap_resp = server
+            .handle_raw_request(
+                ServerPort::Control,
+                b"GET /snapshot HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut *resp_buf,
+            )
+            .expect("snapshot ok");
+        let snap_view = HttpResponseView::parse(snap_resp).expect("parse snapshot");
+        assert_eq!(snap_view.access_control_allow_origin, None);
+        assert!(snap_view
+            .headers_raw
+            .contains("X-Content-Type-Options: nosniff"));
+
+        // Snapshot error paths must omit CORS and include nosniff.
+        server
+            .set_cors_allow_origin(None)
+            .expect("restore default cors");
+        server.camera.set_mutex_locked(true);
+        let err_resp = server
+            .handle_raw_request(
+                ServerPort::Control,
+                b"GET /snapshot HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut *resp_buf,
+            )
+            .expect("snapshot 500 busy");
+        server.camera.set_mutex_locked(false);
+        let err_view = HttpResponseView::parse(err_resp).expect("parse 500 busy");
+        assert_eq!(err_view.status_code, 500);
+        assert_eq!(err_view.access_control_allow_origin, None);
+        assert!(err_view
+            .headers_raw
+            .contains("X-Content-Type-Options: nosniff"));
+
+        server.camera.set_simulate_failure(true);
+        let fail_resp = server
+            .handle_raw_request(
+                ServerPort::Control,
+                b"GET /snapshot HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                &mut *resp_buf,
+            )
+            .expect("snapshot 500 fail");
+        server.camera.set_simulate_failure(false);
+        let fail_view = HttpResponseView::parse(fail_resp).expect("parse 500 fail");
+        assert_eq!(fail_view.status_code, 500);
+        assert_eq!(fail_view.access_control_allow_origin, None);
+        assert!(fail_view
+            .headers_raw
+            .contains("X-Content-Type-Options: nosniff"));
     }
 
     #[test]

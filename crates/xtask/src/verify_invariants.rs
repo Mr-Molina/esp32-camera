@@ -1,6 +1,6 @@
 //! Level 3 Automated Verification Gate for ESP32-WROVER Boot Invariants.
 //!
-//! Replicates `scripts/verify_cold_boot_invariants.py` with behavioral parity.
+//! Pure-Rust verifier for ESP32-WROVER cold-boot, GPIO, and MMIO invariants.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};

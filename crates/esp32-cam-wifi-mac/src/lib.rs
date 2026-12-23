@@ -73,6 +73,7 @@ pub use crate::coex::CoexOwner;
 pub use crate::coex::CoexPreference;
 pub use crate::coex::CoexState;
 
+pub use crate::dma_ring::AmpduChainPool;
 pub use crate::dma_ring::DmaBacking;
 pub use crate::dma_ring::DmaRingError;
 pub use crate::dma_ring::DynamicWifiDma;

@@ -331,30 +331,27 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
 }
 
 /// Constant-time OTA authentication token comparator (`FW-010` / `APP-002` /
-/// `SEC-170` / `M-030`).
+/// `SEC-170` / `M-030` / `C1A8-CRYPTO-01`).
 ///
-/// Uses `#[inline(never)]` and `core::hint::black_box` optimization barriers
-/// across `max(provided.len(), expected.len())` with branchless byte masking
-/// to prevent LLVM short-circuiting or `memcmp` lowering.
+/// Compares fixed 32-byte SHA-256 digests using `#[inline(never)]` and
+/// `core::hint::black_box` optimization barriers over exactly
+/// [`ESP_IMAGE_DIGEST_LEN`] iterations so runtime never exhibits a length
+/// inflection at `provided.len() == expected.len()` and never lowers to a
+/// short-circuiting `memcmp`.
 /// Rejects empty `provided` or empty `expected` tokens unconditionally.
 #[inline(never)]
 pub fn verify_ota_token(provided: &[u8], expected: &[u8]) -> bool {
     if expected.is_empty() || provided.is_empty() {
         return false;
     }
-    let mut diff: usize = core::hint::black_box(provided.len() ^ expected.len());
-    let max_len = if provided.len() > expected.len() {
-        provided.len()
-    } else {
-        expected.len()
-    };
+    let p_digest = sha256_digest(provided);
+    let e_digest = sha256_digest(expected);
+    let mut diff: u8 = 0;
     let mut i: usize = 0;
-    while i < max_len {
-        let p_mask = ((i < provided.len()) as usize).wrapping_neg();
-        let e_mask = ((i < expected.len()) as usize).wrapping_neg();
-        let p_byte = core::hint::black_box(provided[i & p_mask]) & (p_mask as u8);
-        let e_byte = core::hint::black_box(expected[i & e_mask]) & (e_mask as u8);
-        diff = core::hint::black_box(diff | ((p_byte ^ e_byte) as usize));
+    while i < ESP_IMAGE_DIGEST_LEN {
+        let p_byte = core::hint::black_box(p_digest[i]);
+        let e_byte = core::hint::black_box(e_digest[i]);
+        diff = core::hint::black_box(diff | (p_byte ^ e_byte));
         i += 1;
     }
     core::hint::black_box(diff) == 0
@@ -3466,6 +3463,16 @@ mod tests {
         assert!(!verify_ota_token(b"", expected));
         assert!(!verify_ota_token(b"klipper-cam-ota-2026", b""));
         assert!(!verify_ota_token(b"", b""));
+
+        // C1A8-CRYPTO-01: Multi-block inputs (>64 B) and single-bit differences
+        // compare via fixed-length SHA-256 digests with no max_len inflection.
+        let long_a = [b'A'; 80];
+        let mut long_b = long_a;
+        assert!(verify_ota_token(&long_a, &long_b));
+        long_b[79] ^= 0x01;
+        assert!(!verify_ota_token(&long_a, &long_b));
+        assert!(!verify_ota_token(&long_a[..79], &long_a));
+        assert!(!verify_ota_token(&long_a, &long_a[..79]));
     }
 
     #[test]

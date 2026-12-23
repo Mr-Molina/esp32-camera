@@ -88,6 +88,7 @@ pub(crate) fn riscv_memory_fence() {
 /// Converts a 52-bit RISC-V `SYSTIMER` unit0 `(hi, lo)` pair into microseconds.
 #[cfg(any(target_arch = "riscv32", test))]
 #[inline]
+#[must_use]
 pub(crate) const fn systimer_ticks_to_us(hi: u32, lo: u32, ticks_per_us: u32) -> u64 {
     let divisor = if ticks_per_us == 0 {
         1
@@ -143,6 +144,7 @@ impl Drop for RiscvIrqGuard {
 /// to `mcycle` when `lo` wraps through `0`.
 #[cfg(target_arch = "riscv32")]
 #[inline]
+#[must_use]
 pub(crate) fn riscv_read_cycle_us(systimer_base: u32, ticks_per_us: u32) -> u64 {
     const UNIT0_OP_OFFSET: u32 = 0x04;
     const UNIT0_VALUE_HI_OFFSET: u32 = 0x40;
@@ -167,35 +169,49 @@ pub(crate) fn riscv_read_cycle_us(systimer_base: u32, ticks_per_us: u32) -> u64 
     // SAFETY: `systimer_base` is validated above against known 4-byte aligned chip SYSTIMER bases.
     unsafe {
         core::ptr::write_volatile(op_reg, UNIT0_UPDATE_BIT);
-        let mut polls = 0u32;
-        let mut valid = false;
-        while polls < MAX_SYSTIMER_SYNC_POLLS {
-            if (core::ptr::read_volatile(op_reg as *const u32) & UNIT0_VALUE_VALID_BIT) != 0 {
-                valid = true;
-                break;
-            }
-            core::hint::spin_loop();
-            polls += 1;
-        }
-        if !valid {
-            return 0;
-        }
-        let hi = core::ptr::read_volatile(hi_reg);
-        let lo = core::ptr::read_volatile(lo_reg);
-        systimer_ticks_to_us(hi, lo, ticks_per_us)
     }
+    let mut polls = 0u32;
+    let mut valid = false;
+    while polls < MAX_SYSTIMER_SYNC_POLLS {
+        // JUSTIFICATION: Poll `UNIT0_VALUE_VALID_BIT` until the latched 52-bit
+        // timestamp snapshot is coherent.
+        // SAFETY: `op_reg` is validated above against known 4-byte aligned chip SYSTIMER bases.
+        let op_val = unsafe { core::ptr::read_volatile(op_reg as *const u32) };
+        if (op_val & UNIT0_VALUE_VALID_BIT) != 0 {
+            valid = true;
+            break;
+        }
+        core::hint::spin_loop();
+        polls += 1;
+    }
+    if !valid {
+        return 0;
+    }
+    // JUSTIFICATION: Read latched 52-bit `SYSTIMER` unit0 snapshot while
+    // interrupts are masked by `RiscvIrqGuard`.
+    // SAFETY: `hi_reg` and `lo_reg` are validated above against known 4-byte
+    // aligned chip SYSTIMER bases.
+    let (hi, lo) = unsafe {
+        (
+            core::ptr::read_volatile(hi_reg),
+            core::ptr::read_volatile(lo_reg),
+        )
+    };
+    systimer_ticks_to_us(hi, lo, ticks_per_us)
 }
 
 /// Reads a monotonic 52-bit microsecond timestamp from RISC-V `SYSTIMER` unit0
 /// (host/non-RISC-V stub returning `0`).
 #[cfg(not(target_arch = "riscv32"))]
 #[inline]
+#[must_use]
 pub(crate) fn riscv_read_cycle_us(_systimer_base: u32, _ticks_per_us: u32) -> u64 {
     0
 }
 
 /// Validates 4-byte alignment and membership in a chip's MAC/TSF/clock MMIO windows.
 #[inline]
+#[must_use]
 pub(crate) const fn is_valid_chip_mmio_addr(
     addr: u32,
     mac_start: u32,
@@ -217,6 +233,7 @@ pub(crate) const fn is_valid_chip_mmio_addr(
 // DEVIATION R8-8: Gate host/test-only MockWifiMmioBus MMIO allowlist helper to match MockWifiMmioBus. Approved by Jose Molina on 2026-12-14.
 #[cfg(any(test, not(target_os = "none")))]
 #[inline]
+#[must_use]
 pub(crate) fn is_valid_any_chip_mmio_read_addr(addr: u32) -> bool {
     Esp32Chip::is_valid_mmio_read_addr(addr)
         || Esp32S2Chip::is_valid_mmio_read_addr(addr)
@@ -232,6 +249,7 @@ pub(crate) fn is_valid_any_chip_mmio_read_addr(addr: u32) -> bool {
 // DEVIATION R8-8: Gate host/test-only MockWifiMmioBus MMIO allowlist helper to match MockWifiMmioBus. Approved by Jose Molina on 2026-12-14.
 #[cfg(any(test, not(target_os = "none")))]
 #[inline]
+#[must_use]
 pub(crate) fn is_valid_any_chip_mmio_write_addr(addr: u32) -> bool {
     Esp32Chip::is_valid_mmio_write_addr(addr)
         || Esp32S2Chip::is_valid_mmio_write_addr(addr)
@@ -436,19 +454,23 @@ pub trait ChipLmacHal: private::Sealed + Copy + Send + Sync + 'static {
     fn memory_fence();
 
     /// Returns `true` if `addr` is a 4-byte aligned readable MMIO register for this chip.
+    #[must_use]
     fn is_valid_mmio_read_addr(addr: u32) -> bool;
 
     /// Returns `true` if `addr` is a 4-byte aligned writable MMIO register for this chip.
+    #[must_use]
     fn is_valid_mmio_write_addr(addr: u32) -> bool;
 
     /// Returns `true` if `addr` is 4-byte aligned and inside [`Self::DMA_DRAM_RANGE`].
     #[inline]
+    #[must_use]
     fn is_valid_dma_addr(addr: u32) -> bool {
         (addr & 0x3) == 0 && Self::DMA_DRAM_RANGE.contains(&(addr as usize))
     }
 
     /// Returns `true` if this silicon target uses the ESP32 classic LMAC register layout.
     #[inline]
+    #[must_use]
     fn is_esp32_classic() -> bool {
         Self::CHIP_NAME.as_bytes() == b"esp32"
     }

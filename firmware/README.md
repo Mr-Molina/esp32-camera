@@ -1,84 +1,76 @@
 # ESP32-WROVER 2nd-Stage Bootloader Provenance
 
-This directory holds the 2nd-stage bootloader binary required for flashing and operating the ESP32-WROVER camera firmware.
+This directory no longer stores a pre-compiled bootloader binary. The repository builds the 2nd-stage bootloader from pure-Rust source in `crates/esp32-cam-bootloader`.
 
-- **Target Binary:** `firmware/bootloader_v554_gpio16.bin` (flash offset `0x1000`)
-- **Base Toolchain:** ESP-IDF v5.5.4 (`components/bootloader_support`)
-- **Status:** **Committed & Verified** (`BUILD-03`, `26,256 bytes`, SHA-256 `ba5710973d625b420b3bb44178f807131e89c7901ce1b3074879e9f810c4744d`)
-
----
-
-## 1. Status & CI Verification (BUILD-03)
-
-The pre-compiled binary `firmware/bootloader_v554_gpio16.bin` is committed to the repository, tracked via `.gitignore`, and verified unconditionally in CI.
-
-- `.gitignore` includes an explicit exception rule:
-  ```gitignore
-  *.bin
-  !firmware/bootloader_v554_gpio16.bin
-  ```
-- The binary is verified unconditionally in CI (`python3 scripts/verify_cold_boot_invariants.py`) and packaged during firmware image generation (`espflash save-image`).
+- **Source Crate:** `crates/esp32-cam-bootloader`
+- **Build Command:** `cargo xtask build-bootloader`
+- **Build Output:** `target/xtensa-esp32-none-elf/release/esp32-cam-bootloader.bin` (flash offset `0x1000`)
+- **Size Limit:** `2,048` to `28,672` bytes (`0x7000` bytes maximum, checked by `crates/xtask/src/verify_invariants.rs`)
+- **Tracking Policy:** No `.bin` file is committed here. `.gitignore` ignores `*.bin` with no exception, and `cargo xtask verify-pure-rust` rejects committed binary bootloaders without `--allow-phase1`.
 
 ---
 
-## 2. Bootloader Provenance & Technical Specification
+## 1. GPIO 16 PSRAM-CS Cold-Boot Specification
 
-### The GPIO16 PSRAM-CS Cold-Boot Hazard
-On the ESP32-WROVER module, **GPIO16** is connected directly to the Chip Select (`/CS`) pin of the integrated SPI PSRAM (AP_3216 / ESP-PSRAM32).
+On `ESP32-WROVER` modules, **GPIO 16** connects directly to the Chip Select (`/CS`) pin of the integrated SPI PSRAM. If GPIO 16 floats or drives low during early boot, PSRAM can contend with the shared SPI flash bus and cause boot loops.
 
-During cold power-on, the GPIO16 pin floats or idles low before the application firmware initializes GPIO matrices and PSRAM drivers. A floating or low `/CS` asserts the PSRAM chip, causing it to respond to and drive data onto the shared SPI flash bus lines during early 2nd-stage bootloader reads. This bus contention results in flash read corruption, watchdog timeouts, and unrecoverable boot loops.
+### Register Sequence in `crates/esp32-cam-bootloader/src/gpio16.rs`
 
-### Register Configuration in `bootloader_before_init`
-To eliminate this hardware hazard, the 2nd-stage bootloader is compiled from ESP-IDF v5.5.4 with a hardware patch placed in `bootloader_before_init()` (executed before general bootloader subsystem initialization):
+`init_gpio16_psram_cs()` first reads `EFUSE_BLK0_RDATA3_REG` (`0x3FF5_A00C`) to decode the 4-bit chip package version (`pkg_ver`). It drives GPIO 16 only on `pkg_ver` `0` (D0WDQ6), `1` (D0WDQ5), or `7` (D0WDR2-V3) so embedded-flash packages remain untouched.
 
-1. **`IO_MUX_GPIO16_REG` (`0x3FF4_904C`)**:
-   Configured with value **`0x2B00`**:
-   - `MCU_SEL = 1` (selects standard GPIO function rather than peripheral routing)
-   - `FUN_PU = 1` (bit 8, enables internal pull-up resistor)
-2. **Complementary MMIO Registers**:
-   - `RTC_CNTL_HOLD_FORCE_REG` (`0x3FF4_80C8`): Clears pad hold forces.
-   - `RTC_IO_DIG_PAD_HOLD_REG` (`0x3FF4_8474`): Disables digital pad hold gating.
-   - `GPIO_OUT_W1TS_REG` (`0x3FF4_4008`): Writes bit `1 << 16` high to drive GPIO16 output high immediately.
-   - `GPIO_FUNC16_OUT_SEL_CFG_REG` (`0x3FF4_4570`): Connects GPIO output signal index `0x100` (simple output).
-   - `GPIO_ENABLE_W1TS_REG` (`0x3FF4_4024`): Enables output driver for GPIO16 (`1 << 16`).
+When GPIO 16 is PSRAM CS#, `drive_gpio16_psram_cs()` executes these writes in order to prevent active-low glitches:
 
-Driving GPIO16 HIGH at the earliest stage of 2nd-stage boot ensures the PSRAM remains deselected in standby mode throughout bootloader execution.
+1. **`GPIO_OUT_W1TS_REG` (`0x3FF4_4008`)**: writes `GPIO16_BIT` (`1 << 16`) to pre-latch output high.
+2. **`GPIO_FUNC16_OUT_SEL_CFG_REG` (`0x3FF4_4570`)**: writes `GPIO16_SIMPLE_OUT_SIG` (`0x0000_0100`) to select simple GPIO output.
+3. **`IO_MUX_GPIO16_REG` (`0x3FF4_904C`)**: writes `GPIO16_PULLUP_CFG` (`0x0000_2B00`: `FUN_PU` + `FUN_IE` + `DRV=2` + `MCU_SEL=2`).
+4. **`GPIO_ENABLE_W1TS_REG` (`0x3FF4_4024`)**: writes `GPIO16_BIT` (`1 << 16`) to enable the GPIO 16 output driver.
+5. **`RTC_IO_DIG_PAD_HOLD_REG` (`0x3FF4_8474`)**: clears only `GPIO16_DIG_PAD_HOLD_BIT` (`1 << 9`) to release any deep-sleep digital pad hold.
+
+> **Note:** GPIO 16 is not an RTC pad, so it has no bit in `RTC_CNTL_HOLD_FORCE_REG` (`0x3FF4_80C8`). `crates/esp32-cam-bootloader/src/gpio16.rs` and `esp32-cam-bootloader.bin` do not reference or write `RTC_CNTL_HOLD_FORCE_REG`.
 
 ---
 
-## 3. Verification Commands
+## 2. Build & Verification Commands
 
-### SHA-256 Checksum Verification
-Once `bootloader_v554_gpio16.bin` is placed in this directory, verify its SHA-256 hash:
+### Build the Pure-Rust Bootloader
+
+```bash
+cargo xtask build-bootloader
+```
+
+### SHA-256 Inspection
 
 ```bash
 # Linux / macOS
-sha256sum firmware/bootloader_v554_gpio16.bin
+sha256sum target/xtensa-esp32-none-elf/release/esp32-cam-bootloader.bin
 ```
 
 ```powershell
 # Windows PowerShell
-Get-FileHash -Path firmware\bootloader_v554_gpio16.bin -Algorithm SHA256
+Get-FileHash -Path target\xtensa-esp32-none-elf\release\esp32-cam-bootloader.bin -Algorithm SHA256
 ```
 
 ### Static Invariant Verification Gate
-Run the repository verification suite from the project root:
+
+Run the pure-Rust verifier from the repository root:
 
 ```bash
-python scripts/verify_cold_boot_invariants.py
+cargo xtask verify-invariants
 ```
 
-The script automatically validates:
-1. Bootloader image header (magic byte `0xE9` at offset 0, size >= 16,384 bytes).
+In development environments without a built bootloader binary, pass `--allow-missing-bootloader`.
+
+`verify_bootloader_bin()` in `crates/xtask/src/verify_invariants.rs` checks:
+
+1. Header magic byte `0xE9` at offset `0` and size within `2,048..=28,672` bytes (`0x7000`).
 2. Literal `IO_MUX_GPIO16_REG` address `0x3FF4904C` (`\x4c\x90\xf4\x3f`).
-3. GPIO16 pull-up constant `0x2B00` (`\x00\x2b\x00\x00`) or Xtensa opcode equivalents (`movi.n+slli`).
-4. Register address literals for `RTC_CNTL_HOLD_FORCE_REG` (`0x3FF480C8`), `RTC_IO_DIG_PAD_HOLD_REG` (`0x3FF48474`), `GPIO_OUT_W1TS_REG` (`0x3FF44008`), `GPIO_FUNC16_OUT_SEL_CFG_REG` (`0x3FF44570`), and `GPIO_ENABLE_W1TS_REG` (`0x3FF44024`).
+3. GPIO 16 pull-up constant `0x2B00` (`\x00\x2b\x00\x00`) or Xtensa opcode equivalents.
+4. Literal register addresses for `RTC_IO_DIG_PAD_HOLD_REG` (`0x3FF48474`), `GPIO_OUT_W1TS_REG` (`0x3FF44008`), `GPIO_FUNC16_OUT_SEL_CFG_REG` (`0x3FF44570`), and `GPIO_ENABLE_W1TS_REG` (`0x3FF44024`).
 
-### Live Hardware Cold-Boot Verification
-When hardware is connected and running:
+### Live Hardware Status Verification
+
+When hardware is running and the operator authorizes a network check:
 
 ```bash
-python scripts/verify_cold_boot_invariants.py --live-status-url http://<camera-ip>/status
+cargo xtask verify-invariants --live-status-url http://<camera-ip>/status
 ```
-
-Asserts that `/status` responds with HTTP 200, contains `reset_reason` (e.g. `POWERON_RESET`), reports `uptime_ms`, and shows normal boot operation from the active OTA slot.

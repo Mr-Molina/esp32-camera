@@ -307,6 +307,67 @@ pub(crate) fn with_mmio_rmw_lock<R, F: FnOnce() -> R>(f: F) -> R {
     f()
 }
 
+/// Non-blocking RAII guard for [`MMIO_RMW_LOCK`] used by hard ISRs.
+///
+/// Unlike [`MmioRmwGuard`], this guard performs a single `compare_exchange`,
+/// never spins, never calls `park_current_core_in_iram()`, and never raises
+/// Xtensa `PS.INTLEVEL` to 15.
+struct IsrMmioRmwGuard;
+
+impl IsrMmioRmwGuard {
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    #[inline]
+    fn try_acquire() -> Option<Self> {
+        if MMIO_RMW_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
+        #[cfg(target_arch = "xtensa")]
+        {
+            // JUSTIFICATION: ESP32 ECO 3.10 requires draining prior bus
+            // transactions via `memw` before MMIO register reads.
+            // SAFETY: `memw` orders memory operations with no memory operands.
+            unsafe {
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+            }
+        }
+        Some(Self)
+    }
+}
+
+impl Drop for IsrMmioRmwGuard {
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "xtensa")]
+        {
+            // JUSTIFICATION: Drain all MMIO writes before releasing the
+            // cross-core spinlock.
+            // SAFETY: `memw` orders memory operations with no memory operands.
+            unsafe {
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+            }
+        }
+        MMIO_RMW_LOCK.store(false, Ordering::Release);
+    }
+}
+
+/// Attempts to run `f` under [`MMIO_RMW_LOCK`] without blocking.
+///
+/// Returns `None` immediately when [`MMIO_RMW_LOCK`] is already held, avoiding
+/// cross-core spinning, `park_current_core_in_iram()`, and prolonged `rsil 15`
+/// masking inside hard ISRs. Callers must defer the guarded work (for example,
+/// latching `WifiIrqNotify::latch_rx_reload_deferred`) when `None` is returned.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+#[inline]
+#[must_use]
+pub(crate) fn try_with_mmio_rmw_lock_isr<R, F: FnOnce() -> R>(f: F) -> Option<R> {
+    let _guard = IsrMmioRmwGuard::try_acquire()?;
+    Some(f())
+}
+
 /// ESP32 DPORT software interrupt 2 register (`DPORT_CPU_INTR_FROM_CPU_2_REG`),
 /// used to trigger the cross-core ECO 3.10 IRAM park ISR on the peer core.
 #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
@@ -2665,5 +2726,40 @@ mod tests {
         });
         assert_eq!(ok, Ok(()));
         assert_eq!(bw_slot.load(Ordering::SeqCst), WifiBandwidth::Ht20 as u8);
+    }
+
+    #[test]
+    fn test_try_with_mmio_rmw_lock_isr_nonblocking_and_skips_park() {
+        let _guard = lock_host_phy();
+        host_mock_reset_dport_stall_state();
+        host_mock_reset();
+        set_host_core_id(0);
+
+        assert!(!MMIO_RMW_LOCK.load(Ordering::Acquire));
+        let uncontended = try_with_mmio_rmw_lock_isr(|| {
+            assert!(MMIO_RMW_LOCK.load(Ordering::Acquire));
+            99u32
+        });
+        assert_eq!(uncontended, Some(99));
+        assert!(!MMIO_RMW_LOCK.load(Ordering::Acquire));
+
+        // Even with ECO 3.10 stall flags asserted, contended ISR lock attempts
+        // must return `None` immediately without parking or running the closure.
+        CORE_STALL_ISR_REGISTERED[0].store(true, Ordering::Release);
+        DPORT_STALL_REQUESTED.store(true, Ordering::Release);
+        let mut ran = false;
+        let contended = with_mmio_rmw_lock(|| {
+            try_with_mmio_rmw_lock_isr(|| {
+                ran = true;
+                1u32
+            })
+        });
+        assert_eq!(contended, None);
+        assert!(!ran);
+        assert!(!CORE_STALLED[0].load(Ordering::Acquire));
+        assert!(!MMIO_RMW_LOCK.load(Ordering::Acquire));
+
+        host_mock_reset_dport_stall_state();
+        host_mock_reset();
     }
 }

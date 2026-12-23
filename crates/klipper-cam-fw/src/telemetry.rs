@@ -135,6 +135,12 @@ pub struct FwStatsSnapshot {
     pub ampdu_subframes_tx: u32,
     pub ba_acks_rx: u32,
     pub ba_subframes_acked: u32,
+    pub ampdu_fail_no_ba: u32,
+    pub ampdu_fail_timeout: u32,
+    pub ampdu_fail_hw_err: u32,
+    pub ampdu_fail_drain: u32,
+    pub ampdu_fail_submit: u32,
+    pub wifi_rx_recycle_err: u32,
 }
 
 /// Lock-free firmware statistics counters and EWMA estimators.
@@ -170,6 +176,12 @@ pub struct FwStats {
     ampdu_subframes_tx: AtomicU32,
     ba_acks_rx: AtomicU32,
     ba_subframes_acked: AtomicU32,
+    ampdu_fail_no_ba: AtomicU32,
+    ampdu_fail_timeout: AtomicU32,
+    ampdu_fail_hw_err: AtomicU32,
+    ampdu_fail_drain: AtomicU32,
+    ampdu_fail_submit: AtomicU32,
+    wifi_rx_recycle_err: AtomicU32,
 }
 
 impl FwStats {
@@ -207,6 +219,12 @@ impl FwStats {
             ampdu_subframes_tx: AtomicU32::new(0),
             ba_acks_rx: AtomicU32::new(0),
             ba_subframes_acked: AtomicU32::new(0),
+            ampdu_fail_no_ba: AtomicU32::new(0),
+            ampdu_fail_timeout: AtomicU32::new(0),
+            ampdu_fail_hw_err: AtomicU32::new(0),
+            ampdu_fail_drain: AtomicU32::new(0),
+            ampdu_fail_submit: AtomicU32::new(0),
+            wifi_rx_recycle_err: AtomicU32::new(0),
         }
     }
 
@@ -244,6 +262,12 @@ impl FwStats {
             ampdu_subframes_tx: self.ampdu_subframes_tx.load(Ordering::Relaxed),
             ba_acks_rx: self.ba_acks_rx.load(Ordering::Relaxed),
             ba_subframes_acked: self.ba_subframes_acked.load(Ordering::Relaxed),
+            ampdu_fail_no_ba: self.ampdu_fail_no_ba.load(Ordering::Relaxed),
+            ampdu_fail_timeout: self.ampdu_fail_timeout.load(Ordering::Relaxed),
+            ampdu_fail_hw_err: self.ampdu_fail_hw_err.load(Ordering::Relaxed),
+            ampdu_fail_drain: self.ampdu_fail_drain.load(Ordering::Relaxed),
+            ampdu_fail_submit: self.ampdu_fail_submit.load(Ordering::Relaxed),
+            wifi_rx_recycle_err: self.wifi_rx_recycle_err.load(Ordering::Relaxed),
         }
     }
 
@@ -407,6 +431,20 @@ impl FwStats {
     }
 
     #[inline]
+    pub fn update_ampdu_fail_buckets(&self, buckets: (u32, u32, u32, u32, u32)) {
+        self.ampdu_fail_no_ba.store(buckets.0, Ordering::Relaxed);
+        self.ampdu_fail_timeout.store(buckets.1, Ordering::Relaxed);
+        self.ampdu_fail_hw_err.store(buckets.2, Ordering::Relaxed);
+        self.ampdu_fail_drain.store(buckets.3, Ordering::Relaxed);
+        self.ampdu_fail_submit.store(buckets.4, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn update_wifi_rx_recycle_err(&self, count: u32) {
+        self.wifi_rx_recycle_err.store(count, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn record_roam_scan(&self) {
         self.roam_scans.fetch_add(1, Ordering::Relaxed);
     }
@@ -469,6 +507,12 @@ impl FwStatsSnapshot {
             ampdu_subframes_tx: 0,
             ba_acks_rx: 0,
             ba_subframes_acked: 0,
+            ampdu_fail_no_ba: 0,
+            ampdu_fail_timeout: 0,
+            ampdu_fail_hw_err: 0,
+            ampdu_fail_drain: 0,
+            ampdu_fail_submit: 0,
+            wifi_rx_recycle_err: 0,
         }
     }
 }
@@ -508,8 +552,15 @@ pub unsafe fn paint_stack_sentinel(base: *mut u8, len: usize) {
     }
 }
 
+/// Byte offset of the 4-byte `esp-hal 1.3.0` Core 1 stack guard word.
+pub const ESP_HAL_STACK_GUARD_OFFSET: usize = 60;
+/// Byte length of the `esp-hal 1.3.0` stack guard word (`[60..64]`).
+pub const ESP_HAL_STACK_GUARD_LEN: usize = 4;
+
 /// Measures stack high water mark (used bytes) from bottom up to first
-/// modified byte using volatile reads.
+/// modified byte using volatile reads, skipping the 4-byte `esp-hal 1.3.0`
+/// stack guard word at `[60..64]` so true stack depth at offset `>= 64` is
+/// reported while keeping stack-guard protection enabled (Invariant 69).
 ///
 /// # Safety
 /// Caller must ensure `base` is valid for reads of `len` bytes when non-null
@@ -526,11 +577,16 @@ pub unsafe fn paint_stack_sentinel(base: *mut u8, len: usize) {
 // 6. Panic Safety: Loop only performs non-panicking pointer arithmetic and
 //    volatile reads.
 pub unsafe fn measure_stack_hwm_volatile(base: *const u8, len: usize) -> u32 {
+    const GUARD_END: usize = ESP_HAL_STACK_GUARD_OFFSET + ESP_HAL_STACK_GUARD_LEN;
     if base.is_null() || len == 0 {
         return 0;
     }
     let mut unused = 0usize;
     while unused < len {
+        if len >= GUARD_END && unused == ESP_HAL_STACK_GUARD_OFFSET {
+            unused = GUARD_END;
+            continue;
+        }
         // JUSTIFICATION: Raw volatile read of stack canary sentinel byte.
         // SAFETY:
         // 1. Preconditions: `base` is non-null and valid for `len` bytes.
@@ -651,6 +707,8 @@ mod tests {
         stats.inc_i2s_stop_timeouts();
         stats.record_roam_scan();
         stats.record_roam_handoff();
+        stats.update_ampdu_fail_buckets((1, 2, 3, 4, 5));
+        stats.update_wifi_rx_recycle_err(6);
 
         let snap = stats.snapshot();
         assert_eq!(snap.c1_pushed, 1);
@@ -671,6 +729,12 @@ mod tests {
         assert_eq!(snap.i2s_stop_timeouts, 1);
         assert_eq!(snap.roam_scans, 1);
         assert_eq!(snap.roam_handoffs, 1);
+        assert_eq!(snap.ampdu_fail_no_ba, 1);
+        assert_eq!(snap.ampdu_fail_timeout, 2);
+        assert_eq!(snap.ampdu_fail_hw_err, 3);
+        assert_eq!(snap.ampdu_fail_drain, 4);
+        assert_eq!(snap.ampdu_fail_submit, 5);
+        assert_eq!(snap.wifi_rx_recycle_err, 6);
         assert_eq!(stats.roam_scans(), 1);
         assert_eq!(stats.roam_handoffs(), 1);
     }
@@ -777,6 +841,33 @@ mod tests {
         // 6. Panic Safety: Bounded scan cannot panic or unwind.
         let hwm_vol = unsafe { measure_stack_hwm_volatile(stack.as_ptr(), 128) };
         assert_eq!(hwm_vol, 118);
+    }
+
+    #[test]
+    fn test_measure_stack_hwm_skips_esp_hal_guard_at_60() {
+        let mut stack = [0xA5u8; 256];
+        stack[60..64].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        // JUSTIFICATION: Test verifies the 4-byte guard word at [60..64] is skipped.
+        // SAFETY:
+        // 1. Preconditions: `stack` is non-null and valid for 256 bytes.
+        // 2. Alignment: `u8` requires alignment 1.
+        // 3. Provenance & Lifetime: Local `stack` lives for test scope.
+        // 4. Aliasing: Raw pointer read creates zero references.
+        // 5. Volatile Semantics: `read_volatile` reads initialized stack bytes.
+        // 6. Panic Safety: Bounded scan cannot panic or unwind.
+        let hwm_guard_only = unsafe { measure_stack_hwm_volatile(stack.as_ptr(), 256) };
+        assert_eq!(hwm_guard_only, 0);
+        stack[192..256].fill(0x5A);
+        // JUSTIFICATION: Test verifies real usage above offset 64 is reported.
+        // SAFETY:
+        // 1. Preconditions: `stack` is non-null and valid for 256 bytes.
+        // 2. Alignment: `u8` requires alignment 1.
+        // 3. Provenance & Lifetime: Local `stack` lives for test scope.
+        // 4. Aliasing: Raw pointer read creates zero references.
+        // 5. Volatile Semantics: `read_volatile` reads initialized stack bytes.
+        // 6. Panic Safety: Bounded scan cannot panic or unwind.
+        let hwm_used = unsafe { measure_stack_hwm_volatile(stack.as_ptr(), 256) };
+        assert_eq!(hwm_used, 64);
     }
 
     #[test]

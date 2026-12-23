@@ -1,6 +1,6 @@
 # ESP32-WROVER 4MB Dual-OTA Partition Table (BUILD-25)
 # Starts at 0x11000 to reserve headroom for the 2nd-stage bootloader at 0x1000
-# (ESP-IDF v5.5.4 GPIO16 patched bootloader, ~26 KB), partition table binary
+# (pure-Rust esp32-cam-bootloader, <= 28 KB / 0x7000), partition table binary
 # at 0x8000, and alignment/guard space before NVS.
 #
 # Name,     Type, SubType,  Offset,   Size,     Flags

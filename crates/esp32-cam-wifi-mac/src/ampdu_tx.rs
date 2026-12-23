@@ -3,8 +3,9 @@
 /// A-MPDU delimiter signature byte (IEEE 802.11-2020 Clause 9.7.3).
 pub const AMPDU_DELIMITER_SIGNATURE: u8 = 0x4E;
 
-/// Maximum MPDU size supported in a TX BlockAck window slot.
-pub const TX_BA_MAX_MPDU: usize = 1600;
+/// Maximum MPDU size supported in a TX BlockAck window slot (`1600 - 8` B for
+/// the 4 B hardware A-MPDU delimiter and 4 B trailing FCS in `AmpduChainPool`).
+pub const TX_BA_MAX_MPDU: usize = 1592;
 
 /// Maximum A-MPDU burst payload length fitting in a single Classic ESP32
 /// `lldesc_t` DMA descriptor (`MAX_DMA_BUF_LEN - 4` FCS = `4092 - 4 = 4088` B).
@@ -16,8 +17,9 @@ pub const AMPDU_MAX_DMA_PAYLOAD: usize = crate::dma_ring::MAX_DMA_BUF_LEN - 4;
 /// hardware behaviors are confirmed on 172.22.1.55 / `libpp.a`:
 /// 1. Per-subframe FCS vs single trailing FCS when `TX_HTSIG1_AGGREGATION`
 ///    (`1 << 27` in `TX_HTSIG1_REG`, `0x3FF7_4260`) is asserted.
-/// 2. `TX_PLCP1_REG[11:0]` (`0x3FF7_4258`) aggregate PSDU length vs first
-///    subframe length during A-MPDU TX.
+/// 2. `TX_PLCP1_REG[11:0]` (`0x3FF7_4258`) verified to take `first_mpdu_len + 4`
+///    (matching `TX_HTSIG2_REG[15:0]`) while `TX_HTSIG1_REG[23:8]` carries total
+///    aggregate PSDU length on chained bursts.
 /// 3. Single-descriptor `0xFFC` (4092 B) vs chained `SOSF_BIT` scatter-gather
 ///    acceptance by Classic ESP32 Wi-Fi TX DMA.
 /// 4. Compressed `BlockAck` RX timing against `TX_PLCP0_WAIT_ACK`, `TX_DONE`,
@@ -40,6 +42,9 @@ pub const AMPDU_TX_HW_CERTIFIED: bool = false;
 /// (`0x3FFA_E000..=0x3FFF_FFFF`), because `TxBaSession` lives in PSRAM when
 /// `WifiController` is PSRAM-backed and cannot be DMA-chained directly.
 pub type AmpduTxSlot = crate::dma_ring::WifiTxSlot<{ crate::dma_ring::MAX_DMA_BUF_LEN }>;
+
+/// Multi-subframe internal-SRAM A-MPDU TX DMA descriptor pool.
+pub type AmpduChainPool<const N: usize = 8> = crate::dma_ring::AmpduChainPool<N>;
 
 /// Errors returned by [`TxBaSession`] and A-MPDU aggregation helpers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +156,6 @@ struct TxBaPendingFrame {
     occupied: bool,
     seq: u16,
     len: u16,
-    retries: u8,
     data: [u8; TX_BA_MAX_MPDU],
 }
 
@@ -161,7 +165,6 @@ impl TxBaPendingFrame {
             occupied: false,
             seq: 0,
             len: 0,
-            retries: 0,
             data: [0u8; TX_BA_MAX_MPDU],
         }
     }
@@ -229,7 +232,6 @@ impl<const WIN: usize> TxBaSession<WIN> {
                 core::ptr::addr_of_mut!((*slot_ptr).occupied).write(false);
                 core::ptr::addr_of_mut!((*slot_ptr).seq).write(0);
                 core::ptr::addr_of_mut!((*slot_ptr).len).write(0);
-                core::ptr::addr_of_mut!((*slot_ptr).retries).write(0);
                 core::ptr::write_bytes(
                     core::ptr::addr_of_mut!((*slot_ptr).data).cast::<u8>(),
                     0,
@@ -323,6 +325,12 @@ impl<const WIN: usize> TxBaSession<WIN> {
         self.tid
     }
 
+    /// Returns the dialog token of the active or pending `ADDBA Request`.
+    #[must_use]
+    pub const fn dialog_token(&self) -> u8 {
+        self.dialog_token
+    }
+
     /// Returns the current window start sequence number (`SSN`).
     #[must_use]
     pub const fn win_start(&self) -> u16 {
@@ -357,7 +365,6 @@ impl<const WIN: usize> TxBaSession<WIN> {
         slot.occupied = true;
         slot.seq = seq12;
         slot.len = mpdu.len() as u16;
-        slot.retries = 0;
         slot.data[..mpdu.len()].copy_from_slice(mpdu);
 
         let end_seq = (seq12.wrapping_add(1)) & 0x0FFF;
@@ -551,26 +558,40 @@ impl<const WIN: usize> TxBaSession<WIN> {
 
     /// Processes a received compressed `BlockAck` bitmap starting at `start_seq`.
     ///
-    /// Frames behind `start_seq` or acknowledged in `bitmap` are retired from
-    /// the window; remaining unacknowledged frames have their IEEE 802.11
-    /// `FC Retry` bit (`0x08` in byte 1) set for selective retransmission.
-    /// Returns the number of newly acknowledged frames.
+    /// Out-of-window future `start_seq` values beyond `next_seq` and stale
+    /// values whose 64-bit bitmap cannot overlap `[win_start, next_seq)` are
+    /// ignored without mutating slots or `win_start`. For an in-window
+    /// `start_seq`, frames behind `start_seq` or acknowledged in `bitmap` are
+    /// retired, and unacknowledged frames covered by the 64-bit bitmap have
+    /// their IEEE 802.11 `FC Retry` bit (`0x08` in byte 1) set for selective
+    /// retransmission. For a delayed overlapping `start_seq` behind
+    /// `win_start`, only explicit bitmap acknowledgements apply and `FC Retry`
+    /// is left unchanged. Returns the number of newly acknowledged frames.
     pub fn process_block_ack(&mut self, start_seq: u16, bitmap: u64) -> usize {
         let () = Self::ASSERT_VALID_WIN;
         if !self.active {
             return 0;
         }
         let start12 = start_seq & 0x0FFF;
+        let ssn_fwd = start12.wrapping_sub(self.win_start) & 0x0FFF;
+        let cur_span = self.next_seq.wrapping_sub(self.win_start) & 0x0FFF;
+        let ssn_in_active_window = ssn_fwd <= cur_span;
+        // Reject future out-of-window SSNs (cur_span + 1..=2047) and stale SSNs
+        // whose 64-bit bitmap cannot overlap [win_start, next_seq) (2048..=4032).
+        if !ssn_in_active_window && ssn_fwd < (4096 - 63) {
+            return 0;
+        }
         let mut acked = 0usize;
         for frame in &mut self.slots {
             if frame.occupied {
                 let diff = (frame.seq.wrapping_sub(start12)) & 0x0FFF;
-                if diff >= 2048 || (diff < 64 && ((bitmap >> diff) & 1) != 0) {
+                let retired_by_ssn = ssn_in_active_window && diff >= 2048;
+                let acked_by_bitmap = diff < 64 && ((bitmap >> diff) & 1) != 0;
+                if retired_by_ssn || acked_by_bitmap {
                     frame.occupied = false;
                     acked += 1;
-                } else {
+                } else if ssn_in_active_window && diff < 64 && frame.len >= 2 {
                     frame.data[1] |= 0x08;
-                    frame.retries = frame.retries.saturating_add(1);
                 }
             }
         }
@@ -584,6 +605,20 @@ impl<const WIN: usize> TxBaSession<WIN> {
             }
         }
         acked
+    }
+
+    /// Sets the IEEE 802.11 `FC Retry` bit (`0x08` in byte 1) on all
+    /// currently occupied unacknowledged subframes.
+    pub fn mark_pending_retry(&mut self) {
+        let () = Self::ASSERT_VALID_WIN;
+        if !self.active {
+            return;
+        }
+        for frame in &mut self.slots {
+            if frame.occupied && frame.len >= 2 {
+                frame.data[1] |= 0x08;
+            }
+        }
     }
 
     /// Copies the `index`-th unacknowledged MPDU (with `FC Retry = 1`) into `out`.
@@ -620,7 +655,34 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// Returns the number of unacknowledged frames remaining in the window.
     #[must_use]
     pub fn pending_count(&self) -> usize {
+        if !self.active {
+            return 0;
+        }
         self.slots.iter().filter(|s| s.occupied).count()
+    }
+
+    /// Copies up to `M` occupied subframe slices starting at `win_start` into `out`.
+    ///
+    /// Returns the number of populated slices.
+    #[must_use]
+    pub fn pending_slices_into<'a, const M: usize>(&'a self, out: &mut [&'a [u8]; M]) -> usize {
+        let () = Self::ASSERT_VALID_WIN;
+        if !self.active {
+            return 0;
+        }
+        let mut count = 0usize;
+        for step in 0..u16::from(self.win_size) {
+            if count >= M {
+                break;
+            }
+            let seq = (self.win_start.wrapping_add(step)) & 0x0FFF;
+            let frame = &self.slots[(seq as usize) % WIN];
+            if frame.occupied && frame.seq == seq {
+                out[count] = &frame.data[..frame.len as usize];
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Returns slices for the first two occupied subframes starting at `win_start`.
@@ -867,5 +929,170 @@ mod tests {
             session.build_ampdu_into_slot(&mut slot),
             Err(AmpduTxError::SessionInactive)
         );
+    }
+
+    #[test]
+    fn test_tx_ba_pending_slices_into_and_mark_pending_retry() {
+        let mut session = TxBaSession::<8>::new();
+        session.activate(0, 50, 8);
+        for seq in 50u16..55 {
+            let mpdu = make_qos_data_mpdu(seq, seq as u8);
+            session.queue_frame(seq, &mpdu).expect("queue");
+        }
+        {
+            let mut out: [&[u8]; 8] = [&[]; 8];
+            let cnt = session.pending_slices_into(&mut out);
+            assert_eq!(cnt, 5);
+            for (i, slice) in out[..cnt].iter().enumerate() {
+                assert_eq!(slice[1] & 0x08, 0);
+                assert_eq!(slice[24], (50 + i) as u8);
+            }
+        }
+        session.mark_pending_retry();
+        let mut out2: [&[u8]; 8] = [&[]; 8];
+        let cnt2 = session.pending_slices_into(&mut out2);
+        assert_eq!(cnt2, 5);
+        for slice in &out2[..cnt2] {
+            assert_eq!(slice[1] & 0x08, 0x08);
+        }
+    }
+
+    #[test]
+    fn test_process_block_ack_ignores_out_of_window_and_spoofed_start_seq() {
+        let mut session = TxBaSession::<8>::new();
+        session.activate(0, 50, 8);
+        for seq in 50u16..54 {
+            session
+                .queue_frame(seq, &make_qos_data_mpdu(seq, seq as u8))
+                .expect("queue");
+        }
+
+        // Future out-of-window SSNs (just past next_seq=54 up to +2047) and
+        // non-overlapping stale SSNs (+2048 up to 4096 - 64) must not retire
+        // pending frames, advance win_start, or set FC Retry.
+        for spoofed in [55u16, 150, 2000, 2097, 2098, 4082] {
+            assert_eq!(
+                session.process_block_ack(spoofed, 0),
+                0,
+                "spoofed start_seq={spoofed}"
+            );
+            assert_eq!(session.win_start(), 50);
+            assert_eq!(session.pending_count(), 4);
+            let mut out: [&[u8]; 8] = [&[]; 8];
+            let cnt = session.pending_slices_into(&mut out);
+            assert_eq!(cnt, 4);
+            for slice in &out[..cnt] {
+                assert_eq!(
+                    slice[1] & 0x08,
+                    0,
+                    "unexpected retry on start_seq={spoofed}"
+                );
+            }
+        }
+
+        // Exact cumulative advance (start_seq == next_seq == 54) still retires all.
+        assert_eq!(session.process_block_ack(54, 0), 4);
+        assert_eq!(session.win_start(), 54);
+        assert_eq!(session.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_process_block_ack_out_of_window_across_wraparound() {
+        let mut session = TxBaSession::<8>::new();
+        session.activate(0, 4094, 8);
+        for seq in [4094u16, 4095, 0, 1] {
+            session
+                .queue_frame(seq, &make_qos_data_mpdu(seq, seq as u8))
+                .expect("queue wrapped");
+        }
+
+        // Future past next_seq=2, half-ring ambiguity (4094 + 2048 = 2046), and
+        // non-overlapping stale behind win_start (4094 - 64 = 4030) are ignored.
+        for spoofed in [3u16, 1000, 2046, 4030] {
+            assert_eq!(
+                session.process_block_ack(spoofed, 0),
+                0,
+                "spoofed wrapped start_seq={spoofed}"
+            );
+            assert_eq!(session.win_start(), 4094);
+            assert_eq!(session.pending_count(), 4);
+        }
+
+        // Delayed overlapping BA strictly behind win_start does not set FC Retry.
+        assert_eq!(session.process_block_ack(4092, 0b0011), 0);
+        assert_eq!(session.win_start(), 4094);
+        let mut out: [&[u8]; 8] = [&[]; 8];
+        let cnt = session.pending_slices_into(&mut out);
+        assert_eq!(cnt, 4);
+        for slice in &out[..cnt] {
+            assert_eq!(slice[1] & 0x08, 0);
+        }
+
+        // Legitimate wrapped partial advance retires 4094, 4095, and 1; retries 0.
+        assert_eq!(session.process_block_ack(0, 0b10), 3);
+        assert_eq!(session.win_start(), 0);
+        assert_eq!(session.pending_count(), 1);
+        let mut buf = [0u8; 64];
+        let (seq, _) = session.next_retry_frame(0, &mut buf).expect("seq 0");
+        assert_eq!(seq, 0);
+        assert_eq!(buf[1] & 0x08, 0x08);
+    }
+
+    #[test]
+    fn test_process_block_ack_delayed_and_beyond_bitmap_leave_fc_retry_clear() {
+        let mut session = TxBaSession::<8>::new();
+        session.activate(0, 50, 8);
+        for seq in 50u16..54 {
+            session
+                .queue_frame(seq, &make_qos_data_mpdu(seq, seq as u8))
+                .expect("queue");
+        }
+
+        // Delayed BA covering earlier retired 48, 49 leaves 50..=53 untouched.
+        assert_eq!(session.process_block_ack(48, 0b0011), 0);
+        assert_eq!(session.win_start(), 50);
+        assert_eq!(session.pending_count(), 4);
+        {
+            let mut out: [&[u8]; 8] = [&[]; 8];
+            let cnt = session.pending_slices_into(&mut out);
+            for slice in &out[..cnt] {
+                assert_eq!(slice[1] & 0x08, 0);
+            }
+        }
+
+        // Delayed overlapping BA acknowledging seq 50 (bit 2) retires 50 without
+        // setting FC Retry on unacknowledged newer frames 51..=53.
+        assert_eq!(session.process_block_ack(48, 0b0100), 1);
+        assert_eq!(session.win_start(), 51);
+        assert_eq!(session.pending_count(), 3);
+        let mut out2: [&[u8]; 8] = [&[]; 8];
+        let cnt2 = session.pending_slices_into(&mut out2);
+        assert_eq!(cnt2, 3);
+        for slice in &out2[..cnt2] {
+            assert_eq!(slice[1] & 0x08, 0);
+        }
+
+        // Boundary overlap (win_start - 63) retires bit 63 without touching diff >= 64.
+        let mut wide = TxBaSession::<64>::new();
+        wide.activate(0, 63, 64);
+        wide.queue_frame(63, &make_qos_data_mpdu(63, 63))
+            .expect("queue 63");
+        wide.queue_frame(64, &make_qos_data_mpdu(64, 64))
+            .expect("queue 64");
+        assert_eq!(wide.process_block_ack(0, 1u64 << 63), 1);
+        assert_eq!(wide.win_start(), 64);
+        assert_eq!(wide.pending_count(), 1);
+        let mut buf = [0u8; 64];
+        let (seq, _) = wide.next_retry_frame(0, &mut buf).expect("seq 64");
+        assert_eq!(seq, 64);
+        assert_eq!(buf[1] & 0x08, 0);
+    }
+
+    #[test]
+    fn test_pending_count_guards_inactive_session() {
+        let mut session = TxBaSession::<8>::new();
+        session.slots[0].occupied = true;
+        assert!(!session.is_active());
+        assert_eq!(session.pending_count(), 0);
     }
 }

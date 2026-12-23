@@ -719,15 +719,17 @@ pub const TX_HTSIG1_FIXED: u32 = 0x0700_0000;
 pub const TX_HTSIG1_CBW40: u32 = 1 << 7;
 /// `TX_HTSIG1_REG` bit 27 (`1 << 27`): HT-SIG2 A-MPDU Aggregation bit (verified from `libpp.a::mac_tx_set_htsig`).
 pub const TX_HTSIG1_AGGREGATION: u32 = 1 << 27;
-/// `TX_HTSIG1_REG` bit 31: HT-SIG2 short guard interval.
+/// `TX_HTSIG1_REG` bit 31 (`1 << 31`): HT-SIG2 short guard interval.
 ///
-/// Provisional: derived from the 802.11n HT-SIG2 field order (short GI is
-/// HT-SIG2 bit 7, with HT-SIG2 bits 2:0 at register bits [26:24]) and not
-/// yet confirmed against the vendor `mac_tx_set_htsig` disassembly. Rejected
-/// by `LmacHal::submit_and_poll_tx` until confirmed on silicon.
+/// Verified against `libpp.a::mac_tx_set_htsig` (`rate_code > 0x17`, i.e.,
+/// `0x18..=0x1F` SGI rates, sets bit 7 of byte 3 shifted left 24 -> bit 31).
 pub const TX_HTSIG1_SHORT_GI: u32 = 0x8000_0000;
-/// Fixed `TX_HTSIG2_REG` bits above the PSDU length in [15:0].
+/// Fixed `TX_HTSIG2_REG` bits above the PSDU length in [15:0] (non-A-MPDU and
+/// single-subframe A-MPDU, `libpp.a::mac_tx_set_htsig`).
 pub const TX_HTSIG2_FIXED: u32 = 0x0005_0000;
+/// Chained multi-subframe A-MPDU `TX_HTSIG2_REG[19:16]` control bits (`0x9`,
+/// verified from `libpp.a::mac_tx_set_htsig` when `total_ampdu_len != first_psdu_len`).
+pub const TX_HTSIG2_AMPDU_CHAIN_CTRL: u32 = 0x0009_0000;
 /// TX duration register.
 pub const TX_DURATION_REG: u32 = 0x3FF7_4268;
 /// TX PMD parameter register.
@@ -1088,5 +1090,20 @@ mod tests {
         assert_eq!(tx_done_slot_mask(HwTxSlot::MgmtBeacon), 0x10);
         assert_eq!(tx_err_slot_mask(HwTxSlot::AcBe), 0x0004_0004);
         assert_eq!(TX_HTSIG1_AGGREGATION, 0x0800_0000);
+        assert_eq!(TX_HTSIG1_SHORT_GI, 0x8000_0000);
+        assert_eq!(TX_HTSIG2_FIXED, 0x0005_0000);
+        assert_eq!(TX_HTSIG2_AMPDU_CHAIN_CTRL, 0x0009_0000);
+    }
+
+    #[test]
+    fn test_edca_cw_min_is_power_of_two_minus_one() {
+        for slot in HwTxSlot::ALL {
+            let params = EdcaParams::for_slot(slot);
+            assert!(
+                params.cw_min.wrapping_add(1).is_power_of_two(),
+                "slot {slot:?} cw_min={} must be 2^k - 1 for `cw_min &= rnd` masking",
+                params.cw_min
+            );
+        }
     }
 }
