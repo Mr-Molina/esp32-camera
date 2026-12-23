@@ -2722,6 +2722,25 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         self.tx.get_ref().sta.hw_ccmp_tx()
     }
 
+    /// Enables or disables robust-rates mode from the next STA association on.
+    ///
+    /// See [`crate::sta_fsm::StaMacCore::set_robust_rates`]. Defaults to `false`.
+    pub fn set_robust_rates(&mut self, enabled: bool) {
+        self.tx.get_mut().sta.set_robust_rates(enabled);
+    }
+
+    /// Returns `true` when robust-rates mode is enabled.
+    #[must_use]
+    pub fn robust_rates(&self) -> bool {
+        self.tx.get_ref().sta.robust_rates()
+    }
+
+    /// Returns `true` when the latest STA association announced only robust rates.
+    #[must_use]
+    pub fn robust_rates_active(&self) -> bool {
+        self.tx.get_ref().sta.robust_rates_active()
+    }
+
     /// Enables or disables opt-in A-MPDU TX aggregation for STA data frames.
     ///
     /// Defaults to `false` until Classic ESP32 A-MPDU TX silicon behavior is

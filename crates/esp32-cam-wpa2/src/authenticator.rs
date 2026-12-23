@@ -114,7 +114,7 @@ impl HardwareTrng {
         let mut i = 0u32;
         while i < TRNG_PACE_ITERATIONS {
             core::hint::spin_loop();
-            core::hint::black_box(i);
+            let _ = core::hint::black_box(i);
             i += 1;
         }
     }

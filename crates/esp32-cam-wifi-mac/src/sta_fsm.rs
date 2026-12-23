@@ -16,6 +16,7 @@ use crate::frames_80211::build_addba_decline;
 use crate::frames_80211::build_addba_req;
 use crate::frames_80211::build_addba_resp;
 use crate::frames_80211::build_assoc_req_ht;
+use crate::frames_80211::build_assoc_req_robust;
 use crate::frames_80211::build_deauth;
 use crate::frames_80211::build_delba;
 use crate::frames_80211::build_null_data_keepalive;
@@ -605,6 +606,22 @@ const SCAN_SECOND_PROBE_MS: u64 = 55;
 const MGMT_RETRY_INTERVAL_MS: u64 = 250;
 const AUTH_TIMEOUT_MS: u64 = 2000;
 const ASSOC_TIMEOUT_MS: u64 = 2000;
+
+/// Listen interval announced in Association Requests, in beacon intervals.
+const ASSOC_LISTEN_INTERVAL: u16 = 10;
+
+/// `supported_rates_mask` bits of all rates up to 24 Mbps: 1, 2, 5.5, 11, 6,
+/// 12 and 24 Mbps (bits 0..=6), 9 and 18 Mbps (bits 10 and 11).
+const ROBUST_RATES_MASK: u16 = 0x0C7F;
+
+/// The part of [`ROBUST_RATES_MASK`] that the rate controller can use. Its
+/// ladder has no 9 and 18 Mbps.
+const ROBUST_LADDER_MASK: u16 = 0x007F;
+
+/// Association Response status codes that refuse the announced capabilities:
+/// 10 (capabilities), 18 (basic rates) and 27 (HT required).
+const ASSOC_STATUS_RATES_REFUSED: [u16; 3] = [10, 18, 27];
+
 const MGMT_HANDSHAKE_TIMEOUT_MS: u64 = 2000;
 const FOUR_WAY_TIMEOUT_MS: u64 = 5000;
 const KEEPALIVE_INTERVAL_MS: u64 = 30000;
@@ -718,6 +735,11 @@ pub struct StaMacCore {
     dup_cache: DupCache<32>,
     frag_reasm: FragReassembler<STA_FRAG_SLOTS>,
     protocol_mode: WifiProtocolMode,
+    robust_rates: bool,
+    /// The current association announced only robust rates.
+    robust_rates_active: bool,
+    /// An AP refused the robust rates, so later associations use all rates.
+    robust_rates_refused: bool,
     sae: Option<SaeState>,
     owe: Option<OweState>,
     sae_commit_cached: Option<SaeCommit>,
@@ -842,6 +864,9 @@ impl StaMacCore {
                 dup_cache: _,
                 frag_reasm: _,
                 protocol_mode: _,
+                robust_rates: _,
+                robust_rates_active: _,
+                robust_rates_refused: _,
                 sae: _,
                 owe: _,
                 sae_commit_cached: _,
@@ -970,6 +995,9 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).dup_cache).write(DupCache::new());
             FragReassembler::init_in_place(core::ptr::addr_of_mut!((*ptr).frag_reasm));
             core::ptr::addr_of_mut!((*ptr).protocol_mode).write(WifiProtocolMode::BGN);
+            core::ptr::addr_of_mut!((*ptr).robust_rates).write(false);
+            core::ptr::addr_of_mut!((*ptr).robust_rates_active).write(false);
+            core::ptr::addr_of_mut!((*ptr).robust_rates_refused).write(false);
             core::ptr::addr_of_mut!((*ptr).sae).write(None);
             core::ptr::addr_of_mut!((*ptr).owe).write(None);
             core::ptr::addr_of_mut!((*ptr).sae_commit_cached).write(None);
@@ -1083,6 +1111,9 @@ impl StaMacCore {
             dup_cache: DupCache::new(),
             frag_reasm: FragReassembler::new(),
             protocol_mode: WifiProtocolMode::BGN,
+            robust_rates: false,
+            robust_rates_active: false,
+            robust_rates_refused: false,
             sae: None,
             owe: None,
             sae_commit_cached: None,
@@ -1207,6 +1238,8 @@ impl StaMacCore {
         self.dup_cache.clear();
         self.frag_reasm.on_rekey();
         self.protocol_mode = WifiProtocolMode::BGN;
+        self.robust_rates_active = false;
+        self.robust_rates_refused = false;
         #[cfg(feature = "enterprise-eap")]
         {
             self.eap_authenticated = false;
@@ -1223,6 +1256,75 @@ impl StaMacCore {
     #[must_use]
     pub const fn protocol_mode(&self) -> WifiProtocolMode {
         self.protocol_mode
+    }
+
+    /// Enables or disables robust-rates mode from the next association on.
+    /// Defaults to `false`. A reset keeps the setting.
+    ///
+    /// When enabled, the station announces no rate above 24 Mbps and no HT, and
+    /// data TX stays at or below 24 Mbps. The AP then cannot use the fast rates
+    /// that need a clean channel. This suits devices that exchange little data
+    /// over a busy channel.
+    ///
+    /// The mode gives way when it would prevent a link: an AP without a usable
+    /// rate up to 24 Mbps gets all rates, and so does each later association
+    /// after an AP refused the request because of its rates or the missing HT.
+    /// A new call of this function starts over.
+    pub fn set_robust_rates(&mut self, enabled: bool) {
+        self.robust_rates = enabled;
+        self.robust_rates_refused = false;
+    }
+
+    /// Returns `true` when robust-rates mode is enabled.
+    #[must_use]
+    pub const fn robust_rates(&self) -> bool {
+        self.robust_rates
+    }
+
+    /// Returns `true` when the latest association announced only robust rates.
+    #[must_use]
+    pub const fn robust_rates_active(&self) -> bool {
+        self.robust_rates_active
+    }
+
+    /// Returns `true` when this station uses HT with `cand`.
+    fn uses_ht(&self, cand: &ScanCandidate) -> bool {
+        cand.ht_capable
+            && !self.robust_rates_active
+            && self.protocol_mode.contains(WifiProtocolMode::N)
+    }
+
+    /// Builds the Association Request for `cand` in `tx_buf` and returns its length.
+    fn build_assoc_req_for(&mut self, cand: &ScanCandidate) -> Result<usize, FrameError> {
+        let seq = self.next_seq();
+        self.robust_rates_active = self.robust_rates
+            && !self.robust_rates_refused
+            && (cand.supported_rates_mask == 0
+                || cand.supported_rates_mask & ROBUST_LADDER_MASK != 0);
+        let include_ht = self.uses_ht(cand);
+        let ssid = self.config.ssid_bytes();
+        let rsn_ie = &self.assoc_ie[..self.assoc_ie_len];
+        if self.robust_rates_active {
+            return build_assoc_req_robust(
+                &mut self.tx_buf,
+                cand.bssid,
+                self.sta_mac,
+                ssid,
+                rsn_ie,
+                seq,
+                ASSOC_LISTEN_INTERVAL,
+            );
+        }
+        build_assoc_req_ht(
+            &mut self.tx_buf,
+            cand.bssid,
+            self.sta_mac,
+            ssid,
+            rsn_ie,
+            seq,
+            ASSOC_LISTEN_INTERVAL,
+            include_ht,
+        )
     }
 
     /// Returns `(data_tx_primary_ok, data_tx_fallback_ok)` counters.
@@ -1437,13 +1539,23 @@ impl StaMacCore {
         self.early_scan_exit = enabled;
     }
 
-    /// Returns the AP's supported rates bitmask for the selected candidate, or
+    /// Returns the bitmask of the rates usable with the selected candidate, or
     /// `0` if no candidate is selected.
+    ///
+    /// This is the AP's supported rates bitmask, without the rates above
+    /// 24 Mbps when the association uses robust rates
+    /// ([`Self::robust_rates_active`]).
     #[must_use]
     pub fn selected_supported_rates_mask(&self) -> u16 {
-        self.selected_candidate
-            .as_ref()
-            .map_or(0, |c| c.supported_rates_mask)
+        let Some(cand) = self.selected_candidate.as_ref() else {
+            return 0;
+        };
+        match cand.supported_rates_mask {
+            mask if !self.robust_rates_active => mask,
+            // The AP's rates are unknown.
+            0 => ROBUST_RATES_MASK,
+            mask => mask & ROBUST_RATES_MASK,
+        }
     }
 
     /// Returns the active data rate clamped to the selected AP's supported rates.
@@ -1884,17 +1996,7 @@ impl StaMacCore {
                     self.handle_disconnection(now_ms, sink)?;
                 } else if now_ms.saturating_sub(self.last_mgmt_tx_ms) >= MGMT_RETRY_INTERVAL_MS {
                     if let Some(cand) = self.selected_candidate {
-                        let seq = self.next_seq();
-                        let len = build_assoc_req_ht(
-                            &mut self.tx_buf,
-                            cand.bssid,
-                            self.sta_mac,
-                            self.config.ssid_bytes(),
-                            &self.assoc_ie[..self.assoc_ie_len],
-                            seq,
-                            10,
-                            cand.ht_capable && self.protocol_mode.contains(WifiProtocolMode::N),
-                        )?;
+                        let len = self.build_assoc_req_for(&cand)?;
                         if sink
                             .send_mpdu(
                                 &self.tx_buf[..len],
@@ -3465,18 +3567,7 @@ impl StaMacCore {
                             if self.state == StaState::AuthWait {
                                 let (auth_seq_num, status) = parse_auth_resp(raw_mpdu)?;
                                 if auth_seq_num == 2 && status == 0 {
-                                    let seq = self.next_seq();
-                                    let len = match build_assoc_req_ht(
-                                        &mut self.tx_buf,
-                                        cand.bssid,
-                                        self.sta_mac,
-                                        self.config.ssid_bytes(),
-                                        &self.assoc_ie[..self.assoc_ie_len],
-                                        seq,
-                                        10,
-                                        cand.ht_capable
-                                            && self.protocol_mode.contains(WifiProtocolMode::N),
-                                    ) {
+                                    let len = match self.build_assoc_req_for(&cand) {
                                         Ok(l) => l,
                                         Err(e) => {
                                             // Secondary disconnect cleanup failure must not mask the primary frame build error.
@@ -3662,18 +3753,7 @@ impl StaMacCore {
                                     connect_res.map_err(StaError::Handshake)?;
                                 self.assoc_ie = assoc_ie;
                                 self.assoc_ie_len = assoc_ie_len;
-                                let seq = self.next_seq();
-                                let len = build_assoc_req_ht(
-                                    &mut self.tx_buf,
-                                    cand.bssid,
-                                    self.sta_mac,
-                                    self.config.ssid_bytes(),
-                                    &self.assoc_ie[..self.assoc_ie_len],
-                                    seq,
-                                    10,
-                                    cand.ht_capable
-                                        && self.protocol_mode.contains(WifiProtocolMode::N),
-                                )?;
+                                let len = self.build_assoc_req_for(&cand)?;
                                 sink.send_mpdu(
                                     &self.tx_buf[..len],
                                     self.rate_ctrl.mgmt_rate(),
@@ -3926,8 +4006,7 @@ impl StaMacCore {
                                     volatile_zeroize(&mut pmk);
                                 }
                                 self.aid = aid;
-                                let ht_enabled = cand.ht_capable
-                                    && self.protocol_mode.contains(WifiProtocolMode::N);
+                                let ht_enabled = self.uses_ht(&cand);
                                 self.rate_ctrl.set_ht_capable(ht_enabled, cand.ht_mcs_mask);
                                 // `build_assoc_req_ht` advertises HT20-only (`HT_CAPABILITIES_IE` bit 1 = 0)
                                 // and LMAC transmits CBW20 (`ht40_enabled == false`). Keep SGI off until
@@ -3982,6 +4061,11 @@ impl StaMacCore {
                                 self.state_entered_ms = now_ms;
                                 self.last_tx_or_rx_ms = now_ms;
                             } else {
+                                if self.robust_rates_active
+                                    && ASSOC_STATUS_RATES_REFUSED.contains(&status)
+                                {
+                                    self.robust_rates_refused = true;
+                                }
                                 self.handle_disconnection(now_ms, sink)?;
                             }
                         }
@@ -7725,6 +7809,244 @@ mod tests {
             u16::from_le_bytes([sink.last_buf[27], sink.last_buf[28]]),
             0
         );
+    }
+
+    /// Captures the last transmitted MPDU for the robust-rates tests.
+    struct LastFrameSink {
+        len: usize,
+        buf: [u8; 256],
+    }
+
+    impl StaTxSink for LastFrameSink {
+        fn send_mpdu(
+            &mut self,
+            mpdu: &[u8],
+            _rate: WifiPhyRate,
+            _wait_ack: bool,
+            _now_ms: u64,
+        ) -> Result<(), StaError> {
+            let n = mpdu.len().min(self.buf.len());
+            self.buf[..n].copy_from_slice(&mpdu[..n]);
+            self.len = n;
+            Ok(())
+        }
+        fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+            Ok(())
+        }
+        fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+            Ok(())
+        }
+        fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+            Ok(())
+        }
+        fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+            Ok(0x1234_5678)
+        }
+    }
+
+    /// Returns the payload of the first element `tag` in an Association Request.
+    fn assoc_req_ie(frame: &[u8], tag: u8) -> Option<&[u8]> {
+        let mut pos = 28;
+        while pos + 2 <= frame.len() {
+            let end = pos + 2 + usize::from(frame[pos + 1]);
+            if frame[pos] == tag {
+                return frame.get(pos + 2..end);
+            }
+            pos = end;
+        }
+        None
+    }
+
+    fn ht_ap_candidate(bssid: [u8; 6]) -> ScanCandidate {
+        ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -45,
+            supported_rates_mask: 0x0FFF,
+            ht_capable: true,
+            ht_mcs_mask: 0xFF,
+            ..EMPTY_CANDIDATE
+        }
+    }
+
+    #[test]
+    fn robust_rates_are_off_by_default_and_survive_a_reset() {
+        let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert!(!fsm.robust_rates());
+        fsm.set_robust_rates(true);
+        fsm.reset_with_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x56]);
+        assert!(fsm.robust_rates());
+    }
+
+    #[test]
+    fn robust_rates_limit_both_association_request_paths() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut auth_resp = [0u8; 30];
+        auth_resp[0] = 0xB0;
+        auth_resp[4..10].copy_from_slice(&sta_mac);
+        auth_resp[10..16].copy_from_slice(&bssid);
+        auth_resp[16..22].copy_from_slice(&bssid);
+        auth_resp[26..28].copy_from_slice(&2u16.to_le_bytes());
+
+        for robust in [false, true] {
+            let mut fsm = StaMacCore::new(sta_mac);
+            fsm.set_robust_rates(robust);
+            fsm.selected_candidate = Some(ht_ap_candidate(bssid));
+            fsm.state = StaState::AuthWait;
+            let mut sink = LastFrameSink {
+                len: 0,
+                buf: [0u8; 256],
+            };
+            let ext_rates: &[u8] = if robust {
+                &[0x30]
+            } else {
+                &[0x30, 0x48, 0x60, 0x6C]
+            };
+
+            // First request, sent on the authentication response.
+            fsm.handle_rx_mpdu(&auth_resp, -45, 1_000, &mut sink, |_| {})
+                .expect("auth resp");
+            assert_eq!(fsm.state(), StaState::AssocWait);
+            let first = &sink.buf[..sink.len];
+            assert_eq!(first[0], 0x00);
+            assert_eq!(assoc_req_ie(first, 50), Some(ext_rates));
+            assert_eq!(assoc_req_ie(first, 45).is_some(), !robust);
+
+            // Repeated request, sent by the timer.
+            sink.len = 0;
+            fsm.poll_tick(1_000 + MGMT_RETRY_INTERVAL_MS, &mut sink)
+                .expect("assoc retry");
+            let again = &sink.buf[..sink.len];
+            assert_eq!(again[0], 0x00);
+            assert_eq!(assoc_req_ie(again, 50), Some(ext_rates));
+            assert_eq!(assoc_req_ie(again, 45).is_some(), !robust);
+        }
+    }
+
+    #[test]
+    fn robust_rates_limit_the_transmit_rate() {
+        let cand = ht_ap_candidate([0x02, 0x66, 0x77, 0x88, 0x99, 0xAA]);
+        let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        fsm.set_robust_rates(true);
+        let _ = try_association(&mut fsm, cand, 0, 100);
+        let mask = fsm.selected_supported_rates_mask();
+        // A long run without loss would climb to 54 Mbit/s without the limit.
+        for _ in 0..500 {
+            fsm.rate_ctrl.on_tx_success_with_probe(mask);
+        }
+        assert_eq!(fsm.current_data_rate(), WifiPhyRate::Rate24m);
+        // The first step down changes the rate on the air.
+        for _ in 0..RateController::FAILURE_STEP_DOWN_THRESHOLD {
+            fsm.rate_ctrl.on_tx_failure();
+        }
+        assert_eq!(fsm.current_data_rate(), WifiPhyRate::Rate12m);
+    }
+
+    /// Runs one association attempt up to the Association Response with `status`.
+    /// Returns `(number of extended rates, HT announced)` of the request.
+    fn try_association(
+        fsm: &mut StaMacCore,
+        cand: ScanCandidate,
+        status: u16,
+        now_ms: u64,
+    ) -> (usize, bool) {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut sink = LastFrameSink {
+            len: 0,
+            buf: [0u8; 256],
+        };
+        let mut rx = [0u8; 30];
+        rx[0] = 0xB0;
+        rx[4..10].copy_from_slice(&sta_mac);
+        rx[10..16].copy_from_slice(&cand.bssid);
+        rx[16..22].copy_from_slice(&cand.bssid);
+        rx[26..28].copy_from_slice(&2u16.to_le_bytes());
+        fsm.selected_candidate = Some(cand);
+        fsm.state = StaState::AuthWait;
+        fsm.handle_rx_mpdu(&rx, -45, now_ms, &mut sink, |_| {})
+            .expect("auth resp");
+        let request = &sink.buf[..sink.len];
+        let announced = (
+            assoc_req_ie(request, 50).expect("rates").len(),
+            assoc_req_ie(request, 45).is_some(),
+        );
+        rx[0] = 0x10;
+        rx[26..28].copy_from_slice(&status.to_le_bytes());
+        rx[28..30].copy_from_slice(&0xC005u16.to_le_bytes());
+        fsm.handle_rx_mpdu(&rx, -45, now_ms + 10, &mut sink, |_| {})
+            .expect("assoc resp");
+        announced
+    }
+
+    /// [`try_association`] results: 24 Mbps only without HT, or all rates with HT.
+    const SENT_ROBUST: (usize, bool) = (1, false);
+    const SENT_FULL: (usize, bool) = (4, true);
+
+    #[test]
+    fn robust_rates_give_way_when_the_ap_requires_faster_rates() {
+        let cand = ht_ap_candidate([0x02, 0x66, 0x77, 0x88, 0x99, 0xAA]);
+        // 10: capabilities, 18: basic rates, 27: HT required.
+        for status in [10, 18, 27] {
+            let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+            fsm.set_robust_rates(true);
+            assert_eq!(try_association(&mut fsm, cand, status, 1_000), SENT_ROBUST);
+            assert_eq!(fsm.state(), StaState::Disconnected);
+            assert_eq!(try_association(&mut fsm, cand, 0, 2_000), SENT_FULL);
+            assert!(!fsm.robust_rates_active());
+            assert!(fsm.current_data_rate().is_ht());
+            // Later joins keep the rates that this AP accepts.
+            assert_eq!(try_association(&mut fsm, cand, 0, 3_000), SENT_FULL);
+            // Setting the mode again starts over.
+            fsm.set_robust_rates(true);
+            assert_eq!(try_association(&mut fsm, cand, 0, 4_000), SENT_ROBUST);
+            assert!(fsm.robust_rates_active());
+        }
+
+        // 17: the AP is full. That says nothing about the rates.
+        let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        fsm.set_robust_rates(true);
+        let _ = try_association(&mut fsm, cand, 17, 1_000);
+        let again = try_association(&mut fsm, cand, 0, 2_000);
+        assert_eq!(again, SENT_ROBUST);
+    }
+
+    #[test]
+    fn robust_rates_need_a_usable_slow_rate() {
+        let mut cand = ht_ap_candidate([0x02, 0x66, 0x77, 0x88, 0x99, 0xAA]);
+        // Only 48 Mbit/s, and {9, 18, 36, 48, 54}: the rate ladder has no step
+        // at 9 or 18 Mbit/s.
+        for mask in [1 << 8, 0x0F80] {
+            let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+            fsm.set_robust_rates(true);
+            cand.supported_rates_mask = mask;
+            let sent = try_association(&mut fsm, cand, 0, 1_000);
+            assert_eq!(sent, SENT_FULL);
+            assert_eq!(fsm.selected_supported_rates_mask(), mask);
+        }
+        // No rate element seen: use the robust set, not the unlimited ladder.
+        // 802.11b only: keep the AP's rates.
+        for (mask, usable) in [(0, ROBUST_RATES_MASK), (0x000F, 0x000F)] {
+            let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+            fsm.set_robust_rates(true);
+            cand.supported_rates_mask = mask;
+            let _ = try_association(&mut fsm, cand, 0, 1_000);
+            assert_eq!(fsm.selected_supported_rates_mask(), usable);
+        }
+    }
+
+    #[test]
+    fn robust_rates_change_only_at_the_next_association() {
+        let cand = ht_ap_candidate([0x02, 0x66, 0x77, 0x88, 0x99, 0xAA]);
+        let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        fsm.set_robust_rates(true);
+        let _ = try_association(&mut fsm, cand, 0, 1_000);
+        fsm.set_robust_rates(false);
+        assert!(fsm.robust_rates_active());
+        assert_eq!(fsm.selected_supported_rates_mask(), ROBUST_RATES_MASK);
+        let _ = try_association(&mut fsm, cand, 0, 2_000);
+        assert!(!fsm.robust_rates_active());
+        assert_eq!(fsm.selected_supported_rates_mask(), 0x0FFF);
     }
 
     #[test]

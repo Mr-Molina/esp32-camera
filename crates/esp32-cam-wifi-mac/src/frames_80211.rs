@@ -898,6 +898,9 @@ pub fn parse_delba(mpdu: &[u8]) -> Result<(u8, bool, u16), FrameError> {
 /// Extended Supported Rates IE (Tag 50): 24, 36, 48, 54 Mbps.
 pub const EXT_SUPPORTED_RATES_IE: [u8; 6] = [0x32, 0x04, 0x30, 0x48, 0x60, 0x6C];
 
+/// Extended Supported Rates IE (Tag 50) for robust-rates mode: 24 Mbps only.
+const EXT_SUPPORTED_RATES_ROBUST_IE: [u8; 3] = [0x32, 0x01, 0x30];
+
 /// WMM Information Element (Tag 221, OUI `00:50:F2`, Type 2, Subtype 0, Version 1, QoS Info 0).
 const WMM_INFO_IE: [u8; 9] = [0xDD, 0x07, 0x00, 0x50, 0xF2, 0x02, 0x00, 0x01, 0x00];
 
@@ -1004,6 +1007,55 @@ pub fn build_assoc_req_ht(
     listen_interval: u16,
     include_ht: bool,
 ) -> Result<usize, FrameError> {
+    build_assoc_req_with_rates(
+        buf,
+        bssid,
+        sta_mac,
+        ssid,
+        rsn_ie,
+        seq,
+        listen_interval,
+        include_ht,
+        &EXT_SUPPORTED_RATES_IE,
+    )
+}
+
+/// Builds an 802.11 Association Request frame that announces no rate above
+/// 24 Mbps and no HT, so that the AP sends only robust legacy rates.
+pub(crate) fn build_assoc_req_robust(
+    buf: &mut [u8],
+    bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    ssid: &[u8],
+    rsn_ie: &[u8],
+    seq: u16,
+    listen_interval: u16,
+) -> Result<usize, FrameError> {
+    build_assoc_req_with_rates(
+        buf,
+        bssid,
+        sta_mac,
+        ssid,
+        rsn_ie,
+        seq,
+        listen_interval,
+        false,
+        &EXT_SUPPORTED_RATES_ROBUST_IE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_assoc_req_with_rates(
+    buf: &mut [u8],
+    bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    ssid: &[u8],
+    rsn_ie: &[u8],
+    seq: u16,
+    listen_interval: u16,
+    include_ht: bool,
+    ext_rates_ie: &[u8],
+) -> Result<usize, FrameError> {
     if ssid.len() > 32 {
         return Err(FrameError::InvalidPayload);
     }
@@ -1021,7 +1073,7 @@ pub fn build_assoc_req_ht(
             pos = end;
         }
     }
-    let rates_ie_len = 10usize + EXT_SUPPORTED_RATES_IE.len();
+    let rates_ie_len = 10usize + ext_rates_ie.len();
     let ht_ie_len = if include_ht {
         HT_CAPABILITIES_IE.len()
     } else {
@@ -1067,8 +1119,8 @@ pub fn build_assoc_req_ht(
 
     // Extended Supported Rates IE (Tag 50), ordered before RSN (Tag 48) as
     // in the 802.11 Association Request element order.
-    buf[pos..pos + EXT_SUPPORTED_RATES_IE.len()].copy_from_slice(&EXT_SUPPORTED_RATES_IE);
-    pos += EXT_SUPPORTED_RATES_IE.len();
+    buf[pos..pos + ext_rates_ie.len()].copy_from_slice(ext_rates_ie);
+    pos += ext_rates_ie.len();
 
     // RSN IE if present
     if !rsn_ie.is_empty() {

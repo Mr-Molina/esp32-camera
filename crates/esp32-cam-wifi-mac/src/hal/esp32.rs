@@ -141,7 +141,7 @@ impl ChipLmacHal for Esp32Chip {
                 let raw = unsafe { core::ptr::read_volatile(regs::MAC_TIMER_US_REG as *const u32) };
                 let prev = LAST_RAW_US.load(Ordering::Relaxed);
                 if raw < prev {
-                    WRAP_EPOCHS.fetch_add(1, Ordering::Relaxed);
+                    let _ = WRAP_EPOCHS.fetch_add(1, Ordering::Relaxed);
                 }
                 LAST_RAW_US.store(raw, Ordering::Relaxed);
                 (u64::from(WRAP_EPOCHS.load(Ordering::Relaxed)) << 32) | u64::from(raw)

@@ -866,10 +866,21 @@ impl RateController {
         if streak_ready || probe_ready {
             self.consecutive_success = 0;
             self.frames_since_rate_change = 0;
-            if self.current_index + 1 < RATE_LADDER.len() {
+            if self.current_index + 1 < RATE_LADDER.len() && self.can_climb(supported_mask) {
                 self.current_index += 1;
             }
         }
+    }
+
+    /// Returns `false` when the ladder has no usable rate above the current one.
+    /// A climb would then not change the rate on the air, and later steps down
+    /// would first have to undo it.
+    const fn can_climb(&self, supported_mask: u16) -> bool {
+        if self.ht_capable && self.ht_mcs_mask != 0 {
+            return true;
+        }
+        let ladder_mask = supported_mask & 0x03FF;
+        ladder_mask == 0 || (ladder_mask >> (self.current_index + 1)) != 0
     }
 
     /// Records a failed frame transmission (e.g. ACK timeout or excessive retries).
