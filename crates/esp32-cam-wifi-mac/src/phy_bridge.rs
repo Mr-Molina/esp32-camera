@@ -747,7 +747,7 @@ pub fn host_mock_set_phy_enabled(enabled: bool) {
 // Xtensa Hardware FFI & Guards (target_arch = "xtensa")
 // ============================================================================
 
-// JUSTIFICATION: Symbols provided by pinned `esp-wifi-sys-esp32` (`0.3.0`)
+// JUSTIFICATION: Symbols provided by pinned `esp-wifi-sys-esp32` (`0.4.0`)
 // `libphy.a` and `libcoexist.a` archives on ESP32 Xtensa targets; RF/PA
 // calibration registers are undocumented in public hardware manuals.
 // SAFETY: Signatures match ESP-IDF v5.x `libphy.a` / `libcoexist.a` Xtensa
@@ -757,7 +757,7 @@ pub fn host_mock_set_phy_enabled(enabled: bool) {
 // DEVIATION R8-8: Target-conditional extern FFI block selects ESP32 libphy symbols. Approved by Jose Molina on 2026-12-14.
 #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 extern "C" {
-    // Disassembly of `libphy.a` (`esp-wifi-sys-esp32 0.3.0`) and `wl_chm.o`
+    // Disassembly of `libphy.a` (`esp-wifi-sys-esp32 0.4.0`) and `wl_chm.o`
     // proves `phy_change_channel_nomac(a2, a3, a4, a5)` takes `(a2=freq_mhz: u16,
     // a3=1, a4=0, a5=sec_chan: i8)` (`0` for HT20, `2` for HT40+, `3` for HT40-)
     // and internally runs `chip_v7_set_chan_nomac` -> `chip_v7_set_chan_misc(chan)`.
@@ -772,7 +772,7 @@ extern "C" {
     fn coex_bt_high_prio();
 }
 
-// JUSTIFICATION: Symbols provided by pinned `esp-wifi-sys-esp32s3` (`0.3.0`)
+// JUSTIFICATION: Symbols provided by pinned `esp-wifi-sys-esp32s3` (`0.4.0`)
 // `libphy.a` on ESP32-S3 Xtensa targets; RF/PA calibration registers are
 // undocumented in public hardware manuals.
 // SAFETY: Signatures match ESP-IDF v5.x ESP32-S3 `libphy.a` Xtensa LX7

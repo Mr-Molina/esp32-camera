@@ -1,4 +1,4 @@
-//! Upstream `esp-wifi-sys-esp32s3` v0.3.0 C type, formatting, and FFI bindings.
+//! Upstream `esp-wifi-sys-esp32s3` v0.4.0 C type, formatting, and FFI bindings.
 
 #![allow(
     clippy::all,

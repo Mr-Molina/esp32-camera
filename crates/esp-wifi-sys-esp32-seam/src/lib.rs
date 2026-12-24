@@ -1,4 +1,4 @@
-//! Seam crate patching `esp-wifi-sys-esp32` v0.3.0 with pure-Rust RF/clock,
+//! Seam crate patching `esp-wifi-sys-esp32` v0.4.0 with pure-Rust RF/clock,
 //! regulatory, NVS, and `printf` shims from `esp32-cam-rf-clock` linking only
 //! `libphy`.
 
