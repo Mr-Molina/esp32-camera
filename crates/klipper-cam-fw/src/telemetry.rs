@@ -153,6 +153,8 @@ pub struct FwStatsSnapshot {
     pub ampdu_noba_le4: u32,
     pub ampdu_noba_gt4: u32,
     pub wifi_rx_recycle_err: u32,
+    pub wifi_rx_overflow: u32,
+    pub wifi_rx_reload_to: u32,
 }
 
 /// Read-only A-MPDU tuning, AP HT capability, and status-bucket snapshot.
@@ -223,6 +225,8 @@ pub struct FwStats {
     ampdu_noba_le4: AtomicU32,
     ampdu_noba_gt4: AtomicU32,
     wifi_rx_recycle_err: AtomicU32,
+    wifi_rx_overflow: AtomicU32,
+    wifi_rx_reload_to: AtomicU32,
 }
 
 impl FwStats {
@@ -278,6 +282,8 @@ impl FwStats {
             ampdu_noba_le4: AtomicU32::new(0),
             ampdu_noba_gt4: AtomicU32::new(0),
             wifi_rx_recycle_err: AtomicU32::new(0),
+            wifi_rx_overflow: AtomicU32::new(0),
+            wifi_rx_reload_to: AtomicU32::new(0),
         }
     }
 
@@ -333,6 +339,8 @@ impl FwStats {
             ampdu_noba_le4: self.ampdu_noba_le4.load(Ordering::Relaxed),
             ampdu_noba_gt4: self.ampdu_noba_gt4.load(Ordering::Relaxed),
             wifi_rx_recycle_err: self.wifi_rx_recycle_err.load(Ordering::Relaxed),
+            wifi_rx_overflow: self.wifi_rx_overflow.load(Ordering::Relaxed),
+            wifi_rx_reload_to: self.wifi_rx_reload_to.load(Ordering::Relaxed),
         }
     }
 
@@ -530,6 +538,13 @@ impl FwStats {
     }
 
     #[inline]
+    pub fn update_wifi_rx_irq_diags(&self, overflow: u32, reload_timeouts: u32) {
+        self.wifi_rx_overflow.store(overflow, Ordering::Relaxed);
+        self.wifi_rx_reload_to
+            .store(reload_timeouts, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn record_roam_scan(&self) {
         self.roam_scans.fetch_add(1, Ordering::Relaxed);
     }
@@ -610,6 +625,8 @@ impl FwStatsSnapshot {
             ampdu_noba_le4: 0,
             ampdu_noba_gt4: 0,
             wifi_rx_recycle_err: 0,
+            wifi_rx_overflow: 0,
+            wifi_rx_reload_to: 0,
         }
     }
 }
@@ -820,6 +837,7 @@ mod tests {
             noba_gt4: 13,
         });
         stats.update_wifi_rx_recycle_err(6);
+        stats.update_wifi_rx_irq_diags(14, 15);
 
         let snap = stats.snapshot();
         assert_eq!(snap.c1_pushed, 1);
@@ -858,6 +876,8 @@ mod tests {
         assert_eq!(snap.ampdu_noba_le4, 12);
         assert_eq!(snap.ampdu_noba_gt4, 13);
         assert_eq!(snap.wifi_rx_recycle_err, 6);
+        assert_eq!(snap.wifi_rx_overflow, 14);
+        assert_eq!(snap.wifi_rx_reload_to, 15);
         assert_eq!(stats.roam_scans(), 1);
         assert_eq!(stats.roam_handoffs(), 1);
     }

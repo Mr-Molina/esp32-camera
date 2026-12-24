@@ -645,9 +645,10 @@ impl<const N: usize> AmpduChainPool<N> {
     /// hardware delimiter or FCS) so `TX_PLCP1_REG[11:0]` and `TX_HTSIG2[15:0]`
     /// receive `first_mpdu_len + 4`. Rejects `empty_delims > 0x7F` and
     /// `total_ampdu_len > u16::MAX` with [`DmaRingError::BufferTooLarge`].
-    /// Note: default live tuning uses `empty_delims = 0`; `total_ampdu_len`
-    /// excludes `4 * empty_delims` padding bytes until hardware accounting for
-    /// non-zero `empty_delims` is verified on silicon.
+    /// Note: default live tuning uses `empty_delims = 0`; for `empty_delims > 0`,
+    /// intermediate subframes (`i + 1 < cnt`) add `4 * empty_delims` bytes to
+    /// `total_ampdu_len` while the final subframe excludes trailing empty
+    /// delimiters, matching `libpp.a::ppCalTxAMPDULength`.
     ///
     /// # Safety
     /// Caller must keep `self` pinned in internal DMA-capable SRAM until
@@ -717,7 +718,9 @@ impl<const N: usize> AmpduChainPool<N> {
             sub_lens[i] = sub_u16;
 
             let add_len = if i + 1 < cnt {
-                (sub_len + 3) & !3
+                ((sub_len + 3) & !3)
+                    .checked_add(4 * usize::from(empty_delims))
+                    .ok_or(DmaRingError::BufferTooLarge)?
             } else {
                 sub_len
             };
@@ -4059,7 +4062,9 @@ mod tests {
         assert_eq!(desc0_addr & 3, 0);
         assert_eq!(desc0_addr, pool.entries[0].desc.get() as usize as u32);
         assert_eq!(first_mpdu_len, 64);
-        assert_eq!(total_len, 8 * (4 + 64 + 4));
+        // Seven intermediate subframes add `2 * 4` empty-delimiter padding bytes each
+        // (`libpp.a::ppCalTxAMPDULength`); the final subframe excludes trailing empty delimiters.
+        assert_eq!(total_len, 7 * (4 + 64 + 4 + 2 * 4) + (4 + 64 + 4));
 
         for (i, frame) in frames.iter().enumerate() {
             // JUSTIFICATION: Host test inspects descriptors after preparation.
@@ -4208,6 +4213,38 @@ mod tests {
             let desc = unsafe { ptr::read_volatile(pool.entries[i].desc.get()) };
             assert_eq!(desc.ctrl & WifiTxDmaDesc::OWNER_HW_BIT, 0);
         }
+    }
+
+    #[test]
+    fn test_ampdu_chain_empty_delims_matches_libpp_length() {
+        let mut slot = core::mem::MaybeUninit::<AmpduChainPool<8>>::uninit();
+        let pool = AmpduChainPool::init_in_place(&mut slot);
+        let mut odd = [0x5Au8; 65];
+        odd[0] = 0x88;
+        odd[1] = 0x01;
+        let seq = 20u16 << 4;
+        odd[22..24].copy_from_slice(&seq.to_le_bytes());
+
+        let subframes = [odd.as_slice(), odd.as_slice(), odd.as_slice()];
+        // `libpp.a::ppCalTxAMPDULength`: intermediate subframes include
+        // `roundup4(f_len) + 4 * (empty_delims + 1)`; final subframe excludes
+        // `pad4(last) + 4 * empty_delims` via `ppEmptyDelimiterLength`.
+        // JUSTIFICATION: Host test verifies non-zero empty_delims total_ampdu_len formula.
+        // SAFETY: Host test pool stays pinned and idle until `mark_completed()`.
+        let (_desc0_addr, first_mpdu_len, total_len) =
+            unsafe { pool.tx_prepare_chain(&subframes, 17) }.expect("3-subframe delim17 chain");
+        assert_eq!(first_mpdu_len, 65);
+        assert_eq!(total_len, (76 + 17 * 4) + (76 + 17 * 4) + 73);
+        for i in 0..3 {
+            // JUSTIFICATION: Host test checks delimiter empty_delims field across all entries.
+            // SAFETY: Host test exclusively owns `pool` with no hardware DMA running.
+            let buf = unsafe { (*pool.entries[i].buffer.get()).as_slice() };
+            let delim = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            assert_eq!((delim >> 12) & 0x7F, 17);
+        }
+        // JUSTIFICATION: Host test simulates DMA completion on single-threaded pool.
+        // SAFETY: Host test confirms no hardware DMA owns `pool`.
+        unsafe { pool.mark_completed() };
     }
 
     #[test]

@@ -5192,8 +5192,10 @@ impl EfuseControl for RomEfuse {
             };
             let mut dig = [0u8; 32];
             Self::read_key_block_bytes(layout.key0_rdata_off + u32::from(key_idx) * 0x20, &mut dig);
-            slots[slot_idx].digest = dig;
-            slots[slot_idx].active = dig != [0u8; 32];
+            if let Some(slot) = slots.get_mut(slot_idx) {
+                slot.digest = dig;
+                slot.active = dig != [0u8; 32];
+            }
         }
         slots
     }
@@ -5224,22 +5226,33 @@ impl EfuseControl for RomEfuse {
         let family = crate::soc::ACTIVE_SOC.family;
         let layout = efuse_layout_for_soc(family);
         if matches!(family, crate::soc::SocFamily::Esp32) {
+            let Some(first_digest) = digests.first() else {
+                return Err(crate::efuse_ecc::EfuseError::InvalidInput);
+            };
             crate::soc::ensure(
                 digests.len() == 1,
                 crate::efuse_ecc::EfuseError::InvalidInput,
             )?;
-            self.burn_secure_boot_v1_key(&digests[0])
+            self.burn_secure_boot_v1_key(first_digest)
                 .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed)?;
             return Self::burn_esp32_single_word(0x1C, 7, 6, EFUSE_RD_ABS_DONE_1_BIT)
                 .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed);
         }
         if matches!(family, crate::soc::SocFamily::Esp32C2) {
+            let Some(first_digest) = digests.first() else {
+                return Err(crate::efuse_ecc::EfuseError::InvalidInput);
+            };
+            let Some(prefix) = first_digest.get(..16) else {
+                return Err(crate::efuse_ecc::EfuseError::InvalidInput);
+            };
             crate::soc::ensure(
                 digests.len() == 1,
                 crate::efuse_ecc::EfuseError::InvalidInput,
             )?;
             let mut blk2 = [0u8; 32];
-            blk2[16..32].copy_from_slice(&digests[0][..16]);
+            if let Some(dst) = blk2.get_mut(16..32) {
+                dst.copy_from_slice(prefix);
+            }
             Self::program_gen2_block(2, &blk2)
                 .map_err(|_| crate::efuse_ecc::EfuseError::ProgrammingFailed)?;
             return Self::program_gen2_blk0_word(

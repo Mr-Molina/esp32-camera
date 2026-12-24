@@ -1408,8 +1408,8 @@ mod tests {
         // Consumed halves are poisoned and re-armed with one packed word.
         assert!(ring.half(0).iter().all(|&b| b == DMA_POISON_BYTE));
         assert!(ring.half(1).iter().all(|&b| b == DMA_POISON_BYTE));
-        for d in 0..4 {
-            assert_eq!(ring.desc[d].flags(), rearmed_flags());
+        for desc in ring.desc.iter().take(4) {
+            assert_eq!(desc.flags(), rearmed_flags());
         }
         // Half 2 is untouched.
         assert_eq!(ring.half(2)[2], 0xA2);

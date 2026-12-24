@@ -4362,7 +4362,7 @@ static WIFI_AMPDU_CHAIN_POOL: Core0TakeCell<esp32_cam_wifi_mac::AmpduChainPool<8
 ///   with zero flash-cache misses during SPI flash ops.
 /// - Core 0 poll sites route through `poll_net_device` (`poll_with_isr_rx`
 ///   when `driver.is_isr_rx_owned()` is `true`).
-/// - `WIFI_ISR_RAW_RX_QUEUE` occupies `+13,000 B` for `IsrRawRxQueue<8>`.
+/// - `WIFI_ISR_RAW_RX_QUEUE` occupies `~19,500 B` for `IsrRawRxQueue<12>`.
 #[cfg(target_arch = "xtensa")]
 mod wifi_mac_isr_opt_in {
     use core::cell::UnsafeCell;
@@ -4375,8 +4375,8 @@ mod wifi_mac_isr_opt_in {
     use esp_hal::peripherals::Interrupt;
     use esp_hal::system::Cpu;
 
-    /// `IsrRawRxQueue<8>` (`7` usable MPDUs, `13,000 B` on 32-bit ESP32).
-    static WIFI_ISR_RAW_RX_QUEUE: IsrRawRxQueue<8> = IsrRawRxQueue::new();
+    /// `IsrRawRxQueue<12>` (`11` usable MPDUs, `~19,500 B` on 32-bit ESP32).
+    static WIFI_ISR_RAW_RX_QUEUE: IsrRawRxQueue<12> = IsrRawRxQueue::new();
 
     struct IsrActiveGuard(&'static AtomicBool);
 
@@ -4413,9 +4413,9 @@ mod wifi_mac_isr_opt_in {
         ctx: UnsafeCell::new(MaybeUninit::uninit()),
     };
 
-    /// Returns a shared reference to the static [`IsrRawRxQueue<8>`] drained by
+    /// Returns a shared reference to the static [`IsrRawRxQueue<12>`] drained by
     /// `Esp32StaWifiDriver::poll_with_isr_rx`.
-    pub fn raw_rx_queue() -> &'static IsrRawRxQueue<8> {
+    pub fn raw_rx_queue() -> &'static IsrRawRxQueue<12> {
         &WIFI_ISR_RAW_RX_QUEUE
     }
 
@@ -6102,6 +6102,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             });
             FW_STATS.update_wifi_rx_recycle_err(
                 esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_recycle_errors(),
+            );
+            FW_STATS.update_wifi_rx_irq_diags(
+                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.raw_rx_overflows(),
+                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_reload_timeouts(),
             );
             if net_device.ampdu_tx_enabled() {
                 let (ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked) = ampdu_diag;
@@ -8402,7 +8406,7 @@ fn main() -> ! {
     };
     feed_rtc_wdt();
     // JUSTIFICATION: Enable certified Core 0 `Interrupt::WIFI_MAC` RX drain into
-    // `WIFI_ISR_RAW_RX_QUEUE<8>` so RX frames are harvested during TX bursts.
+    // `WIFI_ISR_RAW_RX_QUEUE<12>` so RX frames are harvested during TX bursts.
     // SAFETY:
     // 1. Preconditions: `wifi_driver.init` succeeded on Core 0 before Core 1.
     // 2. Alignment: `WIFI_DMA_SLOT` and `WIFI_ISR_RAW_RX_QUEUE` are aligned.

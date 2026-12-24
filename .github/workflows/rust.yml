@@ -117,12 +117,16 @@ jobs:
             args: "-p esp32-cam-wifi-mac --lib -- controller:: lmac_mmio::"
           - name: wifi-mac (ap_fsm+dma)
             args: "-p esp32-cam-wifi-mac --lib -- ap_fsm:: dma_ring::"
-          - name: wifi-mac (frames+phy+irq)
-            args: "-p esp32-cam-wifi-mac --lib -- frames_80211:: phy_bridge:: irq::"
+          - name: wifi-mac (frames+phy)
+            args: "-p esp32-cam-wifi-mac --lib -- frames_80211:: phy_bridge::"
+          - name: wifi-mac (irq)
+            args: "-p esp32-cam-wifi-mac --lib -- irq::"
           - name: wifi-mac (other lib)
             args: "-p esp32-cam-wifi-mac --lib -- --skip sta_fsm:: --skip smoltcp_phy:: --skip controller:: --skip lmac_mmio:: --skip ap_fsm:: --skip dma_ring:: --skip frames_80211:: --skip phy_bridge:: --skip irq::"
-          - name: wifi-mac (integration)
-            args: "-p esp32-cam-wifi-mac --test '*'"
+          - name: wifi-mac (integ-a)
+            args: "-p esp32-cam-wifi-mac --test ap_sta_e2e --test auth_legacy_e2e --test ba_ampdu_frag_e2e --test eap_wps_mesh_e2e"
+          - name: wifi-mac (integ-b)
+            args: "-p esp32-cam-wifi-mac --test hw_ccmp_multi_vif --test rate_stability_sim --test roam_ps_e2e --test sta_e2e --test wpa3_pmf_e2e"
     # rust-toolchain.toml pins 1.99.1, which has no miri component, and that
     # pin overrides the nightly the step below installs. Select the pinned
     # dated nightly explicitly, as the xtensa job does for `esp`.
