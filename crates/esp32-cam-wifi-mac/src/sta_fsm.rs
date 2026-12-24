@@ -437,6 +437,10 @@ pub struct ScanCandidate {
     pub ht_capable: bool,
     /// AP-advertised 802.11n Rx MCS 0..=7 bitmask.
     pub ht_mcs_mask: u8,
+    /// Raw AP HT Capabilities Info field (Tag 45 bytes 0..=1 LE).
+    pub ht_cap_info: u16,
+    /// Raw AP A-MPDU Parameters byte (Tag 45 byte 2).
+    pub ht_ampdu_params: u8,
     /// Whether the AP advertised 20 MHz Short GI.
     pub ht_sgi_20: bool,
     /// Whether the AP advertised 40 MHz (HT40) support.
@@ -466,6 +470,8 @@ const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
     supported_rates_mask: 0,
     ht_capable: false,
     ht_mcs_mask: 0,
+    ht_cap_info: 0,
+    ht_ampdu_params: 0,
     ht_sgi_20: false,
     ht_40mhz: false,
     ht_sgi_40: false,
@@ -1303,6 +1309,15 @@ impl StaMacCore {
     #[must_use]
     pub const fn robust_rates_active(&self) -> bool {
         self.robust_rates_active
+    }
+
+    /// Returns `(ht_cap_info, ht_ampdu_params)` advertised by the selected AP.
+    #[must_use]
+    pub const fn selected_ht_params(&self) -> (u16, u8) {
+        match self.selected_candidate {
+            Some(cand) => (cand.ht_cap_info, cand.ht_ampdu_params),
+            None => (0, 0),
+        }
     }
 
     /// Returns `true` when this station uses HT with `cand`.
@@ -4381,6 +4396,8 @@ impl StaMacCore {
                 supported_rates_mask: info.supported_rates_mask,
                 ht_capable: info.ht_capable,
                 ht_mcs_mask: info.ht_mcs_mask,
+                ht_cap_info: info.ht_cap_info,
+                ht_ampdu_params: info.ht_ampdu_params,
                 ht_40mhz: info.ht_40mhz,
                 ht_sec_offset: info.ht_sec_offset,
                 ht_sgi_20: info.ht_sgi_20,
@@ -4476,6 +4493,8 @@ impl StaMacCore {
             supported_rates_mask: info.supported_rates_mask,
             ht_capable: info.ht_capable,
             ht_mcs_mask: info.ht_mcs_mask,
+            ht_cap_info: info.ht_cap_info,
+            ht_ampdu_params: info.ht_ampdu_params,
             ht_sgi_20: info.ht_sgi_20,
             ht_40mhz: info.ht_40mhz,
             ht_sgi_40: info.ht_sgi_40,
@@ -6233,6 +6252,8 @@ impl StaMacCore {
             supported_rates_mask: 0x00FF,
             ht_capable: false,
             ht_mcs_mask: 0,
+            ht_cap_info: 0,
+            ht_ampdu_params: 0,
             ht_sgi_20: false,
             ht_40mhz: false,
             ht_sgi_40: false,

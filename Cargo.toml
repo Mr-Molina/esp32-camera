@@ -18,6 +18,7 @@ members = [
     "crates/esp32-cam-wifi-mac",
     "crates/esp32-cam-wifi-mesh",
 ]
+exclude = ["crates/smoltcp-seam"]
 
 [workspace.package]
 version = "0.1.0"

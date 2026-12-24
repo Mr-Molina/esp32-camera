@@ -1216,6 +1216,12 @@ pub(crate) struct DriverTxState<
     pub(crate) ampdu_partial_ba: u32,
     pub(crate) ampdu_hw_ba_miss: u32,
     pub(crate) ampdu_tx_ack_fail_no_ba: u32,
+    pub(crate) ampdu_ack_fail_mask: u16,
+    pub(crate) ampdu_ack_fail_last: u16,
+    pub(crate) ampdu_ok_le4: u32,
+    pub(crate) ampdu_ok_gt4: u32,
+    pub(crate) ampdu_noba_le4: u32,
+    pub(crate) ampdu_noba_gt4: u32,
     pub(crate) ampdu_timeout: u32,
     pub(crate) ampdu_hw_err: u32,
     pub(crate) ampdu_drain_fail: u32,
@@ -1297,6 +1303,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, DynamicWifi
             ampdu_partial_ba: 0,
             ampdu_hw_ba_miss: 0,
             ampdu_tx_ack_fail_no_ba: 0,
+            ampdu_ack_fail_mask: 0,
+            ampdu_ack_fail_last: 999,
+            ampdu_ok_le4: 0,
+            ampdu_ok_gt4: 0,
+            ampdu_noba_le4: 0,
+            ampdu_noba_gt4: 0,
             ampdu_timeout: 0,
             ampdu_hw_err: 0,
             ampdu_drain_fail: 0,
@@ -1362,6 +1374,12 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, Externa
             ampdu_partial_ba: 0,
             ampdu_hw_ba_miss: 0,
             ampdu_tx_ack_fail_no_ba: 0,
+            ampdu_ack_fail_mask: 0,
+            ampdu_ack_fail_last: 999,
+            ampdu_ok_le4: 0,
+            ampdu_ok_gt4: 0,
+            ampdu_noba_le4: 0,
+            ampdu_noba_gt4: 0,
             ampdu_timeout: 0,
             ampdu_hw_err: 0,
             ampdu_drain_fail: 0,
@@ -1415,6 +1433,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 ampdu_partial_ba: _,
                 ampdu_hw_ba_miss: _,
                 ampdu_tx_ack_fail_no_ba: _,
+                ampdu_ack_fail_mask: _,
+                ampdu_ack_fail_last: _,
+                ampdu_ok_le4: _,
+                ampdu_ok_gt4: _,
+                ampdu_noba_le4: _,
+                ampdu_noba_gt4: _,
                 ampdu_timeout: _,
                 ampdu_hw_err: _,
                 ampdu_drain_fail: _,
@@ -1463,6 +1487,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             core::ptr::addr_of_mut!((*ptr).ampdu_partial_ba).write(0);
             core::ptr::addr_of_mut!((*ptr).ampdu_hw_ba_miss).write(0);
             core::ptr::addr_of_mut!((*ptr).ampdu_tx_ack_fail_no_ba).write(0);
+            core::ptr::addr_of_mut!((*ptr).ampdu_ack_fail_mask).write(0);
+            core::ptr::addr_of_mut!((*ptr).ampdu_ack_fail_last).write(999);
+            core::ptr::addr_of_mut!((*ptr).ampdu_ok_le4).write(0);
+            core::ptr::addr_of_mut!((*ptr).ampdu_ok_gt4).write(0);
+            core::ptr::addr_of_mut!((*ptr).ampdu_noba_le4).write(0);
+            core::ptr::addr_of_mut!((*ptr).ampdu_noba_gt4).write(0);
             core::ptr::addr_of_mut!((*ptr).ampdu_timeout).write(0);
             core::ptr::addr_of_mut!((*ptr).ampdu_hw_err).write(0);
             core::ptr::addr_of_mut!((*ptr).ampdu_drain_fail).write(0);
@@ -1654,7 +1684,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
     }
 
     fn poll_ampdu_in_flight(&mut self) {
-        let Some((_subframe_cnt, started_ms)) = self.ampdu_in_flight else {
+        let Some((subframe_cnt, started_ms)) = self.ampdu_in_flight else {
             return;
         };
         let status = self.lmac.poll_tx_slot_once(crate::regs::HwTxSlot::AcVo);
@@ -1707,8 +1737,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             self.ampdu_retry_started_ms = 0;
             let dropped = u32::try_from(self.sta.tx_ba().pending_count()).unwrap_or(u32::MAX);
             self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(dropped);
-            self.sta
-                .record_eth_tx_outcome_ext(false, false, false, self.now_ms);
+            // DMA/LMAC drain stall is not an RF failure; do not feed rate control (P-1).
             self.sta.tx_ba_mut().clear_pending_and_advance();
             if self.ampdu_consec_fail >= 64 {
                 self.auto_disable_ampdu_tx();
@@ -1729,6 +1758,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             };
         if ba_acked > 0 {
             self.ampdu_consec_fail = 0;
+            if subframe_cnt <= 4 {
+                self.ampdu_ok_le4 = self.ampdu_ok_le4.saturating_add(1);
+            } else {
+                self.ampdu_ok_gt4 = self.ampdu_ok_gt4.saturating_add(1);
+            }
             self.sta.record_eth_tx_sample(self.ampdu_active_rate, true);
             let rem = self.sta.tx_ba().pending_count();
             self.eth_tx_ok = self.eth_tx_ok.saturating_add(ba_acked as u32);
@@ -1770,6 +1804,16 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 self.ampdu_hw_err = self.ampdu_hw_err.saturating_add(1);
             } else {
                 self.ampdu_tx_ack_fail_no_ba = self.ampdu_tx_ack_fail_no_ba.saturating_add(1);
+                if subframe_cnt <= 4 {
+                    self.ampdu_noba_le4 = self.ampdu_noba_le4.saturating_add(1);
+                } else {
+                    self.ampdu_noba_gt4 = self.ampdu_noba_gt4.saturating_add(1);
+                }
+                if let TxPollStatus::Error(LmacError::TxAckFailed(st)) = status {
+                    let nib = u8::try_from(st & 0x0F).unwrap_or(0);
+                    self.ampdu_ack_fail_mask |= 1u16 << nib;
+                    self.ampdu_ack_fail_last = u16::from(nib);
+                }
             }
             if self.sta.tx_ba().pending_count() == 0 {
                 self.ampdu_burst_retries = 0;
@@ -1994,14 +2038,14 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             };
             let next_seq = (seq.wrapping_add(1)) & 0x0FFF;
             let Some(slot_buf) = self.tx_slot.as_tx_slot_mut().buffer_mut_slice() else {
+                // Buffer access error is not an RF failure; do not feed rate control (P-1).
                 self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
-                self.sta.record_eth_tx_outcome(false, false, self.now_ms);
                 self.ampdu_retry_next = Some(next_seq);
                 continue;
             };
             if len > slot_buf.len() {
+                // Frame length mismatch is not an RF failure; do not feed rate control (P-1).
                 self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
-                self.sta.record_eth_tx_outcome(false, false, self.now_ms);
                 self.ampdu_retry_next = Some(next_seq);
                 continue;
             }
@@ -2391,11 +2435,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 }
                 TxPollStatus::Error(LmacError::TxDrainFailed) => {
                     // Leave `tx_slot.in_flight = true` so subsequent TX cannot
-                    // overwrite a live hardware DMA buffer.
-                    self.finish_sta_tx_err(
-                        used_fallback,
-                        StaError::Hardware(LmacError::TxDrainFailed),
-                    );
+                    // overwrite a live hardware DMA buffer. Drain stalls are not
+                    // RF failures, so do not feed rate control (P-1).
+                    let _ = used_fallback;
+                    self.tx_pending = None;
+                    self.last_sta_error = Some(StaError::Hardware(LmacError::TxDrainFailed));
+                    self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
                     return;
                 }
                 TxPollStatus::Timeout => LmacError::TxTimeout,
@@ -7422,6 +7467,131 @@ mod tests {
             let _ = tx.try_step_ampdu_retry();
             assert_eq!(tx.sta.data_tx_fallback_ok(), 0);
             assert_eq!(tx.sta.data_tx_primary_ok(), 1);
+        }
+
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(crate::regs::HwTxSlot::AcVo);
+        drv_mut.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn test_ampdu_closed_loop_45pct_no_ba_stays_above_ewma_floor() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(crate::regs::HwTxSlot::AcVo);
+
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x51];
+        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x52];
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+        // SAFETY: Test stays pinned inside `drv` and does not move it.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        drv_mut
+            .controller
+            .tx_mut()
+            .sta
+            .force_open_connected_for_test(bssid);
+
+        let initial_rate = drv_mut.controller.tx_mut().sta.current_data_rate();
+        #[cfg(miri)]
+        let cycles: u16 = 80;
+        #[cfg(not(miri))]
+        let cycles: u16 = 500;
+        let mpdu = [0x88u8; 32];
+        let mut seq: u16 = 10;
+
+        {
+            let tx = drv_mut.controller.tx_mut();
+            let mut rng: u32 = 0x2400_A5A5;
+            for _ in 0..cycles {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let roll = rng % 100;
+
+                tx.sta.tx_ba_mut().activate(0, seq, 8);
+                let s0 = seq;
+                let s1 = (seq + 1) & 0x0FFF;
+                tx.sta.tx_ba_mut().queue_frame(s0, &mpdu).expect("q0");
+                tx.sta.tx_ba_mut().queue_frame(s1, &mpdu).expect("q1");
+                tx.ampdu_prev_hw_ba = (0, 0, 0, 0);
+                tx.ampdu_in_flight = Some((2, 0));
+                tx.ampdu_active_rate = initial_rate;
+
+                if roll < 45 {
+                    // 45% rate-independent no_ba burst.
+                    crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(crate::regs::HwTxSlot::AcVo, 1);
+                    tx.poll_ampdu_in_flight();
+                } else if roll < 60 {
+                    // 15% partial BA (1 of 2 subframes ACKed).
+                    tx.lmac.bus_mut().write_reg(
+                        crate::regs::tx_ba_tid_ssn_reg(crate::regs::HwTxSlot::AcVo),
+                        u32::from(s0),
+                    );
+                    tx.lmac.bus_mut().write_reg(
+                        crate::regs::tx_ba_bitmap_lo_reg(crate::regs::HwTxSlot::AcVo),
+                        0x01,
+                    );
+                    tx.lmac.bus_mut().write_reg(
+                        crate::regs::tx_ba_bitmap_hi_reg(crate::regs::HwTxSlot::AcVo),
+                        0x00,
+                    );
+                    crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(crate::regs::HwTxSlot::AcVo, 0);
+                    tx.poll_ampdu_in_flight();
+                } else {
+                    // 40% full BA (both subframes ACKed).
+                    tx.lmac.bus_mut().write_reg(
+                        crate::regs::tx_ba_tid_ssn_reg(crate::regs::HwTxSlot::AcVo),
+                        u32::from(s0),
+                    );
+                    tx.lmac.bus_mut().write_reg(
+                        crate::regs::tx_ba_bitmap_lo_reg(crate::regs::HwTxSlot::AcVo),
+                        0x03,
+                    );
+                    tx.lmac.bus_mut().write_reg(
+                        crate::regs::tx_ba_bitmap_hi_reg(crate::regs::HwTxSlot::AcVo),
+                        0x00,
+                    );
+                    crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(crate::regs::HwTxSlot::AcVo, 0);
+                    tx.poll_ampdu_in_flight();
+                }
+
+                // Clear any pending retry with a single-frame retry step to mirror loop recovery.
+                if tx.ampdu_retry_next.is_some() {
+                    tx.ampdu_active_rate = WifiPhyRate::Rate36m;
+                    tx.now_ms = tx.now_ms.saturating_add(5);
+                    let _ = tx.try_step_ampdu_retry();
+                }
+                seq = (seq + 2) & 0x0FFF;
+            }
+
+            assert!(tx.ampdu_tx_ok > 0, "expected full BA successes");
+            assert_eq!(tx.ampdu_ack_fail_mask, 1u16 << 1);
+            assert_eq!(tx.ampdu_ack_fail_last, 1);
+            assert!(tx.ampdu_ok_le4 > 0);
+            assert!(tx.ampdu_noba_le4 > 0);
+            assert_eq!(tx.ampdu_ok_gt4, 0);
+            assert_eq!(tx.ampdu_noba_gt4, 0);
+            assert!(
+                tx.ampdu_consec_fail < 64,
+                "45% no_ba must not trigger 64-fail auto_disable thrash (got {})",
+                tx.ampdu_consec_fail
+            );
+            assert_eq!(tx.sta.data_tx_fallback_ok(), 0);
+            assert!(
+                tx.sta.rate_controller().ewma_prob(initial_rate)
+                    >= crate::rate_ctrl::RateController::PROBE_UP_MIN_EWMA,
+                "closed-loop EWMA fell below 750: {}",
+                tx.sta.rate_controller().ewma_prob(initial_rate)
+            );
         }
 
         let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(crate::regs::HwTxSlot::AcVo);

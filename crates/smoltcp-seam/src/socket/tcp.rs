@@ -8726,6 +8726,29 @@ mod test {
     }
 
     #[test]
+    fn test_rtt_estimator_custom_local_wifi_rto_and_backoff() {
+        let mut r = RttEstimator::default();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(250));
+
+        // Tiny RTT sample clamps to tuned RTTE_MIN_RTO (150 ms).
+        r.sample(10);
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(150));
+
+        // Retransmit doubles RTO and resets have_measurement after 3 backoffs.
+        r.on_retransmit();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(300));
+        r.on_retransmit();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(600));
+        r.on_retransmit();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(1200));
+        assert!(!r.have_measurement);
+
+        // Next sample re-initializes SRTT/RTTVAR per RFC 6298 (2.2): 200 + 4*(200/2) = 600 ms.
+        r.sample(200);
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(600));
+    }
+
+    #[test]
     fn test_set_get_congestion_control() {
         let mut s = socket_established();
 

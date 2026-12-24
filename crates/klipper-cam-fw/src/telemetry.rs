@@ -140,7 +140,36 @@ pub struct FwStatsSnapshot {
     pub ampdu_fail_hw_err: u32,
     pub ampdu_fail_drain: u32,
     pub ampdu_fail_submit: u32,
+    pub ampdu_partial_ba: u32,
+    pub ampdu_hw_ba_miss: u32,
+    pub ap_ht_cap: u32,
+    pub ap_ht_ampdu: u32,
+    pub ampdu_max_sub: u32,
+    pub ampdu_delims: u32,
+    pub ampdu_ack_st_mask: u32,
+    pub ampdu_ack_st_last: u32,
+    pub ampdu_ok_le4: u32,
+    pub ampdu_ok_gt4: u32,
+    pub ampdu_noba_le4: u32,
+    pub ampdu_noba_gt4: u32,
     pub wifi_rx_recycle_err: u32,
+}
+
+/// Read-only A-MPDU tuning, AP HT capability, and status-bucket snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AmpduProbeTelemetry {
+    pub partial_ba: u32,
+    pub hw_ba_miss: u32,
+    pub ap_ht_cap: u32,
+    pub ap_ht_ampdu: u32,
+    pub max_sub: u32,
+    pub delims: u32,
+    pub ack_st_mask: u32,
+    pub ack_st_last: u32,
+    pub ok_le4: u32,
+    pub ok_gt4: u32,
+    pub noba_le4: u32,
+    pub noba_gt4: u32,
 }
 
 /// Lock-free firmware statistics counters and EWMA estimators.
@@ -181,6 +210,18 @@ pub struct FwStats {
     ampdu_fail_hw_err: AtomicU32,
     ampdu_fail_drain: AtomicU32,
     ampdu_fail_submit: AtomicU32,
+    ampdu_partial_ba: AtomicU32,
+    ampdu_hw_ba_miss: AtomicU32,
+    ap_ht_cap: AtomicU32,
+    ap_ht_ampdu: AtomicU32,
+    ampdu_max_sub: AtomicU32,
+    ampdu_delims: AtomicU32,
+    ampdu_ack_st_mask: AtomicU32,
+    ampdu_ack_st_last: AtomicU32,
+    ampdu_ok_le4: AtomicU32,
+    ampdu_ok_gt4: AtomicU32,
+    ampdu_noba_le4: AtomicU32,
+    ampdu_noba_gt4: AtomicU32,
     wifi_rx_recycle_err: AtomicU32,
 }
 
@@ -224,6 +265,18 @@ impl FwStats {
             ampdu_fail_hw_err: AtomicU32::new(0),
             ampdu_fail_drain: AtomicU32::new(0),
             ampdu_fail_submit: AtomicU32::new(0),
+            ampdu_partial_ba: AtomicU32::new(0),
+            ampdu_hw_ba_miss: AtomicU32::new(0),
+            ap_ht_cap: AtomicU32::new(0),
+            ap_ht_ampdu: AtomicU32::new(0),
+            ampdu_max_sub: AtomicU32::new(0),
+            ampdu_delims: AtomicU32::new(0),
+            ampdu_ack_st_mask: AtomicU32::new(0),
+            ampdu_ack_st_last: AtomicU32::new(999),
+            ampdu_ok_le4: AtomicU32::new(0),
+            ampdu_ok_gt4: AtomicU32::new(0),
+            ampdu_noba_le4: AtomicU32::new(0),
+            ampdu_noba_gt4: AtomicU32::new(0),
             wifi_rx_recycle_err: AtomicU32::new(0),
         }
     }
@@ -267,6 +320,18 @@ impl FwStats {
             ampdu_fail_hw_err: self.ampdu_fail_hw_err.load(Ordering::Relaxed),
             ampdu_fail_drain: self.ampdu_fail_drain.load(Ordering::Relaxed),
             ampdu_fail_submit: self.ampdu_fail_submit.load(Ordering::Relaxed),
+            ampdu_partial_ba: self.ampdu_partial_ba.load(Ordering::Relaxed),
+            ampdu_hw_ba_miss: self.ampdu_hw_ba_miss.load(Ordering::Relaxed),
+            ap_ht_cap: self.ap_ht_cap.load(Ordering::Relaxed),
+            ap_ht_ampdu: self.ap_ht_ampdu.load(Ordering::Relaxed),
+            ampdu_max_sub: self.ampdu_max_sub.load(Ordering::Relaxed),
+            ampdu_delims: self.ampdu_delims.load(Ordering::Relaxed),
+            ampdu_ack_st_mask: self.ampdu_ack_st_mask.load(Ordering::Relaxed),
+            ampdu_ack_st_last: self.ampdu_ack_st_last.load(Ordering::Relaxed),
+            ampdu_ok_le4: self.ampdu_ok_le4.load(Ordering::Relaxed),
+            ampdu_ok_gt4: self.ampdu_ok_gt4.load(Ordering::Relaxed),
+            ampdu_noba_le4: self.ampdu_noba_le4.load(Ordering::Relaxed),
+            ampdu_noba_gt4: self.ampdu_noba_gt4.load(Ordering::Relaxed),
             wifi_rx_recycle_err: self.wifi_rx_recycle_err.load(Ordering::Relaxed),
         }
     }
@@ -440,6 +505,26 @@ impl FwStats {
     }
 
     #[inline]
+    pub fn update_ampdu_probe(&self, probe: AmpduProbeTelemetry) {
+        self.ampdu_partial_ba
+            .store(probe.partial_ba, Ordering::Relaxed);
+        self.ampdu_hw_ba_miss
+            .store(probe.hw_ba_miss, Ordering::Relaxed);
+        self.ap_ht_cap.store(probe.ap_ht_cap, Ordering::Relaxed);
+        self.ap_ht_ampdu.store(probe.ap_ht_ampdu, Ordering::Relaxed);
+        self.ampdu_max_sub.store(probe.max_sub, Ordering::Relaxed);
+        self.ampdu_delims.store(probe.delims, Ordering::Relaxed);
+        self.ampdu_ack_st_mask
+            .store(probe.ack_st_mask, Ordering::Relaxed);
+        self.ampdu_ack_st_last
+            .store(probe.ack_st_last, Ordering::Relaxed);
+        self.ampdu_ok_le4.store(probe.ok_le4, Ordering::Relaxed);
+        self.ampdu_ok_gt4.store(probe.ok_gt4, Ordering::Relaxed);
+        self.ampdu_noba_le4.store(probe.noba_le4, Ordering::Relaxed);
+        self.ampdu_noba_gt4.store(probe.noba_gt4, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn update_wifi_rx_recycle_err(&self, count: u32) {
         self.wifi_rx_recycle_err.store(count, Ordering::Relaxed);
     }
@@ -512,6 +597,18 @@ impl FwStatsSnapshot {
             ampdu_fail_hw_err: 0,
             ampdu_fail_drain: 0,
             ampdu_fail_submit: 0,
+            ampdu_partial_ba: 0,
+            ampdu_hw_ba_miss: 0,
+            ap_ht_cap: 0,
+            ap_ht_ampdu: 0,
+            ampdu_max_sub: 0,
+            ampdu_delims: 0,
+            ampdu_ack_st_mask: 0,
+            ampdu_ack_st_last: 999,
+            ampdu_ok_le4: 0,
+            ampdu_ok_gt4: 0,
+            ampdu_noba_le4: 0,
+            ampdu_noba_gt4: 0,
             wifi_rx_recycle_err: 0,
         }
     }
@@ -708,6 +805,20 @@ mod tests {
         stats.record_roam_scan();
         stats.record_roam_handoff();
         stats.update_ampdu_fail_buckets((1, 2, 3, 4, 5));
+        stats.update_ampdu_probe(AmpduProbeTelemetry {
+            partial_ba: 7,
+            hw_ba_miss: 8,
+            ap_ht_cap: 0x002C,
+            ap_ht_ampdu: 0x17,
+            max_sub: 8,
+            delims: 0,
+            ack_st_mask: 0x0002,
+            ack_st_last: 1,
+            ok_le4: 10,
+            ok_gt4: 11,
+            noba_le4: 12,
+            noba_gt4: 13,
+        });
         stats.update_wifi_rx_recycle_err(6);
 
         let snap = stats.snapshot();
@@ -734,6 +845,18 @@ mod tests {
         assert_eq!(snap.ampdu_fail_hw_err, 3);
         assert_eq!(snap.ampdu_fail_drain, 4);
         assert_eq!(snap.ampdu_fail_submit, 5);
+        assert_eq!(snap.ampdu_partial_ba, 7);
+        assert_eq!(snap.ampdu_hw_ba_miss, 8);
+        assert_eq!(snap.ap_ht_cap, 0x002C);
+        assert_eq!(snap.ap_ht_ampdu, 0x17);
+        assert_eq!(snap.ampdu_max_sub, 8);
+        assert_eq!(snap.ampdu_delims, 0);
+        assert_eq!(snap.ampdu_ack_st_mask, 0x0002);
+        assert_eq!(snap.ampdu_ack_st_last, 1);
+        assert_eq!(snap.ampdu_ok_le4, 10);
+        assert_eq!(snap.ampdu_ok_gt4, 11);
+        assert_eq!(snap.ampdu_noba_le4, 12);
+        assert_eq!(snap.ampdu_noba_gt4, 13);
         assert_eq!(snap.wifi_rx_recycle_err, 6);
         assert_eq!(stats.roam_scans(), 1);
         assert_eq!(stats.roam_handoffs(), 1);

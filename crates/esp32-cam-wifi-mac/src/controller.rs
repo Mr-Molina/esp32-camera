@@ -48,6 +48,21 @@ use crate::smoltcp_phy::RxEthQueue;
 use crate::smoltcp_phy::SlotTxError;
 use crate::smoltcp_phy::StaRxToken;
 use crate::smoltcp_phy::StaTxToken;
+
+/// Read-only snapshot of A-MPDU tuning, AP HT parameters, and status buckets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AmpduProbeDiag {
+    pub ap_ht_cap: u16,
+    pub ap_ht_ampdu: u8,
+    pub max_subframes: u8,
+    pub empty_delims: u8,
+    pub ack_fail_mask: u16,
+    pub ack_fail_last: u16,
+    pub ok_le4: u32,
+    pub ok_gt4: u32,
+    pub noba_le4: u32,
+    pub noba_gt4: u32,
+}
 use crate::smoltcp_phy::TxCell;
 use crate::smoltcp_phy::AP_RX_ETH_QUEUE_CAP;
 use crate::smoltcp_phy::MAX_DISCOVERED_NETWORKS;
@@ -3121,6 +3136,25 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     pub fn ampdu_ext_diag(&self) -> (u32, u32) {
         let tx = self.tx.get_ref();
         (tx.ampdu_partial_ba, tx.ampdu_hw_ba_miss)
+    }
+
+    /// Returns read-only A-MPDU tuning, AP HT parameters, and `no_ba`/ACK status breakdown.
+    #[must_use]
+    pub fn ampdu_probe_diag(&self) -> AmpduProbeDiag {
+        let tx = self.tx.get_ref();
+        let (ap_ht_cap, ap_ht_ampdu) = tx.sta.selected_ht_params();
+        AmpduProbeDiag {
+            ap_ht_cap,
+            ap_ht_ampdu,
+            max_subframes: tx.ampdu_max_subframes,
+            empty_delims: tx.ampdu_empty_delims,
+            ack_fail_mask: tx.ampdu_ack_fail_mask,
+            ack_fail_last: tx.ampdu_ack_fail_last,
+            ok_le4: tx.ampdu_ok_le4,
+            ok_gt4: tx.ampdu_ok_gt4,
+            noba_le4: tx.ampdu_noba_le4,
+            noba_gt4: tx.ampdu_noba_gt4,
+        }
     }
 
     /// Returns `(tx_ack_fail_no_ba, timeout, hw_err, drain_fail, submit_err)`

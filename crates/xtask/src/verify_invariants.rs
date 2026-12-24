@@ -3188,6 +3188,130 @@ fn contains_subslice(data: &[u8], sub: &[u8]) -> bool {
     data.windows(sub.len()).any(|w| w == sub)
 }
 
+fn strip_line_comment(line: &str) -> &str {
+    line.split("//").next().unwrap_or("")
+}
+
+fn production_code_before_cfg_test(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed == "#[cfg(test)]" {
+            break;
+        }
+        out.push_str(strip_line_comment(line));
+        out.push('\n');
+    }
+    out
+}
+
+fn has_call_with_bool_literal(code: &str, callee: &str, flag: &str) -> bool {
+    let mut rest = code;
+    while let Some(pos) = rest.find(callee) {
+        let after = &rest[pos + callee.len()..];
+        if let Some(close) = after.find(')') {
+            let args = &after[..close];
+            let compact: String = args.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.ends_with(&format!(",{flag}")) || compact == flag {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Checks P-1 feedback symmetry and error segregation in `esp32-cam-wifi-mac`.
+#[must_use]
+pub fn verify_feedback_symmetry(repo_root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let src_dir = repo_root
+        .join("crates")
+        .join("esp32-cam-wifi-mac")
+        .join("src");
+    let entries = match std::fs::read_dir(&src_dir) {
+        Ok(e) => e,
+        Err(err) => {
+            errors.push(format!(
+                "{}: cannot read directory: {err}",
+                src_dir.display()
+            ));
+            return errors;
+        }
+    };
+
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let src = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                errors.push(format!("{}: read error: {err}", path.display()));
+                continue;
+            }
+        };
+        let label = path
+            .strip_prefix(repo_root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let prod = production_code_before_cfg_test(&src);
+
+        for callee in ["record_minstrel_sample(", "record_eth_tx_sample("] {
+            let has_false = has_call_with_bool_literal(&prod, callee, "false");
+            let has_true = has_call_with_bool_literal(&prod, callee, "true");
+            if has_false && !has_true {
+                errors.push(format!(
+                    "{label}: P-1 asymmetric feedback: calls {callee}..., false) with zero matching {callee}..., true)"
+                ));
+            }
+        }
+
+        let lines: Vec<&str> = prod.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            let is_sw_err_arm = line.contains("if drain_failed")
+                || line.contains("TxDrainFailed)")
+                || line.contains("buffer_mut_slice()")
+                || line.contains("len > slot_buf.len()");
+            if is_sw_err_arm && line.contains('{') {
+                let mut depth: i32 = 0;
+                let mut j = i;
+                while j < lines.len() && j < i + 40 {
+                    let cur = lines[j];
+                    for ch in cur.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    if cur.contains("record_eth_tx_outcome") || cur.contains("finish_sta_tx_err(") {
+                        errors.push(format!(
+                            "{label}:{}: P-1 error segregation: non-RF error arm feeds rate control",
+                            j + 1
+                        ));
+                    }
+                    if depth <= 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j + 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    errors
+}
+
 /// Verifies the 2nd-stage bootloader binary.
 #[must_use]
 pub fn verify_bootloader_bin(
@@ -3545,6 +3669,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     all_errors.extend(verify_bootloader_sources(&opts.repo_root));
     all_errors.extend(verify_rf_clock_sources(&opts.repo_root));
     all_errors.extend(verify_wifi_mac_sources(&opts.repo_root));
+    all_errors.extend(verify_feedback_symmetry(&opts.repo_root));
     all_errors.extend(verify_cam_ll_soc_sources(&opts.repo_root));
 
     let bootloader_path = opts
@@ -4068,5 +4193,64 @@ mod tests {
             1,
             "expected only the missing esp32s31_lcd_cam.rs error, got: {errs:?}"
         );
+    }
+
+    #[test]
+    fn test_verify_feedback_symmetry_rejects_one_way_minstrel_sample() {
+        let temp_root = unique_temp_root("p1_one_way");
+        let _guard = TempDirGuard(temp_root.clone());
+        let src_dir = temp_root
+            .join("crates")
+            .join("esp32-cam-wifi-mac")
+            .join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::write(
+            src_dir.join("ap_fsm.rs"),
+            "fn tx_err() { rc.record_minstrel_sample(rate, false); }\n",
+        )
+        .expect("write ap_fsm.rs");
+
+        let errs = verify_feedback_symmetry(&temp_root);
+        assert_eq!(errs.len(), 1, "expected 1 P-1 error, got: {errs:?}");
+        assert!(errs[0].contains("P-1 asymmetric feedback"));
+    }
+
+    #[test]
+    fn test_verify_feedback_symmetry_rejects_sw_error_feeding_rate_ctrl() {
+        let temp_root = unique_temp_root("p1_sw_err");
+        let _guard = TempDirGuard(temp_root.clone());
+        let src_dir = temp_root
+            .join("crates")
+            .join("esp32-cam-wifi-mac")
+            .join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::write(
+            src_dir.join("smoltcp_phy.rs"),
+            "fn step() {\n    if drain_failed {\n        self.sta.record_eth_tx_outcome_ext(false, false, false, 0);\n    }\n}\n",
+        )
+        .expect("write smoltcp_phy.rs");
+
+        let errs = verify_feedback_symmetry(&temp_root);
+        assert_eq!(errs.len(), 1, "expected 1 P-1 error, got: {errs:?}");
+        assert!(errs[0].contains("P-1 error segregation"));
+    }
+
+    #[test]
+    fn test_verify_feedback_symmetry_accepts_symmetric_code() {
+        let temp_root = unique_temp_root("p1_ok");
+        let _guard = TempDirGuard(temp_root.clone());
+        let src_dir = temp_root
+            .join("crates")
+            .join("esp32-cam-wifi-mac")
+            .join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::write(
+            src_dir.join("ap_fsm.rs"),
+            "fn ok() { rc.record_minstrel_sample(rate, true); }\nfn err() { rc.record_minstrel_sample(rate, false); }\n",
+        )
+        .expect("write ap_fsm.rs");
+
+        let errs = verify_feedback_symmetry(&temp_root);
+        assert!(errs.is_empty(), "expected clean check, got: {errs:?}");
     }
 }

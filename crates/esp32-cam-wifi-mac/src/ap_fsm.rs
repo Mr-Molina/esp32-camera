@@ -1762,6 +1762,7 @@ impl ApMacCore {
             Ok(()) => {
                 if let Some(client) = clients[slot_idx].as_mut() {
                     client.rate_ctrl.on_tx_success();
+                    client.rate_ctrl.record_minstrel_sample(rate, true);
                 }
                 Ok(())
             }
@@ -4772,6 +4773,54 @@ mod tests {
         sink.clear();
         ap.transmit_eth(&eth2, &mut sink).expect("sta2 untouched");
         assert_eq!(sink.rates[0], WifiPhyRate::Rate24m);
+    }
+
+    #[test]
+    fn softap_ewma_recovers_after_tx_failures() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+
+        let cfg = ApConfig::new(AP_MAC, b"ESP32-EWMA", 6);
+        let mut ap = ApMacCore::new(cfg).expect("ap core");
+        let mut sink = RecordingSink::new();
+        let sta = [0x02, 0x01, 0x02, 0x03, 0x04, 0x09];
+        let _ = associate_sta(&mut ap, &mut sink, sta, 100);
+
+        let mut eth = [0u8; 24];
+        eth[0..6].copy_from_slice(&sta);
+        eth[6..12].copy_from_slice(&AP_MAC);
+        eth[12..14].copy_from_slice(&[0x08, 0x00]);
+
+        sink.fail_all_data = true;
+        for _ in 0..4 {
+            sink.clear();
+            ap.transmit_eth(&eth, &mut sink).expect("retry");
+        }
+        let slot = ap.find_client_slot(&sta).expect("sta slot");
+        let dropped = ap.clients[slot]
+            .as_ref()
+            .expect("client")
+            .rate_ctrl
+            .ewma_prob(WifiPhyRate::Rate24m);
+        assert!(
+            dropped < crate::rate_ctrl::RateController::PROBE_UP_MIN_EWMA,
+            "expected EWMA drop below 750, got {dropped}"
+        );
+
+        sink.fail_all_data = false;
+        for _ in 0..32 {
+            sink.clear();
+            ap.transmit_eth(&eth, &mut sink).expect("tx ok");
+        }
+        let recovered = ap.clients[slot]
+            .as_ref()
+            .expect("client")
+            .rate_ctrl
+            .ewma_prob(WifiPhyRate::Rate24m);
+        assert!(
+            recovered > dropped && recovered >= crate::rate_ctrl::RateController::PROBE_UP_MIN_EWMA,
+            "SoftAP EWMA must recover after successes (dropped={dropped}, recovered={recovered})"
+        );
     }
 
     #[test]

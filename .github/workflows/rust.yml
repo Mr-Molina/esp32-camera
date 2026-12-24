@@ -73,6 +73,9 @@ jobs:
       - name: Unit & Integration tests
         run: cargo test --workspace --locked
 
+      - name: Patched smoltcp-seam RTO tests (P-4)
+        run: cargo test --manifest-path crates/smoltcp-seam/Cargo.toml --lib socket::tcp::test::test_rtt_estimator
+
       - name: Feature Matrix Tests
         run: |
           cargo test -p esp32-cam-sensors --features gc-windowing-default --locked
@@ -112,8 +115,12 @@ jobs:
             args: "-p esp32-cam-wifi-mac --lib -- smoltcp_phy::"
           - name: wifi-mac (ctrl+lmac)
             args: "-p esp32-cam-wifi-mac --lib -- controller:: lmac_mmio::"
+          - name: wifi-mac (ap_fsm+dma)
+            args: "-p esp32-cam-wifi-mac --lib -- ap_fsm:: dma_ring::"
+          - name: wifi-mac (frames+phy+irq)
+            args: "-p esp32-cam-wifi-mac --lib -- frames_80211:: phy_bridge:: irq::"
           - name: wifi-mac (other lib)
-            args: "-p esp32-cam-wifi-mac --lib -- --skip sta_fsm:: --skip smoltcp_phy:: --skip controller:: --skip lmac_mmio::"
+            args: "-p esp32-cam-wifi-mac --lib -- --skip sta_fsm:: --skip smoltcp_phy:: --skip controller:: --skip lmac_mmio:: --skip ap_fsm:: --skip dma_ring:: --skip frames_80211:: --skip phy_bridge:: --skip irq::"
           - name: wifi-mac (integration)
             args: "-p esp32-cam-wifi-mac --test '*'"
     # rust-toolchain.toml pins 1.99.1, which has no miri component, and that

@@ -203,6 +203,10 @@ pub struct BeaconInfo<'a> {
     pub ht_capable: bool,
     /// AP-advertised Rx MCS bitmask for MCS 0..=7 (byte 3 of Tag 45 payload).
     pub ht_mcs_mask: u8,
+    /// Raw AP HT Capabilities Info field (Tag 45 payload bytes 0..=1 LE).
+    pub ht_cap_info: u16,
+    /// Raw AP A-MPDU Parameters byte (Tag 45 payload byte 2: max Rx exp `[1:0]`, min MPDU spacing `[4:2]`).
+    pub ht_ampdu_params: u8,
     /// True if the AP advertises Short GI for 20 MHz (bit 5 of HT Capabilities Info).
     pub ht_sgi_20: bool,
     /// True if the AP advertises 40 MHz channel width (HT40).
@@ -491,6 +495,8 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     let mut supported_rates_mask: u16 = 0;
     let mut ht_capable = false;
     let mut ht_mcs_mask: u8 = 0;
+    let mut ht_cap_info_raw: u16 = 0;
+    let mut ht_ampdu_params: u8 = 0;
     let mut ht_sgi_20 = false;
     let mut ht_40mhz = false;
     let mut ht_sgi_40 = false;
@@ -563,6 +569,8 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
                 if !ht_capable && len >= 26 {
                     ht_capable = true;
                     let ht_cap_info = u16::from_le_bytes([elem[2], elem[3]]);
+                    ht_cap_info_raw = ht_cap_info;
+                    ht_ampdu_params = elem[4];
                     ht_sgi_20 = (ht_cap_info & 0x0020) != 0;
                     ht_sgi_40 = (ht_cap_info & 0x0040) != 0;
                     if (ht_cap_info & 0x0002) != 0 {
@@ -677,6 +685,8 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
         supported_rates_mask,
         ht_capable,
         ht_mcs_mask,
+        ht_cap_info: ht_cap_info_raw,
+        ht_ampdu_params,
         ht_sgi_20,
         ht_40mhz,
         ht_sgi_40,
@@ -3389,6 +3399,8 @@ mod tests {
         assert!(info.ht_capable);
         assert!(info.ht_sgi_20);
         assert_eq!(info.ht_mcs_mask, 0xFF);
+        assert_eq!(info.ht_cap_info, 0x002C);
+        assert_eq!(info.ht_ampdu_params, 0x17);
     }
 
     #[test]

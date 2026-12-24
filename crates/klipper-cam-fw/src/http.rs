@@ -76,8 +76,8 @@ pub const MJPEG_CONTENT_TYPE: &str =
 /// `APP-013`).
 pub const MAX_URL_QUERY_LEN: usize = 256;
 
-/// Stack buffer size for `GET /status` JSON serialization (`1792` bytes).
-pub const STATUS_JSON_BUF_LEN: usize = 1792;
+/// Stack buffer size for `GET /status` JSON serialization (`2304` bytes).
+pub const STATUS_JSON_BUF_LEN: usize = 2304;
 
 /// Stack buffer size for `GET /control` JSON serialization (`512` bytes).
 pub const CONTROL_JSON_BUF_LEN: usize = 512;
@@ -1330,7 +1330,7 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"c0_p80_cycles\":", st.c0_p80_cycles),
         (b",\"c0_p81_cycles\":", st.c0_p81_cycles),
     ];
-    let suffix_u32_fields: [(&[u8], u32); 26] = [
+    let suffix_u32_fields: [(&[u8], u32); 38] = [
         (b",\"max_loop_latency_us\":", st.max_loop_latency_us),
         (b",\"p81_frames_sent\":", st.p81_frames_sent),
         (b",\"p81_frames_superseded\":", st.p81_frames_superseded),
@@ -1356,6 +1356,18 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"ampdu_fail_hw_err\":", st.ampdu_fail_hw_err),
         (b",\"ampdu_fail_drain\":", st.ampdu_fail_drain),
         (b",\"ampdu_fail_submit\":", st.ampdu_fail_submit),
+        (b",\"ampdu_partial_ba\":", st.ampdu_partial_ba),
+        (b",\"ampdu_hw_ba_miss\":", st.ampdu_hw_ba_miss),
+        (b",\"ap_ht_cap\":", st.ap_ht_cap),
+        (b",\"ap_ht_ampdu\":", st.ap_ht_ampdu),
+        (b",\"ampdu_max_sub\":", st.ampdu_max_sub),
+        (b",\"ampdu_delims\":", st.ampdu_delims),
+        (b",\"ampdu_ack_st_mask\":", st.ampdu_ack_st_mask),
+        (b",\"ampdu_ack_st_last\":", st.ampdu_ack_st_last),
+        (b",\"ampdu_ok_le4\":", st.ampdu_ok_le4),
+        (b",\"ampdu_ok_gt4\":", st.ampdu_ok_gt4),
+        (b",\"ampdu_noba_le4\":", st.ampdu_noba_le4),
+        (b",\"ampdu_noba_gt4\":", st.ampdu_noba_gt4),
         (b",\"wifi_rx_recycle_err\":", st.wifi_rx_recycle_err),
     ];
     let mut emitted: usize = 0;
@@ -5189,6 +5201,12 @@ mod tests {
             \"ba_subframes_acked\":0,\"ampdu_fail_no_ba\":0,\
             \"ampdu_fail_timeout\":0,\"ampdu_fail_hw_err\":0,\
             \"ampdu_fail_drain\":0,\"ampdu_fail_submit\":0,\
+            \"ampdu_partial_ba\":0,\"ampdu_hw_ba_miss\":0,\
+            \"ap_ht_cap\":0,\"ap_ht_ampdu\":0,\
+            \"ampdu_max_sub\":0,\"ampdu_delims\":0,\
+            \"ampdu_ack_st_mask\":0,\"ampdu_ack_st_last\":999,\
+            \"ampdu_ok_le4\":0,\"ampdu_ok_gt4\":0,\
+            \"ampdu_noba_le4\":0,\"ampdu_noba_gt4\":0,\
             \"wifi_rx_recycle_err\":0}}\n"
         );
         assert_eq!(body_str, expected_json);
@@ -5298,13 +5316,25 @@ mod tests {
                 ampdu_fail_hw_err: u32::MAX,
                 ampdu_fail_drain: u32::MAX,
                 ampdu_fail_submit: u32::MAX,
+                ampdu_partial_ba: u32::MAX,
+                ampdu_hw_ba_miss: u32::MAX,
+                ap_ht_cap: u32::MAX,
+                ap_ht_ampdu: u32::MAX,
+                ampdu_max_sub: u32::MAX,
+                ampdu_delims: u32::MAX,
+                ampdu_ack_st_mask: u32::MAX,
+                ampdu_ack_st_last: u32::MAX,
+                ampdu_ok_le4: u32::MAX,
+                ampdu_ok_gt4: u32::MAX,
+                ampdu_noba_le4: u32::MAX,
+                ampdu_noba_gt4: u32::MAX,
                 wifi_rx_recycle_err: u32::MAX,
             },
         };
 
         let mut buf = [0u8; STATUS_JSON_BUF_LEN];
         let json_str = format_status_json(&max_snap, &mut buf)
-            .expect("worst-case maximum-width values must fit inside 1024 bytes");
+            .expect("worst-case maximum-width values must fit inside STATUS_JSON_BUF_LEN");
         assert!(json_str.len() + 32 <= STATUS_JSON_BUF_LEN);
         assert!(json_str.contains("\"reset_reason\":\"sw_cpu_reset\""));
         assert!(json_str.contains("\"i2s_stop_timeouts\":4294967295"));
@@ -7616,11 +7646,24 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 ampdu_fail_hw_err: u32::MAX,
                 ampdu_fail_drain: u32::MAX,
                 ampdu_fail_submit: u32::MAX,
+                ampdu_partial_ba: u32::MAX,
+                ampdu_hw_ba_miss: u32::MAX,
+                ap_ht_cap: u32::MAX,
+                ap_ht_ampdu: u32::MAX,
+                ampdu_max_sub: u32::MAX,
+                ampdu_delims: u32::MAX,
+                ampdu_ack_st_mask: u32::MAX,
+                ampdu_ack_st_last: u32::MAX,
+                ampdu_ok_le4: u32::MAX,
+                ampdu_ok_gt4: u32::MAX,
+                ampdu_noba_le4: u32::MAX,
+                ampdu_noba_gt4: u32::MAX,
                 wifi_rx_recycle_err: u32::MAX,
             },
         };
         let mut status_buf = [0u8; STATUS_JSON_BUF_LEN];
-        let json = format_status_json(&max_snap, &mut status_buf).expect("fits 1536 bytes");
+        let json =
+            format_status_json(&max_snap, &mut status_buf).expect("fits STATUS_JSON_BUF_LEN");
         assert!(json.len() <= STATUS_JSON_BUF_LEN);
     }
 

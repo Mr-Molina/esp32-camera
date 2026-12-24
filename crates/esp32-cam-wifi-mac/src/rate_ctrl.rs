@@ -1276,8 +1276,8 @@ mod tests {
         }
         assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs0Lgi);
 
-        // Model ~14% transient fallback (1 fallback every 7 frames) with 64-frame
-        // probe-window recovery and active-rate EWMA gating (>= 850).
+        // Model ~14% transient fallback (1 fallback every 7 frames) with
+        // PROBE_UP_FRAME_INTERVAL (24) recovery and PROBE_UP_MIN_EWMA (750) gating.
         for frame in 1u32..=360 {
             let rate = rc.current_data_rate_clamped(0x03FF);
             if frame % 7 == 0 {

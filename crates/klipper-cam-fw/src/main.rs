@@ -6082,8 +6082,24 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 net_device.sta_tx_fallback_ok(),
             );
             let ampdu_diag = net_device.ampdu_diag();
+            let (a_part, a_miss) = net_device.ampdu_ext_diag();
+            let a_probe = net_device.ampdu_probe_diag();
             FW_STATS.update_ampdu_stats(ampdu_diag);
             FW_STATS.update_ampdu_fail_buckets(net_device.ampdu_fail_buckets());
+            FW_STATS.update_ampdu_probe(klipper_cam_fw::telemetry::AmpduProbeTelemetry {
+                partial_ba: a_part,
+                hw_ba_miss: a_miss,
+                ap_ht_cap: u32::from(a_probe.ap_ht_cap),
+                ap_ht_ampdu: u32::from(a_probe.ap_ht_ampdu),
+                max_sub: u32::from(a_probe.max_subframes),
+                delims: u32::from(a_probe.empty_delims),
+                ack_st_mask: u32::from(a_probe.ack_fail_mask),
+                ack_st_last: u32::from(a_probe.ack_fail_last),
+                ok_le4: a_probe.ok_le4,
+                ok_gt4: a_probe.ok_gt4,
+                noba_le4: a_probe.noba_le4,
+                noba_gt4: a_probe.noba_gt4,
+            });
             FW_STATS.update_wifi_rx_recycle_err(
                 esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_recycle_errors(),
             );
@@ -6101,10 +6117,26 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     has_logged_ampdu = true;
                     last_ampdu_log_ms = now_u64;
                     let hw_ba = net_device.read_tx_blockack();
-                    let (a_part, a_miss) = net_device.ampdu_ext_diag();
                     println!(
-                        "[KLIPPER-CAM-RS] [AMPDU] ba={} st={:?} ok={} fail={} sub={} ba_rx={} ba_ack={} part={} miss={} hw_ba={:x?}",
-                        ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked, a_part, a_miss, hw_ba
+                        "[KLIPPER-CAM-RS] [AMPDU] ba={} st={:?} ok={} fail={} sub={} ba_rx={} ba_ack={} part={} miss={} hw_ba={:x?} ht={:#x}/{:#x} ack_m={:#x} last={} ok4={}/{} nb4={}/{}",
+                        ba_active,
+                        addba_st,
+                        a_ok,
+                        a_fail,
+                        a_sub,
+                        ba_rx,
+                        ba_acked,
+                        a_part,
+                        a_miss,
+                        hw_ba,
+                        a_probe.ap_ht_cap,
+                        a_probe.ap_ht_ampdu,
+                        a_probe.ack_fail_mask,
+                        a_probe.ack_fail_last,
+                        a_probe.ok_le4,
+                        a_probe.ok_gt4,
+                        a_probe.noba_le4,
+                        a_probe.noba_gt4
                     );
                 }
                 if addba_attempts > 0 && matches!(addba_st, Some(st) if st != 0) {
@@ -6249,6 +6281,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     if announce_ip.is_some() {
                                         last_arp_announce_ms = connect_ms;
                                     }
+                                    roam_backoff.reset();
                                 }
                                 None => {
                                     println!(concat!(
@@ -6258,9 +6291,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     current_bssid = None;
                                     cached_wifi_rssi = None;
                                     was_connected = false;
+                                    roam_backoff.on_no_better_ap();
                                 }
                             }
-                            roam_backoff.reset();
                         } else {
                             roam_backoff.on_no_better_ap();
                             println!(
