@@ -111,8 +111,52 @@ jobs:
             args: "-p esp32-cam-wpa2"
           - name: wifi-mac (sta_fsm)
             args: "-p esp32-cam-wifi-mac --lib -- sta_fsm::"
-          - name: wifi-mac (smoltcp_phy)
-            args: "-p esp32-cam-wifi-mac --lib -- smoltcp_phy::"
+          - name: wifi-mac (smoltcp_phy-a)
+            args: >-
+              -p esp32-cam-wifi-mac --lib --
+              smoltcp_phy::tests::scan_nearby_networks_dedups_excludes_sorts_and_restores_ap_channel
+              smoltcp_phy::tests::test_ampdu_closed_loop_45pct_no_ba_stays_above_ewma_floor
+              smoltcp_phy::tests::test_ampdu_no_ba_and_partial_ba_do_not_ratchet_rate_down
+              smoltcp_phy::tests::test_ap_driver_tx_sink_retries_no_ack_beacon_collision_without_retry_bit
+              smoltcp_phy::tests::test_ap_driver_tx_sink_retries_transient_tx_hw_error_with_retry_bit
+              smoltcp_phy::tests::test_ap_rx_accepts_silicon_stripped_padded_and_mock_fcs_frames
+              smoltcp_phy::tests::test_device_transmit_and_receive_gate_on_tx_slot_in_flight_and_mtu_tx
+              smoltcp_phy::tests::test_driver_ap_stats_sta_none_and_ap_some
+              smoltcp_phy::tests::test_drop_initialized_driver_shuts_down_and_halts_dma
+              smoltcp_phy::tests::test_enter_ap_mode_shared_dma_rx_tx_and_exit
+              smoltcp_phy::tests::test_hw_ccmp_tx_mode_toggle_plcp1_and_dma_layout
+              smoltcp_phy::tests::test_init_enables_phy_rx_after_mac_init
+              smoltcp_phy::tests::test_init_mac_failure_disables_phy_rx
+              smoltcp_phy::tests::test_poll_padded_descriptor_fcs_stripping_and_rx_state_drop
+              smoltcp_phy::tests::test_poll_rx_state_sw_crypto_passthrough_requires_protected_bit
+              smoltcp_phy::tests::test_rx_dma_reload_batched_and_burst_capacity_aligned
+              smoltcp_phy::tests::test_take_last_sta_error_captures_and_clears
+              smoltcp_phy::tests::test_tx_cell_runtime_borrow_exclusivity
+              smoltcp_phy::tests::test_tx_drain_failure_reclaimed_by_tx_sink_and_shutdown
+              smoltcp_phy::tests::test_wmm_tx_queue_priority_ordering
+          - name: wifi-mac (smoltcp_phy-b)
+            args: >-
+              -p esp32-cam-wifi-mac --lib -- smoltcp_phy::
+              --skip smoltcp_phy::tests::scan_nearby_networks_dedups_excludes_sorts_and_restores_ap_channel
+              --skip smoltcp_phy::tests::test_ampdu_closed_loop_45pct_no_ba_stays_above_ewma_floor
+              --skip smoltcp_phy::tests::test_ampdu_no_ba_and_partial_ba_do_not_ratchet_rate_down
+              --skip smoltcp_phy::tests::test_ap_driver_tx_sink_retries_no_ack_beacon_collision_without_retry_bit
+              --skip smoltcp_phy::tests::test_ap_driver_tx_sink_retries_transient_tx_hw_error_with_retry_bit
+              --skip smoltcp_phy::tests::test_ap_rx_accepts_silicon_stripped_padded_and_mock_fcs_frames
+              --skip smoltcp_phy::tests::test_device_transmit_and_receive_gate_on_tx_slot_in_flight_and_mtu_tx
+              --skip smoltcp_phy::tests::test_driver_ap_stats_sta_none_and_ap_some
+              --skip smoltcp_phy::tests::test_drop_initialized_driver_shuts_down_and_halts_dma
+              --skip smoltcp_phy::tests::test_enter_ap_mode_shared_dma_rx_tx_and_exit
+              --skip smoltcp_phy::tests::test_hw_ccmp_tx_mode_toggle_plcp1_and_dma_layout
+              --skip smoltcp_phy::tests::test_init_enables_phy_rx_after_mac_init
+              --skip smoltcp_phy::tests::test_init_mac_failure_disables_phy_rx
+              --skip smoltcp_phy::tests::test_poll_padded_descriptor_fcs_stripping_and_rx_state_drop
+              --skip smoltcp_phy::tests::test_poll_rx_state_sw_crypto_passthrough_requires_protected_bit
+              --skip smoltcp_phy::tests::test_rx_dma_reload_batched_and_burst_capacity_aligned
+              --skip smoltcp_phy::tests::test_take_last_sta_error_captures_and_clears
+              --skip smoltcp_phy::tests::test_tx_cell_runtime_borrow_exclusivity
+              --skip smoltcp_phy::tests::test_tx_drain_failure_reclaimed_by_tx_sink_and_shutdown
+              --skip smoltcp_phy::tests::test_wmm_tx_queue_priority_ordering
           - name: wifi-mac (ctrl+lmac)
             args: "-p esp32-cam-wifi-mac --lib -- controller:: lmac_mmio::"
           - name: wifi-mac (ap_fsm+dma)

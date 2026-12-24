@@ -329,6 +329,10 @@ impl<'a> Socket<'a> {
             }
         };
 
+        #[cfg_attr(
+            not(any(feature = "medium-ieee802154", feature = "medium-ip")),
+            allow(irrefutable_let_patterns)
+        )]
         let HardwareAddress::Ethernet(ethernet_addr) = cx.hardware_addr() else {
             panic!("using DHCPv4 socket with a non-ethernet hardware address.");
         };
@@ -566,6 +570,10 @@ impl<'a> Socket<'a> {
     {
         // note: Dhcpv4Socket is only usable in ethernet mediums, so the
         // unwrap can never fail.
+        #[cfg_attr(
+            not(any(feature = "medium-ieee802154", feature = "medium-ip")),
+            allow(irrefutable_let_patterns)
+        )]
         let HardwareAddress::Ethernet(ethernet_addr) = cx.hardware_addr() else {
             panic!("using DHCPv4 socket with a non-ethernet hardware address.");
         };

@@ -31,16 +31,18 @@ use heapless::Vec;
 
 #[cfg(feature = "_proto-fragmentation")]
 use super::fragmentation::FragKey;
-#[cfg(any(feature = "proto-ipv4", feature = "proto-sixlowpan"))]
+#[cfg(feature = "_proto-fragmentation")]
 use super::fragmentation::PacketAssemblerSet;
 use super::fragmentation::{Fragmenter, FragmentsBuffer};
 
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
 use super::neighbor::{Answer as NeighborAnswer, Cache as NeighborCache};
 use super::socket_set::SocketSet;
-use crate::config::{
-    IFACE_MAX_ADDR_COUNT, IFACE_MAX_PREFIX_COUNT, IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT,
-};
+use crate::config::IFACE_MAX_ADDR_COUNT;
+#[cfg(feature = "proto-ipv6-slaac")]
+use crate::config::IFACE_MAX_PREFIX_COUNT;
+#[cfg(feature = "proto-sixlowpan")]
+use crate::config::IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT;
 use crate::iface::Routes;
 #[cfg(feature = "proto-ipv6-slaac")]
 use crate::iface::Slaac;
@@ -1042,6 +1044,7 @@ impl InterfaceInner {
         &mut self,
         tx_token: Tx,
         dst_addr: &IpAddress,
+        #[cfg_attr(not(feature = "proto-ipv6"), allow(unused_variables))]
         fragmenter: &mut Fragmenter,
     ) -> Result<(HardwareAddress, Tx), DispatchError>
     where
@@ -1236,9 +1239,11 @@ impl InterfaceInner {
             Medium::Ethernet => {
                 match self.lookup_hardware_addr(tx_token, &ip_repr.dst_addr(), frag)? {
                     (HardwareAddress::Ethernet(addr), tx_token) => (addr, tx_token),
+                    #[allow(unreachable_patterns)]
                     (_, _) => unreachable!(),
                 }
             }
+            #[allow(unreachable_patterns)]
             _ => (EthernetAddress([0; 6]), tx_token),
         };
 
@@ -1271,6 +1276,7 @@ impl InterfaceInner {
 
         match &mut ip_repr {
             #[cfg(feature = "proto-ipv4")]
+            #[cfg_attr(not(feature = "proto-ipv4-fragmentation"), allow(unused_variables))]
             IpRepr::Ipv4(repr) => {
                 // If we have an IPv4 packet, then we need to check if we need to fragment it.
                 if total_ip_len > self.caps.ip_mtu() {

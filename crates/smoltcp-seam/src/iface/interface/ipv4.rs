@@ -95,11 +95,17 @@ impl InterfaceInner {
     pub(super) fn process_ipv4<'a>(
         &mut self,
         sockets: &mut SocketSet,
+        #[cfg_attr(
+            not(any(feature = "socket-udp", feature = "socket-dns")),
+            allow(unused_variables)
+        )]
         meta: PacketMeta,
         source_hardware_addr: HardwareAddress,
         ipv4_packet: &Ipv4Packet<&'a [u8]>,
+        #[cfg_attr(not(feature = "proto-ipv4-fragmentation"), allow(unused_variables))]
         frag: &'a mut FragmentsBuffer,
     ) -> Option<Packet<'a>> {
+        #[cfg_attr(not(feature = "proto-ipv4-fragmentation"), allow(unused_mut))]
         let mut ipv4_repr = check!(Ipv4Repr::parse(ipv4_packet, &self.caps.checksum));
         if !self.is_unicast_v4(ipv4_repr.src_addr) && !ipv4_repr.src_addr.is_unspecified() {
             // Discard packets with non-unicast source addresses but allow unspecified
@@ -320,6 +326,13 @@ impl InterfaceInner {
     pub(super) fn process_icmpv4<'frame>(
         &mut self,
         _sockets: &mut SocketSet,
+        #[cfg_attr(
+            not(any(
+                all(feature = "socket-icmp", feature = "proto-ipv4"),
+                all(feature = "proto-ipv4", feature = "auto-icmp-echo-reply")
+            )),
+            allow(unused_variables)
+        )]
         ip_repr: Ipv4Repr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
