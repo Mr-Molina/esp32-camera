@@ -2745,14 +2745,20 @@ mod tests {
 
         // Even with ECO 3.10 stall flags asserted, contended ISR lock attempts
         // must return `None` immediately without parking or running the closure.
-        CORE_STALL_ISR_REGISTERED[0].store(true, Ordering::Release);
-        DPORT_STALL_REQUESTED.store(true, Ordering::Release);
+        // Assert stall flags inside `with_mmio_rmw_lock` so a spurious
+        // `compare_exchange_weak` failure (deterministic under Miri) cannot
+        // park the sole test thread before acquiring `MMIO_RMW_LOCK`.
         let mut ran = false;
         let contended = with_mmio_rmw_lock(|| {
-            try_with_mmio_rmw_lock_isr(|| {
+            CORE_STALL_ISR_REGISTERED[0].store(true, Ordering::Release);
+            DPORT_STALL_REQUESTED.store(true, Ordering::Release);
+            let res = try_with_mmio_rmw_lock_isr(|| {
                 ran = true;
                 1u32
-            })
+            });
+            DPORT_STALL_REQUESTED.store(false, Ordering::Release);
+            CORE_STALL_ISR_REGISTERED[0].store(false, Ordering::Release);
+            res
         });
         assert_eq!(contended, None);
         assert!(!ran);

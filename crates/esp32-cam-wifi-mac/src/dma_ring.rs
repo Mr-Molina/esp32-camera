@@ -3055,6 +3055,7 @@ mod tests {
 
     #[test]
     fn test_rx_ring_lifecycle_and_recycling_zeroes_buffer() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut ring = WifiRxRing::<4, 256>::new();
         assert!(!ring.is_armed());
 
@@ -3367,6 +3368,7 @@ mod tests {
 
     #[test]
     fn test_peek_received_rejects_short_desc_len_and_missing_eof() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut ring = WifiRxRing::<2, 256>::new();
         // JUSTIFICATION: Stack-pinned local test ring never moved.
         // SAFETY: `ring` stays at a fixed address for the test lifetime.
@@ -3407,6 +3409,7 @@ mod tests {
 
     #[test]
     fn test_peek_received_accepts_real_silicon_word0_and_recycles_to_armed() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut ring = WifiRxRing::<2, 1600>::new();
         // JUSTIFICATION: Stack-pinned local test ring never moved.
         // SAFETY: `ring` stays at a fixed address for the test lifetime.
@@ -3523,6 +3526,7 @@ mod tests {
 
     #[test]
     fn test_rx_ring_recycle_unaligned_desc_len_rounds_up_safely() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut ring = WifiRxRing::<2, 256>::new();
         // JUSTIFICATION: Stack-pinned local test ring never moved.
         // SAFETY: `ring` stays at a fixed address for the test lifetime.
@@ -3601,6 +3605,7 @@ mod tests {
 
     #[test]
     fn test_rx_ring_wraparound_burst_and_full_overrun() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut ring = WifiRxRing::<4, 256>::new();
         // JUSTIFICATION: Stack-pinned local test ring never moved after arming.
         // SAFETY: `ring` stays at a fixed stack address for the test lifetime.
@@ -3709,6 +3714,7 @@ mod tests {
 
     #[test]
     fn test_recycle_current_scrub_flag_controls_zeroing() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut ring: WifiRxRing<2, 128> = WifiRxRing::new();
         // JUSTIFICATION: `ring` stays pinned in place for the duration of the test.
         // SAFETY: `arm_ring` initializes descriptor links to `ring`'s own buffers.
@@ -3901,6 +3907,7 @@ mod tests {
 
     #[test]
     fn test_rx_ring_null_terminated_tail_and_append_order() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut ring: WifiRxRing<DEFAULT_RX_SLOTS, 1600> = WifiRxRing::new();
         // JUSTIFICATION: Fixed local test ring remains at a stable stack address.
         // SAFETY: `ring` is not moved or dropped while armed in this host unit test.
@@ -3975,6 +3982,7 @@ mod tests {
 
     #[test]
     fn test_recycle_skipped_non_eof_head_scrubs_ctrl_and_rechecks_toctou() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
         if let Some(buf0) = ring.raw_buffer_mut(0) {
             buf0[..RX_CTRL_LEN].fill(0xA5);
@@ -4249,6 +4257,7 @@ mod tests {
 
     #[test]
     fn test_recycle_current_scrub_returns_ring_busy_on_lock_contention() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut contend_ring = WifiRxRing::<2, 64>::new();
         // JUSTIFICATION: Host test arms a local single-threaded mock RX ring.
         // SAFETY: No hardware DMA is running in host unit tests.
