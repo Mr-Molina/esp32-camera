@@ -3926,6 +3926,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         self.tx.get_mut().lmac.take_last_tx_err_diag()
     }
 
+    /// Returns and clears the most recent hardware TX fault (`TX_ERR_STATUS_REG`
+    /// or `INT_TX_TIMEOUT`) register snapshot without `TxAckFailed` clobber.
+    pub fn take_last_tx_hw_fault_diag(&mut self) -> Option<[u32; 8]> {
+        self.tx.get_mut().lmac.take_last_tx_hw_fault_diag()
+    }
+
     /// Reads the Classic ESP32 hardware BlockAck latch for slot 0 (`AcVo`):
     /// `(tid, ssn, bitmap_lo, bitmap_hi)`.
     #[must_use]

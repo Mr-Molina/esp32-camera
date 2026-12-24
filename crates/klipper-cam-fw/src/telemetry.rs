@@ -155,6 +155,14 @@ pub struct FwStatsSnapshot {
     pub wifi_rx_recycle_err: u32,
     pub wifi_rx_overflow: u32,
     pub wifi_rx_reload_to: u32,
+    pub tx_err_last: u32,
+    pub tx_pmd_last: u32,
+    pub tx_plcp0_last: u32,
+    pub tx_plcp1_last: u32,
+    pub tx_int_last: u32,
+    pub tx_coex_p_last: u32,
+    pub tx_coex_s_last: u32,
+    pub tx_coex_b_last: u32,
 }
 
 /// Read-only A-MPDU tuning, AP HT capability, and status-bucket snapshot.
@@ -227,6 +235,14 @@ pub struct FwStats {
     wifi_rx_recycle_err: AtomicU32,
     wifi_rx_overflow: AtomicU32,
     wifi_rx_reload_to: AtomicU32,
+    tx_err_last: AtomicU32,
+    tx_pmd_last: AtomicU32,
+    tx_plcp0_last: AtomicU32,
+    tx_plcp1_last: AtomicU32,
+    tx_int_last: AtomicU32,
+    tx_coex_p_last: AtomicU32,
+    tx_coex_s_last: AtomicU32,
+    tx_coex_b_last: AtomicU32,
 }
 
 impl FwStats {
@@ -284,6 +300,14 @@ impl FwStats {
             wifi_rx_recycle_err: AtomicU32::new(0),
             wifi_rx_overflow: AtomicU32::new(0),
             wifi_rx_reload_to: AtomicU32::new(0),
+            tx_err_last: AtomicU32::new(0),
+            tx_pmd_last: AtomicU32::new(0),
+            tx_plcp0_last: AtomicU32::new(0),
+            tx_plcp1_last: AtomicU32::new(0),
+            tx_int_last: AtomicU32::new(0),
+            tx_coex_p_last: AtomicU32::new(0),
+            tx_coex_s_last: AtomicU32::new(0),
+            tx_coex_b_last: AtomicU32::new(0),
         }
     }
 
@@ -341,6 +365,14 @@ impl FwStats {
             wifi_rx_recycle_err: self.wifi_rx_recycle_err.load(Ordering::Relaxed),
             wifi_rx_overflow: self.wifi_rx_overflow.load(Ordering::Relaxed),
             wifi_rx_reload_to: self.wifi_rx_reload_to.load(Ordering::Relaxed),
+            tx_err_last: self.tx_err_last.load(Ordering::Relaxed),
+            tx_pmd_last: self.tx_pmd_last.load(Ordering::Relaxed),
+            tx_plcp0_last: self.tx_plcp0_last.load(Ordering::Relaxed),
+            tx_plcp1_last: self.tx_plcp1_last.load(Ordering::Relaxed),
+            tx_int_last: self.tx_int_last.load(Ordering::Relaxed),
+            tx_coex_p_last: self.tx_coex_p_last.load(Ordering::Relaxed),
+            tx_coex_s_last: self.tx_coex_s_last.load(Ordering::Relaxed),
+            tx_coex_b_last: self.tx_coex_b_last.load(Ordering::Relaxed),
         }
     }
 
@@ -545,6 +577,18 @@ impl FwStats {
     }
 
     #[inline]
+    pub fn update_tx_err_diag(&self, snap: [u32; 8]) {
+        self.tx_err_last.store(snap[0], Ordering::Relaxed);
+        self.tx_pmd_last.store(snap[1], Ordering::Relaxed);
+        self.tx_plcp0_last.store(snap[2], Ordering::Relaxed);
+        self.tx_plcp1_last.store(snap[3], Ordering::Relaxed);
+        self.tx_int_last.store(snap[4], Ordering::Relaxed);
+        self.tx_coex_p_last.store(snap[5], Ordering::Relaxed);
+        self.tx_coex_s_last.store(snap[6], Ordering::Relaxed);
+        self.tx_coex_b_last.store(snap[7], Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn record_roam_scan(&self) {
         self.roam_scans.fetch_add(1, Ordering::Relaxed);
     }
@@ -627,6 +671,14 @@ impl FwStatsSnapshot {
             wifi_rx_recycle_err: 0,
             wifi_rx_overflow: 0,
             wifi_rx_reload_to: 0,
+            tx_err_last: 0,
+            tx_pmd_last: 0,
+            tx_plcp0_last: 0,
+            tx_plcp1_last: 0,
+            tx_int_last: 0,
+            tx_coex_p_last: 0,
+            tx_coex_s_last: 0,
+            tx_coex_b_last: 0,
         }
     }
 }
@@ -838,8 +890,17 @@ mod tests {
         });
         stats.update_wifi_rx_recycle_err(6);
         stats.update_wifi_rx_irq_diags(14, 15);
+        stats.update_tx_err_diag([0x101, 0x202, 0x303, 0x404, 0x505, 0x606, 0x707, 0x808]);
 
         let snap = stats.snapshot();
+        assert_eq!(snap.tx_err_last, 0x101);
+        assert_eq!(snap.tx_pmd_last, 0x202);
+        assert_eq!(snap.tx_plcp0_last, 0x303);
+        assert_eq!(snap.tx_plcp1_last, 0x404);
+        assert_eq!(snap.tx_int_last, 0x505);
+        assert_eq!(snap.tx_coex_p_last, 0x606);
+        assert_eq!(snap.tx_coex_s_last, 0x707);
+        assert_eq!(snap.tx_coex_b_last, 0x808);
         assert_eq!(snap.c1_pushed, 1);
         assert_eq!(snap.c1_dropped, 1);
         assert_eq!(snap.ring_full_events, 1);

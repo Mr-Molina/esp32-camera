@@ -6107,6 +6107,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.raw_rx_overflows(),
                 esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_reload_timeouts(),
             );
+            if let Some(diag) = net_device.take_last_tx_hw_fault_diag() {
+                FW_STATS.update_tx_err_diag(diag);
+            }
             if net_device.ampdu_tx_enabled() {
                 let (ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked) = ampdu_diag;
                 let state_changed = ba_active != last_logged_ba_active

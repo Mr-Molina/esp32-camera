@@ -76,8 +76,8 @@ pub const MJPEG_CONTENT_TYPE: &str =
 /// `APP-013`).
 pub const MAX_URL_QUERY_LEN: usize = 256;
 
-/// Stack buffer size for `GET /status` JSON serialization (`2304` bytes).
-pub const STATUS_JSON_BUF_LEN: usize = 2304;
+/// Stack buffer size for `GET /status` JSON serialization (`2560` bytes).
+pub const STATUS_JSON_BUF_LEN: usize = 2560;
 
 /// Stack buffer size for `GET /control` JSON serialization (`512` bytes).
 pub const CONTROL_JSON_BUF_LEN: usize = 512;
@@ -1330,7 +1330,7 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"c0_p80_cycles\":", st.c0_p80_cycles),
         (b",\"c0_p81_cycles\":", st.c0_p81_cycles),
     ];
-    let suffix_u32_fields: [(&[u8], u32); 40] = [
+    let suffix_u32_fields: [(&[u8], u32); 48] = [
         (b",\"max_loop_latency_us\":", st.max_loop_latency_us),
         (b",\"p81_frames_sent\":", st.p81_frames_sent),
         (b",\"p81_frames_superseded\":", st.p81_frames_superseded),
@@ -1371,6 +1371,14 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"wifi_rx_recycle_err\":", st.wifi_rx_recycle_err),
         (b",\"wifi_rx_overflow\":", st.wifi_rx_overflow),
         (b",\"wifi_rx_reload_to\":", st.wifi_rx_reload_to),
+        (b",\"tx_err_last\":", st.tx_err_last),
+        (b",\"tx_pmd_last\":", st.tx_pmd_last),
+        (b",\"tx_plcp0_last\":", st.tx_plcp0_last),
+        (b",\"tx_plcp1_last\":", st.tx_plcp1_last),
+        (b",\"tx_int_last\":", st.tx_int_last),
+        (b",\"tx_coex_p_last\":", st.tx_coex_p_last),
+        (b",\"tx_coex_s_last\":", st.tx_coex_s_last),
+        (b",\"tx_coex_b_last\":", st.tx_coex_b_last),
     ];
     let mut emitted: usize = 0;
     for (key, val) in prefix_u32_fields {
@@ -5169,7 +5177,7 @@ mod tests {
         let mut server = test_server();
         server.set_telemetry(42_500, 192_000, 4_100_000, -51);
 
-        let mut resp_buf = [0u8; 1536];
+        let mut resp_buf = [0u8; STATUS_JSON_BUF_LEN];
         let raw_req = b"GET /status HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n";
         let resp_bytes = server
             .handle_raw_request(ServerPort::Control, raw_req, &mut resp_buf)
@@ -5210,7 +5218,9 @@ mod tests {
             \"ampdu_ok_le4\":0,\"ampdu_ok_gt4\":0,\
             \"ampdu_noba_le4\":0,\"ampdu_noba_gt4\":0,\
             \"wifi_rx_recycle_err\":0,\"wifi_rx_overflow\":0,\
-            \"wifi_rx_reload_to\":0}}\n"
+            \"wifi_rx_reload_to\":0,\"tx_err_last\":0,\"tx_pmd_last\":0,\
+            \"tx_plcp0_last\":0,\"tx_plcp1_last\":0,\"tx_int_last\":0,\
+            \"tx_coex_p_last\":0,\"tx_coex_s_last\":0,\"tx_coex_b_last\":0}}\n"
         );
         assert_eq!(body_str, expected_json);
 
@@ -5334,6 +5344,14 @@ mod tests {
                 wifi_rx_recycle_err: u32::MAX,
                 wifi_rx_overflow: u32::MAX,
                 wifi_rx_reload_to: u32::MAX,
+                tx_err_last: u32::MAX,
+                tx_pmd_last: u32::MAX,
+                tx_plcp0_last: u32::MAX,
+                tx_plcp1_last: u32::MAX,
+                tx_int_last: u32::MAX,
+                tx_coex_p_last: u32::MAX,
+                tx_coex_s_last: u32::MAX,
+                tx_coex_b_last: u32::MAX,
             },
         };
 
@@ -5540,7 +5558,7 @@ Content-Type: image/jpeg\r\nContent-Length: 43\r\n\r\n";
 
         // Concurrent Port 80 GET /status while Client 1 is streaming ->
         // "stream_active":true
-        let mut status_buf = [0u8; 1536];
+        let mut status_buf = [0u8; STATUS_JSON_BUF_LEN];
         let status_resp = server
             .handle_status(&mut status_buf)
             .expect("concurrent status must succeed");
@@ -7666,6 +7684,14 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 wifi_rx_recycle_err: u32::MAX,
                 wifi_rx_overflow: u32::MAX,
                 wifi_rx_reload_to: u32::MAX,
+                tx_err_last: u32::MAX,
+                tx_pmd_last: u32::MAX,
+                tx_plcp0_last: u32::MAX,
+                tx_plcp1_last: u32::MAX,
+                tx_int_last: u32::MAX,
+                tx_coex_p_last: u32::MAX,
+                tx_coex_s_last: u32::MAX,
+                tx_coex_b_last: u32::MAX,
             },
         };
         let mut status_buf = [0u8; STATUS_JSON_BUF_LEN];
@@ -8442,7 +8468,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         server.set_telemetry(i64::MIN, u32::MAX, 0, i32::MIN);
         server.set_diagnostics("sw_reset\"evil", "abcdef", 1024, 512, stats);
 
-        let mut resp_buf = [0u8; 1536];
+        let mut resp_buf = [0u8; STATUS_JSON_BUF_LEN];
         let resp = server
             .handle_status(&mut resp_buf)
             .expect("handle_status succeeds");

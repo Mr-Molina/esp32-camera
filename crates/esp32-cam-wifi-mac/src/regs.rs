@@ -657,11 +657,27 @@ pub const fn tx_done_slot_mask(slot: HwTxSlot) -> u32 {
     1u32 << (slot as u32)
 }
 
-/// Returns the `TX_ERR_STATUS_REG` / `TX_ERR_CLEAR_REG` dual-field mask for `slot`.
+/// Returns the `TX_ERR_STATUS_REG` / `TX_ERR_CLEAR_REG` collision mask
+/// (`state == 0`, bits `[10:0]`, verified from `libpp.a::hal_mac_get_txq_state`).
+#[inline]
+#[must_use]
+pub const fn tx_coll_slot_mask(slot: HwTxSlot) -> u32 {
+    1u32 << (slot as u32)
+}
+
+/// Returns the `TX_ERR_STATUS_REG` / `TX_ERR_CLEAR_REG` TX timeout mask
+/// (`state == 1`, bits `[26:16]`, verified from `libpp.a::hal_mac_get_txq_state`).
+#[inline]
+#[must_use]
+pub const fn tx_timeout_slot_mask(slot: HwTxSlot) -> u32 {
+    1u32 << (16 + (slot as u32))
+}
+
+/// Returns the combined `TX_ERR_STATUS_REG` / `TX_ERR_CLEAR_REG` dual-field mask for `slot`.
 #[inline]
 #[must_use]
 pub const fn tx_err_slot_mask(slot: HwTxSlot) -> u32 {
-    0x0001_0001u32 << (slot as u32)
+    tx_coll_slot_mask(slot) | tx_timeout_slot_mask(slot)
 }
 /// Trigger bits for TX initiation (`0xC000_0000`).
 pub const TX_PLCP0_TRIGGER_BITS: u32 = 0xC000_0000;
@@ -1088,6 +1104,10 @@ mod tests {
         assert_eq!(tx_done_slot_mask(HwTxSlot::AcVo), 0x01);
         assert_eq!(tx_done_slot_mask(HwTxSlot::AcBe), 0x04);
         assert_eq!(tx_done_slot_mask(HwTxSlot::MgmtBeacon), 0x10);
+        assert_eq!(tx_coll_slot_mask(HwTxSlot::AcVo), 0x0000_0001);
+        assert_eq!(tx_timeout_slot_mask(HwTxSlot::AcVo), 0x0001_0000);
+        assert_eq!(tx_coll_slot_mask(HwTxSlot::AcBe), 0x0000_0004);
+        assert_eq!(tx_timeout_slot_mask(HwTxSlot::AcBe), 0x0004_0000);
         assert_eq!(tx_err_slot_mask(HwTxSlot::AcBe), 0x0004_0004);
         assert_eq!(TX_HTSIG1_AGGREGATION, 0x0800_0000);
         assert_eq!(TX_HTSIG1_SHORT_GI, 0x8000_0000);
