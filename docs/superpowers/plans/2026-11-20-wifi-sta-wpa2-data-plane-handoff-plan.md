@@ -1,5 +1,7 @@
 # ESP32-WROVER Pure-Rust Wi-Fi STA WPA2-CCMP Data-Plane Handoff Plan
 
+> **2026-12-24 Status Update (`HEAD` `b69a0e2`)**: The `rx_prot = 0` / DHCP blocker below is **resolved**. Live `ESP32-WROVER` (`172.22.1.55`, `ota_0`, `b7128b6e`) serves MJPEG over pure-Rust Wi-Fi STA (`5.73 FPS`, `2,549.3 kbps`, `part=4.92%`, `hw_err=0`, `drain=3` on `300s` soak; `22.2` min uptime, zero resets/leaks). Workspace crate count is now `16` (see `CLAUDE.md`). Only `AMPDU_TX_HW_CERTIFIED = false` (awaiting multi-AP tests, human `0V -> 5V` cold-POR check, and `40`-min soak) and Phase 3D (`esp-wifi-sys-*` `libphy.a` retirement) remain deferred. Historical `2026-11-20` baseline notes follow below.
+
 - **Date**: `2026-11-20`
 - **Repository**: `esp32-camera` (`/home/console-admin/Github/esp32-camera`, branch `master`, synced to `origin/master`)
 - **Base Plan**: `docs/superpowers/plans/2026-11-14-rea-full-rust-firmware-plan.md`

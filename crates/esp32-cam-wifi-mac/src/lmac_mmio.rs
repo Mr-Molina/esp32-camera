@@ -21,8 +21,11 @@ use portable_atomic::AtomicBool;
 /// Maximum permitted TX poll iterations in [`LmacHal::submit_and_poll_tx`].
 pub const MAX_TX_POLLS: u32 = 1_000_000;
 
-/// Maximum TX active drain poll iterations on abort/deinit.
-const MAX_TX_DRAIN_POLLS: u32 = 200;
+/// Maximum TX active drain poll iterations on abort/deinit (`2_000 * 1 us = 2 ms`).
+const MAX_TX_DRAIN_POLLS: u32 = 2_000;
+
+/// Maximum post-reset TX active drain poll iterations on abort/deinit (`1_000 * 1 us = 1 ms`).
+const MAX_POST_RESET_POLLS: u32 = 1_000;
 
 /// Maximum poll iterations waiting for `RX_CTRL_BIT_RELOAD` to self-clear.
 #[cfg(not(miri))]
@@ -1903,6 +1906,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                     .write_reg(regs::MAC_INIT_REG_3C58, r3c58_clr & !0x0003_0000);
                 self.bus.mem_barrier();
             });
+            for _ in 0..MAX_POST_RESET_POLLS {
+                if (self.bus.read_reg(regs::MAC_CLK_RST_REG) & regs::MAC_CLK_RST_BIT_TX_ACTIVE) == 0
+                {
+                    break;
+                }
+                self.bus.delay_us(1);
+            }
         }
 
         // 4. Clear any late-arrived TX/IRQ status bits across all hardware TX slots.
@@ -2789,7 +2799,6 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 self.bus.mem_barrier();
             });
 
-            const MAX_POST_RESET_POLLS: u32 = 10;
             for _ in 0..MAX_POST_RESET_POLLS {
                 if (self.bus.read_reg(regs::MAC_CLK_RST_REG) & regs::MAC_CLK_RST_BIT_TX_ACTIVE) == 0
                 {
@@ -3251,10 +3260,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 snap[0] = err_status;
                 self.last_tx_err_diag = Some(snap);
                 self.last_tx_hw_fault_diag = Some(snap);
+                // Match `libpp.a::hal_mac_clr_txq_state(1)`: clear only `[26:16]`.
                 let r_err_clr = self.bus.read_reg(regs::TX_ERR_CLEAR_REG);
                 self.bus.write_reg(
                     regs::TX_ERR_CLEAR_REG,
-                    (r_err_clr & 0xF800_F800) | (err_status & timeout_mask),
+                    (r_err_clr & 0xF800_FFFF) | (err_status & timeout_mask),
                 );
                 let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
                 let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
@@ -3266,10 +3276,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 snap[0] = err_status;
                 self.last_tx_err_diag = Some(snap);
                 self.last_tx_hw_fault_diag = Some(snap);
+                // Match `libpp.a::hal_mac_clr_txq_state(0)`: clear only `[10:0]`.
                 let r_err_clr = self.bus.read_reg(regs::TX_ERR_CLEAR_REG);
                 self.bus.write_reg(
                     regs::TX_ERR_CLEAR_REG,
-                    (r_err_clr & 0xF800_F800) | (err_status & coll_mask),
+                    (r_err_clr & 0xFFFF_F800) | (err_status & coll_mask),
                 );
                 let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
                 let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
@@ -4215,12 +4226,12 @@ mod tests {
             regs::TX_ERR_STATUS_REG,
             regs::tx_coll_slot_mask(slot) | regs::tx_timeout_slot_mask(slot),
         );
-        bus_to.inner.set_reg(regs::TX_ERR_CLEAR_REG, 0xA800_5800);
+        bus_to.inner.set_reg(regs::TX_ERR_CLEAR_REG, 0xA805_580A);
         let mut hal_to = LmacHal::new(bus_to);
         assert_eq!(hal_to.poll_tx_slot_once(slot), TxPollStatus::Timeout);
         assert_eq!(
             hal_to.bus().first_clr.get(),
-            Some(0xA800_5800 & 0xF800_F800 | regs::tx_timeout_slot_mask(slot))
+            Some((0xA805_580A & 0xF800_FFFF) | regs::tx_timeout_slot_mask(slot))
         );
 
         let mut bus_col = FirstErrClrBus {
@@ -4230,7 +4241,7 @@ mod tests {
         bus_col
             .inner
             .set_reg(regs::TX_ERR_STATUS_REG, regs::tx_coll_slot_mask(slot));
-        bus_col.inner.set_reg(regs::TX_ERR_CLEAR_REG, 0xA800_5800);
+        bus_col.inner.set_reg(regs::TX_ERR_CLEAR_REG, 0xA805_580A);
         let mut hal_col = LmacHal::new(bus_col);
         assert_eq!(
             hal_col.poll_tx_slot_once(slot),
@@ -4238,7 +4249,7 @@ mod tests {
         );
         assert_eq!(
             hal_col.bus().first_clr.get(),
-            Some(0xA800_5800 & 0xF800_F800 | regs::tx_coll_slot_mask(slot))
+            Some((0xA805_580A & 0xFFFF_F800) | regs::tx_coll_slot_mask(slot))
         );
     }
 
@@ -6008,5 +6019,199 @@ mod tests {
         let ba = hal.read_tx_blockack(regs::HwTxSlot::AcVo);
         assert_eq!(ba, (0x3, 0x042, 0x1234_5678, 0x9ABC_DEF0));
         assert_eq!(hal.bus().reads.get(), 9);
+    }
+
+    #[test]
+    fn test_abort_and_drain_clean_after_300_polls_without_global_reset() {
+        struct DelayedDrainBus {
+            inner: MockWifiMmioBus,
+            clk_reads: core::cell::Cell<u32>,
+            saw_reset_pulse: bool,
+        }
+
+        impl WifiMmioBus for DelayedDrainBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                if addr == regs::MAC_CLK_RST_REG {
+                    let n = self.clk_reads.get() + 1;
+                    self.clk_reads.set(n);
+                    return if n <= 300 {
+                        regs::MAC_CLK_RST_BIT_TX_ACTIVE
+                    } else {
+                        0
+                    };
+                }
+                self.inner.read_reg(addr)
+            }
+
+            fn write_reg(&mut self, addr: u32, val: u32) {
+                if addr == regs::MAC_INIT_REG_3C58 && (val & 0x0003_0000) == (2 << 16) {
+                    self.saw_reset_pulse = true;
+                }
+                self.inner.write_reg(addr, val);
+            }
+
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+
+            fn mem_barrier(&mut self) {
+                self.inner.mem_barrier();
+            }
+        }
+
+        let mut hal = LmacHal::new(DelayedDrainBus {
+            inner: MockWifiMmioBus::new(),
+            clk_reads: core::cell::Cell::new(0),
+            saw_reset_pulse: false,
+        });
+        assert!(hal.abort_and_drain_tx_slot(regs::HwTxSlot::AcVo));
+        assert_eq!(hal.tx_global_resets(), 0);
+        assert!(!hal.bus().saw_reset_pulse);
+        assert_eq!(hal.bus().clk_reads.get(), 301);
+        assert_eq!(hal.bus().inner.delay_us_total, 16 + 300);
+    }
+
+    #[test]
+    fn test_post_reset_drain_succeeds_after_50_polls_without_drain_failed() {
+        struct DelayedPostResetBus {
+            inner: MockWifiMmioBus,
+            saw_reset_assert: bool,
+            reset_released: bool,
+            post_reset_reads: core::cell::Cell<u32>,
+        }
+
+        impl WifiMmioBus for DelayedPostResetBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                if addr == regs::MAC_CLK_RST_REG && self.reset_released {
+                    let n = self.post_reset_reads.get() + 1;
+                    self.post_reset_reads.set(n);
+                    return if n <= 50 {
+                        regs::MAC_CLK_RST_BIT_TX_ACTIVE
+                    } else {
+                        0
+                    };
+                }
+                self.inner.read_reg(addr)
+            }
+
+            fn write_reg(&mut self, addr: u32, val: u32) {
+                if addr == regs::MAC_INIT_REG_3C58 {
+                    if (val & 0x0003_0000) == (2 << 16) {
+                        self.saw_reset_assert = true;
+                    } else if self.saw_reset_assert && (val & 0x0003_0000) == 0 {
+                        self.reset_released = true;
+                    }
+                }
+                self.inner.write_reg(addr, val);
+            }
+
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+
+            fn mem_barrier(&mut self) {
+                self.inner.mem_barrier();
+            }
+        }
+
+        let mut inner = MockWifiMmioBus::new();
+        inner.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        let mut hal = LmacHal::new(DelayedPostResetBus {
+            inner,
+            saw_reset_assert: false,
+            reset_released: false,
+            post_reset_reads: core::cell::Cell::new(0),
+        });
+        let res = hal.submit_and_poll_tx(
+            0x3FFE_1000,
+            &[0u8; 128],
+            WifiPhyRate::Rate1mL,
+            40,
+            false,
+            10,
+        );
+        assert_eq!(res, Err(LmacError::TxTimeout));
+        assert_eq!(hal.tx_global_resets(), 1);
+        assert_eq!(hal.bus().post_reset_reads.get(), 51);
+    }
+
+    #[test]
+    fn test_deinit_mac_polls_tx_active_after_reset_before_gating() {
+        struct DeinitResetOrderBus {
+            inner: MockWifiMmioBus,
+            saw_reset_assert: bool,
+            reset_released: bool,
+            post_reset_reads: core::cell::Cell<u32>,
+            post_reset_zero_before_gate: core::cell::Cell<bool>,
+            gated_after_release: bool,
+        }
+
+        impl WifiMmioBus for DeinitResetOrderBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                if addr == regs::MAC_CLK_RST_REG
+                    && self.reset_released
+                    && !self.post_reset_zero_before_gate.get()
+                {
+                    let n = self.post_reset_reads.get() + 1;
+                    self.post_reset_reads.set(n);
+                    if n <= 5 {
+                        return regs::MAC_CLK_RST_BIT_TX_ACTIVE;
+                    }
+                    self.post_reset_zero_before_gate.set(true);
+                    return 0;
+                }
+                self.inner.read_reg(addr)
+            }
+
+            fn write_reg(&mut self, addr: u32, val: u32) {
+                if addr == regs::MAC_INIT_REG_3C58 {
+                    if (val & 0x0003_0000) == (2 << 16) {
+                        self.saw_reset_assert = true;
+                    } else if self.saw_reset_assert && (val & 0x0003_0000) == 0 {
+                        self.reset_released = true;
+                    }
+                } else if addr == regs::MAC_CTRL_REG_3C04
+                    && (val & regs::MAC_CTRL_TRANSCEIVER_DISABLE_MASK) != 0
+                {
+                    assert!(
+                        self.post_reset_zero_before_gate.get(),
+                        "transceiver disabled before post-reset TX_ACTIVE cleared"
+                    );
+                } else if addr == regs::MAC_CLK_RST_REG
+                    && (val & regs::MAC_CLK_RST_MASK_UNGATE) == regs::MAC_CLK_RST_MASK_UNGATE
+                {
+                    assert!(
+                        self.post_reset_zero_before_gate.get(),
+                        "MAC clocks gated before post-reset TX_ACTIVE cleared"
+                    );
+                    self.gated_after_release = true;
+                }
+                self.inner.write_reg(addr, val);
+            }
+
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+
+            fn mem_barrier(&mut self) {
+                self.inner.mem_barrier();
+            }
+        }
+
+        let mut inner = MockWifiMmioBus::new();
+        inner.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        let mut hal = LmacHal::new(DeinitResetOrderBus {
+            inner,
+            saw_reset_assert: false,
+            reset_released: false,
+            post_reset_reads: core::cell::Cell::new(0),
+            post_reset_zero_before_gate: core::cell::Cell::new(false),
+            gated_after_release: false,
+        });
+        hal.deinit_mac();
+        assert!(hal.bus().saw_reset_assert);
+        assert!(hal.bus().reset_released);
+        assert_eq!(hal.bus().post_reset_reads.get(), 6);
+        assert!(hal.bus().gated_after_release);
     }
 }
