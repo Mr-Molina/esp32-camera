@@ -22,10 +22,18 @@ use portable_atomic::AtomicBool;
 pub const MAX_TX_POLLS: u32 = 1_000_000;
 
 /// Maximum TX active drain poll iterations on abort/deinit (`2_000 * 1 us = 2 ms`).
+#[cfg(not(miri))]
 const MAX_TX_DRAIN_POLLS: u32 = 2_000;
+/// Reduced poll bound exclusively under Miri (`cfg(miri)`, stays `> 300` for unit tests).
+#[cfg(miri)]
+const MAX_TX_DRAIN_POLLS: u32 = 320;
 
 /// Maximum post-reset TX active drain poll iterations on abort/deinit (`1_000 * 1 us = 1 ms`).
+#[cfg(not(miri))]
 const MAX_POST_RESET_POLLS: u32 = 1_000;
+/// Reduced poll bound exclusively under Miri (`cfg(miri)`, stays `> 50` for unit tests).
+#[cfg(miri)]
+const MAX_POST_RESET_POLLS: u32 = 64;
 
 /// Maximum poll iterations waiting for `RX_CTRL_BIT_RELOAD` to self-clear.
 #[cfg(not(miri))]
