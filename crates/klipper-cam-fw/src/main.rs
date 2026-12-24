@@ -6110,6 +6110,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             if let Some(diag) = net_device.take_last_tx_hw_fault_diag() {
                 FW_STATS.update_tx_err_diag(diag);
             }
+            FW_STATS.update_tx_global_reset(net_device.tx_global_resets());
             if net_device.ampdu_tx_enabled() {
                 let (ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked) = ampdu_diag;
                 let state_changed = ba_active != last_logged_ba_active

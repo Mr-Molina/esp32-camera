@@ -394,6 +394,14 @@ pub const MAC_INIT_REG_3C24: u32 = 0x3FF7_3C24;
 pub const MAC_INIT_REG_3C54: u32 = 0x3FF7_3C54;
 /// MAC initialization register 0x3C58.
 pub const MAC_INIT_REG_3C58: u32 = 0x3FF7_3C58;
+/// `MAC_INIT_REG_3C58` bits `[31:30]` CCA mode mask (`libpp.a::hal_mac_tx_set_cca`).
+pub const MAC_INIT_3C58_CCA_MASK: u32 = 0xC000_0000;
+/// `MAC_INIT_REG_3C58` CCA mode bit shift (`30`).
+pub const MAC_INIT_3C58_CCA_SHIFT: u32 = 30;
+/// `MAC_INIT_REG_3C58` CCA hold/block mode (`3`, `libpp.a::lmacDisableTransmit`).
+pub const MAC_INIT_3C58_CCA_HOLD: u32 = 3;
+/// `MAC_INIT_REG_3C58` CCA normal mode (`0`, `libpp.a::lmacDisableTransmit`).
+pub const MAC_INIT_3C58_CCA_NORMAL: u32 = 0;
 /// MAC initialization register 0x3C5C.
 pub const MAC_INIT_REG_3C5C: u32 = 0x3FF7_3C5C;
 /// MAC initialization register 0x3C6C.
@@ -681,6 +689,8 @@ pub const fn tx_err_slot_mask(slot: HwTxSlot) -> u32 {
 }
 /// Trigger bits for TX initiation (`0xC000_0000`).
 pub const TX_PLCP0_TRIGGER_BITS: u32 = 0xC000_0000;
+/// Slot-valid / TX-enable bit `30` (`0x4000_0000`, `libpp.a::hal_mac_is_txq_valid` / `hal_mac_set_txq_invalid`).
+pub const TX_PLCP0_VALID_BIT: u32 = 0x4000_0000;
 /// Mode flag for 802.11n HT transmission (`0x0020_0000`).
 pub const TX_PLCP0_MODE_HT: u32 = 0x0020_0000;
 /// Mode flag for legacy 802.11a/b/g transmission (`0x0060_0000`).

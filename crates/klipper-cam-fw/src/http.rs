@@ -1330,7 +1330,7 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"c0_p80_cycles\":", st.c0_p80_cycles),
         (b",\"c0_p81_cycles\":", st.c0_p81_cycles),
     ];
-    let suffix_u32_fields: [(&[u8], u32); 48] = [
+    let suffix_u32_fields: [(&[u8], u32); 49] = [
         (b",\"max_loop_latency_us\":", st.max_loop_latency_us),
         (b",\"p81_frames_sent\":", st.p81_frames_sent),
         (b",\"p81_frames_superseded\":", st.p81_frames_superseded),
@@ -1379,6 +1379,7 @@ fn write_status_u32_fields<S: JsonSink>(
         (b",\"tx_coex_p_last\":", st.tx_coex_p_last),
         (b",\"tx_coex_s_last\":", st.tx_coex_s_last),
         (b",\"tx_coex_b_last\":", st.tx_coex_b_last),
+        (b",\"tx_global_reset\":", st.tx_global_reset),
     ];
     let mut emitted: usize = 0;
     for (key, val) in prefix_u32_fields {
@@ -5220,7 +5221,8 @@ mod tests {
             \"wifi_rx_recycle_err\":0,\"wifi_rx_overflow\":0,\
             \"wifi_rx_reload_to\":0,\"tx_err_last\":0,\"tx_pmd_last\":0,\
             \"tx_plcp0_last\":0,\"tx_plcp1_last\":0,\"tx_int_last\":0,\
-            \"tx_coex_p_last\":0,\"tx_coex_s_last\":0,\"tx_coex_b_last\":0}}\n"
+            \"tx_coex_p_last\":0,\"tx_coex_s_last\":0,\"tx_coex_b_last\":0,\
+            \"tx_global_reset\":0}}\n"
         );
         assert_eq!(body_str, expected_json);
 
@@ -5352,6 +5354,7 @@ mod tests {
                 tx_coex_p_last: u32::MAX,
                 tx_coex_s_last: u32::MAX,
                 tx_coex_b_last: u32::MAX,
+                tx_global_reset: u32::MAX,
             },
         };
 
@@ -7692,6 +7695,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 tx_coex_p_last: u32::MAX,
                 tx_coex_s_last: u32::MAX,
                 tx_coex_b_last: u32::MAX,
+                tx_global_reset: u32::MAX,
             },
         };
         let mut status_buf = [0u8; STATUS_JSON_BUF_LEN];

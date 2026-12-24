@@ -163,6 +163,7 @@ pub struct FwStatsSnapshot {
     pub tx_coex_p_last: u32,
     pub tx_coex_s_last: u32,
     pub tx_coex_b_last: u32,
+    pub tx_global_reset: u32,
 }
 
 /// Read-only A-MPDU tuning, AP HT capability, and status-bucket snapshot.
@@ -243,6 +244,7 @@ pub struct FwStats {
     tx_coex_p_last: AtomicU32,
     tx_coex_s_last: AtomicU32,
     tx_coex_b_last: AtomicU32,
+    tx_global_reset: AtomicU32,
 }
 
 impl FwStats {
@@ -308,6 +310,7 @@ impl FwStats {
             tx_coex_p_last: AtomicU32::new(0),
             tx_coex_s_last: AtomicU32::new(0),
             tx_coex_b_last: AtomicU32::new(0),
+            tx_global_reset: AtomicU32::new(0),
         }
     }
 
@@ -373,6 +376,7 @@ impl FwStats {
             tx_coex_p_last: self.tx_coex_p_last.load(Ordering::Relaxed),
             tx_coex_s_last: self.tx_coex_s_last.load(Ordering::Relaxed),
             tx_coex_b_last: self.tx_coex_b_last.load(Ordering::Relaxed),
+            tx_global_reset: self.tx_global_reset.load(Ordering::Relaxed),
         }
     }
 
@@ -589,6 +593,11 @@ impl FwStats {
     }
 
     #[inline]
+    pub fn update_tx_global_reset(&self, count: u32) {
+        self.tx_global_reset.store(count, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn record_roam_scan(&self) {
         self.roam_scans.fetch_add(1, Ordering::Relaxed);
     }
@@ -679,6 +688,7 @@ impl FwStatsSnapshot {
             tx_coex_p_last: 0,
             tx_coex_s_last: 0,
             tx_coex_b_last: 0,
+            tx_global_reset: 0,
         }
     }
 }
@@ -891,8 +901,10 @@ mod tests {
         stats.update_wifi_rx_recycle_err(6);
         stats.update_wifi_rx_irq_diags(14, 15);
         stats.update_tx_err_diag([0x101, 0x202, 0x303, 0x404, 0x505, 0x606, 0x707, 0x808]);
+        stats.update_tx_global_reset(9);
 
         let snap = stats.snapshot();
+        assert_eq!(snap.tx_global_reset, 9);
         assert_eq!(snap.tx_err_last, 0x101);
         assert_eq!(snap.tx_pmd_last, 0x202);
         assert_eq!(snap.tx_plcp0_last, 0x303);
