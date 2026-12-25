@@ -72,7 +72,7 @@ The two components below are developed in separate dedicated sibling projects an
 
 | Signal | ESP32 GPIO | Direction | Notes |
 | :--- | :--- | :--- | :--- |
-| **`XCLK`** | `GPIO 21` | Output (`LEDC_CH0`) | `20 MHz` master clock |
+| **`XCLK`** | `GPIO 21` | Output (`LEDC_CH0`) | `24 MHz` master clock (keeps harmonics out of Wi-Fi channels 1, 6 and 11) |
 | **`SIOD` (`SDA`)** | `GPIO 26` | Bi-directional (`I2C0`) | `200 kHz` SCCB data (`crates/klipper-cam-fw/src/main.rs:7884`) |
 | **`SIOC` (`SCL`)** | `GPIO 27` | Output (`I2C0`) | `200 kHz` SCCB clock (`crates/klipper-cam-fw/src/main.rs:7884`) |
 | **`VSYNC`** | `GPIO 25` | Input (`I2S0I_V_SYNC`) | Frame vertical sync (`inverted` in `GPIO_FUNC_IN_SEL_CFG`) |

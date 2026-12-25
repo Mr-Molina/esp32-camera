@@ -621,6 +621,20 @@ impl<const WIN: usize> TxBaSession<WIN> {
         }
     }
 
+    /// Writes the 802.11 Duration/ID field (bytes 2 and 3) of all currently
+    /// occupied unacknowledged subframes. The CCMP AAD does not contain it.
+    pub fn set_pending_duration(&mut self, dur_us: u16) {
+        let () = Self::ASSERT_VALID_WIN;
+        if !self.active {
+            return;
+        }
+        for frame in &mut self.slots {
+            if frame.occupied && frame.len >= 4 {
+                frame.data[2..4].copy_from_slice(&dur_us.to_le_bytes());
+            }
+        }
+    }
+
     /// Copies the `index`-th unacknowledged MPDU (with `FC Retry = 1`) into `out`.
     ///
     /// Returns `Some((seq, len))` if an unacknowledged frame exists at `index`.

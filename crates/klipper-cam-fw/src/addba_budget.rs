@@ -1,17 +1,20 @@
 //! Attempt budget for TX BlockAck (A-MPDU) negotiation with the current AP.
 //!
 //! Pure, heap-free, host-testable logic. The main loop asks the AP for a TX
-//! BlockAck session with an ADDBA Request, and stops after a few attempts or
-//! after a refusal. A roam scan stops the BlockAck session on each channel, so
-//! those losses must not use up the budget.
+//! BlockAck session with an ADDBA Request. Without the session, the stream runs
+//! at about 60 % of its rate, so a lost answer gets a quick retry. The spacing
+//! then doubles, but the requests never end unless the AP refuses. A roam scan
+//! stops the BlockAck session on each channel, so those losses must not use up
+//! the budget.
 
 #![forbid(unsafe_code)]
 
-/// ADDBA Requests sent before the firmware stops asking (attempts).
-pub const ADDBA_MAX_ATTEMPTS: u8 = 5;
+/// Spacing between the first two ADDBA Requests, in milliseconds.
+pub const ADDBA_RETRY_MIN_MS: u64 = 500;
 
-/// Minimum spacing between two ADDBA Requests, in milliseconds.
-pub const ADDBA_RETRY_INTERVAL_MS: u64 = 5_000;
+/// Largest spacing between two ADDBA Requests, in milliseconds. A session that
+/// lives this long restores the short spacing.
+pub const ADDBA_RETRY_MAX_MS: u64 = 60_000;
 
 /// Tracks ADDBA Requests and refusals for one association.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,12 +54,35 @@ impl AddbaBudget {
         !ba_active
             && !scan_active
             && !self.refused
-            && self.attempts < ADDBA_MAX_ATTEMPTS
-            && now_ms.saturating_sub(self.last_try_ms) >= ADDBA_RETRY_INTERVAL_MS
+            && now_ms.saturating_sub(self.last_try_ms) >= self.retry_ms()
     }
 
-    /// Records a try at `now_ms`. Only a request that went out (`sent`) uses
-    /// the budget.
+    /// Spacing after the last request: 500 ms, then doubled for each request.
+    const fn retry_ms(&self) -> u64 {
+        // 500 ms << 7 is above the cap already.
+        let doublings = match self.attempts {
+            0 => 0,
+            n if n > 8 => 7,
+            n => n - 1,
+        };
+        let ms = ADDBA_RETRY_MIN_MS << doublings;
+        if ms > ADDBA_RETRY_MAX_MS {
+            ADDBA_RETRY_MAX_MS
+        } else {
+            ms
+        }
+    }
+
+    /// Feeds the session state. A session that has lived for
+    /// [`ADDBA_RETRY_MAX_MS`] restores the short spacing for its next loss.
+    pub fn observe_session(&mut self, now_ms: u64, ba_active: bool) {
+        if ba_active && now_ms.saturating_sub(self.last_try_ms) >= ADDBA_RETRY_MAX_MS {
+            self.attempts = 0;
+        }
+    }
+
+    /// Records a try at `now_ms`. Only a request that went out (`sent`) makes
+    /// the spacing longer.
     pub fn record_try(&mut self, now_ms: u64, sent: bool) {
         self.last_try_ms = now_ms;
         if sent {
@@ -82,35 +108,75 @@ impl AddbaBudget {
 mod tests {
     use super::*;
 
+    /// Times of the requests in the first `end_ms` when each answer is lost.
+    fn lost_answer_tries(end_ms: u64) -> alloc::vec::Vec<u64> {
+        let mut budget = AddbaBudget::new();
+        let mut tries = alloc::vec::Vec::new();
+        for now in (ADDBA_RETRY_MIN_MS..end_ms).step_by(100) {
+            if budget.may_negotiate(now, false, false) {
+                budget.record_try(now, true);
+                tries.push(now);
+            }
+        }
+        tries
+    }
+
     #[test]
-    fn stops_after_the_maximum_or_a_refusal() {
+    fn a_lost_answer_costs_half_a_second() {
+        // Silicon: 2 of 6 starts lost the first exchange and streamed without
+        // bursts (1.6 instead of 2.5 Mbps) for 5 s.
+        let tries = lost_answer_tries(10_000);
+        assert_eq!(tries[1] - tries[0], ADDBA_RETRY_MIN_MS);
+        assert!(tries[3] - tries[0] <= 3_500, "{tries:?}");
+    }
+
+    #[test]
+    fn lost_answers_never_end_the_requests() {
+        let tries = lost_answer_tries(3_600_000);
+        let last = tries[tries.len() - 1];
+        assert!(3_600_000 - last <= ADDBA_RETRY_MAX_MS, "last try at {last}");
+        assert!(tries.len() <= 70, "{} requests in one hour", tries.len());
+    }
+
+    #[test]
+    fn a_refusal_stops_until_a_new_association() {
         let mut budget = AddbaBudget::new();
         // A status without an attempt belongs to an older association.
         budget.observe_status(Some(37));
-        let mut now = ADDBA_RETRY_INTERVAL_MS;
-        for _ in 0..ADDBA_MAX_ATTEMPTS {
-            assert!(budget.may_negotiate(now, false, false));
-            assert!(!budget.may_negotiate(now, true, false));
-            budget.record_try(now, true);
-            assert!(!budget.may_negotiate(now + ADDBA_RETRY_INTERVAL_MS - 1, false, false));
-            now += ADDBA_RETRY_INTERVAL_MS;
-        }
-        assert!(!budget.may_negotiate(now, false, false));
-
-        budget.reset();
-        budget.record_try(now, false);
+        assert!(budget.may_negotiate(5_000, false, false));
+        assert!(!budget.may_negotiate(5_000, true, false));
+        // A request that did not go out does not make a status valid.
+        budget.record_try(5_000, false);
         budget.observe_status(Some(37));
-        now += ADDBA_RETRY_INTERVAL_MS;
-        assert!(budget.may_negotiate(now, false, false));
-        budget.record_try(now, true);
+        assert!(budget.may_negotiate(10_000, false, false));
+        budget.record_try(10_000, true);
         budget.observe_status(Some(0));
         budget.observe_status(None);
-        now += ADDBA_RETRY_INTERVAL_MS;
-        assert!(budget.may_negotiate(now, false, false));
+        assert!(budget.may_negotiate(20_000, false, false));
         budget.observe_status(Some(37));
-        assert!(!budget.may_negotiate(now, false, false));
+        assert!(!budget.may_negotiate(3_600_000, false, false));
         budget.reset();
-        assert!(budget.may_negotiate(now, false, false));
+        assert!(budget.may_negotiate(3_600_000, false, false));
+    }
+
+    #[test]
+    fn a_stable_session_restores_the_fast_retry() {
+        let mut budget = AddbaBudget::new();
+        let mut now = 0;
+        for _ in 0..12 {
+            now += ADDBA_RETRY_MAX_MS;
+            budget.record_try(now, true);
+        }
+        // An AP that ends the session at once keeps the long spacing.
+        budget.observe_session(now + 1_000, true);
+        assert!(!budget.may_negotiate(now + 2_000, false, false));
+        // After a stable session, one DELBA costs only a short time.
+        now += ADDBA_RETRY_MAX_MS;
+        budget.observe_session(now, false);
+        assert_eq!(budget.attempts, 12);
+        budget.observe_session(now, true);
+        budget.record_try(now, true);
+        assert!(budget.may_negotiate(now + ADDBA_RETRY_MIN_MS, false, false));
     }
 
     #[test]

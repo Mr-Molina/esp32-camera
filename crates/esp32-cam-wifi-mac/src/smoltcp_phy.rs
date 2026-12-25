@@ -32,11 +32,14 @@ use crate::phy_bridge::PhyBridgeError;
 use crate::rate_ctrl::classify_eth_wmm_ac;
 use crate::rate_ctrl::estimate_tx_duration_us;
 use crate::rate_ctrl::next_sta_data_fallback_rate_clamped;
+use crate::rate_ctrl::response_duration_us;
 use crate::rate_ctrl::WmmAc;
 use crate::regs::WifiPhyRate;
 use crate::sta_fsm::StaError;
 use crate::sta_fsm::StaMacCore;
 use crate::sta_fsm::StaTxSink;
+use crate::tx_adapt::BurstOutcome;
+use crate::tx_adapt::TxAdapt;
 
 /// Error type emitted by the Wi-Fi PHY device driver.
 #[non_exhaustive]
@@ -236,6 +239,18 @@ const WMM_TX_QUEUE_CAP: usize = 2;
 /// Capacity of the WMM-prioritized Ethernet TX staging queue.
 #[cfg(not(feature = "compact"))]
 const WMM_TX_QUEUE_CAP: usize = 12;
+
+/// Places of the TX staging queue that only replies to received frames can use.
+const TX_REPLY_RESERVE: usize = if WMM_TX_QUEUE_CAP > 4 { 2 } else { 0 };
+
+/// Origin of an Ethernet frame that asks for a place in the TX staging queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EthTxOrigin {
+    /// The network stack starts new traffic.
+    New,
+    /// The network stack answers a received frame.
+    Reply,
+}
 
 #[inline]
 const fn wmm_ac_rank(ac: WmmAc) -> u8 {
@@ -448,7 +463,13 @@ fn drop_tx_token_with_scratch<R, F: FnOnce(&mut [u8]) -> R>(len: usize, f: F) ->
 
 /// Timeout per asynchronous STA data TX rate attempt before aborting and
 /// stepping down the rate inside `poll()`.
-const ASYNC_TX_ATTEMPT_TIMEOUT_MS: u64 = 15;
+///
+/// The hardware ends an attempt by itself after its frame lifetime of 32 TU
+/// (32.8 ms). This limit must be longer than the lifetime. Measurements on a
+/// busy channel show attempts that wait 1 to 17 ms for the channel and then
+/// succeed. A shorter limit stops these frames and records a false rate
+/// failure.
+const ASYNC_TX_ATTEMPT_TIMEOUT_MS: u64 = 40;
 
 /// Hardware `rx_state` (`-0x0b` in `wdev.o`: `wDev_ProcessRxSucData`) emitted
 /// when an encrypted MPDU passes through for software crypto decryption.
@@ -540,7 +561,7 @@ pub(crate) unsafe fn send_mpdu_on_slot_for_vif<C: crate::hal::ChipLmacHal, B: Wi
     // completes or drains.
     // SAFETY: Forwarded from `send_mpdu_on_slot_for_vif`'s pinned-slot contract.
     let desc_addr = unsafe { tx_slot.tx_prepare(mpdu) }.map_err(SlotTxError::Ring)?;
-    let dur = estimate_tx_duration_us(mpdu.len(), rate);
+    let dur = nav_duration_us(rate, wait_ack);
     let res = lmac.submit_and_poll_tx_for_vif(
         desc_addr,
         mpdu,
@@ -607,7 +628,7 @@ unsafe fn send_in_place_on_slot_for_vif<C: crate::hal::ChipLmacHal, B: WifiMmioB
         // `submit_and_poll_tx_for_vif` has not triggered TX DMA yet.
         // SAFETY: Hardware TX DMA is quiescent and cannot concurrently write `tx_slot`.
         let mpdu = &unsafe { tx_slot.buffer_slice() }[..mpdu_len];
-        let dur = estimate_tx_duration_us(mpdu.len(), rate);
+        let dur = nav_duration_us(rate, wait_ack);
         let tx_crypto = crate::lmac_mmio::default_tx_crypto(mpdu);
         lmac.submit_and_poll_tx_for_vif(
             desc_addr,
@@ -1172,6 +1193,35 @@ pub(crate) struct PendingStaTx {
     pub(crate) tx_crypto: TxCrypto,
 }
 
+/// Returns the NAV duration of a non-aggregated frame: SIFS + ACK, or 0
+/// without one.
+#[inline]
+const fn nav_duration_us(rate: WifiPhyRate, wait_ack: bool) -> u16 {
+    if wait_ack {
+        response_duration_us(rate, false)
+    } else {
+        0
+    }
+}
+
+/// Returns the WMM access category of an 802.11 Data MPDU. Frames without a QoS
+/// field are Best Effort.
+#[inline]
+fn mpdu_wmm_ac(mpdu: &[u8]) -> WmmAc {
+    match (mpdu.first(), mpdu.get(24)) {
+        (Some(fc0), Some(qos)) if fc0 & 0x8C == 0x88 => WmmAc::from_tid(qos & 0x07),
+        _ => WmmAc::Be,
+    }
+}
+
+/// Writes the 802.11 Duration/ID field. The CCMP AAD does not contain it.
+#[inline]
+fn set_tx_duration(tx_slot: &mut WifiTxSlot<1600>, dur_us: u16) {
+    if let Some(field) = tx_slot.buffer_mut_slice().and_then(|b| b.get_mut(2..4)) {
+        field.copy_from_slice(&dur_us.to_le_bytes());
+    }
+}
+
 #[inline]
 fn set_tx_retry_bit(tx_slot: &mut WifiTxSlot<1600>) {
     // Set 802.11 Retry bit (FC1 bit 3) on fallback retransmission;
@@ -1237,6 +1287,7 @@ pub(crate) struct DriverTxState<
     pub(crate) ampdu_active_rate: WifiPhyRate,
     pub(crate) ampdu_in_flight: Option<(u8, u64)>,
     pub(crate) ampdu_retry_next: Option<u16>,
+    pub(crate) tx_adapt: TxAdapt,
 }
 
 impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> Drop
@@ -1324,6 +1375,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, DynamicWifi
             ampdu_active_rate: WifiPhyRate::Mcs0Lgi,
             ampdu_in_flight: None,
             ampdu_retry_next: None,
+            tx_adapt: TxAdapt::new(),
         }
     }
 }
@@ -1395,6 +1447,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, Externa
             ampdu_active_rate: WifiPhyRate::Mcs0Lgi,
             ampdu_in_flight: None,
             ampdu_retry_next: None,
+            tx_adapt: TxAdapt::new(),
         }
     }
 }
@@ -1454,6 +1507,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 ampdu_active_rate: _,
                 ampdu_in_flight: _,
                 ampdu_retry_next: _,
+                tx_adapt: _,
             } = s;
         };
         // JUSTIFICATION: Shared field-by-field in-place initialization avoids
@@ -1508,7 +1562,21 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             core::ptr::addr_of_mut!((*ptr).ampdu_active_rate).write(WifiPhyRate::Mcs0Lgi);
             core::ptr::addr_of_mut!((*ptr).ampdu_in_flight).write(None);
             core::ptr::addr_of_mut!((*ptr).ampdu_retry_next).write(None);
+            core::ptr::addr_of_mut!((*ptr).tx_adapt).write(TxAdapt::new());
         }
+    }
+
+    /// Returns `true` when the TX staging queue has a place for a frame.
+    ///
+    /// An idle single-frame slot is not sufficient, because an A-MPDU burst can
+    /// be on the air while the queue is full. A token without a place loses the
+    /// frame without an error.
+    pub(crate) fn has_eth_tx_place(&self, origin: EthTxOrigin) -> bool {
+        let reserve = match origin {
+            EthTxOrigin::New => TX_REPLY_RESERVE,
+            EthTxOrigin::Reply => 0,
+        };
+        self.wmm_tx_queue.len() + reserve < WMM_TX_QUEUE_CAP
     }
 
     #[inline]
@@ -1694,6 +1762,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             return;
         }
         self.ampdu_in_flight = None;
+        let stall_ms = u32::try_from(self.now_ms.saturating_sub(started_ms)).unwrap_or(u32::MAX);
         let timed_out_snap = if timed_out {
             Some(self.lmac.snap_tx_diag_regs(crate::regs::HwTxSlot::AcVo))
         } else {
@@ -1728,6 +1797,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             if let Some(snap) = timed_out_snap {
                 self.lmac.set_last_tx_err_diag(snap);
             }
+            self.tx_adapt.finish_burst(BurstOutcome::Stalled(stall_ms));
             self.ampdu_drain_fail = self.ampdu_drain_fail.saturating_add(1);
             self.ampdu_tx_fail = self.ampdu_tx_fail.saturating_add(1);
             self.ampdu_consec_fail = self.ampdu_consec_fail.saturating_add(1);
@@ -1744,19 +1814,26 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             }
             return;
         }
-        // Evaluate hardware BlockAck latch before updating burst ok/fail counters so
-        // non-Completed statuses accompanied by a real BlockAck are not miscounted.
+        // The hardware also latches a BlockAck that arrives damaged, and then reports
+        // a failed attempt. On silicon, all 2567 latches with a completed attempt
+        // were valid, and 32 latches with status 5 were clearly damaged. A damaged
+        // bitmap can show a lost frame as received, and then nobody sends it again.
+        // The access point discards the copies that a repeated burst can cause.
         let hw_ba = self.lmac.read_tx_blockack(crate::regs::HwTxSlot::AcVo);
         let (ba_tid, ba_ssn, bm_lo, bm_hi) = hw_ba;
         let ba_bitmap = u64::from(bm_lo) | (u64::from(bm_hi) << 32);
         let ba_changed = hw_ba != self.ampdu_prev_hw_ba;
-        let ba_acked =
-            if ba_changed && ba_tid == 0 && (ba_bitmap != 0 || ba_ssn != self.ampdu_prev_hw_ba.1) {
-                self.sta.tx_ba_mut().process_block_ack(ba_ssn, ba_bitmap)
-            } else {
-                0
-            };
+        let ba_acked = if matches!(status, TxPollStatus::Completed)
+            && ba_changed
+            && ba_tid == 0
+            && (ba_bitmap != 0 || ba_ssn != self.ampdu_prev_hw_ba.1)
+        {
+            self.sta.tx_ba_mut().process_block_ack(ba_ssn, ba_bitmap)
+        } else {
+            0
+        };
         if ba_acked > 0 {
+            self.tx_adapt.finish_burst(BurstOutcome::Acked(ba_acked));
             self.ampdu_consec_fail = 0;
             if subframe_cnt <= 4 {
                 self.ampdu_ok_le4 = self.ampdu_ok_le4.saturating_add(1);
@@ -1776,13 +1853,41 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 self.ampdu_retry_next = None;
                 self.ampdu_retry_from_failure = false;
                 self.ampdu_retry_started_ms = 0;
+                // A burst below the rate of the controller is no evidence for a
+                // higher single-frame rate.
+                let slower = self.ampdu_active_rate.hw_code() & 0x07
+                    < self.sta.current_data_rate().hw_code() & 0x07;
                 self.sta
-                    .record_eth_tx_outcome_ext(true, false, false, self.now_ms);
+                    .record_eth_tx_outcome_ext(true, false, slower, self.now_ms);
             }
             return;
         }
         if let Some(snap) = timed_out_snap {
             self.lmac.set_last_tx_err_diag(snap);
+        }
+        let ack_fail_status = match status {
+            TxPollStatus::Error(LmacError::TxAckFailed(st)) => Some(st & 0x0F),
+            _ => None,
+        };
+        if ack_fail_status.is_some_and(|st| self.tx_adapt.is_cts_failure(st)) {
+            // Hardware stopped at the RTS and did not send the burst. This costs
+            // about 0.3 ms, so it has its own retry limit and does not count as a
+            // lost burst for the burst retries, the auto-disable, or the rate.
+            self.tx_adapt.finish_burst(BurstOutcome::CtsTimeout);
+            self.ampdu_subframes_tx = self
+                .ampdu_subframes_tx
+                .saturating_sub(u32::from(subframe_cnt));
+            if self.sta.tx_ba().pending_count() >= 2
+                && self.tx_adapt.take_cts_retry()
+                && self.submit_pending_ampdu(self.ampdu_active_rate)
+            {
+                return;
+            }
+        } else {
+            self.tx_adapt.finish_burst(match (status, ack_fail_status) {
+                (TxPollStatus::Completed, _) | (_, Some(_)) => BurstOutcome::NoBlockAck,
+                _ => BurstOutcome::Stalled(stall_ms),
+            });
         }
         if matches!(status, TxPollStatus::Completed) {
             self.ampdu_hw_ba_miss = self.ampdu_hw_ba_miss.saturating_add(1);
@@ -1840,6 +1945,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             self.ampdu_retry_started_ms = 0;
             return;
         }
+        // `tx_adapt::BurstRatePolicy` selects the burst rate from the goodput.
         // Do not feed negative EWMA samples from A-MPDU `no_ba` or partial-BA
         // bursts: on busy 2.4 GHz links `no_ba` occurs at similar rates across
         // 65 Mbps (43%) and 6.5 Mbps (47%), so negative burst samples lock
@@ -1852,13 +1958,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             && (has_chain || has_pair)
         {
             self.ampdu_burst_retries = self.ampdu_burst_retries.saturating_add(1);
+            // A lost probe burst goes out again at the best known rate.
+            let best = self.tx_adapt.best_rate(self.ampdu_active_rate);
             let next_rate = if self.ampdu_burst_retries >= 4 {
                 let supported_mask = self.sta.selected_supported_rates_mask();
-                next_sta_data_fallback_rate_clamped(self.ampdu_active_rate, supported_mask)
+                next_sta_data_fallback_rate_clamped(best, supported_mask)
                     .filter(|r| r.is_ht())
-                    .unwrap_or(self.ampdu_active_rate)
+                    .unwrap_or(best)
             } else {
-                self.ampdu_active_rate
+                best
             };
             if self.submit_pending_ampdu(next_rate) {
                 return;
@@ -1870,34 +1978,6 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         self.ampdu_retry_next = Some(self.sta.tx_ba().win_start() & 0x0FFF);
     }
 
-    /// IEEE 802.11 Clause 10.6.6.5 SIFS + Compressed BlockAck duration overhead
-    /// based on the mandatory OFDM basic response rate for `rate`.
-    const fn ampdu_ba_overhead_us(rate: WifiPhyRate) -> u16 {
-        match rate {
-            WifiPhyRate::Mcs3Lgi
-            | WifiPhyRate::Mcs4Lgi
-            | WifiPhyRate::Mcs5Lgi
-            | WifiPhyRate::Mcs6Lgi
-            | WifiPhyRate::Mcs7Lgi
-            | WifiPhyRate::Mcs3Sgi
-            | WifiPhyRate::Mcs4Sgi
-            | WifiPhyRate::Mcs5Sgi
-            | WifiPhyRate::Mcs6Sgi
-            | WifiPhyRate::Mcs7Sgi
-            | WifiPhyRate::Rate24m
-            | WifiPhyRate::Rate36m
-            | WifiPhyRate::Rate48m
-            | WifiPhyRate::Rate54m => 44,
-            WifiPhyRate::Mcs1Lgi
-            | WifiPhyRate::Mcs2Lgi
-            | WifiPhyRate::Mcs1Sgi
-            | WifiPhyRate::Mcs2Sgi
-            | WifiPhyRate::Rate12m
-            | WifiPhyRate::Rate18m => 58,
-            _ => 82,
-        }
-    }
-
     fn submit_pending_ampdu(&mut self, rate: WifiPhyRate) -> bool {
         let tx_crypto = self.sta.data_tx_crypto();
         if self.sta.tx_ba().pending_count() > 0 && tx_crypto != self.ampdu_tx_crypto {
@@ -1907,6 +1987,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             self.ampdu_retry_started_ms = 0;
             return false;
         }
+        let dur_us = response_duration_us(rate, true);
+        self.sta.tx_ba_mut().set_pending_duration(dur_us);
         let empty_delims = self.ampdu_empty_delims;
         let chain_ready = self.ampdu_chain.as_ref().is_some_and(|s| !s.is_in_flight());
         let slot_ready = self.ampdu_slot.as_ref().is_some_and(|s| !s.is_in_flight());
@@ -1956,14 +2038,20 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             return false;
         };
 
-        let dur_us = estimate_tx_duration_us(total_ampdu_len, rate)
-            .saturating_add(Self::ampdu_ba_overhead_us(rate));
+        let airtime_us = estimate_tx_duration_us(total_ampdu_len, rate);
         // Hardware `lifetime_tu = 32` (~32.8 ms) caps STA TX before this 35 ms floor.
-        self.ampdu_timeout_ms = (u64::from(dur_us) / 1000).saturating_add(30).max(35);
+        self.ampdu_timeout_ms = (u64::from(airtime_us) / 1000).saturating_add(30).max(35);
         self.ampdu_active_rate = rate;
         self.ampdu_prev_hw_ba = self.lmac.read_tx_blockack(crate::regs::HwTxSlot::AcVo);
 
-        let submit_res = self.lmac.submit_ampdu_chain_slot(
+        let access = self.tx_adapt.begin_burst(
+            self.sta.be_edca(),
+            rate,
+            total_ampdu_len,
+            airtime_us,
+            subframe_cnt,
+        );
+        let submit_res = self.lmac.submit_ampdu_chain_slot_with_access(
             crate::regs::HwTxSlot::AcVo,
             desc_addr,
             first_mpdu_len,
@@ -1972,8 +2060,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             dur_us,
             tx_crypto,
             crate::lmac_mmio::VifId::Sta,
+            Some(access),
         );
         if submit_res.is_err() {
+            self.tx_adapt.cancel_burst();
             if used_chain {
                 if let Some(ampdu_chain) = self.ampdu_chain.as_mut() {
                     // JUSTIFICATION: `submit_ampdu_chain_slot` failed before arming DMA.
@@ -2185,7 +2275,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             return true;
         }
         self.ampdu_burst_retries = 0;
-        if !self.submit_pending_ampdu(rate) {
+        self.tx_adapt.begin_window(self.sta.bssid());
+        let burst_rate = self
+            .tx_adapt
+            .select_rate(rate, self.sta.active_ht_mcs_mask());
+        if !self.submit_pending_ampdu(burst_rate) {
             self.ampdu_retry_from_failure = true;
             self.ampdu_retry_started_ms = self.now_ms;
             self.retransmit_pending_ampdu_subframes_single(rate);
@@ -2386,6 +2480,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         tx_crypto: TxCrypto,
     ) {
         loop {
+            let dur = response_duration_us(rate, false);
+            set_tx_duration(self.tx_slot.as_tx_slot_mut(), dur);
             // JUSTIFICATION: `DriverTxState::drive_sta_tx_from` runs only after
             // `initialized == true`, so `self.tx_slot` stays pinned until `shutdown()`.
             // SAFETY: `self.tx_slot` is never relocated while TX DMA is in flight.
@@ -2405,9 +2501,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 // but `submit_tx_async_with_crypto` has not triggered TX DMA yet.
                 // SAFETY: Hardware TX DMA is quiescent and cannot concurrently write `tx_slot`.
                 let mpdu = &unsafe { self.tx_slot.as_tx_slot().buffer_slice() }[..mpdu_len];
-                let dur = estimate_tx_duration_us(mpdu.len(), rate);
+                let access = (mpdu_wmm_ac(mpdu) == WmmAc::Be)
+                    .then(|| self.tx_adapt.single_access(self.sta.be_edca()));
                 self.lmac
-                    .submit_tx_async_with_crypto(desc_addr, mpdu, rate, dur, true, tx_crypto)
+                    .submit_sta_mpdu_with_access(desc_addr, mpdu_len, rate, dur, tx_crypto, access)
             };
             if let Err(err) = submit_res {
                 self.mark_tx_slot_completed();
@@ -2418,6 +2515,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             let fail_err = match self.lmac.poll_tx_once() {
                 TxPollStatus::Completed => {
                     self.mark_tx_slot_completed();
+                    self.tx_adapt.on_single(true);
                     self.sta.record_eth_tx_sample(rate, true);
                     self.finish_sta_tx_ok(used_fallback, same_rate_retried);
                     return;
@@ -2447,6 +2545,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 TxPollStatus::Error(err) => err,
             };
             self.mark_tx_slot_completed();
+            if fail_err != LmacError::TxTimeout {
+                self.tx_adapt.on_single(false);
+            }
             // Record an EWMA failure only once a rate actually failed to deliver
             // (after same-rate retry or on hardware timeout) so a single collided
             // attempt does not lock the controller down at `6.5 Mbps` on busy 2.4 GHz links.
@@ -2477,6 +2578,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         let fail_err = match self.lmac.poll_tx_once() {
             TxPollStatus::Completed => {
                 self.mark_tx_slot_completed();
+                self.tx_adapt.on_single(true);
                 self.sta.record_eth_tx_sample(pending.rate, true);
                 self.finish_sta_tx_ok(pending.used_fallback, pending.same_rate_retried);
                 self.drain_wmm_tx_queue();
@@ -2504,6 +2606,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         };
         self.mark_tx_slot_completed();
         let skip_same_rate = fail_err == LmacError::TxTimeout;
+        if !skip_same_rate {
+            self.tx_adapt.on_single(false);
+        }
         if pending.same_rate_retried || skip_same_rate {
             self.sta.record_eth_tx_sample(pending.rate, false);
         }
@@ -2577,6 +2682,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             }
         }
         self.reset_ampdu_runtime_state(true);
+        self.tx_adapt.cancel_burst();
         if let Some(pending) = self.tx_pending.take() {
             match self.lmac.poll_tx_once() {
                 TxPollStatus::Completed => {
@@ -2964,6 +3070,10 @@ pub(crate) struct RxDiagCounters {
     pub(crate) rx_bssid_invalid_frame: u32,
     pub(crate) rx_bssid_not_for_us: u32,
     pub(crate) last_invalid_lens: Option<(u16, u16)>,
+    /// Time of the first poll that found the ISR-owned RX DMA halted.
+    pub(crate) rx_halt_since_ms: Option<u64>,
+    /// Time of the first poll that found the Ethernet RX queue full.
+    pub(crate) rx_eth_full_since_ms: Option<u64>,
 }
 
 impl RxDiagCounters {
@@ -2983,6 +3093,8 @@ impl RxDiagCounters {
             rx_bssid_invalid_frame: 0,
             rx_bssid_not_for_us: 0,
             last_invalid_lens: None,
+            rx_halt_since_ms: None,
+            rx_eth_full_since_ms: None,
         }
     }
 }
@@ -3278,9 +3390,9 @@ mod tests {
         body: &[u8],
     ) {
         assert!(idx < DEFAULT_RX_SLOTS);
-        assert_eq!(
-            core::mem::size_of::<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>(),
-            core::mem::size_of::<MockRxRingLayout>()
+        assert!(
+            core::mem::size_of::<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>()
+                >= core::mem::size_of::<MockRxRingLayout>()
         );
         assert_eq!(
             core::mem::align_of::<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>(),
@@ -3292,8 +3404,9 @@ mod tests {
         // JUSTIFICATION: Driver-level test simulating hardware DMA completion
         // into an armed `WifiRxRing<DEFAULT_RX_SLOTS, 1600>` slot via its `#[repr(C, align(4))]`
         // `UnsafeCell` storage.
-        // SAFETY: `MockRxRingLayout` has identical `#[repr(C, align(4))]` field
-        // order, size, and alignment as `WifiRxRing<DEFAULT_RX_SLOTS, 1600>`, `idx < DEFAULT_RX_SLOTS`, and
+        // SAFETY: `MockRxRingLayout` has the same leading `#[repr(C, align(4))]`
+        // fields and alignment as `WifiRxRing<DEFAULT_RX_SLOTS, 1600>` and is not
+        // larger, only `descs` and `buffers` are used, `idx < DEFAULT_RX_SLOTS`, and
         // `driver` is exclusively borrowed in a single-threaded host test.
         unsafe {
             let b = &mut (*(*ring_ptr).buffers.get())[idx].0;
@@ -5686,10 +5799,10 @@ mod tests {
         assert_eq!(drv.pending_eth_tx_failures(), 1);
         assert!(drv.tx_slot().is_in_flight());
 
-        // While tx_slot is in_flight, Device::transmit queues up to 4 frames in
-        // WmmTxQueue and returns None only once WmmTxQueue is also full, while
-        // Device::receive drains rx_queue immediately without starving RX.
-        for q_idx in 0..WMM_TX_QUEUE_CAP {
+        // While tx_slot is in_flight, Device::transmit fills WmmTxQueue up to the
+        // reply reserve and then returns None. Device::receive uses the reserve,
+        // so new traffic does not starve RX.
+        for q_idx in 0..WMM_TX_QUEUE_CAP - TX_REPLY_RESERVE {
             let queued_tok = drv
                 .transmit(Instant::from_millis(12))
                 .expect("wmm queue slot available");
@@ -7472,6 +7585,353 @@ mod tests {
         let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(crate::regs::HwTxSlot::AcVo);
         drv_mut.shutdown();
         crate::phy_bridge::host_mock_reset();
+    }
+
+    /// The hardware also latches a BlockAck that arrives damaged, and then
+    /// reports a failed attempt (status 5). The values are from silicon: the
+    /// access point had not received sequence number 3453, but the damaged
+    /// bitmap shows it as received.
+    #[test]
+    fn test_ampdu_ignores_blockack_latch_when_hardware_reports_failure() {
+        use crate::regs::HwTxSlot::AcVo;
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0x43]))
+            .expect("init_pinned");
+        // JUSTIFICATION: The test must change fields of the pinned driver.
+        // SAFETY: Test stays pinned inside `drv` and does not move it.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        let tx = drv_mut.controller.tx_mut();
+        tx.sta
+            .force_open_connected_for_test([0x02, 0, 0, 0, 0, 0x44]);
+        tx.sta.tx_ba_mut().activate(0, 3451, 8);
+        for seq in 3451..3459 {
+            tx.sta
+                .tx_ba_mut()
+                .queue_frame(seq, &[0x88u8; 32])
+                .expect("queue");
+        }
+        let set_latch = |tx: &mut DriverTxState<_, MockWifiMmioBus, _>, ssn, lo, hi| {
+            let bus = tx.lmac.bus_mut();
+            bus.write_reg(crate::regs::tx_ba_tid_ssn_reg(AcVo), ssn);
+            bus.write_reg(crate::regs::tx_ba_bitmap_lo_reg(AcVo), lo);
+            bus.write_reg(crate::regs::tx_ba_bitmap_hi_reg(AcVo), hi);
+        };
+
+        tx.ampdu_prev_hw_ba = (0, 0, 0, 0);
+        set_latch(tx, 3394, 0xCFFF_FFFF, 0x2DF6_7440);
+        tx.ampdu_in_flight = Some((8, 0));
+        crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(AcVo, 5);
+        tx.poll_ampdu_in_flight();
+        assert_eq!(
+            tx.sta.tx_ba().pending_bitmap(),
+            0xFF,
+            "a damaged BlockAck must not retire a frame"
+        );
+        assert_eq!(tx.ampdu_tx_ack_fail_no_ba, 1);
+
+        // The next, valid BlockAck shows that only 3453 is missing.
+        tx.ampdu_prev_hw_ba = (0, 3394, 0xCFFF_FFFF, 0x2DF6_7440);
+        set_latch(tx, 3395, 0xFFFF_FFFF, 0xFBFF_FFFF);
+        tx.ampdu_in_flight = Some((8, 0));
+        crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(AcVo, 0);
+        tx.poll_ampdu_in_flight();
+        assert_eq!(tx.sta.tx_ba().pending_count(), 1);
+        assert_eq!(tx.sta.tx_ba().win_start(), 3453);
+
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        drv_mut.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn test_ampdu_rts_backoff_and_missing_cts_accounting() {
+        use crate::regs::HwTxSlot::AcVo;
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        bus.stuck_rng = None;
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0x61]))
+            .expect("init_pinned");
+        // JUSTIFICATION: The test must change fields of the pinned driver.
+        // SAFETY: Test stays pinned inside `drv` and does not move it.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        let chain = std::boxed::Box::into_raw(std::boxed::Box::new(
+            crate::dma_ring::AmpduChainPool::<8>::new(),
+        ));
+        {
+            let tx = drv_mut.controller.tx_mut();
+            tx.lmac.bus_mut().auto_tx_done = false;
+            tx.lmac.bus_mut().stuck_rng = Some(0xFFFF_FFFF);
+            tx.sta
+                .force_open_connected_for_test([0x02, 0, 0, 0, 0, 0x62]);
+            // JUSTIFICATION: The driver field needs a `&'static mut` chain.
+            // SAFETY: `chain` comes from `Box::into_raw`, and the test frees it only
+            // after `tx.ampdu_chain` is cleared.
+            tx.ampdu_chain = Some(unsafe { &mut *chain });
+            tx.ampdu_tx_crypto = tx.sta.data_tx_crypto();
+            tx.sta.tx_ba_mut().activate(0, 10, 8);
+            for seq in 10..14 {
+                let mut mpdu = [0x88u8; 1400];
+                mpdu[1] = 0x01;
+                tx.sta.tx_ba_mut().queue_frame(seq, &mpdu).expect("queue");
+            }
+            tx.now_ms = 100;
+
+            let plcp0 = |tx: &DriverTxState<_, MockWifiMmioBus>| {
+                tx.lmac.bus().last_tx_plcp0_triggered & crate::regs::TX_PLCP0_RTS
+            };
+            let edca = |tx: &DriverTxState<_, MockWifiMmioBus>| {
+                let reg = tx.lmac.bus().reg(crate::regs::TX_TIMEOUT_EDCA_REG);
+                ((reg >> 24) & 0x0F, (reg >> 12) & 0x03FF)
+            };
+
+            // The first long burst uses RTS and Best Effort contention.
+            assert!(tx.submit_pending_ampdu(WifiPhyRate::Mcs7Lgi));
+            assert_eq!(plcp0(tx), crate::regs::TX_PLCP0_RTS);
+            assert_eq!(edca(tx), (3, 15));
+            assert_eq!(
+                tx.lmac.bus().reg(crate::regs::TX_DURATION_REG),
+                (48 << 16) | 48
+            );
+            assert_eq!(tx.ampdu_subframes_tx, 4);
+            let (first, _) = tx.sta.tx_ba().first_two_pending_slices().expect("pending");
+            assert_eq!(first[1..4], [0x01, 48, 0]);
+
+            // A missing CTS sends the burst again and is not a lost burst.
+            crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(AcVo, 2);
+            tx.poll_ampdu_in_flight();
+            assert!(tx.ampdu_in_flight.is_some());
+            assert_eq!(tx.tx_adapt.stats().rts_no_cts, 1);
+            assert_eq!((tx.ampdu_tx_fail, tx.ampdu_consec_fail), (0, 0));
+            assert_eq!((tx.ampdu_burst_retries, tx.ampdu_subframes_tx), (0, 4));
+            assert_eq!(edca(tx), (3, 31));
+            let (first, _) = tx.sta.tx_ba().first_two_pending_slices().expect("pending");
+            assert_eq!(first[1] & 0x08, 0, "hardware never sent these MPDUs");
+
+            // The policy compares with a direct burst. Its loss is a lost burst.
+            assert_eq!(plcp0(tx), 0);
+            crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(AcVo, 5);
+            tx.poll_ampdu_in_flight();
+            assert!(tx.ampdu_in_flight.is_some());
+            assert_eq!(tx.tx_adapt.stats().direct_no_ba, 1);
+            assert_eq!((tx.ampdu_tx_fail, tx.ampdu_burst_retries), (1, 1));
+            assert_eq!(edca(tx), (3, 63));
+            let (first, _) = tx.sta.tx_ba().first_two_pending_slices().expect("pending");
+            assert_eq!(first[1] & 0x08, 0x08);
+
+            // An AP that never answers cannot hold the window for ever.
+            let mut polls = 0;
+            while tx.ampdu_in_flight.is_some() {
+                polls += 1;
+                assert!(polls < 32, "unbounded burst retries");
+                let status = if plcp0(tx) != 0 { 2 } else { 5 };
+                crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(AcVo, status);
+                tx.poll_ampdu_in_flight();
+            }
+            assert_eq!(tx.ampdu_retry_next, Some(10));
+            assert_eq!(edca(tx).1, 127);
+
+            // A single retry keeps the grown window, and its ACK restores CWmin.
+            assert!(tx.try_step_ampdu_retry());
+            assert_eq!(plcp0(tx), 0);
+            assert_eq!(edca(tx), (3, 127));
+            crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(AcVo, 0);
+            tx.advance_pending_tx(false);
+            assert_eq!(tx.tx_adapt.cw(&tx.sta.be_edca()), 15);
+
+            tx.lmac.bus_mut().auto_tx_done = true;
+            tx.cancel_pending_tx();
+            tx.ampdu_chain = None;
+        }
+        // JUSTIFICATION: The test takes back the box that `into_raw` released.
+        // SAFETY: `chain` comes from `Box::into_raw`, and nothing refers to it now.
+        drop(unsafe { std::boxed::Box::from_raw(chain) });
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        drv_mut.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn test_burst_policy_selects_the_window_rate_and_the_retry_rate() {
+        use crate::regs::HwTxSlot::AcVo;
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0x71]))
+            .expect("init_pinned");
+        // JUSTIFICATION: The test must change fields of the pinned driver.
+        // SAFETY: Test stays pinned inside `drv` and does not move it.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        let chain = std::boxed::Box::into_raw(std::boxed::Box::new(
+            crate::dma_ring::AmpduChainPool::<8>::new(),
+        ));
+        {
+            let tx = drv_mut.controller.tx_mut();
+            tx.lmac.bus_mut().auto_tx_done = false;
+            tx.sta
+                .force_open_connected_for_test([0x02, 0, 0, 0, 0, 0x72]);
+            // JUSTIFICATION: The driver field needs a `&'static mut` chain.
+            // SAFETY: `chain` comes from `Box::into_raw`, and the test frees it only
+            // after `tx.ampdu_chain` is cleared.
+            tx.ampdu_chain = Some(unsafe { &mut *chain });
+            tx.sta.set_selected_ht_capable_for_test(true);
+            tx.sta.set_ampdu_tx_enabled(true);
+            let seq = tx.sta.current_tid_seq_num(0);
+            tx.sta.tx_ba_mut().activate(0, seq, 8);
+            tx.now_ms = 100;
+
+            // The policy, not the single-frame controller, selects the rate of a
+            // new window.
+            let start = WifiPhyRate::Mcs5Lgi;
+            assert_ne!(tx.sta.current_data_rate(), start);
+            tx.tx_adapt.begin_window(tx.sta.bssid());
+            // The next window is the probe of the next higher rate.
+            for _ in 0..12 {
+                assert_eq!(tx.tx_adapt.select_rate(start, 0xFF), start);
+            }
+            let mut eth = [0u8; 200];
+            eth[12] = 0x08;
+            for _ in 0..2 {
+                let idx = tx.wmm_tx_queue.next_free_slot().expect("free slot");
+                tx.wmm_tx_queue
+                    .push_slice_with_vif(idx, crate::lmac_mmio::VifId::Sta, &eth);
+            }
+            tx.drain_wmm_tx_queue();
+            assert!(tx.ampdu_in_flight.is_some());
+            assert_eq!(tx.ampdu_active_rate, WifiPhyRate::Mcs6Lgi);
+
+            // Three retries use the best rate, and the last one a lower rate.
+            for expected in [start, start, start, WifiPhyRate::Mcs2Lgi] {
+                crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(AcVo, 5);
+                tx.poll_ampdu_in_flight();
+                assert!(tx.ampdu_in_flight.is_some());
+                assert_eq!(tx.ampdu_active_rate, expected);
+            }
+
+            tx.lmac.bus_mut().auto_tx_done = true;
+            tx.cancel_pending_tx();
+            tx.ampdu_chain = None;
+        }
+        // JUSTIFICATION: The test takes back the box that `into_raw` released.
+        // SAFETY: `chain` comes from `Box::into_raw`, and nothing refers to it now.
+        drop(unsafe { std::boxed::Box::from_raw(chain) });
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        drv_mut.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    /// `smoltcp` sends a frame for each token that it gets, so a token without
+    /// a queue place loses that frame without an error.
+    #[test]
+    fn test_tokens_are_given_only_with_a_free_queue_place() {
+        use crate::regs::HwTxSlot::AcVo;
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0x73]))
+            .expect("init_pinned");
+        // JUSTIFICATION: The test must change fields of the pinned driver.
+        // SAFETY: Test stays pinned inside `drv` and does not move it.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        {
+            // A burst is on the air. The single-frame slot is idle.
+            let tx = drv_mut.controller.tx_mut();
+            tx.lmac.bus_mut().auto_tx_done = false;
+            tx.sta
+                .force_open_connected_for_test([0x02, 0, 0, 0, 0, 0x74]);
+            tx.now_ms = 100;
+            tx.ampdu_in_flight = Some((8, 100));
+        }
+
+        let ts = Instant::from_millis(100);
+        let mut sent = 0usize;
+        for _ in 0..2 * WMM_TX_QUEUE_CAP {
+            if let Some(token) = drv_mut.transmit(ts) {
+                token.consume(60, |b| b.fill(0));
+                sent += 1;
+            }
+        }
+        assert_eq!(drv_mut.pending_eth_tx_failures(), 0, "a segment was lost");
+        assert_eq!(sent, WMM_TX_QUEUE_CAP - TX_REPLY_RESERVE);
+
+        // Replies use the reserve. Then the received frames wait.
+        for _ in 0..TX_REPLY_RESERVE + 3 {
+            drv_mut.controller.sta_rx_queue.commit_tail(60);
+        }
+        for _ in 0..TX_REPLY_RESERVE + 3 {
+            if let Some((_rx, token)) = drv_mut.receive(ts) {
+                token.consume(60, |b| b.fill(0));
+            }
+        }
+        assert_eq!(drv_mut.pending_eth_tx_failures(), 0, "a reply was lost");
+        assert_eq!(drv_mut.controller.sta_rx_queue.len(), 3);
+
+        // One free place is sufficient for the next reply, not for new traffic.
+        drv_mut.controller.tx_mut().wmm_tx_queue.mark_slot_free(0);
+        assert!(drv_mut.transmit(ts).is_none());
+        assert!(drv_mut.receive(ts).is_some());
+
+        let tx = drv_mut.controller.tx_mut();
+        tx.lmac.bus_mut().auto_tx_done = true;
+        tx.ampdu_in_flight = None;
+        tx.cancel_pending_tx();
+        drv_mut.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn test_mpdu_wmm_ac_reads_the_qos_tid() {
+        let mut mpdu = [0u8; 26];
+        mpdu[0] = 0x88;
+        for (tid, ac) in [
+            (0, WmmAc::Be),
+            (1, WmmAc::Bk),
+            (5, WmmAc::Vi),
+            (6, WmmAc::Vo),
+        ] {
+            mpdu[24] = tid;
+            assert_eq!(mpdu_wmm_ac(&mpdu), ac);
+        }
+        mpdu[0] = 0x08; // Data without a QoS field.
+        assert_eq!(mpdu_wmm_ac(&mpdu), WmmAc::Be);
     }
 
     #[test]

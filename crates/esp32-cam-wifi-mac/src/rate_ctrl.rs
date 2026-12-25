@@ -316,6 +316,56 @@ pub fn estimate_tx_duration_us(mpdu_len: usize, rate: WifiPhyRate) -> u16 {
     }
 }
 
+/// Returns the 802.11 Duration/ID value for a unicast frame: SIFS plus the
+/// response frame at the mandatory response rate for `rate`.
+///
+/// `block_ack` selects a 32-byte compressed BlockAck in place of a 14-byte ACK.
+/// Matches `libpp.a::RC_GetAckTime` and `RC_GetBlockAckTime`. A frame without a
+/// response has the value 0. The airtime of the frame itself is not part of the
+/// field, see [`estimate_tx_duration_us`].
+#[must_use]
+pub const fn response_duration_us(rate: WifiPhyRate, block_ack: bool) -> u16 {
+    match rate {
+        // CCK: 10 us SIFS plus an ACK at the same rate.
+        WifiPhyRate::Rate1mL => 314,
+        WifiPhyRate::Rate2mL => 258,
+        WifiPhyRate::Rate5m5L => 223,
+        WifiPhyRate::Rate11mL => 213,
+        WifiPhyRate::Rate2mS => 162,
+        WifiPhyRate::Rate5m5S => 127,
+        WifiPhyRate::Rate11mS => 117,
+        // 6 Mbit/s response.
+        WifiPhyRate::Rate6m | WifiPhyRate::Rate9m | WifiPhyRate::Mcs0Lgi | WifiPhyRate::Mcs0Sgi => {
+            if block_ack {
+                84
+            } else {
+                60
+            }
+        }
+        // 12 Mbit/s response.
+        WifiPhyRate::Rate12m
+        | WifiPhyRate::Rate18m
+        | WifiPhyRate::Mcs1Lgi
+        | WifiPhyRate::Mcs2Lgi
+        | WifiPhyRate::Mcs1Sgi
+        | WifiPhyRate::Mcs2Sgi => {
+            if block_ack {
+                60
+            } else {
+                48
+            }
+        }
+        // 24 Mbit/s response.
+        _ => {
+            if block_ack {
+                48
+            } else {
+                44
+            }
+        }
+    }
+}
+
 /// Ordered STA data TX rate fallback table (`>= 11 Mbps` CCK primary/short,
 /// stepping down at most to 6 Mbps OFDM, never 1 Mbps).
 pub const STA_DATA_FALLBACK_RATES: [WifiPhyRate; 3] = [
@@ -573,7 +623,7 @@ pub fn classify_eth_wmm_ac(eth_frame: &[u8]) -> WmmAc {
 }
 
 /// Ordered 802.11n HT MCS0..=MCS7 LGI rates.
-const HT_MCS_RATES: [WifiPhyRate; 8] = [
+pub(crate) const HT_MCS_RATES: [WifiPhyRate; 8] = [
     WifiPhyRate::Mcs0Lgi,
     WifiPhyRate::Mcs1Lgi,
     WifiPhyRate::Mcs2Lgi,
@@ -671,6 +721,16 @@ impl RateController {
         };
         if self.current_index < min_idx {
             self.current_index = min_idx;
+        }
+    }
+
+    /// Returns the MCS mask of the AP, or 0 when HT rates are not in use.
+    #[must_use]
+    pub const fn active_ht_mcs_mask(&self) -> u8 {
+        if self.ht_capable {
+            self.ht_mcs_mask
+        } else {
+            0
         }
     }
 
@@ -945,6 +1005,40 @@ mod tests {
         assert!(p_mcs7_sgi.is_ht);
         assert!(p_mcs7_sgi.short_gi);
         assert_eq!(p_mcs7_sgi.hw_rate_bits, 0x17);
+    }
+
+    #[test]
+    fn test_response_duration_matches_the_vendor_tables() {
+        for (rate, ack, ba) in [
+            (WifiPhyRate::Mcs0Lgi, 60, 84),
+            (WifiPhyRate::Rate9m, 60, 84),
+            (WifiPhyRate::Mcs2Sgi, 48, 60),
+            (WifiPhyRate::Rate18m, 48, 60),
+            (WifiPhyRate::Mcs3Lgi, 44, 48),
+            (WifiPhyRate::Mcs7Lgi, 44, 48),
+            (WifiPhyRate::Rate54m, 44, 48),
+        ] {
+            assert_eq!(response_duration_us(rate, false), ack, "{rate:?}");
+            assert_eq!(response_duration_us(rate, true), ba, "{rate:?}");
+            // The response itself uses the same OFDM timing as a data frame.
+            let resp = match ack {
+                60 => WifiPhyRate::Rate6m,
+                48 => WifiPhyRate::Rate12m,
+                _ => WifiPhyRate::Rate24m,
+            };
+            assert_eq!(16 + estimate_tx_duration_us(14, resp), ack, "{rate:?}");
+            assert_eq!(16 + estimate_tx_duration_us(32, resp), ba, "{rate:?}");
+        }
+        for rate in [
+            WifiPhyRate::Rate1mL,
+            WifiPhyRate::Rate2mL,
+            WifiPhyRate::Rate11mS,
+        ] {
+            assert_eq!(
+                response_duration_us(rate, false),
+                10 + estimate_tx_duration_us(14, rate)
+            );
+        }
     }
 
     #[test]

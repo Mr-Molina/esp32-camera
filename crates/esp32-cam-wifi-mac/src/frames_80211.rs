@@ -734,6 +734,12 @@ fn parse_assoc_or_reassoc_resp_with_ies(
     Ok((status_code, aid, &mpdu[body_off + 6..]))
 }
 
+/// Parses an Assoc Response body returning
+/// `(status_code, association_id, trailing_ies)`.
+pub fn parse_assoc_resp_with_ies(mpdu: &[u8]) -> Result<(u16, u16, &[u8]), FrameError> {
+    parse_assoc_or_reassoc_resp_with_ies(mpdu, 0x01)
+}
+
 /// Parses an Assoc Response body returning `(status_code, association_id)`.
 pub fn parse_assoc_resp(mpdu: &[u8]) -> Result<(u16, u16), FrameError> {
     let (status, aid, _) = parse_assoc_or_reassoc_resp_with_ies(mpdu, 0x01)?;
@@ -2442,6 +2448,40 @@ pub fn scan_vendor_ies(ies: &[u8], mut f: impl FnMut(&[u8])) {
     }
 }
 
+/// Returns the Best Effort EDCA parameters from the WMM Parameter Element of
+/// the AP (`libpp.a::lmacSetAcParam`), or `None` when `ies` has no valid
+/// element.
+#[must_use]
+pub fn parse_wmm_be_edca(ies: &[u8]) -> Option<crate::regs::EdcaParams> {
+    const ACI_BE: u8 = 0;
+    let mut found = None;
+    scan_vendor_ies(ies, |ie| {
+        // Tag, length, OUI + type, subtype 1 (Parameter), version 1.
+        if found.is_some() || ie.len() < 26 || ie[2..8] != [0x00, 0x50, 0xF2, 0x02, 0x01, 0x01] {
+            return;
+        }
+        for record in ie[10..26].as_chunks::<4>().0 {
+            if (record[0] >> 5) & 0x03 != ACI_BE {
+                continue;
+            }
+            let aifsn = record[0] & 0x0F;
+            let ecw_min = record[1] & 0x0F;
+            let ecw_max = record[1] >> 4;
+            // The hardware window field has 10 bits, and a station has AIFSN >= 2.
+            if aifsn >= 2 && ecw_min <= ecw_max && ecw_min <= 10 {
+                found = Some(crate::regs::EdcaParams {
+                    aifsn,
+                    cw_min: (1 << ecw_min) - 1,
+                    cw_max: (1 << ecw_max.min(10)) - 1,
+                    txop_limit_32us: u16::from_le_bytes([record[2], record[3]]),
+                });
+            }
+            return;
+        }
+    });
+    found
+}
+
 /// Builds an Open SoftAP 802.11 Beacon management frame (Subtype 8) with a dynamic TIM IE.
 #[allow(clippy::too_many_arguments)]
 pub fn build_beacon_with_tim(
@@ -3276,6 +3316,38 @@ mod tests {
             &EXT_SUPPORTED_RATES_IE
         );
         assert_eq!(&buf[len - WMM_INFO_IE.len()..len], &WMM_INFO_IE);
+    }
+
+    #[test]
+    fn test_parse_wmm_be_edca_reads_the_be_record_and_rejects_bad_elements() {
+        let be = crate::regs::EdcaParams::for_slot(crate::regs::HwTxSlot::AcBe);
+        // The element follows an unrelated IE and an unrelated vendor IE.
+        let mut ies = [0u8; 3 + 6 + 26];
+        ies[..9].copy_from_slice(&[0x01, 1, 0x82, 0xDD, 4, 0x00, 0x50, 0xF2, 0x01]);
+        ies[9..].copy_from_slice(&WMM_PARAM_IE);
+        assert_eq!(parse_wmm_be_edca(&ies), Some(be));
+
+        // The AP can order the records freely and can tune them.
+        let mut tuned = WMM_PARAM_IE;
+        tuned[10..14].copy_from_slice(&[0x27, 0xA4, 0, 0]);
+        tuned[14..18].copy_from_slice(&[0x02, 0x63, 0x20, 0x00]);
+        assert_eq!(
+            parse_wmm_be_edca(&tuned),
+            Some(crate::regs::EdcaParams {
+                aifsn: 2,
+                cw_min: 7,
+                cw_max: 63,
+                txop_limit_32us: 32,
+            })
+        );
+
+        for (idx, bad) in [(6usize, 0u8), (7, 2), (10, 0x01), (11, 0x45), (11, 0xFB)] {
+            let mut ie = WMM_PARAM_IE;
+            ie[idx] = bad;
+            assert_eq!(parse_wmm_be_edca(&ie), None, "byte {idx} = {bad:#x}");
+        }
+        assert_eq!(parse_wmm_be_edca(&WMM_PARAM_IE[..25]), None);
+        assert_eq!(parse_wmm_be_edca(&[]), None);
     }
 
     #[test]

@@ -40,6 +40,7 @@ use crate::smoltcp_phy::ApDriverTxSink;
 use crate::smoltcp_phy::DiscoveredNetwork;
 use crate::smoltcp_phy::DriverError;
 use crate::smoltcp_phy::DriverTxState;
+use crate::smoltcp_phy::EthTxOrigin;
 use crate::smoltcp_phy::ExternalRxSpillQueue;
 use crate::smoltcp_phy::RoamScanEntry;
 use crate::smoltcp_phy::RxDiagCounters;
@@ -48,6 +49,20 @@ use crate::smoltcp_phy::RxEthQueue;
 use crate::smoltcp_phy::SlotTxError;
 use crate::smoltcp_phy::StaRxToken;
 use crate::smoltcp_phy::StaTxToken;
+
+/// Time that the RX DMA can stay halted with an ISR-owned ring before the poll
+/// path asks for an RX service pass, in milliseconds.
+///
+/// A halted DMA raises no RX interrupt, so the ISR cannot start again by
+/// itself. The ISR normally restarts the ring in much less than 1 ms. 20 ms is
+/// longer than that and shorter than one beacon interval (102.4 ms).
+const RX_HALT_RESCUE_MS: u64 = 20;
+
+/// Longest time that a full Ethernet RX queue can hold back raw MPDUs.
+///
+/// The limit keeps EAPOL and management frames alive while no network stack
+/// reads the queue, for example during a connect.
+const RX_ETH_HOLD_MAX_MS: u64 = 20;
 
 /// Read-only snapshot of A-MPDU tuning, AP HT parameters, and status buckets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,7 +77,18 @@ pub struct AmpduProbeDiag {
     pub ok_gt4: u32,
     pub noba_le4: u32,
     pub noba_gt4: u32,
+    /// Counters of the adaptive RTS/CTS protection.
+    pub adapt: TxAdaptStats,
+    /// The policy currently selects RTS/CTS protection for long bursts.
+    pub rts_selected: bool,
+    /// Best Effort EDCA parameters of the associated AP.
+    pub be_edca: EdcaParams,
+    /// Current Best Effort contention window.
+    pub be_cw: u16,
+    /// Selected MCS of A-MPDU bursts, or `None` before the first burst.
+    pub burst_mcs: Option<u8>,
 }
+use crate::regs::EdcaParams;
 use crate::smoltcp_phy::TxCell;
 use crate::smoltcp_phy::AP_RX_ETH_QUEUE_CAP;
 use crate::smoltcp_phy::MAX_DISCOVERED_NETWORKS;
@@ -75,6 +101,7 @@ use crate::sta_fsm::ScanCandidate;
 use crate::sta_fsm::StaConnectConfig;
 use crate::sta_fsm::StaError;
 use crate::sta_fsm::StaState;
+use crate::tx_adapt::TxAdaptStats;
 
 // DEVIATION R5-1: File-wide assertion ratio in controller.rs is below 2.0 under S-5, and ensure_ctrl is the assertion helper itself. Approved by Jose Molina on 2026-12-14.
 fn ensure_ctrl(condition: bool, error: DriverError) -> Result<(), DriverError> {
@@ -344,7 +371,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
                 if tx.tx_pending_idle() {
                     reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
                 }
-                true
+                tx.has_eth_tx_place(EthTxOrigin::Reply)
             })
             .unwrap_or(false);
         if !ready {
@@ -379,8 +406,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
                 if tx.tx_pending_idle() {
                     reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
                 }
-                (!tx.tx_slot.as_tx_slot().is_in_flight() && tx.tx_pending_idle())
-                    || !tx.wmm_tx_queue.is_full()
+                tx.has_eth_tx_place(EthTxOrigin::New)
             })
             .unwrap_or(false);
         if ready {
@@ -456,7 +482,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
                 if tx.tx_pending_idle() {
                     reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
                 }
-                true
+                tx.has_eth_tx_place(EthTxOrigin::Reply)
             })
             .unwrap_or(false);
         if !ready {
@@ -491,8 +517,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
                 if tx.tx_pending_idle() {
                     reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
                 }
-                (!tx.tx_slot.as_tx_slot().is_in_flight() && tx.tx_pending_idle())
-                    || !tx.wmm_tx_queue.is_full()
+                tx.has_eth_tx_place(EthTxOrigin::New)
             })
             .unwrap_or(false);
         if ready {
@@ -523,7 +548,7 @@ pub struct WifiController<
     D: WifiDmaStorage = DynamicWifiDma,
 > {
     rx_ring: D::RxRing,
-    sta_rx_queue: RxEthQueue,
+    pub(crate) sta_rx_queue: RxEthQueue,
     ap_rx_queue: RxEthQueue<AP_RX_ETH_QUEUE_CAP>,
     sta_spill_staging: [u8; TX_ETH_STAGING_MAX],
     ap_spill_staging: [u8; TX_ETH_STAGING_MAX],
@@ -1596,6 +1621,19 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         self.rx_ring.as_rx_ring_ptr()
     }
 
+    /// Returns `true` while a full Ethernet RX queue must hold back raw MPDUs.
+    ///
+    /// The hold ends after [`RX_ETH_HOLD_MAX_MS`], because a queue without a
+    /// reader must not stop EAPOL and management frames.
+    fn hold_raw_rx(&mut self, now_ms: u64) -> bool {
+        if !self.sta_rx_queue.is_full() {
+            self.diag.rx_eth_full_since_ms = None;
+            return false;
+        }
+        let since = *self.diag.rx_eth_full_since_ms.get_or_insert(now_ms);
+        now_ms.saturating_sub(since) < RX_ETH_HOLD_MAX_MS
+    }
+
     // DEVIATION R4-2: Unified IRQ/TX/RX/AP/STA poll loop exceeds 60 lines to preserve borrow-split order across DMA and FSM queues. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R5-1: File-wide assertion ratio in controller.rs is below 2.0 because untouched non-Result methods cannot be altered under S-5. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R8-8: Optional `esp-now` Cargo feature branches remain inside `poll_inner` TX/RX dispatch. Approved by Jose Molina on 2026-12-14.
@@ -1625,9 +1663,14 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
 
         let mut processed = 0usize;
         let mut rx_drained_empty = true;
+        let mut rx_held = false;
         if let Some(isr_queue) = isr_rx {
             let mut mpdu_buf = [0u8; crate::irq::ISR_RAW_MPDU_MAX];
             for _ in 0..N.saturating_sub(1) {
+                rx_held = spill.is_none() && self.hold_raw_rx(now_ms);
+                if rx_held {
+                    break;
+                }
                 let Some((ctrl, len)) = isr_queue.pop(&mut mpdu_buf) else {
                     break;
                 };
@@ -1650,8 +1693,22 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 if !tx.lmac.reload_rx_dma() {
                     crate::irq::WIFI_IRQ_NOTIFY.record_rx_reload_timeout();
                 }
+                // Only the ISR can read the ring and restart a halted DMA.
+                crate::irq::WIFI_IRQ_NOTIFY.request_rx_service();
             } else {
                 tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+            }
+        }
+
+        if isr_rx.is_some() {
+            if !tx.lmac.rx_dma_halted() {
+                self.diag.rx_halt_since_ms = None;
+            } else {
+                let since = *self.diag.rx_halt_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= RX_HALT_RESCUE_MS {
+                    self.diag.rx_halt_since_ms = None;
+                    crate::irq::WIFI_IRQ_NOTIFY.request_rx_service();
+                }
             }
         }
 
@@ -2040,7 +2097,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         }
 
         tx.drain_wmm_tx_queue();
-        if !rx_drained_empty && processed > 0 {
+        if !rx_drained_empty && (processed > 0 || rx_held) {
             crate::irq::WIFI_IRQ_NOTIFY.record_isr(crate::regs::INT_RX_MASK);
         }
         crate::irq::WIFI_IRQ_NOTIFY.wake();
@@ -2177,10 +2234,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     pub fn can_accept_tx(&self) -> bool {
         self.tx
             .try_with_mut(|tx| {
-                tx.initialized
-                    && tx.sta_active
-                    && ((!tx.tx_slot.as_tx_slot().is_in_flight() && tx.tx_pending_idle())
-                        || !tx.wmm_tx_queue.is_full())
+                tx.initialized && tx.sta_active && tx.has_eth_tx_place(EthTxOrigin::New)
             })
             .unwrap_or(false)
     }
@@ -2235,6 +2289,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     #[must_use]
     pub fn scan_candidates(&self) -> &[ScanCandidate] {
         self.tx.get_ref().sta.scan_candidates()
+    }
+
+    /// Returns the number of frames averaged into scan candidate `index`, or 0
+    /// if there is no such candidate.
+    #[must_use]
+    pub fn scan_candidate_samples(&self, index: usize) -> u8 {
+        self.tx.get_ref().sta.scan_candidate_samples(index)
     }
 
     /// Scans channels `1..=11` for nearby 802.11 networks using active Probe Requests
@@ -3170,7 +3231,23 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             ok_gt4: tx.ampdu_ok_gt4,
             noba_le4: tx.ampdu_noba_le4,
             noba_gt4: tx.ampdu_noba_gt4,
+            adapt: tx.tx_adapt.stats(),
+            rts_selected: tx.tx_adapt.prefers_rts(),
+            be_edca: tx.sta.be_edca(),
+            be_cw: tx.tx_adapt.cw(&tx.sta.be_edca()),
+            burst_mcs: tx.tx_adapt.burst_mcs(),
         }
+    }
+
+    /// Returns the hardware statistics counters in the order of
+    /// [`crate::regs::MAC_STATS_REGS`], or zeros before the MAC has a clock.
+    #[must_use]
+    pub fn mac_hw_stats(&self) -> [u32; crate::regs::MAC_STATS_LEN] {
+        let tx = self.tx.get_ref();
+        if !tx.initialized {
+            return [0; crate::regs::MAC_STATS_LEN];
+        }
+        tx.lmac.read_mac_stats()
     }
 
     /// Returns `(tx_ack_fail_no_ba, timeout, hw_err, drain_fail, submit_err)`
@@ -4087,6 +4164,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         if tx.tx_pending_idle() {
             reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
         }
+        if !tx.has_eth_tx_place(EthTxOrigin::Reply) {
+            return None;
+        }
         let frame = if tx.ap_active && self.ap_rx_queue.len() > 0 {
             self.ap_rx_queue.pop_slice()
         } else if self.sta_rx_queue.len() > 0 {
@@ -4105,9 +4185,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         if tx.tx_pending_idle() {
             reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
         }
-        if (!tx.tx_slot.as_tx_slot().is_in_flight() && tx.tx_pending_idle())
-            || !tx.wmm_tx_queue.is_full()
-        {
+        if tx.has_eth_tx_place(EthTxOrigin::New) {
             Some(StaTxToken { tx: &self.tx })
         } else {
             None
@@ -4660,6 +4738,106 @@ mod tests {
         let (mut sta_dev, _ap_dev) = ctrl.split_devices();
         sta_dev.attach_rx_spill(Some(&*spill));
         assert!(sta_dev.receive(Instant::from_millis(200)).is_none());
+    }
+
+    /// A halted RX DMA gives no interrupt, so the poll loop must ask for help
+    /// after a short time, and must not ask while the DMA runs.
+    #[test]
+    fn poll_requests_rx_service_when_isr_owned_dma_stays_halted() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut slot = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
+        let ctrl = WifiController::init_in_place(&mut slot, bus);
+        // JUSTIFICATION: Heap-allocated controller stays pinned for test lifetime.
+        // SAFETY: `slot` is heap-allocated and not moved until drop.
+        let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0x11]))
+            .expect("init_pinned");
+        let raw_queue = Box::new(crate::irq::IsrRawRxQueue::<8>::new());
+        ctrl.set_isr_rx_owned(true);
+        crate::irq::WIFI_IRQ_NOTIFY.reset();
+        let halted = || crate::irq::WIFI_IRQ_NOTIFY.is_rx_service_requested();
+        let set_next = |c: &mut WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>, v| {
+            c.lmac_mut().bus_mut().set_reg(regs::RX_NEXT_DSCR_REG, v);
+        };
+
+        set_next(ctrl, 0x3FF0_0000);
+        ctrl.poll_with_isr_rx(100, &raw_queue, None).expect("poll");
+        ctrl.poll_with_isr_rx(100 + RX_HALT_RESCUE_MS - 1, &raw_queue, None)
+            .expect("poll");
+        assert!(!halted(), "a short stop at the tail is normal");
+
+        set_next(ctrl, 0x3FFB_B1D8);
+        ctrl.poll_with_isr_rx(100 + RX_HALT_RESCUE_MS, &raw_queue, None)
+            .expect("poll");
+        set_next(ctrl, 0x3FF0_0000);
+        ctrl.poll_with_isr_rx(101 + RX_HALT_RESCUE_MS, &raw_queue, None)
+            .expect("poll");
+        assert!(!halted(), "a running DMA must restart the timer");
+
+        ctrl.poll_with_isr_rx(101 + 2 * RX_HALT_RESCUE_MS, &raw_queue, None)
+            .expect("poll");
+        assert!(halted());
+        crate::irq::WIFI_IRQ_NOTIFY.reset();
+    }
+
+    /// The network stack empties the Ethernet queue between polls. A full queue
+    /// must hold back the raw MPDUs for a short time and must not drop them.
+    #[test]
+    fn poll_holds_raw_mpdus_while_the_ethernet_queue_is_full() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut slot = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
+        let ctrl = WifiController::init_in_place(&mut slot, bus);
+        // JUSTIFICATION: Heap-allocated controller stays pinned for test lifetime.
+        // SAFETY: `slot` is heap-allocated and not moved until drop.
+        let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0x11]))
+            .expect("init_pinned");
+        let raw_queue = Box::new(crate::irq::IsrRawRxQueue::<8>::new());
+        ctrl.set_isr_rx_owned(true);
+        let mut rx_ctrl = WifiRxCtrl::zeroed();
+        rx_ctrl.sig_len = 40;
+        let fill = |q: &crate::irq::IsrRawRxQueue<8>| {
+            while q.len() < 3 {
+                assert!(q.push(rx_ctrl, &[0x08; 40]));
+            }
+        };
+        while !ctrl.sta_rx_queue.is_full() {
+            ctrl.sta_rx_queue.commit_tail(60);
+        }
+
+        fill(&raw_queue);
+        ctrl.poll_with_isr_rx(100, &raw_queue, None).expect("poll");
+        assert_eq!(raw_queue.len(), 3, "a full queue holds the MPDUs");
+
+        let _ = ctrl.sta_rx_queue.pop_slice();
+        ctrl.poll_with_isr_rx(101, &raw_queue, None).expect("poll");
+        assert!(raw_queue.is_empty(), "one free place starts the drain");
+
+        // Without a consumer, control frames must still pass after a short time.
+        ctrl.sta_rx_queue.commit_tail(60);
+        fill(&raw_queue);
+        ctrl.poll_with_isr_rx(200, &raw_queue, None).expect("poll");
+        ctrl.poll_with_isr_rx(199 + RX_ETH_HOLD_MAX_MS, &raw_queue, None)
+            .expect("poll");
+        assert_eq!(raw_queue.len(), 3);
+        ctrl.poll_with_isr_rx(200 + RX_ETH_HOLD_MAX_MS, &raw_queue, None)
+            .expect("poll");
+        assert!(raw_queue.is_empty());
+        crate::irq::WIFI_IRQ_NOTIFY.reset();
     }
 
     #[test]

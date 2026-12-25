@@ -4,7 +4,7 @@
 //! check of the partition table, OTA CRC32 state machine, and dual-port
 //! HTTP/MJPEG handlers.
 //! When compiled for Xtensa bare-metal (`target_arch = "xtensa"`), initializes
-//! the ESP32 at `240 MHz`, drives `20 MHz` `XCLK` on `GPIO 21`, probes `I2C0`
+//! the ESP32 at `240 MHz`, drives `24 MHz` `XCLK` on `GPIO 21`, probes `I2C0`
 //! (`GPIO 26` SDA / `GPIO 27` SCL) for a live `OV2640` sensor, and executes
 //! the complete 7-crate hardware-in-the-loop (HIL) verification suite over
 //! UART0 (`115200` baud).
@@ -2103,7 +2103,13 @@ fn enqueue_hdr_and_payload_zero_copy(
 #[inline]
 fn poll_net_device(net_device: &mut FwWifiDriver, now_ms: u64) -> Result<(), DriverError> {
     if net_device.is_isr_rx_owned() {
-        net_device.poll_with_isr_rx(now_ms, wifi_mac_isr_opt_in::raw_rx_queue(), None)
+        let result = net_device.poll_with_isr_rx(now_ms, wifi_mac_isr_opt_in::raw_rx_queue(), None);
+        // A halted RX DMA raises no interrupt. The poll path sees the halt and
+        // asks for one pass of the RX service here.
+        if esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.is_rx_service_requested() {
+            wifi_mac_isr_opt_in::service_rx();
+        }
+        result
     } else {
         net_device.poll(now_ms)
     }
@@ -2868,6 +2874,17 @@ struct StaConnectedSummary {
     aid: u16,
 }
 
+/// Builds the smoltcp DHCP retry settings for a client that has waited
+/// `waited_ms` for a lease.
+#[cfg(target_arch = "xtensa")]
+fn dhcp_retry_config(waited_ms: u64) -> smoltcp::socket::dhcpv4::RetryConfig {
+    let (discover_ms, request_ms) = klipper_cam_fw::dhcp_retry::dhcp_retry_ms(waited_ms);
+    let mut config = smoltcp::socket::dhcpv4::RetryConfig::default();
+    config.discover_timeout = smoltcp::time::Duration::from_millis(discover_ms);
+    config.initial_request_timeout = smoltcp::time::Duration::from_millis(request_ms);
+    config
+}
+
 /// Prints one `[WIFI] Candidate` line per BSSID recorded in `tracker`.
 ///
 /// `passes` is the number of scan passes fed into `tracker`, printed as the
@@ -2904,6 +2921,10 @@ fn log_ap_candidates(tracker: &klipper_cam_fw::ApTracker, passes: u8) {
 /// Home-channel gap between incremental single-channel roam scans, in ms.
 #[cfg(target_arch = "xtensa")]
 const ROAM_HOME_GAP_MS: u64 = 50;
+
+/// Time between two reads of the hardware statistics counters of the MAC.
+#[cfg(target_arch = "xtensa")]
+const MAC_HW_STATS_INTERVAL_MS: u64 = 100;
 
 /// Per-channel dwell duration for incremental roam scans, in ms.
 #[cfg(target_arch = "xtensa")]
@@ -3155,10 +3176,26 @@ fn connect_strongest_ap(
         {
             candidates_logged = true;
             let mut tracker = ApTracker::new();
-            for c in net_device.scan_candidates() {
+            for (i, c) in net_device.scan_candidates().iter().enumerate() {
                 tracker.record(c.bssid, c.channel, c.rssi);
+                let b = c.bssid;
+                println!(
+                    concat!(
+                        "[KLIPPER-CAM-RS] [WIFI] Candidate ",
+                        "bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ",
+                        "ch={} avg={}dBm samples={}"
+                    ),
+                    b[0],
+                    b[1],
+                    b[2],
+                    b[3],
+                    b[4],
+                    b[5],
+                    c.channel,
+                    c.rssi,
+                    net_device.scan_candidate_samples(i)
+                );
             }
-            log_ap_candidates(&tracker, 1);
             if let Some(best) = tracker.best() {
                 let target_bssid = best.bssid();
                 println!(
@@ -4457,6 +4494,33 @@ mod wifi_mac_isr_opt_in {
         unsafe {
             let ctx_ptr: *mut WifiIsrContext = WIFI_ISR_CTX.ctx.get().cast::<WifiIsrContext>();
             wifi_mac_hard_isr(ctx_ptr);
+        }
+    }
+
+    /// Runs one pass of the RX service from the Core 0 task context.
+    ///
+    /// The ISR owns the RX ring. This call masks level-1 interrupts, which is
+    /// the state in which the ISR runs, so the two cannot access the ring at the
+    /// same time.
+    pub fn service_rx() {
+        if Cpu::current() != Cpu::ProCpu {
+            return;
+        }
+        // JUSTIFICATION: Run the ISR body in the task context, because a halted
+        // RX DMA does not raise `Interrupt::WIFI_MAC`.
+        // SAFETY:
+        // 1. Preconditions: Runs only on Core 0, where `install` bound the ISR.
+        // 2. Alignment: Changes only `PS`; no memory operand.
+        // 3. Provenance & Lifetime: `saved_ps` is a local register value.
+        // 4. Aliasing: `rsil 1` masks the Priority1 `WIFI_MAC` interrupt, so no
+        //    second pass can start before `PS` is restored.
+        // 5. Synchronization: `rsync` finishes the `PS` write before return.
+        // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
+        unsafe {
+            let saved_ps: u32;
+            core::arch::asm!("rsil {0}, 1", out(reg) saved_ps);
+            wifi_mac_isr_trampoline();
+            core::arch::asm!("wsr.ps {0}; rsync", in(reg) saved_ps);
         }
     }
 
@@ -5873,7 +5937,12 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut sockets = SocketSet::new(&mut socket_storage[..]);
 
     let dhcp_handle = match ip_mode {
-        IpMode::Dhcp => Some(sockets.add(dhcpv4::Socket::new())),
+        IpMode::Dhcp => {
+            // The first poll sends a DISCOVER before the loop sets the spacing.
+            let mut dhcp_sock = dhcpv4::Socket::new();
+            dhcp_sock.set_retry_config(dhcp_retry_config(0));
+            Some(sockets.add(dhcp_sock))
+        }
         IpMode::Static(_) => None,
     };
     let tcp80_handles: [smoltcp::iface::SocketHandle; PORT80_SOCKET_COUNT] = [
@@ -5966,6 +6035,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut last_reconnect_attempt_ms: u64 = connect_ms;
     let mut last_heartbeat_ms: u64 = connect_ms;
     let mut last_arp_announce_ms: u64 = connect_ms;
+    let mut last_mac_hw_ms: u64 = 0;
     let mut last_capture_ms: u64 = connect_ms;
     let mut last_p81_send_ms: u64 = connect_ms.saturating_sub(250);
     let mut post_snapshot_refresh_at_ms: Option<u64> = None;
@@ -6105,13 +6175,32 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 ok_gt4: a_probe.ok_gt4,
                 noba_le4: a_probe.noba_le4,
                 noba_gt4: a_probe.noba_gt4,
+                rts_ok: a_probe.adapt.rts_ok,
+                rts_no_cts: a_probe.adapt.rts_no_cts,
+                rts_no_ba: a_probe.adapt.rts_no_ba,
+                direct_ok: a_probe.adapt.direct_ok,
+                direct_no_ba: a_probe.adapt.direct_no_ba,
+                rts_sel: u32::from(a_probe.rts_selected),
+                be_aifsn: u32::from(a_probe.be_edca.aifsn),
+                be_cw_min: u32::from(a_probe.be_edca.cw_min),
+                be_cw: u32::from(a_probe.be_cw),
+                burst_mcs: a_probe.burst_mcs.map_or(999, u32::from),
             });
+            if now_u64.saturating_sub(last_mac_hw_ms) >= MAC_HW_STATS_INTERVAL_MS {
+                last_mac_hw_ms = now_u64;
+                FW_STATS.update_mac_hw(net_device.mac_hw_stats());
+            }
             FW_STATS.update_wifi_rx_recycle_err(
                 esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_recycle_errors(),
             );
             FW_STATS.update_wifi_rx_irq_diags(
                 esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.raw_rx_overflows(),
                 esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_reload_timeouts(),
+            );
+            FW_STATS.update_wifi_rx_eth_drops(net_device.rx_dropped_overflow());
+            FW_STATS.update_wifi_rx_ring_heals(
+                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_skipped_heads(),
+                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_services(),
             );
             if let Some(diag) = net_device.take_last_tx_hw_fault_diag() {
                 FW_STATS.update_tx_err_diag(diag);
@@ -6154,6 +6243,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     );
                 }
                 addba_budget.observe_status(addba_st);
+                addba_budget.observe_session(now_u64, ba_active);
                 if addba_budget.may_negotiate(now_u64, ba_active, roam_scan.active) {
                     let sent = net_device.initiate_tx_ba(0, now_u64);
                     addba_budget.record_try(now_u64, sent.is_ok());
@@ -6413,6 +6503,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         // (omits hardcoded 172.22.1.52/24, updates active_ip + ARP on lease).
         if let Some(dh) = dhcp_handle {
             let dhcp_sock = sockets.get_mut::<dhcpv4::Socket>(dh);
+            dhcp_sock.set_retry_config(dhcp_retry_config(
+                now_u64.saturating_sub(last_ip_acquired_ms.max(connect_ms)),
+            ));
             match dhcp_sock.poll() {
                 Some(dhcpv4::Event::Configured(cfg)) => {
                     let addr = cfg.address.address();
@@ -8094,7 +8187,7 @@ fn configure_xclk(
         .configure(timer::config::Config {
             duty: timer::config::Duty::Duty1Bit,
             clock_source: timer::LSClockSource::APBClk,
-            frequency: Rate::from_mhz(20),
+            frequency: Rate::from_hz(klipper_cam_fw::config::DEFAULT_XCLK_FREQ_HZ),
         })
         .is_ok();
     let channel0 = CHANNEL0_CELL.init(ledc.channel(channel::Number::Channel0, gpio21));
@@ -8332,12 +8425,12 @@ fn main() -> ! {
 
     let (psram_ptr, psram_len) = psram.raw_parts();
 
-    // 1. Configure physical 20 MHz XCLK on GPIO 21 and I2C0/OV2640 unless
+    // 1. Configure physical 24 MHz XCLK on GPIO 21 and I2C0/OV2640 unless
     //    compiled in `ota-only` recovery mode.
     let (xclk_hw_ok, ov2640_hw_ok, live_ov2640, kept_sccb) = if !OTA_ONLY_MODE {
         let xclk_ok = configure_xclk(peripherals.LEDC, peripherals.GPIO21);
         println!(
-            "[KLIPPER-CAM-RS] [HW-1] LEDC 20 MHz XCLK on GPIO 21: {}",
+            "[KLIPPER-CAM-RS] [HW-1] LEDC 24 MHz XCLK on GPIO 21: {}",
             if xclk_ok { "PASS" } else { "FAIL" }
         );
         delay.delay_millis(25);

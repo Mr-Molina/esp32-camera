@@ -31,8 +31,8 @@ use crate::frames_80211::eth_to_80211_data_hw_ccmp_tid;
 use crate::frames_80211::eth_to_80211_data_tid;
 use crate::frames_80211::eth_to_80211_data_tid_with_key;
 use crate::frames_80211::parse_80211_header;
-use crate::frames_80211::parse_assoc_resp;
 use crate::frames_80211::parse_assoc_resp_owe_dh;
+use crate::frames_80211::parse_assoc_resp_with_ies;
 use crate::frames_80211::parse_auth_frame;
 use crate::frames_80211::parse_auth_resp;
 use crate::frames_80211::parse_bar;
@@ -41,6 +41,7 @@ use crate::frames_80211::parse_compressed_block_ack;
 use crate::frames_80211::parse_deauth_or_disassoc;
 use crate::frames_80211::parse_reassoc_resp_with_ies;
 use crate::frames_80211::parse_tim_ie;
+use crate::frames_80211::parse_wmm_be_edca;
 use crate::frames_80211::rx_80211_data_decapsulate_with_keys;
 use crate::frames_80211::volatile_zeroize;
 use crate::frames_80211::CcmpRxMeta;
@@ -122,6 +123,8 @@ use esp32_cam_wpa2::wapi::{
 
 #[cfg(feature = "wapi")]
 const WPA_KEY_MGMT_WAPI: u32 = 0x8000;
+const DEFAULT_BE_EDCA: crate::regs::EdcaParams =
+    crate::regs::EdcaParams::for_slot(crate::regs::HwTxSlot::AcBe);
 #[cfg(feature = "wps-dpp")]
 use esp32_cam_wpa2::wps_dpp::{
     build_dpp_action_frame, build_wps_ie, parse_dpp_action_frame, DppConfigObject, DppEnrollee,
@@ -617,6 +620,15 @@ const MAX_FAILED_BSSIDS: usize = 8;
 const FAILED_BSSID_PENALTY: i32 = 200;
 const SCAN_CHANNEL_DWELL_MS: u64 = 110;
 const SCAN_SECOND_PROBE_MS: u64 = 55;
+/// More visits of each close candidate's channel after the first sweep.
+///
+/// One RSSI sample moves by about +-6 dB on silicon, so a single sweep picks
+/// almost at random between APs of similar strength.
+const SCAN_REFINE_PASSES: usize = 2;
+/// Score distance to the best candidate within which a candidate is "close".
+const SCAN_REFINE_MARGIN_DB: i32 = 10;
+/// Most channels that the repeat visits cover.
+const SCAN_REFINE_MAX_CHANNELS: usize = 4;
 const MGMT_RETRY_INTERVAL_MS: u64 = 250;
 const AUTH_TIMEOUT_MS: u64 = 2000;
 const ASSOC_TIMEOUT_MS: u64 = 2000;
@@ -641,6 +653,10 @@ const FOUR_WAY_TIMEOUT_MS: u64 = 5000;
 const KEEPALIVE_INTERVAL_MS: u64 = 30000;
 const DEFAULT_BEACON_MISS_TIMEOUT_MS: u64 = 3000;
 const MAX_KEEPALIVE_FAILURES: u8 = 3;
+/// Interval between Null Data probes to an AP whose beacons do not arrive.
+const BEACON_LOSS_PROBE_INTERVAL_MS: u64 = 250;
+/// Beacon-miss timeouts after which ACKs alone no longer hold the association.
+const MAX_BEACONLESS_TIMEOUTS: u64 = 10;
 const INITIAL_BACKOFF_MS: u64 = 0;
 const RECONNECT_BACKOFF_STEP_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 4000;
@@ -680,6 +696,10 @@ pub struct StaMacCore {
     tid_seq_num: [u16; 8],
     candidates: [ScanCandidate; MAX_SCAN_CANDIDATES],
     candidate_count: usize,
+    /// Sum of all RSSI samples of `candidates[i]` in this scan, in dBm.
+    candidate_rssi_sum: [i32; MAX_SCAN_CANDIDATES],
+    /// Number of RSSI samples of `candidates[i]` in this scan.
+    candidate_samples: [u8; MAX_SCAN_CANDIDATES],
     failed_bssids: [[u8; 6]; MAX_FAILED_BSSIDS],
     failed_bssid_counts: [u8; MAX_FAILED_BSSIDS],
     failed_bssid_len: usize,
@@ -724,6 +744,9 @@ pub struct StaMacCore {
     ba_acks_rx: u32,
     ba_subframes_acked: u32,
     last_beacon_ms: u64,
+    /// Time of the newest ACK or BlockAck from the AP.
+    last_ack_ms: u64,
+    last_beacon_probe_ms: u64,
     beacon_miss_timeout_ms: u64,
     consecutive_keepalive_failures: u8,
     country: CountryCode,
@@ -744,7 +767,11 @@ pub struct StaMacCore {
     scan_order_len: usize,
     scan_order_idx: usize,
     last_connected_channel: Option<u8>,
+    /// Best Effort EDCA parameters of the associated AP.
+    be_edca: crate::regs::EdcaParams,
     scan_second_probe_sent: bool,
+    /// The scan revisits the close candidates after the first sweep.
+    scan_refining: bool,
     early_scan_exit: bool,
     last_mgmt_tx_ms: u64,
     ps: ModemSleepScheduler,
@@ -811,6 +838,8 @@ impl StaMacCore {
                 tid_seq_num: _,
                 candidates: _,
                 candidate_count: _,
+                candidate_rssi_sum: _,
+                candidate_samples: _,
                 failed_bssids: _,
                 failed_bssid_counts: _,
                 failed_bssid_len: _,
@@ -855,6 +884,8 @@ impl StaMacCore {
                 ba_acks_rx: _,
                 ba_subframes_acked: _,
                 last_beacon_ms: _,
+                last_ack_ms: _,
+                last_beacon_probe_ms: _,
                 beacon_miss_timeout_ms: _,
                 consecutive_keepalive_failures: _,
                 country: _,
@@ -875,7 +906,9 @@ impl StaMacCore {
                 scan_order_len: _,
                 scan_order_idx: _,
                 last_connected_channel: _,
+                be_edca: _,
                 scan_second_probe_sent: _,
+                scan_refining: _,
                 early_scan_exit: _,
                 last_mgmt_tx_ms: _,
                 ps: _,
@@ -940,6 +973,8 @@ impl StaMacCore {
                 i += 1;
             }
             core::ptr::addr_of_mut!((*ptr).candidate_count).write(0);
+            core::ptr::addr_of_mut!((*ptr).candidate_rssi_sum).write([0; MAX_SCAN_CANDIDATES]);
+            core::ptr::addr_of_mut!((*ptr).candidate_samples).write([0; MAX_SCAN_CANDIDATES]);
             core::ptr::addr_of_mut!((*ptr).failed_bssids).write([[0u8; 6]; MAX_FAILED_BSSIDS]);
             core::ptr::addr_of_mut!((*ptr).failed_bssid_counts).write([0u8; MAX_FAILED_BSSIDS]);
             core::ptr::addr_of_mut!((*ptr).failed_bssid_len).write(0);
@@ -987,6 +1022,8 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).ba_acks_rx).write(0);
             core::ptr::addr_of_mut!((*ptr).ba_subframes_acked).write(0);
             core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_ack_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_beacon_probe_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).beacon_miss_timeout_ms)
                 .write(DEFAULT_BEACON_MISS_TIMEOUT_MS);
             core::ptr::addr_of_mut!((*ptr).consecutive_keepalive_failures).write(0);
@@ -1008,7 +1045,9 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).scan_order_len).write(0);
             core::ptr::addr_of_mut!((*ptr).scan_order_idx).write(0);
             core::ptr::addr_of_mut!((*ptr).last_connected_channel).write(None);
+            core::ptr::addr_of_mut!((*ptr).be_edca).write(DEFAULT_BE_EDCA);
             core::ptr::addr_of_mut!((*ptr).scan_second_probe_sent).write(false);
+            core::ptr::addr_of_mut!((*ptr).scan_refining).write(false);
             core::ptr::addr_of_mut!((*ptr).early_scan_exit).write(false);
             core::ptr::addr_of_mut!((*ptr).last_mgmt_tx_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).ps).write(ModemSleepScheduler::new());
@@ -1062,6 +1101,8 @@ impl StaMacCore {
             tid_seq_num: [0u16; 8],
             candidates: [EMPTY_CANDIDATE; MAX_SCAN_CANDIDATES],
             candidate_count: 0,
+            candidate_rssi_sum: [0; MAX_SCAN_CANDIDATES],
+            candidate_samples: [0; MAX_SCAN_CANDIDATES],
             failed_bssids: [[0u8; 6]; MAX_FAILED_BSSIDS],
             failed_bssid_counts: [0u8; MAX_FAILED_BSSIDS],
             failed_bssid_len: 0,
@@ -1106,6 +1147,8 @@ impl StaMacCore {
             ba_acks_rx: 0,
             ba_subframes_acked: 0,
             last_beacon_ms: 0,
+            last_ack_ms: 0,
+            last_beacon_probe_ms: 0,
             beacon_miss_timeout_ms: DEFAULT_BEACON_MISS_TIMEOUT_MS,
             consecutive_keepalive_failures: 0,
             country: CountryCode::World,
@@ -1126,7 +1169,9 @@ impl StaMacCore {
             scan_order_len: 0,
             scan_order_idx: 0,
             last_connected_channel: None,
+            be_edca: DEFAULT_BE_EDCA,
             scan_second_probe_sent: false,
+            scan_refining: false,
             early_scan_exit: false,
             last_mgmt_tx_ms: 0,
             ps: ModemSleepScheduler::new(),
@@ -1229,6 +1274,8 @@ impl StaMacCore {
         self.ba_acks_rx = 0;
         self.ba_subframes_acked = 0;
         self.last_beacon_ms = 0;
+        self.last_ack_ms = 0;
+        self.last_beacon_probe_ms = 0;
         self.beacon_miss_timeout_ms = DEFAULT_BEACON_MISS_TIMEOUT_MS;
         self.consecutive_keepalive_failures = 0;
         self.country = CountryCode::World;
@@ -1255,6 +1302,7 @@ impl StaMacCore {
         self.scan_order_len = 0;
         self.scan_order_idx = 0;
         self.last_connected_channel = None;
+        self.scan_refining = false;
         self.scan_second_probe_sent = false;
         self.early_scan_exit = false;
         self.last_mgmt_tx_ms = 0;
@@ -1309,6 +1357,13 @@ impl StaMacCore {
     #[must_use]
     pub const fn robust_rates_active(&self) -> bool {
         self.robust_rates_active
+    }
+
+    /// Returns the Best Effort EDCA parameters of the associated AP, or the IEEE
+    /// 802.11 defaults when the AP announced none.
+    #[must_use]
+    pub const fn be_edca(&self) -> crate::regs::EdcaParams {
+        self.be_edca
     }
 
     /// Returns `(ht_cap_info, ht_ampdu_params)` advertised by the selected AP.
@@ -1450,6 +1505,17 @@ impl StaMacCore {
     #[must_use]
     pub fn scan_candidates(&self) -> &[ScanCandidate] {
         &self.candidates[..self.candidate_count]
+    }
+
+    /// Returns the number of frames averaged into scan candidate `index`, or 0
+    /// if there is no such candidate.
+    #[must_use]
+    pub fn scan_candidate_samples(&self, index: usize) -> u8 {
+        if index < self.candidate_count {
+            self.candidate_samples[index]
+        } else {
+            0
+        }
     }
 
     /// Sets the beacon-miss link-loss timeout in milliseconds (`0` disables).
@@ -1596,6 +1662,12 @@ impl StaMacCore {
     pub fn current_data_rate(&self) -> WifiPhyRate {
         self.rate_ctrl
             .current_data_rate_clamped(self.selected_supported_rates_mask())
+    }
+
+    /// Returns the MCS mask of the AP, or 0 when HT rates are not in use.
+    #[must_use]
+    pub const fn active_ht_mcs_mask(&self) -> u8 {
+        self.rate_ctrl.active_ht_mcs_mask()
     }
 
     /// Returns the highest data rate that the selected AP supports.
@@ -1933,6 +2005,8 @@ impl StaMacCore {
         self.wpa.on_disconnected();
         self.rate_ctrl.set_ht_capable(false, 0);
         self.last_beacon_ms = 0;
+        self.last_ack_ms = 0;
+        self.last_beacon_probe_ms = 0;
         self.consecutive_keepalive_failures = 0;
         self.state = StaState::Disconnected;
         self.reconnect_due_ms = now_ms.saturating_add(self.backoff_ms);
@@ -1952,8 +2026,15 @@ impl StaMacCore {
                 }
                 let elapsed = now_ms.saturating_sub(self.channel_dwell_start_ms);
                 if elapsed >= SCAN_CHANNEL_DWELL_MS {
-                    if self.scan_order_idx + 1 < self.scan_order_len {
-                        self.scan_order_idx += 1;
+                    let next_idx = if self.scan_order_idx + 1 < self.scan_order_len {
+                        Some(self.scan_order_idx + 1)
+                    } else if self.begin_scan_refine() {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = next_idx {
+                        self.scan_order_idx = idx;
                         let next_ch = self.scan_order[self.scan_order_idx];
                         self.current_scan_channel = next_ch;
                         self.channel_dwell_start_ms = now_ms;
@@ -2059,12 +2140,11 @@ impl StaMacCore {
                 }
             }
             StaState::Connected => {
-                if self.beacon_miss_timeout_ms > 0
-                    && self.last_beacon_ms > 0
-                    && now_ms.saturating_sub(self.last_beacon_ms) >= self.beacon_miss_timeout_ms
-                {
-                    self.handle_disconnection(now_ms, sink)?;
-                    return Ok(());
+                if self.beacon_miss_timeout_ms > 0 && self.last_beacon_ms > 0 {
+                    self.supervise_beacons(now_ms, sink)?;
+                    if self.state != StaState::Connected {
+                        return Ok(());
+                    }
                 }
                 let ps_action = self
                     .ps
@@ -2090,6 +2170,7 @@ impl StaMacCore {
                         ) {
                             Ok(()) => {
                                 self.last_tx_or_rx_ms = now_ms;
+                                self.last_ack_ms = now_ms;
                                 self.consecutive_keepalive_failures = 0;
                             }
                             Err(StaError::Hardware(LmacError::TxBusy)) => {}
@@ -2117,6 +2198,53 @@ impl StaMacCore {
                 }
             }
             StaState::Idle => {}
+        }
+        Ok(())
+    }
+
+    /// Ends the association when the AP is gone.
+    ///
+    /// Beacons have no retry, so interference can hide them from a station that
+    /// the AP still serves. In the last third of the timeout, Null Data probes ask
+    /// the AP for an ACK. The link ends at the timeout only without a recent ACK,
+    /// so an AP that is really gone is detected as fast as before.
+    fn supervise_beacons(&mut self, now_ms: u64, sink: &mut dyn StaTxSink) -> Result<(), StaError> {
+        let timeout_ms = self.beacon_miss_timeout_ms;
+        let probe_window_ms = timeout_ms / 3;
+        let silent_ms = now_ms.saturating_sub(self.last_beacon_ms);
+        if silent_ms < timeout_ms - probe_window_ms {
+            return Ok(());
+        }
+        let recent = |t: u64, window: u64| t > 0 && now_ms.saturating_sub(t) < window;
+        if silent_ms >= timeout_ms
+            && (!recent(self.last_ack_ms, probe_window_ms)
+                || silent_ms >= timeout_ms.saturating_mul(MAX_BEACONLESS_TIMEOUTS))
+        {
+            return self.handle_disconnection(now_ms, sink);
+        }
+        if recent(self.last_ack_ms, BEACON_LOSS_PROBE_INTERVAL_MS)
+            || recent(self.last_beacon_probe_ms, BEACON_LOSS_PROBE_INTERVAL_MS)
+            || !self.ps.is_rf_awake()
+        {
+            return Ok(());
+        }
+        let Some(bssid) = self.bssid() else {
+            return Ok(());
+        };
+        let seq = self.next_seq();
+        let len = build_null_data_keepalive(&mut self.tx_buf, bssid, self.sta_mac, seq, false)?;
+        let sent = sink.send_mpdu(
+            &self.tx_buf[..len],
+            self.rate_ctrl.mgmt_rate(),
+            true,
+            now_ms,
+        );
+        if !matches!(sent, Err(StaError::Hardware(LmacError::TxBusy))) {
+            self.last_beacon_probe_ms = now_ms;
+        }
+        if sent.is_ok() {
+            self.last_ack_ms = now_ms;
+            self.last_tx_or_rx_ms = now_ms;
         }
         Ok(())
     }
@@ -2516,6 +2644,7 @@ impl StaMacCore {
                                 self.ba_subframes_acked.saturating_add(acked as u32);
                             if acked > 0 {
                                 self.last_tx_or_rx_ms = now_ms;
+                                self.last_ack_ms = now_ms;
                             }
                             if !sink.defers_ba_retry() {
                                 let mut retry_idx = 0usize;
@@ -2829,6 +2958,7 @@ impl StaMacCore {
                 self.rate_ctrl.on_tx_success_with_probe(supported_mask);
             }
             self.last_tx_or_rx_ms = now_ms;
+            self.last_ack_ms = now_ms;
         } else {
             self.rate_ctrl.on_tx_failure();
         }
@@ -2973,6 +3103,43 @@ impl StaMacCore {
         self.early_scan_exit && self.candidate_count > 0
     }
 
+    /// Plans repeat visits of the close candidates' channels, one time for each
+    /// scan. Returns `false` if the first sweep already gave a clear choice.
+    fn begin_scan_refine(&mut self) -> bool {
+        if self.scan_refining || self.early_scan_exit {
+            return false;
+        }
+        let found = &self.candidates[..self.candidate_count];
+        let Some(best) = found.iter().map(|c| c.score).max() else {
+            return false;
+        };
+        let floor = best.saturating_sub(SCAN_REFINE_MARGIN_DB);
+        let mut channels = [0u8; SCAN_REFINE_MAX_CHANNELS];
+        let mut channel_count = 0usize;
+        let mut close = 0usize;
+        for c in found.iter().filter(|c| c.score >= floor) {
+            close += 1;
+            if channel_count < channels.len() && !channels[..channel_count].contains(&c.channel) {
+                channels[channel_count] = c.channel;
+                channel_count += 1;
+            }
+        }
+        if close < 2 {
+            return false;
+        }
+        let mut len = 0usize;
+        for _ in 0..SCAN_REFINE_PASSES {
+            for &ch in &channels[..channel_count] {
+                self.scan_order[len] = ch;
+                len += 1;
+            }
+        }
+        self.scan_order_len = len;
+        self.scan_order_idx = 0;
+        self.scan_refining = true;
+        true
+    }
+
     const fn next_backoff_ms(current: u64) -> u64 {
         if current == 0 {
             RECONNECT_BACKOFF_STEP_MS
@@ -2994,12 +3161,15 @@ impl StaMacCore {
         self.active_key_mgmt = WPA_KEY_MGMT_PSK;
         self.rate_ctrl.set_ht_capable(false, 0);
         self.last_beacon_ms = 0;
+        self.last_ack_ms = 0;
+        self.last_beacon_probe_ms = 0;
         self.consecutive_keepalive_failures = 0;
         self.build_scan_order();
         let first_ch = self.scan_order[0];
         self.current_scan_channel = first_ch;
         self.channel_dwell_start_ms = now_ms;
         self.scan_second_probe_sent = false;
+        self.scan_refining = false;
         self.state = StaState::Scanning;
         self.state_entered_ms = now_ms;
 
@@ -3480,6 +3650,10 @@ impl StaMacCore {
                     if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
                         if parsed.addr2 == bssid {
                             self.last_beacon_ms = now_ms.max(1);
+                            // The AP can change its WMM parameters at any time.
+                            if let Some(edca) = raw_mpdu.get(36..).and_then(parse_wmm_be_edca) {
+                                self.be_edca = edca;
+                            }
                             if let Some(csa) = find_csa_ie_in_beacon(raw_mpdu) {
                                 self.pending_ap_csa = Some((csa.new_channel, csa.count));
                                 if let Some(new_ch) = self.csa_state.arm(csa) {
@@ -3929,6 +4103,7 @@ impl StaMacCore {
                                 self.frag_reasm.on_rekey();
                                 self.dup_cache.clear();
                                 self.tid_seq_num = [0u16; 8];
+                                self.be_edca = parse_wmm_be_edca(ies).unwrap_or(DEFAULT_BE_EDCA);
 
                                 if let Some((gtk_id, gtk_rsc, mut gtk_key)) = verified.gtk {
                                     let gtk_kid = gtk_id & 0x03;
@@ -4049,7 +4224,7 @@ impl StaMacCore {
                 if self.state == StaState::AssocWait && parsed.addr1 == self.sta_mac {
                     if let Some(cand) = self.selected_candidate {
                         if parsed.addr2 == cand.bssid {
-                            let (status, aid) = parse_assoc_resp(raw_mpdu)?;
+                            let (status, aid, ies) = parse_assoc_resp_with_ies(raw_mpdu)?;
                             if status == 0 {
                                 if self.active_key_mgmt == WPA_KEY_MGMT_OWE {
                                     let Some(peer_pub) = parse_assoc_resp_owe_dh(raw_mpdu) else {
@@ -4068,6 +4243,7 @@ impl StaMacCore {
                                     volatile_zeroize(&mut pmk);
                                 }
                                 self.aid = aid;
+                                self.be_edca = parse_wmm_be_edca(ies).unwrap_or(DEFAULT_BE_EDCA);
                                 let ht_enabled = self.uses_ht(&cand);
                                 // Rate and EWMA history belong to the previous AP.
                                 self.rate_ctrl.reset();
@@ -4529,11 +4705,9 @@ impl StaMacCore {
         }
 
         if let Some(idx) = existing_idx {
-            if candidate.score > self.candidates[idx].score {
-                self.candidates[idx] = candidate;
-            }
+            self.add_scan_sample(idx, candidate);
         } else if self.candidate_count < MAX_SCAN_CANDIDATES {
-            self.candidates[self.candidate_count] = candidate;
+            self.set_scan_candidate(self.candidate_count, candidate);
             self.candidate_count += 1;
         } else {
             let mut min_idx = 0;
@@ -4547,9 +4721,31 @@ impl StaMacCore {
                 j += 1;
             }
             if candidate.score > min_score {
-                self.candidates[min_idx] = candidate;
+                self.set_scan_candidate(min_idx, candidate);
             }
         }
+    }
+
+    /// Stores `candidate` as the first sample of slot `idx`.
+    fn set_scan_candidate(&mut self, idx: usize, candidate: ScanCandidate) {
+        self.candidates[idx] = candidate;
+        self.candidate_rssi_sum[idx] = i32::from(candidate.rssi);
+        self.candidate_samples[idx] = 1;
+    }
+
+    /// Adds one more sample of the AP in slot `idx`. The RSSI and the score of
+    /// the slot then follow the average of all samples.
+    fn add_scan_sample(&mut self, idx: usize, mut candidate: ScanCandidate) {
+        if self.candidate_samples[idx] == u8::MAX {
+            return;
+        }
+        self.candidate_samples[idx] += 1;
+        self.candidate_rssi_sum[idx] += i32::from(candidate.rssi);
+        let avg = self.candidate_rssi_sum[idx] / i32::from(self.candidate_samples[idx]);
+        let bonus = candidate.score.saturating_sub(i32::from(candidate.rssi));
+        candidate.rssi = i8::try_from(avg).unwrap_or(candidate.rssi);
+        candidate.score = bonus.saturating_add(avg);
+        self.candidates[idx] = candidate;
     }
 
     // DEVIATION R4-2: Linear 802.11 data decapsulation, replay check, and controlled-port handler exceeds 60 lines (~210 lines). Approved by Jose Molina on 2026-12-14.
@@ -5616,6 +5812,8 @@ impl StaMacCore {
         self.wpa.on_disconnected();
         self.rate_ctrl.set_ht_capable(false, 0);
         self.last_beacon_ms = 0;
+        self.last_ack_ms = 0;
+        self.last_beacon_probe_ms = 0;
         self.consecutive_keepalive_failures = 0;
         self.state = StaState::Disconnected;
         let delay = if self.backoff_ms == 0 {
@@ -6895,6 +7093,152 @@ mod tests {
         assert!(fsm.scan_candidates()[1].score > fsm.scan_candidates()[0].score);
     }
 
+    /// Beacon of `bssid` on `channel` for the RSN network "CorpNet".
+    fn corpnet_beacon(bssid: [u8; 6], channel: u8) -> ([u8; 128], usize) {
+        let mut rsn = [0u8; 32];
+        let rsn_len = gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_PSK,
+            0,
+            0,
+            &mut rsn,
+        )
+        .expect("rsn");
+        let mut b = [0u8; 128];
+        b[0] = 0x80;
+        b[4..10].fill(0xFF);
+        b[10..16].copy_from_slice(&bssid);
+        b[16..22].copy_from_slice(&bssid);
+        b[34] = 0x11;
+        b[36] = 0;
+        b[37] = 7;
+        b[38..45].copy_from_slice(b"CorpNet");
+        b[45..48].copy_from_slice(&[3, 1, channel]);
+        b[48..48 + rsn_len].copy_from_slice(&rsn[..rsn_len]);
+        (b, 48 + rsn_len)
+    }
+
+    fn scanning_corpnet(sink: &mut MockSink) -> StaMacCore {
+        let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        // 64 hex digits are a PMK: the test needs no slow PBKDF2.
+        let psk = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let cfg = StaConnectConfig::from_slices(b"CorpNet", psk, None, -90).expect("cfg");
+        fsm.start_connect(cfg, 0, sink).expect("scan start");
+        fsm
+    }
+
+    /// Ticks the scan to its end. Each visit of a channel in `aps` receives
+    /// one beacon with the next RSSI of that AP. Returns the end time.
+    fn run_scan(
+        fsm: &mut StaMacCore,
+        sink: &mut MockSink,
+        aps: &[([u8; 6], u8, &[i8])],
+        visits: &mut [usize],
+    ) -> u64 {
+        let mut t = 0;
+        let mut switches = usize::MAX;
+        while fsm.state() == StaState::Scanning {
+            if switches != sink.switched_channels {
+                switches = sink.switched_channels;
+                for (i, (bssid, ch, rssi)) in aps.iter().enumerate() {
+                    if *ch == fsm.current_scan_channel {
+                        let (b, len) = corpnet_beacon(*bssid, *ch);
+                        fsm.record_scan_beacon(&b[..len], rssi[visits[i] % rssi.len()]);
+                        visits[i] += 1;
+                    }
+                }
+            }
+            t += 5;
+            assert!(t < 5_000, "scan must end");
+            fsm.poll_tick(t, sink).expect("tick");
+        }
+        t
+    }
+
+    #[test]
+    fn test_scan_repeats_close_candidates_and_ranks_by_average() {
+        // One lucky sample (-69) of a -75 dBm AP must not win against a
+        // -64 dBm AP with one unlucky sample (-70), as seen on silicon.
+        let weak = [0x02, 0xAA, 0, 0, 0, 1];
+        let good = [0x02, 0xAA, 0, 0, 0, 6];
+        let far = [0x02, 0xAA, 0, 0, 0, 11];
+        let mut sink = MockSink::new();
+        let mut fsm = scanning_corpnet(&mut sink);
+        let mut visits = [0; 3];
+        let t = run_scan(
+            &mut fsm,
+            &mut sink,
+            &[
+                (weak, 1, &[-69, -78, -78]),
+                (good, 6, &[-70, -61, -61]),
+                (far, 11, &[-88]),
+            ],
+            &mut visits,
+        );
+        assert_eq!(visits, [3, 3, 1], "only the close candidates repeat");
+        // Two more visits of two channels after the 13-channel sweep.
+        assert!(t <= 17 * (SCAN_CHANNEL_DWELL_MS + 5), "scan took {t} ms");
+        assert_eq!(fsm.selected_candidate.map(|c| c.bssid), Some(good));
+        assert_eq!(fsm.scan_candidates()[0].rssi, -75);
+        assert_eq!(fsm.scan_candidates()[1].rssi, -64);
+        assert_eq!(fsm.scan_candidate_samples(0), 3);
+        assert_eq!(fsm.scan_candidate_samples(2), 1);
+        assert_eq!(fsm.scan_candidate_samples(99), 0);
+    }
+
+    #[test]
+    fn test_scan_with_one_clear_winner_does_not_repeat() {
+        let near = [0x02, 0xAA, 0, 0, 0, 1];
+        let far = [0x02, 0xAA, 0, 0, 0, 6];
+        let mut sink = MockSink::new();
+        let mut fsm = scanning_corpnet(&mut sink);
+        let mut visits = [0; 2];
+        let t = run_scan(
+            &mut fsm,
+            &mut sink,
+            &[(near, 1, &[-50]), (far, 6, &[-80])],
+            &mut visits,
+        );
+        assert_eq!(visits, [1, 1]);
+        assert!(t <= 13 * (SCAN_CHANNEL_DWELL_MS + 5));
+        assert_eq!(fsm.selected_candidate.map(|c| c.bssid), Some(near));
+    }
+
+    #[test]
+    fn test_scan_does_not_repeat_for_a_failed_ap() {
+        let bad = [0x02, 0xAA, 0, 0, 0, 1];
+        let good = [0x02, 0xAA, 0, 0, 0, 6];
+        let mut sink = MockSink::new();
+        let mut fsm = scanning_corpnet(&mut sink);
+        fsm.record_bssid_failure(bad);
+        let mut visits = [0; 2];
+        let t = run_scan(
+            &mut fsm,
+            &mut sink,
+            &[(bad, 1, &[-60]), (good, 6, &[-62])],
+            &mut visits,
+        );
+        assert_eq!(visits, [1, 1]);
+        assert!(t <= 13 * (SCAN_CHANNEL_DWELL_MS + 5));
+        assert_eq!(fsm.selected_candidate.map(|c| c.bssid), Some(good));
+    }
+
+    #[test]
+    fn test_second_scan_starts_with_fresh_samples() {
+        let ap = [0x02, 0xAA, 0, 0, 0, 1];
+        let mut sink = MockSink::new();
+        let mut fsm = scanning_corpnet(&mut sink);
+        let (b, len) = corpnet_beacon(ap, 1);
+        fsm.record_scan_beacon(&b[..len], -40);
+        fsm.start_scan(100, &mut sink).expect("rescan");
+        assert!(fsm.scan_candidates().is_empty());
+        fsm.record_scan_beacon(&b[..len], -80);
+        assert_eq!(fsm.scan_candidates()[0].rssi, -80);
+        assert_eq!(fsm.scan_candidate_samples(0), 1);
+    }
+
     #[test]
     fn test_backoff_and_reconnect() {
         let sta_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
@@ -7661,14 +8005,66 @@ mod tests {
         fsm.handle_rx_mpdu(&bcn, -50, 1500, &mut sink, |_| {})
             .expect("beacon rx");
         assert_eq!(fsm.last_beacon_ms, 1500);
+        let edca = fsm.be_edca();
+
+        // A beacon of another AP does not change the WMM parameters; one of our
+        // AP does, and a beacon without the element keeps them.
+        let mut tuned = [0u8; 62];
+        tuned[..36].copy_from_slice(&bcn[..36]);
+        tuned[36..44].copy_from_slice(&[0xDD, 24, 0x00, 0x50, 0xF2, 0x02, 0x01, 0x01]);
+        tuned[46..50].copy_from_slice(&[0x05, 0x65, 0, 0]);
+        let mut other = tuned;
+        other[15] ^= 0xFF;
+        other[21] ^= 0xFF;
+        let _ = fsm.handle_rx_mpdu(&other, -50, 1500, &mut sink, |_| {});
+        assert_eq!(fsm.be_edca(), edca);
+        for beacon in [&tuned[..], &bcn[..]] {
+            fsm.handle_rx_mpdu(beacon, -50, 1500, &mut sink, |_| {})
+                .expect("beacon rx");
+            let now = fsm.be_edca();
+            assert_eq!((now.aifsn, now.cw_min, now.cw_max), (5, 31, 63));
+        }
 
         // Before 2000 ms elapsed: stays Connected.
         fsm.poll_tick(3499, &mut sink).expect("poll");
         assert_eq!(fsm.state(), StaState::Connected);
 
-        // At 3500 ms (2000 ms since last_beacon_ms=1500): disconnects.
-        fsm.poll_tick(3500, &mut sink).expect("poll disconnect");
+        // The AP acknowledges the probes: the link stays up without beacons.
+        assert_eq!(sink.sent, 1, "one probe in the last third of the timeout");
+        for now in (3500..10_000).step_by(100) {
+            fsm.poll_tick(now, &mut sink).expect("poll");
+            assert_eq!(fsm.state(), StaState::Connected, "at {now} ms");
+        }
+        assert!((20..=27).contains(&sink.sent), "{} probes", sink.sent);
+
+        // ACKs without any beacon do not hold the link for ever.
+        for now in (10_000..21_500).step_by(100) {
+            fsm.poll_tick(now, &mut sink).expect("poll");
+        }
+        assert_eq!(fsm.state(), StaState::Connected);
+        fsm.poll_tick(21_500, &mut sink).expect("poll disconnect");
         assert_eq!(fsm.state(), StaState::Disconnected);
+        assert_eq!((fsm.last_ack_ms, fsm.last_beacon_probe_ms), (0, 0));
+
+        // An AP that is gone does not acknowledge: the link ends at the timeout.
+        let gone = ScanCandidate {
+            bssid,
+            ..EMPTY_CANDIDATE
+        };
+        fsm.state = StaState::Connected;
+        fsm.selected_candidate = Some(gone);
+        fsm.last_beacon_ms = 30_000;
+        fsm.record_eth_tx_outcome(true, false, 30_900);
+        sink.err = Some(StaError::Hardware(LmacError::TxTimeout));
+        sink.sent = 0;
+        for now in (30_000..32_000).step_by(50) {
+            fsm.poll_tick(now, &mut sink).expect("poll");
+            assert_eq!(fsm.state(), StaState::Connected, "at {now} ms");
+        }
+        assert_eq!(sink.sent, 3);
+        fsm.poll_tick(32_000, &mut sink).expect("poll disconnect");
+        assert_eq!(fsm.state(), StaState::Disconnected);
+        sink.err = None;
 
         // Keepalive failure threshold (3 consecutive non-TxBusy failures).
         fsm.state = StaState::Connected;
@@ -8629,6 +9025,55 @@ mod tests {
     }
 
     #[test]
+    fn test_assoc_resp_sets_best_effort_edca_of_each_ap() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xEC, 0xDA, 0xB7, 0xC8, 0xB4];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+        assert_eq!(fsm.be_edca(), DEFAULT_BE_EDCA);
+
+        let mut assoc_resp = [0u8; 30 + 26];
+        assoc_resp[0] = 0x10;
+        assoc_resp[4..10].copy_from_slice(&sta_mac);
+        assoc_resp[10..16].copy_from_slice(&bssid);
+        assoc_resp[16..22].copy_from_slice(&bssid);
+        assoc_resp[24..26].copy_from_slice(&0x0401u16.to_le_bytes());
+        assoc_resp[28..30].copy_from_slice(&0xC001u16.to_le_bytes());
+        assoc_resp[30..].copy_from_slice(&crate::frames_80211::WMM_PARAM_IE);
+        assoc_resp[41] = 0x65; // AC_BE: ECWmin 5, ECWmax 6.
+
+        // The first AP tunes the window. The second AP sends no WMM element.
+        for (len, expected) in [
+            (
+                assoc_resp.len(),
+                crate::regs::EdcaParams {
+                    cw_min: 31,
+                    cw_max: 63,
+                    ..DEFAULT_BE_EDCA
+                },
+            ),
+            (30, DEFAULT_BE_EDCA),
+        ] {
+            fsm.active_key_mgmt = WPA_KEY_MGMT_NONE;
+            fsm.selected_candidate = Some(ScanCandidate {
+                bssid,
+                channel: 1,
+                ..EMPTY_CANDIDATE
+            });
+            fsm.state = StaState::AssocWait;
+            fsm.handle_rx_mpdu(&assoc_resp[..len], -45, 1_000, &mut sink, |_| {})
+                .expect("AssocResp succeeds");
+            assert_eq!(fsm.state(), StaState::Connected);
+            assert_eq!(fsm.be_edca(), expected);
+        }
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
     fn test_assoc_resp_from_ht40_ap_keeps_rf_bandwidth_on_ht20_primary_channel() {
         let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         crate::phy_bridge::host_mock_reset();
@@ -8895,6 +9340,8 @@ mod tests {
         pub(crate) fn set_selected_ht_capable_for_test(&mut self, ht: bool) {
             if let Some(ref mut cand) = self.selected_candidate {
                 cand.ht_capable = ht;
+                cand.ht_mcs_mask = if ht { 0xFF } else { 0 };
+                self.rate_ctrl.set_ht_capable(ht, cand.ht_mcs_mask);
             }
         }
     }

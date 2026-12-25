@@ -239,6 +239,26 @@ pub const RX_POLICY_SLOT_COUNT: usize = 4;
 pub const RX_POLICY_BIT_BSSID_CHECK: u32 = 1 << 1;
 /// Promiscuous bypass mask for RX policy (`0x110`).
 pub const RX_POLICY_PROMISC_BYPASS: u32 = 0x110;
+/// Number of registers in [`MAC_STATS_REGS`].
+pub const MAC_STATS_LEN: usize = 12;
+/// Read-only hardware statistics counters, with the names that `libpp.a` prints
+/// in `dbg_lmac_rxtx_statis_dump` and `dbg_lmac_hw_statis_dump`:
+/// `ack_int`, `cts_int`, `rts_int`, `txrts`, `txcts`, `rx_suc`, `rx_fcs`,
+/// `ofdmerr`, `rxcckerr`, `rx_abort`, `rx_agc`, `txhung`.
+pub const MAC_STATS_REGS: [u32; MAC_STATS_LEN] = [
+    0x3FF7_32BC,
+    0x3FF7_32C4,
+    0x3FF7_32C0,
+    0x3FF7_3D58,
+    0x3FF7_3D5C,
+    0x3FF7_32CC,
+    0x3FF7_32A0,
+    0x3FF7_3290,
+    0x3FF7_328C,
+    0x3FF7_329C,
+    0x3FF7_3294,
+    0x3FF7_3D6C,
+];
 /// Sniffer mode hardware control register (`0x3FF7_30E4`, `rx_policy_reg(3)`).
 pub const MAC_RX_SNIFFER_CTRL_REG: u32 = 0x3FF7_30E4;
 /// Sniffer hardware enable bit (`1 << 15`).
@@ -519,6 +539,13 @@ pub struct EdcaParams {
     pub txop_limit_32us: u16,
 }
 
+impl Default for EdcaParams {
+    /// Returns the IEEE 802.11 Best Effort defaults.
+    fn default() -> Self {
+        Self::for_slot(HwTxSlot::AcBe)
+    }
+}
+
 impl EdcaParams {
     /// Returns default IEEE 802.11 Table 9-137 WMM EDCA parameters for `slot`.
     #[inline]
@@ -700,6 +727,9 @@ pub const TX_PLCP0_WAIT_ACK: u32 = 0x0100_0000;
 /// Wait BlockAck flag for Classic ESP32 A-MPDU bursts (`0x0200_0000`,
 /// verified from `libpp.a::ppAssembleAMPDU` + `mac_tx_set_plcp0`).
 pub const TX_PLCP0_WAIT_BA: u32 = 0x0200_0000;
+/// Send an RTS and wait for the CTS before the frame (`0x0800_0000`,
+/// `libpp.a::lmacTxFrame` flag bit 8, moved to bit 27 by `mac_tx_set_plcp0`).
+pub const TX_PLCP0_RTS: u32 = 0x0800_0000;
 /// No-ACK flag for broadcast, multicast, and probe request transmission
 /// (`0x0000_0000`; leaving bits 25:24 clear disables `WAIT_FOR_ACK`).
 pub const TX_PLCP0_NO_ACK: u32 = 0x0000_0000;

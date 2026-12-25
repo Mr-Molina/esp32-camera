@@ -18,6 +18,20 @@ use core::sync::atomic::Ordering;
 /// each received 802.11 MPDU buffer by the MAC DMA engine.
 pub const RX_CTRL_LEN: usize = 28;
 
+/// Length in bytes of the length word that comes before each MPDU in an RX
+/// buffer. It is also word 6 of the first `rx_ctrl` header.
+const RX_MPDU_WORD_LEN: usize = 4;
+
+/// Offset of the first MPDU length word in an RX buffer.
+const RX_FIRST_MPDU_WORD: usize = RX_CTRL_LEN - RX_MPDU_WORD_LEN;
+
+/// Smallest MPDU length that `libpp.a::wDev_IndicateAmpdu` accepts.
+const RX_MIN_SIG_LEN: usize = 24;
+
+/// `rx_ctrl[0]` address match bits of `libpp.a::wDev_IndicateAmpdu`. The
+/// hardware decrypts a protected MPDU only when one of them is set.
+const RX_ADDR_MATCH_MASK: u32 = 0x7000_0000;
+
 /// Default number of hardware RX DMA descriptor slots in [`WifiDmaBuffers`],
 /// [`InlineWifiDma`], [`DynamicWifiDma`], and [`crate::controller::WifiController`].
 pub const DEFAULT_RX_SLOTS: usize = 16;
@@ -1058,6 +1072,37 @@ pub enum RxPop<'a> {
     Frame(WifiRxCtrl, &'a [u8]),
 }
 
+/// Position of the consumer inside the reception at the ring head.
+///
+/// The hardware writes a received A-MPDU as one reception: one `rx_ctrl` block,
+/// then every MPDU with its own length word, in one or more buffers. Only the
+/// last buffer has `EOF_BIT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RxCursor {
+    /// The head buffer starts a new reception.
+    Start,
+    /// The next MPDU has its length word at `off` in the head buffer.
+    Mpdu { off: usize },
+    /// The next MPDU spanned two buffers and is now joined at byte 0 of the
+    /// head buffer. The MPDU after it is at `next_off` in the next buffer.
+    Joined {
+        word: u32,
+        len: usize,
+        next_off: usize,
+    },
+    /// The rest of the reception is damaged. Drop buffers through `EOF_BIT`.
+    Discard,
+}
+
+/// Location of one MPDU relative to the start of the head buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RxMpduSpan {
+    word: u32,
+    start: usize,
+    /// Stored bytes, without the FCS and MIC that the hardware removes.
+    len: usize,
+}
+
 /// Circular hardware RX DMA ring holding `N` descriptors and `N` aligned
 /// buffers.
 ///
@@ -1071,6 +1116,9 @@ pub struct WifiRxRing<const N: usize, const BUF_LEN: usize> {
     head: usize,
     tail: usize,
     armed: bool,
+    cursor: RxCursor,
+    /// `rx_ctrl` words 0 to 5 of the A-MPDU at the ring head.
+    agg_ctrl: [u32; 6],
     _pin: PhantomPinned,
 }
 
@@ -1091,6 +1139,8 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
                 head: _,
                 tail: _,
                 armed: _,
+                cursor: _,
+                agg_ctrl: _,
                 _pin: _,
             } = s;
         };
@@ -1107,6 +1157,8 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             ptr::addr_of_mut!((*ptr).head).write(0);
             ptr::addr_of_mut!((*ptr).tail).write(0);
             ptr::addr_of_mut!((*ptr).armed).write(false);
+            ptr::addr_of_mut!((*ptr).cursor).write(RxCursor::Start);
+            ptr::addr_of_mut!((*ptr).agg_ctrl).write([0; 6]);
             ptr::addr_of_mut!((*ptr)._pin).write(PhantomPinned);
             slot.assume_init_mut()
         }
@@ -1123,6 +1175,8 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             head: 0,
             tail: 0,
             armed: false,
+            cursor: RxCursor::Start,
+            agg_ctrl: [0; 6],
             _pin: PhantomPinned,
         }
     }
@@ -1288,6 +1342,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             }
         }
 
+        self.cursor = RxCursor::Start;
         self.head = 0;
         self.tail = N - 1;
         self.armed = true;
@@ -1320,6 +1375,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             }
         }
         dma_release_barrier();
+        self.cursor = RxCursor::Start;
         self.head = 0;
         self.tail = 0;
         self.armed = false;
@@ -1460,19 +1516,39 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     ///
     /// Note: Real ESP32 Wi-Fi RX silicon leaves `OWNER_HW = 1` and `SOF_BIT = 0`
     /// upon frame completion, signaling completion via `EOF_BIT = 1` (`has_data`).
+    ///
+    /// A received A-MPDU gives one [`RxPop::Frame`] for each MPDU. Every
+    /// [`Self::recycle_current`] call then moves to the next MPDU, and the
+    /// buffer returns to the hardware after its last MPDU.
     #[must_use]
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn peek_received(&self) -> RxPop<'_> {
         if !self.armed || N == 0 || self.head >= N || BUF_LEN < RX_CTRL_LEN {
             return RxPop::Empty;
         }
+        match self.cursor {
+            RxCursor::Start => {}
+            RxCursor::Mpdu { off } => return self.peek_mpdu(&self.agg_ctrl, off),
+            RxCursor::Joined { word, len, .. } => {
+                let ctrl = Self::mpdu_ctrl(&self.agg_ctrl, word);
+                return RxPop::Frame(ctrl, self.head_bytes(0, len));
+            }
+            RxCursor::Discard => return RxPop::Malformed,
+        }
 
         let word0 = self.read_desc_word0(self.head);
         if (word0 & WifiRxDmaDesc::EOF_BIT) == 0 {
-            if (word0 & WifiRxDmaDesc::OWNER_HW) != 0 {
+            if (word0 & WifiRxDmaDesc::OWNER_HW) == 0 {
+                return RxPop::Malformed;
+            }
+            if !self.is_chain_head() {
                 return RxPop::Empty;
             }
-            return RxPop::Malformed;
+            let words = self.head_ctrl_words();
+            if !Self::mpdu_ctrl(&words, 0).aggregation {
+                return RxPop::Malformed;
+            }
+            return self.peek_mpdu(&words, RX_FIRST_MPDU_WORD);
         }
 
         // Order hardware completion check (`EOF_BIT == 1` / `has_data`)
@@ -1538,8 +1614,287 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
         Ok(curr)
     }
 
+    /// Consumes the current frame.
+    ///
+    /// Inside a received A-MPDU this moves to the next MPDU. After the last MPDU
+    /// of a buffer it returns the buffer to the hardware.
+    ///
+    /// When `scrub` is `true`, zeroes the consumed bytes of a returned buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DmaRingError::RingEmpty`] when no frame is ready and
+    /// [`DmaRingError::RingBusy`] when the MMIO lock is taken. The current frame
+    /// then stays current.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn recycle_current_scrub(&mut self, scrub: bool) -> Result<(), DmaRingError> {
+        ensure_dma(self.armed, DmaRingError::NotArmed)?;
+        ensure_dma(N > 0 && self.head < N, DmaRingError::InvalidRingSize)?;
+        ensure_dma(BUF_LEN >= RX_CTRL_LEN, DmaRingError::BufferTooShort)?;
+
+        match self.cursor {
+            RxCursor::Start => {
+                let waiting = self.is_armed_empty(self.head);
+                ensure_dma(!waiting || self.is_chain_head(), DmaRingError::RingEmpty)?;
+                let words = self.head_ctrl_words();
+                let span = if Self::mpdu_ctrl(&words, 0).aggregation {
+                    self.mpdu_span(&words, RX_FIRST_MPDU_WORD)
+                } else {
+                    None
+                };
+                let Some(span) = span else {
+                    return self.release_and_discard_chain(scrub);
+                };
+                self.agg_ctrl = words;
+                self.advance_past(span, scrub)
+            }
+            RxCursor::Mpdu { off } => match self.mpdu_span(&self.agg_ctrl, off) {
+                Some(span) => self.advance_past(span, scrub),
+                None => self.settle_at(off, scrub),
+            },
+            RxCursor::Joined { next_off, .. } => {
+                self.release_head(scrub)?;
+                self.cursor = RxCursor::Mpdu { off: next_off };
+                self.settle_at(next_off, scrub)
+            }
+            RxCursor::Discard => self.release_and_discard_chain(scrub),
+        }
+    }
+
+    /// Returns `true` when the head buffer is the first part of a complete
+    /// reception that spans more than one buffer.
+    ///
+    /// An empty slot that the hardware skipped has a zero length word, because
+    /// [`Self::release_head`] always clears it.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn is_chain_head(&self) -> bool {
+        if !self.has_downstream_eof_behind_empty_head() {
+            return false;
+        }
+        dma_acquire_barrier();
+        let word = self.read_buf_word(self.head, RX_FIRST_MPDU_WORD);
+        (word & 0xFFF) as usize >= RX_MIN_SIG_LEN
+    }
+
+    /// Reads the aligned little-endian word at byte `off` of buffer `idx`, or 0
+    /// when it is out of range.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn read_buf_word(&self, idx: usize, off: usize) -> u32 {
+        if idx >= N || (off & 0x3) != 0 || off + 4 > BUF_LEN {
+            return 0;
+        }
+        // JUSTIFICATION: DMA writes the buffers, so the read is volatile and does
+        // not form a reference over the buffer.
+        // SAFETY: `idx < N`, `off + 4 <= BUF_LEN`, and `DmaBuffer` is
+        // `#[repr(C, align(4))]`, so the word is in bounds and aligned.
+        let raw = unsafe {
+            let base = self.buffers.get().cast::<DmaBuffer<BUF_LEN>>().add(idx);
+            ptr::read_volatile(base.cast::<u32>().add(off / 4))
+        };
+        u32::from_le(raw)
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn head_ctrl_words(&self) -> [u32; 6] {
+        let mut words = [0u32; 6];
+        let mut w = 0usize;
+        while w < 6 {
+            words[w] = self.read_buf_word(self.head, w * 4);
+            w += 1;
+        }
+        words
+    }
+
+    /// Joins the shared `rx_ctrl` words with the length word of one MPDU.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    const fn mpdu_ctrl(words: &[u32; 6], word: u32) -> WifiRxCtrl {
+        WifiRxCtrl::from_words(words[0], words[1], words[2], words[3], words[5], word)
+    }
+
+    /// Returns `(bytes that the DMA wrote, EOF_BIT)` of descriptor `idx`.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn desc_fill(&self, idx: usize) -> (usize, bool) {
+        let word0 = self.read_desc_word0(idx);
+        let len = ((word0 >> 12) & 0xFFF) as usize;
+        (len.min(BUF_LEN), (word0 & WifiRxDmaDesc::EOF_BIT) != 0)
+    }
+
+    /// Borrows `len` bytes at `start` of the completed head buffer.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn head_bytes(&self, start: usize, len: usize) -> &[u8] {
+        if self.head >= N || start > BUF_LEN || len > BUF_LEN - start {
+            return &[];
+        }
+        // JUSTIFICATION: The buffer is in `UnsafeCell` DMA storage.
+        // SAFETY: The range is in bounds. The reception is complete, so the DMA
+        // does not write this buffer until `release_head` re-arms it, and that
+        // needs `&mut self`.
+        unsafe {
+            let base = self.buffers.get().cast::<DmaBuffer<BUF_LEN>>();
+            core::slice::from_raw_parts(base.add(self.head).cast::<u8>().add(start), len)
+        }
+    }
+
+    /// Reads the length word at `off` of the head buffer.
+    ///
+    /// Returns `None` at the end of the buffer and for an impossible length. The
+    /// MPDU can end in the next buffer.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn mpdu_span(&self, words: &[u32; 6], off: usize) -> Option<RxMpduSpan> {
+        let (filled, eof) = self.desc_fill(self.head);
+        let start = off + RX_MPDU_WORD_LEN;
+        if start > filled || (eof && off + RX_MIN_SIG_LEN >= filled) {
+            return None;
+        }
+        let word = self.read_buf_word(self.head, off);
+        let sig_len = (word & 0xFFF) as usize;
+        if !(RX_MIN_SIG_LEN..=BUF_LEN).contains(&sig_len) {
+            return None;
+        }
+        let frame_control = if start < filled {
+            self.read_buf_word(self.head, start)
+        } else {
+            self.read_buf_word((self.head + 1) % N, 0)
+        };
+        let decrypted = (frame_control & 0x4000) != 0 && (words[0] & RX_ADDR_MATCH_MASK) != 0;
+        let removed = if decrypted { 12 } else { 4 };
+        Some(RxMpduSpan {
+            word,
+            start,
+            len: sig_len - removed,
+        })
+    }
+
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn peek_mpdu(&self, words: &[u32; 6], off: usize) -> RxPop<'_> {
+        dma_acquire_barrier();
+        let (filled, _) = self.desc_fill(self.head);
+        let Some(span) = self.mpdu_span(words, off) else {
+            return RxPop::Malformed;
+        };
+        if span.start + span.len > filled {
+            return RxPop::Malformed;
+        }
+        let ctrl = Self::mpdu_ctrl(words, span.word);
+        RxPop::Frame(ctrl, self.head_bytes(span.start, span.len))
+    }
+
+    /// Returns the head buffer to the hardware and drops the rest of a
+    /// reception that has more buffers.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn release_and_discard_chain(&mut self, scrub: bool) -> Result<(), DmaRingError> {
+        let more = self.cursor == RxCursor::Discard || self.is_armed_empty(self.head);
+        let (_, eof) = self.desc_fill(self.head);
+        self.release_head(scrub)?;
+        self.cursor = if more && !eof {
+            RxCursor::Discard
+        } else {
+            RxCursor::Start
+        };
+        Ok(())
+    }
+
+    /// Moves from the MPDU at `span` to the next one.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn advance_past(&mut self, span: RxMpduSpan, scrub: bool) -> Result<(), DmaRingError> {
+        let (filled, eof) = self.desc_fill(self.head);
+        let next_off = (span.start + span.len).next_multiple_of(4);
+        if next_off <= filled {
+            return self.settle_at(next_off, scrub);
+        }
+        if eof {
+            return self.release_and_discard_chain(scrub);
+        }
+        self.release_head(scrub)?;
+        self.cursor = RxCursor::Mpdu {
+            off: next_off - filled,
+        };
+        self.settle_at(next_off - filled, scrub)
+    }
+
+    /// Sets the cursor to the MPDU at `off` of the head buffer. Returns buffers
+    /// that hold no more MPDUs, and joins an MPDU that spans two buffers.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn settle_at(&mut self, mut off: usize, scrub: bool) -> Result<(), DmaRingError> {
+        for _ in 0..=N {
+            let (filled, eof) = self.desc_fill(self.head);
+            if eof && off + RX_MIN_SIG_LEN >= filled {
+                self.release_head(scrub)?;
+                self.cursor = RxCursor::Start;
+                return Ok(());
+            }
+            if off >= filled {
+                self.release_head(scrub)?;
+                off = 0;
+                self.cursor = RxCursor::Mpdu { off };
+                continue;
+            }
+            self.cursor = match self.mpdu_span(&self.agg_ctrl, off) {
+                Some(span) if span.start + span.len <= filled => RxCursor::Mpdu { off },
+                Some(span) if !eof => self.join_split_mpdu(span, filled),
+                _ => RxCursor::Discard,
+            };
+            return Ok(());
+        }
+        self.cursor = RxCursor::Discard;
+        Ok(())
+    }
+
+    /// Joins an MPDU that ends in the next buffer at byte 0 of the head buffer.
+    ///
+    /// The bytes before the MPDU are already consumed, so no other memory is
+    /// necessary.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn join_split_mpdu(&mut self, span: RxMpduSpan, filled: usize) -> RxCursor {
+        let next = (self.head + 1) % N;
+        let first = filled.saturating_sub(span.start);
+        let rest = span.len.saturating_sub(first);
+        let (next_filled, _) = self.desc_fill(next);
+        if N < 2 || rest > next_filled || first + rest > BUF_LEN || (first & 0x3) != 0 {
+            return RxCursor::Discard;
+        }
+        // JUSTIFICATION: The two parts are in `UnsafeCell` DMA storage, and the
+        // first part moves down inside one buffer.
+        // SAFETY: Both buffers belong to a completed reception, so the DMA does
+        // not write them, and `&mut self` excludes other readers. `next != head`
+        // because `N >= 2`. `span.start + first == filled <= BUF_LEN`,
+        // `first + rest <= BUF_LEN`, and `rest <= next_filled <= BUF_LEN` keep
+        // all accesses in bounds. A volatile word copy to a lower address reads
+        // each word before the copy overwrites it.
+        unsafe {
+            let base = self.buffers.get().cast::<DmaBuffer<BUF_LEN>>();
+            let dst = base.add(self.head).cast::<u32>();
+            let src = dst.add(span.start / 4);
+            for w in 0..first / 4 {
+                ptr::write_volatile(dst.add(w), ptr::read_volatile(src.add(w)));
+            }
+            let src = base.add(next).cast::<u32>();
+            let dst = dst.add(first / 4);
+            for w in 0..rest / 4 {
+                ptr::write_volatile(dst.add(w), ptr::read_volatile(src.add(w)));
+            }
+            for b in (rest & !0x3)..rest {
+                let byte = ptr::read_volatile(src.cast::<u8>().add(b));
+                ptr::write_volatile(dst.cast::<u8>().add(b), byte);
+            }
+        }
+        RxCursor::Joined {
+            word: span.word,
+            len: span.len,
+            next_off: rest.next_multiple_of(4),
+        }
+    }
+
     /// Re-arms the current head descriptor back to hardware DMA (`OWNER_HW = 1`,
     /// `EOF_BIT = 0`) as the new null-terminated tail and advances the head pointer.
+    ///
+    /// Always clears the MPDU length word, so [`Self::is_chain_head`] can find an
+    /// empty slot that the hardware skipped.
     ///
     /// When `scrub` is `true`, zeroes the consumed header/payload region via
     /// volatile 32-bit stores before re-arming. Callers dropping an unmatched
@@ -1551,7 +1906,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     // DEVIATION R9-1: Volatile DMA buffer scrubbing and descriptor link updates require `unsafe`. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R9-2: `UnsafeCell` DMA buffer and descriptor slots are accessed via raw pointers without creating aliasing Rust references. Approved by Jose Molina on 2026-12-14.
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-    pub fn recycle_current_scrub(&mut self, scrub: bool) -> Result<(), DmaRingError> {
+    fn release_head(&mut self, scrub: bool) -> Result<(), DmaRingError> {
         ensure_dma(self.armed, DmaRingError::NotArmed)?;
         ensure_dma(
             N > 0 && self.head < N && self.tail < N,
@@ -1563,10 +1918,6 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
 
         let curr = self.head;
         let word0 = self.read_desc_word0(curr);
-        let still_hw_armed =
-            (word0 & WifiRxDmaDesc::EOF_BIT) == 0 && (word0 & WifiRxDmaDesc::OWNER_HW) != 0;
-        ensure_dma(!still_hw_armed, DmaRingError::RingEmpty)?;
-
         let cap = BUF_LEN as u32;
         let armed_word0 = WifiRxDmaDesc::OWNER_HW | (cap << 12) | cap;
         let dptr = self.desc_ptr(curr);
@@ -1609,6 +1960,14 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
                     }
                 }
                 ensure_dma(scrubbed == scrub_words, DmaRingError::BufferTooLarge)?;
+            }
+            // JUSTIFICATION: A stale length word would make an empty slot look
+            // like the first part of a longer reception.
+            // SAFETY: `curr < N`, `RX_CTRL_LEN <= BUF_LEN` is verified above, and
+            // the word is aligned. The DMA does not own the buffer yet.
+            unsafe {
+                let base = self.buffers.get().cast::<DmaBuffer<BUF_LEN>>().add(curr);
+                ptr::write_volatile(base.cast::<u32>().add(RX_FIRST_MPDU_WORD / 4), 0);
             }
 
             dma_release_barrier();
@@ -1655,7 +2014,12 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
         }
         let tail_addr = self.desc_ptr(self.tail) as usize as u32;
         if last_dscr_addr == tail_addr {
-            return None;
+            // DMA stopped at the tail of a full ring and software recycled every
+            // slot since then, so the next frame belongs to the head slot.
+            let drained = self.is_armed_empty(self.tail)
+                && self.is_armed_empty(self.head)
+                && !self.has_downstream_eof_behind_empty_head();
+            return drained.then(|| self.head_desc_addr());
         }
         let stride = core::mem::size_of::<WifiRxDmaDesc>() as u32;
         let offset = last_dscr_addr.checked_sub(self.base_desc_addr())?;
@@ -1673,9 +2037,21 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
         (next_addr != 0).then_some(next_addr)
     }
 
+    /// Returns `true` when slot `idx` belongs to hardware and holds no frame.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn is_armed_empty(&self, idx: usize) -> bool {
+        if idx >= N {
+            return false;
+        }
+        let word0 = self.read_desc_word0(idx);
+        (word0 & WifiRxDmaDesc::EOF_BIT) == 0 && (word0 & WifiRxDmaDesc::OWNER_HW) != 0
+    }
+
     /// Returns the physical 32-bit address of the current consumer `head`
     /// descriptor, or `0` if the ring is disarmed or `head` is out of bounds.
     #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     #[must_use]
     // DEVIATION R5-1: File-wide assertion ratio in dma_ring.rs is below 2.0 under S-5, and u32 accessor cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     pub(crate) fn head_desc_addr(&self) -> u32 {
@@ -1689,6 +2065,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     /// `EOF_BIT` (`word0` has `OWNER_HW == 1 && EOF_BIT == 0`), while at least
     /// one downstream descriptor in the ring already has `EOF_BIT == 1`.
     #[must_use]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     // DEVIATION R5-1: File-wide assertion ratio in dma_ring.rs is below 2.0 under S-5, and bool predicate cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     pub(crate) fn has_downstream_eof_behind_empty_head(&self) -> bool {
         if !self.armed || N <= 1 || self.head >= N {
@@ -1714,10 +2091,42 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     // DEVIATION R5-1: File-wide assertion ratio in dma_ring.rs is below 2.0 because S-5 forbids modifying untouched functions. Approved by Jose Molina on 2026-12-14.
     pub(crate) fn recycle_skipped_non_eof_head<F>(
         &mut self,
-        mut read_rx_next_dscr: F,
+        read_rx_next_dscr: F,
     ) -> Result<bool, DmaRingError>
     where
         F: FnMut() -> u32,
+    {
+        self.recycle_skipped_head_with(read_rx_next_dscr, |heal| {
+            Some(crate::phy_bridge::with_mmio_rmw_lock(heal))
+        })
+    }
+
+    /// Same as [`Self::recycle_skipped_non_eof_head`] for the hard ISR, which
+    /// must not wait for the lock.
+    ///
+    /// Returns `Err(RingBusy)` with an unchanged ring when the lock is taken.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub(crate) fn recycle_skipped_non_eof_head_isr<F>(
+        &mut self,
+        read_rx_next_dscr: F,
+    ) -> Result<bool, DmaRingError>
+    where
+        F: FnMut() -> u32,
+    {
+        self.recycle_skipped_head_with(read_rx_next_dscr, |heal| {
+            crate::phy_bridge::try_with_mmio_rmw_lock_isr(heal)
+        })
+    }
+
+    #[inline(always)]
+    fn recycle_skipped_head_with<F, L>(
+        &mut self,
+        mut read_rx_next_dscr: F,
+        with_lock: L,
+    ) -> Result<bool, DmaRingError>
+    where
+        F: FnMut() -> u32,
+        L: FnOnce(&mut dyn FnMut() -> bool) -> Option<bool>,
     {
         ensure_dma(
             self.armed && N > 1 && self.head < N && self.tail < N,
@@ -1741,7 +2150,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             return Ok(false);
         }
 
-        let recycled = crate::phy_bridge::with_mmio_rmw_lock(|| {
+        let recycled = with_lock(&mut || {
             let live_rx_next = read_rx_next_dscr();
             let live_word0 = self.read_desc_word0(curr);
             if live_rx_next == curr_addr || (live_word0 & WifiRxDmaDesc::EOF_BIT) != 0 {
@@ -1796,7 +2205,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             self.head = (curr + 1) % N;
             true
         });
-        Ok(recycled)
+        recycled.ok_or(DmaRingError::RingBusy)
     }
 
     /// Simulates hardware DMA writing a completed RX frame into descriptor `idx`.
@@ -1824,6 +2233,54 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             let word0 = WifiRxDmaDesc::OWNER_HW | WifiRxDmaDesc::EOF_BIT | (desc_len << 12) | cap;
             ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), word0);
         }
+    }
+
+    /// Simulates hardware DMA writing one received A-MPDU from slot `first`.
+    ///
+    /// `libpp.a::wDev_IndicateAmpdu` shows the layout: one 24-byte `rx_ctrl`
+    /// block, then for each MPDU a 4-byte length word and the MPDU bytes, padded
+    /// to 4 bytes. The hardware removes the FCS, and the MIC of a protected
+    /// MPDU. Only the last buffer of the chain gets `EOF_BIT`.
+    ///
+    /// Returns the number of slots that the A-MPDU uses.
+    #[cfg(test)]
+    pub(crate) fn test_inject_hw_aggregate(
+        &mut self,
+        first: usize,
+        mpdus: &[(&[u8], u8)],
+    ) -> usize {
+        extern crate alloc;
+        let mut stream = alloc::vec![0u8; RX_CTRL_LEN - 4];
+        // `rxmatch0` in word 0 and `aggregation` in word 1.
+        stream[..4].copy_from_slice(&(1u32 << 28).to_le_bytes());
+        stream[4..8].copy_from_slice(&(1u32 << 27).to_le_bytes());
+        for (mpdu, rx_state) in mpdus {
+            let removed = if mpdu[1] & 0x40 != 0 { 12 } else { 4 };
+            let word = (mpdu.len() + removed) as u32 | (u32::from(*rx_state) << 24);
+            stream.extend_from_slice(&word.to_le_bytes());
+            stream.extend_from_slice(mpdu);
+            stream.resize(stream.len().next_multiple_of(4), 0);
+        }
+        let slots = stream.len().div_ceil(BUF_LEN);
+        for (n, part) in stream.chunks(BUF_LEN).enumerate() {
+            let idx = (first + n) % N;
+            let eof = if n + 1 == slots {
+                WifiRxDmaDesc::EOF_BIT
+            } else {
+                0
+            };
+            // JUSTIFICATION: Host test helper simulates hardware DMA RX completion.
+            // SAFETY: `idx < N` and `self` is exclusively borrowed.
+            unsafe {
+                let b = &mut (*self.buffers.get().cast::<DmaBuffer<BUF_LEN>>().add(idx)).0;
+                b[..part.len()].copy_from_slice(part);
+                let dptr = self.desc_ptr(idx);
+                let word0 =
+                    WifiRxDmaDesc::OWNER_HW | eof | ((part.len() as u32) << 12) | BUF_LEN as u32;
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), word0);
+            }
+        }
+        slots
     }
 }
 
@@ -2552,7 +3009,7 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> Default for WifiTxRing<SLOT
 }
 
 /// Internal-SRAM DMA descriptor rings and payload buffers required by the ESP32
-/// Wi-Fi LMAC DMA engine (`27,432 B` / `~26.8 KiB` with `DEFAULT_RX_SLOTS = 16`).
+/// Wi-Fi LMAC DMA engine (`~26.8 KiB` with `DEFAULT_RX_SLOTS = 16`).
 ///
 /// On boards with external PSRAM, allocate `WifiDmaBuffers` in internal
 /// DMA-capable SRAM (`0x3FFA_E000..=0x3FFF_FFFF`) and pass it to
@@ -2957,6 +3414,9 @@ impl WifiDmaStorage for DynamicWifiDma {
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
+    use alloc::vec::Vec;
+
     use super::*;
 
     /// Simulates the ESP32 Wi-Fi MAC DMA engine writing a frame into slot `idx`
@@ -4029,6 +4489,133 @@ mod tests {
             buf0[..RX_CTRL_LEN].iter().all(|&b| b == 0),
             "RX_CTRL_LEN bytes of recycled skipped head must be scrubbed to zero"
         );
+    }
+
+    /// Builds a protected QoS data MPDU without MIC and FCS.
+    fn aggregate_mpdu(seq: u8, len: usize) -> Vec<u8> {
+        let mut mpdu: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(seq)).collect();
+        mpdu[0] = 0x88;
+        mpdu[1] = 0x42;
+        mpdu[22] = seq;
+        mpdu
+    }
+
+    /// Pops every frame that is ready and keeps those with a good `rx_state`.
+    fn drain_good<const N: usize, const B: usize>(
+        ring: &mut WifiRxRing<N, B>,
+    ) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        for _ in 0..4 * N {
+            match ring.pop_received() {
+                RxPop::Empty => break,
+                RxPop::Malformed => {}
+                RxPop::Frame(ctrl, payload) => {
+                    if ctrl.rx_state == 0 {
+                        out.push((ctrl.sig_len, payload.to_vec()));
+                    }
+                }
+            }
+            assert_eq!(ring.recycle_current_scrub(true), Ok(()));
+        }
+        out
+    }
+
+    fn assert_mpdus(got: &[(u16, Vec<u8>)], want: &[Vec<u8>]) {
+        assert_eq!(got.len(), want.len(), "each MPDU must arrive once");
+        for ((sig_len, payload), mpdu) in got.iter().zip(want) {
+            assert_eq!(usize::from(*sig_len), mpdu.len() + 12);
+            assert_eq!(&payload[..mpdu.len()], &mpdu[..]);
+        }
+    }
+
+    /// Silicon measurement of 2026-12-25: with a BlockAck session, only the
+    /// first MPDU of each received A-MPDU arrived, and the peer did not send
+    /// the others again because the hardware had acknowledged them.
+    #[test]
+    fn test_aggregate_in_one_buffer_gives_every_mpdu() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        let mut ring = WifiRxRing::<4, 1600>::new();
+        // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+        let mpdus: Vec<_> = (1u8..=5)
+            .map(|n| aggregate_mpdu(n, 90 + usize::from(n)))
+            .collect();
+        let parts: Vec<_> = mpdus.iter().map(|m| (&m[..], 0u8)).collect();
+        assert_eq!(ring.test_inject_hw_aggregate(0, &parts), 1);
+
+        assert_mpdus(&drain_good(&mut ring), &mpdus);
+        assert_eq!(ring.head_index(), 1, "the buffer returns to the hardware");
+        assert_eq!(ring.pop_received(), RxPop::Empty);
+    }
+
+    /// A full-size burst fills more than one buffer, and an MPDU can start in
+    /// one buffer and end in the next one.
+    #[test]
+    fn test_aggregate_chain_joins_mpdus_across_buffers() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        for len in [700usize, 1000, 1396, 1534, 1564, 1568] {
+            let mut ring = WifiRxRing::<16, 1600>::new();
+            // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+            // SAFETY: `ring` stays pinned on stack for the test lifetime.
+            assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+            // Three rounds make the chain also cross the end of the ring.
+            for round in 0u8..3 {
+                let mpdus: Vec<_> = (1u8..=8)
+                    .map(|n| aggregate_mpdu(n + 8 * round, len))
+                    .collect();
+                let parts: Vec<_> = mpdus.iter().map(|m| (&m[..], 0u8)).collect();
+                let head = ring.head_index();
+                let slots = ring.test_inject_hw_aggregate(head, &parts);
+                assert!(slots > 1);
+
+                assert_mpdus(&drain_good(&mut ring), &mpdus);
+                assert_eq!(ring.head_index(), (head + slots) % 16);
+                assert_eq!(ring.pop_received(), RxPop::Empty);
+            }
+        }
+    }
+
+    #[test]
+    fn test_aggregate_keeps_good_mpdus_around_a_damaged_one() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        let mut ring = WifiRxRing::<4, 1600>::new();
+        // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+        let mpdus: Vec<_> = (1u8..=3).map(|n| aggregate_mpdu(n, 101)).collect();
+        let parts = [(&mpdus[0][..], 0u8), (&mpdus[1][..], 1), (&mpdus[2][..], 0)];
+        let _ = ring.test_inject_hw_aggregate(0, &parts);
+
+        let want = [mpdus[0].clone(), mpdus[2].clone()];
+        assert_mpdus(&drain_good(&mut ring), &want);
+    }
+
+    /// A damaged length word must not stop the ring or give stale bytes.
+    #[test]
+    fn test_aggregate_with_bad_length_word_drops_the_rest_only() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        for bad in [0u32, 5, 0xFFF] {
+            let mut ring = WifiRxRing::<8, 1600>::new();
+            // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+            // SAFETY: `ring` stays pinned on stack for the test lifetime.
+            assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+            let mpdus: Vec<_> = (1u8..=4).map(|n| aggregate_mpdu(n, 1000)).collect();
+            let parts: Vec<_> = mpdus.iter().map(|m| (&m[..], 0u8)).collect();
+            let slots = ring.test_inject_hw_aggregate(0, &parts);
+            let next = aggregate_mpdu(9, 100);
+            let _ = ring.test_inject_hw_aggregate(slots, &[(&next, 0)]);
+            // The second MPDU starts after the header, one word, and 1000 bytes.
+            // JUSTIFICATION: The test damages one simulated DMA word.
+            // SAFETY: The offset is inside slot 0 and the ring has one owner.
+            unsafe {
+                let base = ring.buffers.get().cast::<u32>();
+                ptr::write_volatile(base.add((24 + 4 + 1000) / 4), bad);
+            }
+
+            let want = [mpdus[0].clone(), next];
+            assert_mpdus(&drain_good(&mut ring), &want);
+        }
     }
 
     #[test]

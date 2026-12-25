@@ -39,8 +39,17 @@ pub const COMPILE_TIME_WIFI_PASS: Option<&str> = option_env!("WIFI_PASS");
 /// NEVER be driven as a GPIO output after or before camera initialization.
 pub const AITHINKER_FLASH_LED_GPIO: u8 = 4;
 
-/// Default XCLK frequency in Hz (`20 MHz`).
-pub const DEFAULT_XCLK_FREQ_HZ: u32 = 20_000_000;
+/// Default XCLK frequency in Hz (`23.98 MHz`, LEDC divider 427/256).
+///
+/// The harmonics of this clock reach the Wi-Fi antenna. Harmonics of 20 MHz
+/// (2420, 2440 and 2460 MHz) fall inside Wi-Fi channels 1, 6 and 11, and the
+/// receiver then loses most of its frames. Harmonics of 24 MHz (2400, 2424,
+/// 2448 and 2472 MHz) fall between these channels. On channel 11 this change
+/// raised the measured stream rate from 251 kbps to 2710 kbps.
+///
+/// The value is slightly less than 24 MHz because the OV2640 maximum is 24 MHz,
+/// and the LEDC divider for exactly 24 MHz gives 24.04 MHz.
+pub const DEFAULT_XCLK_FREQ_HZ: u32 = 23_980_000;
 
 /// Default JPEG compression quality (`12`, range `0..=63`, lower is higher
 /// quality).
@@ -647,7 +656,7 @@ pub struct KlipperCamConfig {
     pub board: BoardVariant,
     /// Camera DVP and SCCB pin mapping.
     pub pinout: CameraPinout,
-    /// External clock frequency in Hz (`20_000_000`).
+    /// External clock frequency in Hz ([`DEFAULT_XCLK_FREQ_HZ`]).
     pub xclk_freq_hz: u32,
     /// LEDC timer index (`0`).
     pub ledc_timer: u8,
@@ -1028,6 +1037,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_xclk_harmonics_stay_out_of_wifi_channels_1_6_11() {
+        // An HT20 signal occupies +-8.75 MHz. A narrow harmonic in the outer
+        // 1 MHz touches at most the edge subcarriers, not the centre ones.
+        const HALF_BANDWIDTH_HZ: u64 = 7_800_000;
+        let hz = u64::from(DEFAULT_XCLK_FREQ_HZ);
+        for centre_hz in [2_412_000_000u64, 2_437_000_000, 2_462_000_000] {
+            let below = centre_hz / hz * hz;
+            assert!(centre_hz - below > HALF_BANDWIDTH_HZ, "{centre_hz}");
+            assert!(below + hz - centre_hz > HALF_BANDWIDTH_HZ, "{centre_hz}");
+        }
+    }
+
+    #[test]
+    fn test_xclk_stays_in_ov2640_limit_after_ledc_divider() {
+        // `esp-hal` LEDC low-speed, 1-bit duty, 80 MHz APB, 8 fractional bits.
+        let divider = (80_000_000u64 << 8) / (2 * u64::from(DEFAULT_XCLK_FREQ_HZ));
+        let real_hz = (80_000_000u64 << 8) / (2 * divider);
+        assert_eq!(divider, 427);
+        assert!(real_hz <= 24_000_000, "{real_hz}");
+    }
+
+    #[test]
     fn test_wrover_kit_hd_defaults() {
         let cfg = KlipperCamConfig::default();
         assert_eq!(cfg.board, BoardVariant::WroverKit);
@@ -1037,7 +1068,7 @@ mod tests {
         assert_eq!(cfg.pixel_format, PixelFormat::Jpeg);
         assert_eq!(cfg.quality, DEFAULT_JPEG_QUALITY);
         assert_eq!(cfg.fb_count, 2);
-        assert_eq!(cfg.xclk_freq_hz, 20_000_000);
+        assert_eq!(cfg.xclk_freq_hz, DEFAULT_XCLK_FREQ_HZ);
         assert_eq!(cfg.control_port, 80);
         assert_eq!(cfg.stream_port, 81);
         assert_eq!(cfg.pinout.pin_d0, 4);

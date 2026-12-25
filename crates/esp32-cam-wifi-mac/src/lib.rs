@@ -30,6 +30,7 @@ pub mod smartconfig;
 pub mod smoltcp_phy;
 pub mod sniffer;
 pub mod sta_fsm;
+pub mod tx_adapt;
 
 pub use crate::ampdu_tx::ampdu_delimiter_crc8;
 pub use crate::ampdu_tx::build_ampdu_delimiter;

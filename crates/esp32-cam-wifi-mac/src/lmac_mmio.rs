@@ -11,6 +11,7 @@ use crate::dma_ring::DmaRingError;
 use crate::dma_ring::WifiTxSlot;
 use crate::regs;
 use crate::regs::WifiPhyRate;
+use crate::tx_adapt::TxAccess;
 use core::fmt;
 #[cfg(target_has_atomic = "32")]
 use core::sync::atomic::AtomicBool;
@@ -153,7 +154,8 @@ pub enum TxCrypto {
 pub struct TxSubmitCfg {
     /// Target PHY transmission rate.
     pub rate: WifiPhyRate,
-    /// 802.11 NAV duration field in microseconds.
+    /// 802.11 NAV duration in microseconds: SIFS plus the response frame
+    /// ([`crate::rate_ctrl::response_duration_us`]), or 0 without a response.
     pub dur_us: u16,
     /// Whether hardware waits for an 802.11 ACK after transmission.
     pub wait_ack: bool,
@@ -1426,6 +1428,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         self.last_tx_err_diag = Some(snap);
     }
 
+    /// Reads the hardware statistics counters of [`regs::MAC_STATS_REGS`].
+    #[must_use]
+    pub fn read_mac_stats(&self) -> [u32; regs::MAC_STATS_LEN] {
+        if !C::is_esp32_classic() {
+            return [0; regs::MAC_STATS_LEN];
+        }
+        regs::MAC_STATS_REGS.map(|reg| self.bus.read_reg(reg))
+    }
+
     /// Reads the Classic ESP32 hardware BlockAck latch for `slot`, matching
     /// `libpp.a::hal_mac_tx_get_blockack` (`(tid, ssn, bitmap_lo, bitmap_hi)`).
     ///
@@ -2689,6 +2700,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         }
     }
 
+    /// Returns `true` when the RX DMA has no next descriptor
+    /// (`rx_next_dscr == 0x3FF0_0000`) and cannot store another frame.
+    #[must_use]
+    pub(crate) fn rx_dma_halted(&self) -> bool {
+        self.bus.read_reg(C::REG_MAP.rx_next_dscr) == 0x3FF0_0000
+    }
+
     /// Returns the raw hardware RX end-state byte from register 0x30A4.
     #[must_use]
     pub fn rx_end_state(&self) -> u8 {
@@ -2986,7 +3004,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         vif: VifId,
     ) -> Result<(), LmacError> {
         self.submit_tx_slot_inner(
-            slot, desc_addr, mpdu_len, rate, dur_us, wait_ack, tx_crypto, vif, false, None,
+            slot, desc_addr, mpdu_len, rate, dur_us, wait_ack, tx_crypto, vif, false, None, None,
         )
     }
 
@@ -3013,7 +3031,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             return Err(LmacError::InvalidParam);
         }
         self.submit_tx_slot_inner(
-            slot, desc_addr, ampdu_len, rate, dur_us, true, tx_crypto, vif, true, None,
+            slot, desc_addr, ampdu_len, rate, dur_us, true, tx_crypto, vif, true, None, None,
         )
     }
 
@@ -3036,6 +3054,34 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         tx_crypto: TxCrypto,
         vif: VifId,
     ) -> Result<(), LmacError> {
+        self.submit_ampdu_chain_slot_with_access(
+            slot,
+            desc_addr,
+            first_mpdu_len,
+            total_ampdu_len,
+            rate,
+            dur_us,
+            tx_crypto,
+            vif,
+            None,
+        )
+    }
+
+    /// [`Self::submit_ampdu_chain_slot`] with explicit channel-access parameters.
+    /// `None` selects the default EDCA parameters of `slot` without RTS.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_ampdu_chain_slot_with_access(
+        &mut self,
+        slot: regs::HwTxSlot,
+        desc_addr: u32,
+        first_mpdu_len: usize,
+        total_ampdu_len: usize,
+        rate: WifiPhyRate,
+        dur_us: u16,
+        tx_crypto: TxCrypto,
+        vif: VifId,
+        access: Option<TxAccess>,
+    ) -> Result<(), LmacError> {
         if !rate.is_ht() {
             return Err(LmacError::InvalidParam);
         }
@@ -3050,6 +3096,33 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             vif,
             true,
             Some(total_ampdu_len),
+            access,
+        )
+    }
+
+    /// Submits one ACK-waiting STA MPDU on slot 0 with explicit channel-access
+    /// parameters. `None` selects the default EDCA parameters of the slot.
+    pub(crate) fn submit_sta_mpdu_with_access(
+        &mut self,
+        desc_addr: u32,
+        mpdu_len: usize,
+        rate: WifiPhyRate,
+        dur_us: u16,
+        tx_crypto: TxCrypto,
+        access: Option<TxAccess>,
+    ) -> Result<(), LmacError> {
+        self.submit_tx_slot_inner(
+            regs::HwTxSlot::AcVo,
+            desc_addr,
+            mpdu_len,
+            rate,
+            dur_us,
+            true,
+            tx_crypto,
+            VifId::Sta,
+            false,
+            None,
+            access,
         )
     }
 
@@ -3076,6 +3149,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         vif: VifId,
         is_ampdu: bool,
         chain_total_len: Option<usize>,
+        access: Option<TxAccess>,
     ) -> Result<(), LmacError> {
         if !C::is_esp32_classic() {
             return Err(LmacError::InvalidParam);
@@ -3122,13 +3196,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             // 1. Program EDCA MSDU lifetime: 32 TU (32.768 ms) for ACK-waiting
             // STA frames (note: slightly below `smoltcp_phy.rs`'s 35 ms software
             // `ampdu_timeout_ms` floor), else 512 TU (`libpp.a::lmacSetTxFrame`).
-            // Tradeoff (silicon soak evaluation pending): TID 0 A-MPDU bursts submit
-            // on `HwTxSlot::AcVo` (`AIFSN=2`, `cw_min=3`), and `cw_max`/TXOP (1504 us)
-            // are not yet programmed; preserved for current throughput baseline.
+            // Best Effort STA data shares hardware slot 0 with management frames, so
+            // `access` carries its own AIFSN and current contention window. Hardware
+            // has no `cw_max` or TXOP field; `tx_adapt::AcBackoff` applies `cw_max`.
             // Randomized backoff `edca.cw_min &= rnd` (`libpp.a::lmacTxFrame`)
             // relies on `EdcaParams::for_slot` returning `2^k - 1` bounds and reads
             // unconditioned `WDEV_RND_REG` (stuck-at-0 yields `cw_min = 0`).
-            let mut edca = regs::EdcaParams::for_slot(slot);
+            let mut edca = access.map_or(regs::EdcaParams::for_slot(slot), |a| a.edca);
             if C::REG_MAP.coex_pta_prio == regs::COEX_PTA_PRIO_REG {
                 let rnd = (self.bus.read_reg(regs::WDEV_RND_REG) & 0xFFFF) as u16;
                 edca.cw_min &= rnd;
@@ -3230,7 +3304,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             } else {
                 regs::TX_PLCP0_NO_ACK
             };
-            let base = (desc_addr & 0x000F_FFFF) | mode | ack;
+            let rts = if wait_ack && access.is_some_and(|a| a.rts) {
+                regs::TX_PLCP0_RTS
+            } else {
+                0
+            };
+            let base = (desc_addr & 0x000F_FFFF) | mode | ack | rts;
 
             // Write descriptor base address, barrier, then assert trigger bits.
             self.bus.write_reg(trig_reg, base);
@@ -3487,7 +3566,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             _ => LmacError::InvalidParam,
         })?;
 
-        let dur_us = crate::rate_ctrl::estimate_tx_duration_us(frame.len(), rate);
+        let dur_us = if wait_ack {
+            crate::rate_ctrl::response_duration_us(rate, false)
+        } else {
+            0
+        };
         let res =
             self.submit_and_poll_tx(desc_addr, frame, rate, dur_us, wait_ack, RAW_TX_POLL_LIMIT);
         if matches!(res, Err(LmacError::TxDrainFailed)) {
@@ -5532,9 +5615,11 @@ mod tests {
 
     #[test]
     fn test_reload_rx_dma_ring_restarts_rx_base_dscr_on_null_next_sentinel() {
-        let mut ring = core::pin::pin!(crate::dma_ring::WifiRxRing::<8, 1600>::new());
-        // SAFETY: Test-only pinned ring; no live hardware RX DMA is active before drop.
-        unsafe { ring.as_mut().arm_ring_pinned() }.expect("arm_ring_pinned");
+        let mut ring = crate::dma_ring::WifiRxRing::<8, 1600>::new();
+        // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+        // SAFETY: Test-only ring that does not move after this call; no live
+        // hardware RX DMA is active before drop.
+        unsafe { ring.arm_ring() }.expect("arm_ring");
 
         let stride = core::mem::size_of::<crate::dma_ring::WifiRxDmaDesc>() as u32;
         let desc0_addr = ring.base_desc_addr();
@@ -5546,6 +5631,8 @@ mod tests {
         bus.set_reg(regs::RX_LAST_DSCR_REG, desc7_addr);
         let mut hal = LmacHal::new(bus);
 
+        // The tail holds an unread frame, so no free slot exists for a restart.
+        ring.test_inject_hw_rx_frame(7, 32, &[0x08u8; 32]);
         hal.reload_rx_dma_ring(&ring);
         assert_eq!(
             hal.bus().reg(regs::RX_BASE_DSCR_REG),
@@ -5812,6 +5899,57 @@ mod tests {
     }
 
     #[test]
+    fn test_access_parameters_select_edca_and_rts() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        let slot = regs::HwTxSlot::AcVo;
+        let be = regs::EdcaParams::for_slot(regs::HwTxSlot::AcBe);
+        for (access, aifsn, cw, rts) in [
+            (None, 2, 3, 0),
+            (
+                Some(TxAccess {
+                    edca: be,
+                    rts: false,
+                }),
+                3,
+                15,
+                0,
+            ),
+            (
+                Some(TxAccess {
+                    edca: regs::EdcaParams { cw_min: 127, ..be },
+                    rts: true,
+                }),
+                3,
+                127,
+                regs::TX_PLCP0_RTS,
+            ),
+        ] {
+            let mut mock = MockWifiMmioBus::new();
+            mock.auto_tx_done = true;
+            mock.stuck_rng = Some(0xFFFF_FFFF);
+            let mut hal = LmacHal::new(mock);
+            hal.submit_ampdu_chain_slot_with_access(
+                slot,
+                0x3FFE_1000,
+                1400,
+                11_264,
+                WifiPhyRate::Mcs7Lgi,
+                48,
+                TxCrypto::None,
+                VifId::Sta,
+                access,
+            )
+            .expect("submit");
+            let edca = hal.bus().reg(regs::TX_TIMEOUT_EDCA_REG);
+            assert_eq!((edca >> 24) & 0x0F, aifsn);
+            assert_eq!((edca >> 12) & 0x03FF, cw);
+            let plcp0 = hal.bus().last_tx_plcp0_triggered;
+            assert_eq!(plcp0 & regs::TX_PLCP0_RTS, rts);
+            assert_ne!(plcp0 & regs::TX_PLCP0_WAIT_BA, 0);
+        }
+    }
+
+    #[test]
     fn test_submit_tx_slot_busy_guard_and_shared_timeout_preservation() {
         let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         let mut mock = MockWifiMmioBus::new();
@@ -5977,6 +6115,20 @@ mod tests {
         });
         assert!(delayed_hal.abort_and_drain_tx_slot(regs::HwTxSlot::AcVo));
         assert_eq!(delayed_hal.bus().post_reset_reads.get(), 3);
+    }
+
+    #[test]
+    fn test_read_mac_stats_reads_each_counter_and_writes_nothing() {
+        let mut bus = MockWifiMmioBus::new();
+        for (value, reg) in (100..).zip(regs::MAC_STATS_REGS) {
+            bus.write_reg(reg, value);
+        }
+        let hal = LmacHal::new(bus);
+        assert_eq!(
+            hal.read_mac_stats(),
+            core::array::from_fn(|i| 100 + i as u32)
+        );
+        assert_eq!(hal.read_mac_stats(), hal.read_mac_stats());
     }
 
     #[test]

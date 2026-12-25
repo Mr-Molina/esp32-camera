@@ -513,12 +513,15 @@ pub struct WifiIrqNotify {
     scan_done: AtomicBool,
     tx_timeout: AtomicBool,
     rx_reload_deferred: AtomicBool,
+    rx_service_request: AtomicBool,
     tx_slot_latches: [AtomicU8; 5],
     rx_count: AtomicU32,
     tx_count: AtomicU32,
     rx_reload_timeouts: AtomicU32,
     raw_rx_overflows: AtomicU32,
     rx_recycle_errors: AtomicU32,
+    rx_skipped_heads: AtomicU32,
+    rx_services: AtomicU32,
     waker: AtomicWakerSlot,
     vifs: [VifWakers; 2],
 }
@@ -533,6 +536,7 @@ impl WifiIrqNotify {
             scan_done: AtomicBool::new(false),
             tx_timeout: AtomicBool::new(false),
             rx_reload_deferred: AtomicBool::new(false),
+            rx_service_request: AtomicBool::new(false),
             tx_slot_latches: [
                 AtomicU8::new(0),
                 AtomicU8::new(0),
@@ -545,6 +549,8 @@ impl WifiIrqNotify {
             rx_reload_timeouts: AtomicU32::new(0),
             raw_rx_overflows: AtomicU32::new(0),
             rx_recycle_errors: AtomicU32::new(0),
+            rx_skipped_heads: AtomicU32::new(0),
+            rx_services: AtomicU32::new(0),
             waker: AtomicWakerSlot::new(),
             vifs: [VifWakers::new(), VifWakers::new()],
         }
@@ -791,6 +797,54 @@ impl WifiIrqNotify {
         saturating_inc_u32(&self.rx_recycle_errors);
     }
 
+    /// Asks for one run of [`wifi_mac_hard_isr`] that restarts a halted RX DMA.
+    ///
+    /// A halted DMA gives no receive interrupt, so the owner of the interrupt
+    /// must call the handler with the Wi-Fi MAC interrupt masked while
+    /// [`Self::is_rx_service_requested`] returns `true`.
+    #[inline]
+    pub fn request_rx_service(&self) {
+        self.rx_service_request.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` while a run of [`wifi_mac_hard_isr`] is necessary.
+    #[inline]
+    #[must_use]
+    pub fn is_rx_service_requested(&self) -> bool {
+        self.rx_service_request.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn take_rx_service_request(&self) -> bool {
+        if !self.rx_service_request.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        saturating_inc_u32(&self.rx_services);
+        true
+    }
+
+    /// Returns the number of RX DMA restarts that the task had to request.
+    #[inline]
+    #[must_use]
+    pub fn rx_services(&self) -> u32 {
+        self.rx_services.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of empty RX slots that the hardware skipped and the
+    /// hard ISR recycled.
+    #[inline]
+    #[must_use]
+    pub fn rx_skipped_heads(&self) -> u32 {
+        self.rx_skipped_heads.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    fn record_rx_skipped_head(&self) {
+        saturating_inc_u32(&self.rx_skipped_heads);
+    }
+
     /// Delivers any wakes deferred across global and per-VIF slots while SPI
     /// flash cache was disabled.
     pub fn drain_deferred_wakes(&self) {
@@ -814,6 +868,7 @@ impl WifiIrqNotify {
             self.scan_done.store(false, Ordering::Release);
             self.tx_timeout.store(false, Ordering::Release);
             self.rx_reload_deferred.store(false, Ordering::Release);
+            self.rx_service_request.store(false, Ordering::Release);
             for slot in &self.tx_slot_latches {
                 slot.store(0, Ordering::Release);
             }
@@ -822,6 +877,8 @@ impl WifiIrqNotify {
             self.rx_reload_timeouts.store(0, Ordering::Relaxed);
             self.raw_rx_overflows.store(0, Ordering::Relaxed);
             self.rx_recycle_errors.store(0, Ordering::Relaxed);
+            self.rx_skipped_heads.store(0, Ordering::Relaxed);
+            self.rx_services.store(0, Ordering::Relaxed);
         });
         self.waker.reset();
         self.vifs[0].reset();
@@ -846,8 +903,11 @@ pub fn on_wifi_mac_isr(irq_bits: u32) {
     WIFI_IRQ_NOTIFY.record_isr(irq_bits);
 }
 
-/// Maximum number of RX descriptors drained per [`wifi_mac_hard_isr`] invocation.
-const ISR_MAX_RX_DRAIN: usize = 16;
+/// Maximum number of MPDUs drained per [`wifi_mac_hard_isr`] invocation.
+///
+/// One descriptor can hold many short MPDUs of a received A-MPDU, so this is
+/// larger than the number of descriptors.
+const ISR_MAX_RX_DRAIN: usize = 64;
 
 /// Maximum poll iterations waiting for `RX_CTRL_BIT_RELOAD` inside [`wifi_mac_hard_isr`].
 ///
@@ -1503,15 +1563,40 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                 // SAFETY: Caller guarantees `rx_ring` is valid for the ISR duration.
                 let rx_ring = unsafe { &mut *ctx_ref.rx_ring };
                 let mut recycled = 0usize;
+                let mut held = false;
+                let service = WIFI_IRQ_NOTIFY.take_rx_service_request();
 
                 for _ in 0..ISR_MAX_RX_DRAIN {
                     let is_frame = match rx_ring.pop_received() {
-                        RxPop::Empty => break,
+                        RxPop::Empty => {
+                            // Hardware can skip an empty slot. Without this step
+                            // the full slots behind it stay unread, the ring
+                            // fills up, and the receiver stops for good.
+                            #[cfg(target_os = "none")]
+                            let healed = rx_ring.recycle_skipped_non_eof_head_isr(|| {
+                                isr_mmio_read(isr_reg_map().rx_next_dscr)
+                            });
+                            #[cfg(not(target_os = "none"))]
+                            let healed = rx_ring.recycle_skipped_non_eof_head_isr(|| {
+                                bus.isr_read_reg(regs::RX_NEXT_DSCR_REG)
+                            });
+                            match healed {
+                                Ok(true) => {
+                                    WIFI_IRQ_NOTIFY.record_rx_skipped_head();
+                                    recycled += 1;
+                                    continue;
+                                }
+                                Ok(false) => break,
+                                Err(_) => {
+                                    WIFI_IRQ_NOTIFY.record_rx_recycle_error();
+                                    break;
+                                }
+                            }
+                        }
                         RxPop::Malformed => false,
                         RxPop::Frame(ctrl, mpdu) => {
                             // Drop frames with failed FCS/CRC or failed hardware decryption.
                             if ctrl.rx_state == 0 {
-                                // Queue overflow drops the raw MPDU while still recycling the RX DMA descriptor.
                                 // JUSTIFICATION: `queue_ref` came from `RawRxQueueRef::from_queue` on a live `&IsrRawRxQueue<N>`.
                                 // SAFETY: Caller guarantees the SPSC queue outlives the ISR invocation, and `slots` retains provenance over `0..cap`.
                                 let pushed = unsafe {
@@ -1525,6 +1610,14 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                                     )
                                 };
                                 if !pushed {
+                                    if queue_ref.cap > 1 && mpdu.len() <= ISR_RAW_MPDU_MAX {
+                                        // The queue is full. The hardware already
+                                        // acknowledged this MPDU, so a drop is a
+                                        // permanent loss. Keep it in the ring until
+                                        // the task empties the queue.
+                                        held = true;
+                                        break;
+                                    }
                                     WIFI_IRQ_NOTIFY.record_raw_rx_overflow();
                                 }
                             }
@@ -1540,7 +1633,10 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                     }
                 }
 
-                if recycled > 0 {
+                if held {
+                    WIFI_IRQ_NOTIFY.request_rx_service();
+                }
+                if recycled > 0 || (service && !held) {
                     #[cfg(target_os = "none")]
                     let reloaded = reload_rx_dma_iram(rx_ring);
                     #[cfg(not(target_os = "none"))]
@@ -2287,6 +2383,191 @@ mod tests {
             2,
             "Halted-tail RX_BASE_DSCR_REG restart in ISR must pulse a follow-up RX_CTRL_BIT_RELOAD"
         );
+    }
+
+    fn halted_bus(last: u32) -> HaltedRestartBus {
+        HaltedRestartBus {
+            rx_next_dscr: 0x3FF0_0000,
+            rx_last_dscr: last,
+            rx_base_dscr: core::sync::atomic::AtomicU32::new(0),
+            reload_pulses: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// Silicon capture of 2026-12-25: head slot empty, the 15 other slots full,
+    /// `rx_next_dscr == 0x3FF0_0000`, and no receive interrupt any more.
+    #[test]
+    fn test_hard_isr_heals_skipped_head_and_restarts_halted_ring() {
+        let _guard = FlashCacheTestGuard::acquire();
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        WIFI_IRQ_NOTIFY.reset();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
+        // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+        let mpdu = [0x08u8; 40];
+        for idx in 1..DEFAULT_RX_SLOTS {
+            ring.test_inject_hw_rx_frame(idx, mpdu.len(), &mpdu);
+        }
+        let stride = core::mem::size_of::<crate::dma_ring::WifiRxDmaDesc>() as u32;
+        let slot0 = ring.base_desc_addr();
+        let bus = halted_bus(slot0 + (DEFAULT_RX_SLOTS as u32 - 1) * stride);
+        let raw_queue = IsrRawRxQueue::<32>::new();
+        // JUSTIFICATION: The ISR context keeps raw pointers to test values.
+        // SAFETY: All pointers live for the ISR call.
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), Some(&bus)) };
+        // JUSTIFICATION: The test calls the `unsafe extern "C"` ISR entry.
+        // SAFETY: `ctx` pointers are valid.
+        unsafe { wifi_mac_hard_isr(&mut ctx) };
+
+        assert_eq!(raw_queue.len(), DEFAULT_RX_SLOTS - 1, "no frame is lost");
+        assert_eq!(WIFI_IRQ_NOTIFY.rx_skipped_heads(), 1);
+        assert_eq!(
+            bus.rx_base_dscr.load(Ordering::Acquire),
+            slot0,
+            "DMA must restart at the healed slot"
+        );
+    }
+
+    /// Three full aggregates hold more MPDUs than the ring has slots.
+    #[test]
+    fn test_hard_isr_queues_every_mpdu_of_received_aggregates() {
+        let _guard = FlashCacheTestGuard::acquire();
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        WIFI_IRQ_NOTIFY.reset();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
+        // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+        let mut mpdu = [0u8; 98];
+        mpdu[0] = 0x88;
+        mpdu[1] = 0x42;
+        let parts = [(&mpdu[..], 0u8); 8];
+        for idx in 0..3 {
+            assert_eq!(ring.test_inject_hw_aggregate(idx, &parts), 1);
+        }
+        let bus = halted_bus(ring.base_desc_addr());
+        let raw_queue = IsrRawRxQueue::<32>::new();
+        // JUSTIFICATION: The ISR context keeps raw pointers to test values.
+        // SAFETY: All pointers live for the ISR call.
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), Some(&bus)) };
+        // JUSTIFICATION: The test calls the `unsafe extern "C"` ISR entry.
+        // SAFETY: `ctx` pointers are valid.
+        unsafe { wifi_mac_hard_isr(&mut ctx) };
+
+        assert_eq!(raw_queue.len(), 24);
+        assert_eq!(WIFI_IRQ_NOTIFY.rx_skipped_heads(), 0);
+        assert_eq!(ring.head_index(), 3);
+    }
+
+    /// The hardware acknowledges an MPDU before the ISR sees it, so a drop
+    /// here is a permanent loss. A full queue must stop the drain instead.
+    #[test]
+    fn test_hard_isr_keeps_mpdus_in_the_ring_while_the_queue_is_full() {
+        let _guard = FlashCacheTestGuard::acquire();
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        WIFI_IRQ_NOTIFY.reset();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
+        // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+        for idx in 0..2u8 {
+            let mut mpdus = [[0u8; 60]; 8];
+            for (n, mpdu) in mpdus.iter_mut().enumerate() {
+                mpdu[0] = 0x88;
+                mpdu[1] = 0x42;
+                mpdu[22] = idx * 8 + n as u8;
+            }
+            let parts = mpdus.each_ref().map(|m| (&m[..], 0u8));
+            assert_eq!(ring.test_inject_hw_aggregate(usize::from(idx), &parts), 1);
+        }
+        let bus = halted_bus(ring.base_desc_addr());
+        let raw_queue = IsrRawRxQueue::<8>::new();
+        // JUSTIFICATION: The ISR context keeps raw pointers to test values.
+        // SAFETY: All pointers live for the ISR calls.
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), Some(&bus)) };
+        let mut next_seq = 0u8;
+        for batch in [7usize, 7, 2] {
+            // JUSTIFICATION: The test calls the `unsafe extern "C"` ISR entry.
+            // SAFETY: `ctx` pointers are valid.
+            unsafe { wifi_mac_hard_isr(&mut ctx) };
+            assert_eq!(raw_queue.len(), batch);
+            assert_eq!(
+                WIFI_IRQ_NOTIFY.is_rx_service_requested(),
+                batch == 7,
+                "the task must start the next pass only when MPDUs remain"
+            );
+            let mut out = [0u8; ISR_RAW_MPDU_MAX];
+            while raw_queue.pop(&mut out).is_some() {
+                assert_eq!(out[22], next_seq);
+                next_seq += 1;
+            }
+        }
+        assert_eq!(next_seq, 16);
+        assert_eq!(WIFI_IRQ_NOTIFY.raw_rx_overflows(), 0);
+        assert_eq!(ring.head_index(), 2);
+    }
+
+    /// One interrupt can recycle a full ring. The last descriptor of the
+    /// hardware is then the new tail, but the DMA still needs a restart.
+    #[test]
+    fn test_hard_isr_restarts_dma_after_it_drains_a_full_ring() {
+        let _guard = FlashCacheTestGuard::acquire();
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        WIFI_IRQ_NOTIFY.reset();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
+        // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+        let mpdu = [0x08u8; 40];
+        for idx in 0..DEFAULT_RX_SLOTS {
+            ring.test_inject_hw_rx_frame(idx, mpdu.len(), &mpdu);
+        }
+        let stride = core::mem::size_of::<crate::dma_ring::WifiRxDmaDesc>() as u32;
+        let slot0 = ring.base_desc_addr();
+        let bus = halted_bus(slot0 + (DEFAULT_RX_SLOTS as u32 - 1) * stride);
+        let raw_queue = IsrRawRxQueue::<32>::new();
+        // JUSTIFICATION: The ISR context keeps raw pointers to test values.
+        // SAFETY: All pointers live for the ISR call.
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), Some(&bus)) };
+        // JUSTIFICATION: The test calls the `unsafe extern "C"` ISR entry.
+        // SAFETY: `ctx` pointers are valid.
+        unsafe { wifi_mac_hard_isr(&mut ctx) };
+
+        assert_eq!(raw_queue.len(), DEFAULT_RX_SLOTS);
+        assert_eq!(bus.rx_base_dscr.load(Ordering::Acquire), slot0);
+    }
+
+    /// A halted ring with free slots gives no interrupt, so the task requests
+    /// the service and the ISR must restart the DMA without a new frame.
+    #[test]
+    fn test_hard_isr_restarts_empty_halted_ring_only_on_service_request() {
+        let _guard = FlashCacheTestGuard::acquire();
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        WIFI_IRQ_NOTIFY.reset();
+        let mut ring = WifiRxRing::<DEFAULT_RX_SLOTS, 1600>::new();
+        // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+        let stride = core::mem::size_of::<crate::dma_ring::WifiRxDmaDesc>() as u32;
+        let slot0 = ring.base_desc_addr();
+        let bus = halted_bus(slot0 + (DEFAULT_RX_SLOTS as u32 - 1) * stride);
+        let raw_queue = IsrRawRxQueue::<32>::new();
+        // JUSTIFICATION: The ISR context keeps raw pointers to test values.
+        // SAFETY: All pointers live for the ISR calls.
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), Some(&bus)) };
+        // JUSTIFICATION: The test calls the `unsafe extern "C"` ISR entry.
+        // SAFETY: `ctx` pointers are valid.
+        unsafe { wifi_mac_hard_isr(&mut ctx) };
+        assert_eq!(bus.reload_pulses.load(Ordering::Relaxed), 0);
+
+        WIFI_IRQ_NOTIFY.request_rx_service();
+        // JUSTIFICATION: The test calls the `unsafe extern "C"` ISR entry.
+        // SAFETY: `ctx` pointers are valid.
+        unsafe { wifi_mac_hard_isr(&mut ctx) };
+        assert_eq!(bus.rx_base_dscr.load(Ordering::Acquire), slot0);
+        assert!(!WIFI_IRQ_NOTIFY.is_rx_service_requested());
+        assert_eq!(WIFI_IRQ_NOTIFY.rx_services(), 1);
     }
 
     #[test]

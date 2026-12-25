@@ -3,6 +3,11 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+/// Number of hardware statistics counters of the Wi-Fi MAC. The MAC crate is
+/// not a dependency on the host, so the Xtensa build compares this with
+/// `esp32_cam_wifi_mac::regs::MAC_STATS_LEN`.
+pub const MAC_HW_LEN: usize = 12;
+
 /// Maps the 6-bit PRO_CPU reset cause in `RTC_CNTL_RESET_STATE_REG`
 /// (`0x3FF4_8034`, `raw_reg & 0x3F`) to its canonical ESP32 ROM label.
 #[must_use]
@@ -152,9 +157,29 @@ pub struct FwStatsSnapshot {
     pub ampdu_ok_gt4: u32,
     pub ampdu_noba_le4: u32,
     pub ampdu_noba_gt4: u32,
+    pub rts_ok: u32,
+    pub rts_no_cts: u32,
+    pub rts_no_ba: u32,
+    pub direct_ok: u32,
+    pub direct_no_ba: u32,
+    pub rts_sel: u32,
+    pub be_aifsn: u32,
+    pub be_cw_min: u32,
+    pub be_cw: u32,
+    /// Selected burst MCS; 999 before the first burst.
+    pub burst_mcs: u32,
+    /// Hardware counters: ACK, CTS, RTS, TX RTS, TX CTS, RX OK, FCS error, OFDM
+    /// error, CCK error, RX abort, RX AGC, TX hung.
+    pub mac_hw: [u32; MAC_HW_LEN],
     pub wifi_rx_recycle_err: u32,
     pub wifi_rx_overflow: u32,
     pub wifi_rx_reload_to: u32,
+    /// Empty RX descriptors that the hardware skipped and the ISR healed.
+    pub wifi_rx_skips: u32,
+    /// RX service passes that the poll path started for a halted RX DMA.
+    pub wifi_rx_rescues: u32,
+    /// Received data frames dropped because the Ethernet RX queue was full.
+    pub wifi_rx_eth_drops: u32,
     pub tx_err_last: u32,
     pub tx_pmd_last: u32,
     pub tx_plcp0_last: u32,
@@ -181,6 +206,17 @@ pub struct AmpduProbeTelemetry {
     pub ok_gt4: u32,
     pub noba_le4: u32,
     pub noba_gt4: u32,
+    pub rts_ok: u32,
+    pub rts_no_cts: u32,
+    pub rts_no_ba: u32,
+    pub direct_ok: u32,
+    pub direct_no_ba: u32,
+    pub rts_sel: u32,
+    pub be_aifsn: u32,
+    pub be_cw_min: u32,
+    pub be_cw: u32,
+    /// Selected burst MCS; 999 before the first burst.
+    pub burst_mcs: u32,
 }
 
 /// Lock-free firmware statistics counters and EWMA estimators.
@@ -233,9 +269,23 @@ pub struct FwStats {
     ampdu_ok_gt4: AtomicU32,
     ampdu_noba_le4: AtomicU32,
     ampdu_noba_gt4: AtomicU32,
+    rts_ok: AtomicU32,
+    rts_no_cts: AtomicU32,
+    rts_no_ba: AtomicU32,
+    direct_ok: AtomicU32,
+    direct_no_ba: AtomicU32,
+    rts_sel: AtomicU32,
+    be_aifsn: AtomicU32,
+    be_cw_min: AtomicU32,
+    be_cw: AtomicU32,
+    burst_mcs: AtomicU32,
+    mac_hw: [AtomicU32; MAC_HW_LEN],
     wifi_rx_recycle_err: AtomicU32,
     wifi_rx_overflow: AtomicU32,
     wifi_rx_reload_to: AtomicU32,
+    wifi_rx_skips: AtomicU32,
+    wifi_rx_rescues: AtomicU32,
+    wifi_rx_eth_drops: AtomicU32,
     tx_err_last: AtomicU32,
     tx_pmd_last: AtomicU32,
     tx_plcp0_last: AtomicU32,
@@ -299,9 +349,23 @@ impl FwStats {
             ampdu_ok_gt4: AtomicU32::new(0),
             ampdu_noba_le4: AtomicU32::new(0),
             ampdu_noba_gt4: AtomicU32::new(0),
+            rts_ok: AtomicU32::new(0),
+            rts_no_cts: AtomicU32::new(0),
+            rts_no_ba: AtomicU32::new(0),
+            direct_ok: AtomicU32::new(0),
+            direct_no_ba: AtomicU32::new(0),
+            rts_sel: AtomicU32::new(0),
+            be_aifsn: AtomicU32::new(0),
+            be_cw_min: AtomicU32::new(0),
+            be_cw: AtomicU32::new(0),
+            burst_mcs: AtomicU32::new(999),
+            mac_hw: [const { AtomicU32::new(0) }; MAC_HW_LEN],
             wifi_rx_recycle_err: AtomicU32::new(0),
             wifi_rx_overflow: AtomicU32::new(0),
             wifi_rx_reload_to: AtomicU32::new(0),
+            wifi_rx_skips: AtomicU32::new(0),
+            wifi_rx_rescues: AtomicU32::new(0),
+            wifi_rx_eth_drops: AtomicU32::new(0),
             tx_err_last: AtomicU32::new(0),
             tx_pmd_last: AtomicU32::new(0),
             tx_plcp0_last: AtomicU32::new(0),
@@ -365,9 +429,23 @@ impl FwStats {
             ampdu_ok_gt4: self.ampdu_ok_gt4.load(Ordering::Relaxed),
             ampdu_noba_le4: self.ampdu_noba_le4.load(Ordering::Relaxed),
             ampdu_noba_gt4: self.ampdu_noba_gt4.load(Ordering::Relaxed),
+            rts_ok: self.rts_ok.load(Ordering::Relaxed),
+            rts_no_cts: self.rts_no_cts.load(Ordering::Relaxed),
+            rts_no_ba: self.rts_no_ba.load(Ordering::Relaxed),
+            direct_ok: self.direct_ok.load(Ordering::Relaxed),
+            direct_no_ba: self.direct_no_ba.load(Ordering::Relaxed),
+            rts_sel: self.rts_sel.load(Ordering::Relaxed),
+            be_aifsn: self.be_aifsn.load(Ordering::Relaxed),
+            be_cw_min: self.be_cw_min.load(Ordering::Relaxed),
+            be_cw: self.be_cw.load(Ordering::Relaxed),
+            burst_mcs: self.burst_mcs.load(Ordering::Relaxed),
+            mac_hw: self.mac_hw.each_ref().map(|v| v.load(Ordering::Relaxed)),
             wifi_rx_recycle_err: self.wifi_rx_recycle_err.load(Ordering::Relaxed),
             wifi_rx_overflow: self.wifi_rx_overflow.load(Ordering::Relaxed),
             wifi_rx_reload_to: self.wifi_rx_reload_to.load(Ordering::Relaxed),
+            wifi_rx_skips: self.wifi_rx_skips.load(Ordering::Relaxed),
+            wifi_rx_rescues: self.wifi_rx_rescues.load(Ordering::Relaxed),
+            wifi_rx_eth_drops: self.wifi_rx_eth_drops.load(Ordering::Relaxed),
             tx_err_last: self.tx_err_last.load(Ordering::Relaxed),
             tx_pmd_last: self.tx_pmd_last.load(Ordering::Relaxed),
             tx_plcp0_last: self.tx_plcp0_last.load(Ordering::Relaxed),
@@ -566,6 +644,25 @@ impl FwStats {
         self.ampdu_ok_gt4.store(probe.ok_gt4, Ordering::Relaxed);
         self.ampdu_noba_le4.store(probe.noba_le4, Ordering::Relaxed);
         self.ampdu_noba_gt4.store(probe.noba_gt4, Ordering::Relaxed);
+        self.rts_ok.store(probe.rts_ok, Ordering::Relaxed);
+        self.rts_no_cts.store(probe.rts_no_cts, Ordering::Relaxed);
+        self.rts_no_ba.store(probe.rts_no_ba, Ordering::Relaxed);
+        self.direct_ok.store(probe.direct_ok, Ordering::Relaxed);
+        self.direct_no_ba
+            .store(probe.direct_no_ba, Ordering::Relaxed);
+        self.rts_sel.store(probe.rts_sel, Ordering::Relaxed);
+        self.be_aifsn.store(probe.be_aifsn, Ordering::Relaxed);
+        self.be_cw_min.store(probe.be_cw_min, Ordering::Relaxed);
+        self.be_cw.store(probe.be_cw, Ordering::Relaxed);
+        self.burst_mcs.store(probe.burst_mcs, Ordering::Relaxed);
+    }
+
+    /// Stores the hardware statistics counters of the Wi-Fi MAC.
+    #[inline]
+    pub fn update_mac_hw(&self, counters: [u32; MAC_HW_LEN]) {
+        for (cell, value) in self.mac_hw.iter().zip(counters) {
+            cell.store(value, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -578,6 +675,17 @@ impl FwStats {
         self.wifi_rx_overflow.store(overflow, Ordering::Relaxed);
         self.wifi_rx_reload_to
             .store(reload_timeouts, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn update_wifi_rx_ring_heals(&self, skips: u32, rescues: u32) {
+        self.wifi_rx_skips.store(skips, Ordering::Relaxed);
+        self.wifi_rx_rescues.store(rescues, Ordering::Relaxed);
+    }
+
+    /// Stores the number of data frames dropped at a full Ethernet RX queue.
+    pub fn update_wifi_rx_eth_drops(&self, drops: u32) {
+        self.wifi_rx_eth_drops.store(drops, Ordering::Relaxed);
     }
 
     #[inline]
@@ -677,9 +785,23 @@ impl FwStatsSnapshot {
             ampdu_ok_gt4: 0,
             ampdu_noba_le4: 0,
             ampdu_noba_gt4: 0,
+            rts_ok: 0,
+            rts_no_cts: 0,
+            rts_no_ba: 0,
+            direct_ok: 0,
+            direct_no_ba: 0,
+            rts_sel: 0,
+            be_aifsn: 0,
+            be_cw_min: 0,
+            be_cw: 0,
+            burst_mcs: 999,
+            mac_hw: [0; MAC_HW_LEN],
             wifi_rx_recycle_err: 0,
             wifi_rx_overflow: 0,
             wifi_rx_reload_to: 0,
+            wifi_rx_skips: 0,
+            wifi_rx_rescues: 0,
+            wifi_rx_eth_drops: 0,
             tx_err_last: 0,
             tx_pmd_last: 0,
             tx_plcp0_last: 0,
@@ -897,6 +1019,16 @@ mod tests {
             ok_gt4: 11,
             noba_le4: 12,
             noba_gt4: 13,
+            rts_ok: 21,
+            rts_no_cts: 22,
+            rts_no_ba: 23,
+            direct_ok: 24,
+            direct_no_ba: 25,
+            rts_sel: 26,
+            be_aifsn: 27,
+            be_cw_min: 28,
+            be_cw: 29,
+            burst_mcs: 6,
         });
         stats.update_wifi_rx_recycle_err(6);
         stats.update_wifi_rx_irq_diags(14, 15);
@@ -948,9 +1080,27 @@ mod tests {
         assert_eq!(snap.ampdu_ok_gt4, 11);
         assert_eq!(snap.ampdu_noba_le4, 12);
         assert_eq!(snap.ampdu_noba_gt4, 13);
+        assert_eq!(snap.rts_ok, 21);
+        assert_eq!(snap.rts_no_cts, 22);
+        assert_eq!(snap.rts_no_ba, 23);
+        assert_eq!(snap.direct_ok, 24);
+        assert_eq!(snap.direct_no_ba, 25);
+        assert_eq!(snap.rts_sel, 26);
+        assert_eq!(snap.be_aifsn, 27);
+        assert_eq!(snap.be_cw_min, 28);
+        assert_eq!(snap.be_cw, 29);
+        assert_eq!(snap.burst_mcs, 6);
+        let counters = core::array::from_fn(|i| 100 + i as u32);
+        stats.update_mac_hw(counters);
+        assert_eq!(stats.snapshot().mac_hw, counters);
         assert_eq!(snap.wifi_rx_recycle_err, 6);
         assert_eq!(snap.wifi_rx_overflow, 14);
         assert_eq!(snap.wifi_rx_reload_to, 15);
+        stats.update_wifi_rx_ring_heals(16, 17);
+        assert_eq!(stats.snapshot().wifi_rx_skips, 16);
+        assert_eq!(stats.snapshot().wifi_rx_rescues, 17);
+        stats.update_wifi_rx_eth_drops(18);
+        assert_eq!(stats.snapshot().wifi_rx_eth_drops, 18);
         assert_eq!(stats.roam_scans(), 1);
         assert_eq!(stats.roam_handoffs(), 1);
     }

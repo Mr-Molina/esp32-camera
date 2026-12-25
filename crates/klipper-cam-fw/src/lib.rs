@@ -6,6 +6,7 @@
 //! - [`ap_select`]: Multi-pass AP selection and roam policy.
 //! - [`captive_net`]: Pure-Rust SoftAP DHCPv4 server and captive-portal DNS.
 //! - [`config`]: Hardware pinout, camera sensor, network, and security config.
+//! - [`dhcp_retry`]: DHCP client retry policy.
 //! - [`http`]: Non-blocking HTTP control and multipart MJPEG stream servers.
 //! - [`ota`]: Flash partition layout, constant-time token check, and rollback.
 //! - [`prov_store`]: Brownout-safe dual-sector flash provisioning store.
@@ -26,6 +27,7 @@ pub mod ap_select;
 pub mod camera_role;
 pub mod captive_net;
 pub mod config;
+pub mod dhcp_retry;
 pub mod frame_buffer;
 pub mod http;
 pub mod ota;
@@ -38,7 +40,7 @@ pub mod spsc_ring;
 #[allow(unsafe_code)]
 pub mod telemetry;
 
-pub use addba_budget::{AddbaBudget, ADDBA_MAX_ATTEMPTS, ADDBA_RETRY_INTERVAL_MS};
+pub use addba_budget::{AddbaBudget, ADDBA_RETRY_MAX_MS, ADDBA_RETRY_MIN_MS};
 pub use ap_select::{
     roam_decision, roam_scan_trigger, roam_tracker, ApCandidate, ApTracker, LinkHealth,
     RoamBackoff, RoamDecision, RoamGate, RoamTrigger, TxRateSample, WeakLinkTimer,

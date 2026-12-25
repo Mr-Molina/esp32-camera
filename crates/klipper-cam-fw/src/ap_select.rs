@@ -61,7 +61,11 @@ pub const ROAM_DEGRADED_HYSTERESIS_DB: i8 = 4;
 
 /// RSSI at or above which an active MJPEG stream blocks a weak-signal roam
 /// scan, in dBm. A sustained TX-rate collapse overrides this guard.
-pub const ROAM_STREAM_GUARD_RSSI_DBM: i8 = -78;
+///
+/// A roam scan costs one short gap for each channel. A link below this value
+/// costs more: at -75 dBm the stream ran at 448 kbps with gaps of 1.1 s, and
+/// at 2.4 Mbps on another AP of the same network.
+pub const ROAM_STREAM_GUARD_RSSI_DBM: i8 = -74;
 
 /// Data frames that must go out between two link checks before the TX rate
 /// counts as a measurement (frames).
@@ -1009,7 +1013,9 @@ mod tests {
             roam_scan_trigger(&slow, &gate),
             Some(RoamTrigger::RateCollapse)
         );
-        let weaker = RoamGate { rssi: -79, ..gate };
+        // Silicon: at -75 dBm the stream ran at 448 kbps, and at 2.4 Mbps on
+        // another AP. A connected viewer must not hold the camera there.
+        let weaker = RoamGate { rssi: -75, ..gate };
         assert_eq!(
             roam_scan_trigger(&weak, &weaker),
             Some(RoamTrigger::WeakSignal)

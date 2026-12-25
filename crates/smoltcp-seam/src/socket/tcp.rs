@@ -160,6 +160,25 @@ const RTTE_MIN_RTO: u32 = 150;
 // seconds
 const RTTE_MAX_RTO: u32 = 60_000;
 
+// Local-Wi-Fi tuned limit of the exponential back-off. RFC 6298 (5.5) permits an
+// upper bound ("may be used"), and its 60 s suits a congested internet path. On
+// one radio link, a long back-off only extends an outage: after 10 s without a
+// link, the sender would stay silent for up to 10 s more. A timeout that a
+// measured round-trip time needs can still be longer than this limit.
+const RTTE_BACKOFF_LIMIT: u32 = 1_000;
+
+/// Doubles a timeout, but stops at `RTTE_BACKOFF_LIMIT`. Never makes it shorter.
+const fn back_off_ms(current: u32) -> u32 {
+    let doubled = current.saturating_mul(2);
+    if doubled <= RTTE_BACKOFF_LIMIT {
+        doubled
+    } else if current > RTTE_BACKOFF_LIMIT {
+        current
+    } else {
+        RTTE_BACKOFF_LIMIT
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 struct RttEstimator {
@@ -256,7 +275,7 @@ impl RttEstimator {
         // RFC 6298 (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
         // maximum value discussed in (2.5) above may be used to provide
         // an upper bound to this doubling operation.
-        self.rto = (self.rto * 2).min(RTTE_MAX_RTO);
+        self.rto = back_off_ms(self.rto);
         tcp_trace!("rtte: doubling rto to {:?}", self.rto);
 
         // RFC 6298: a TCP implementation MAY clear SRTT and RTTVAR after
@@ -401,7 +420,7 @@ impl Timer {
 
     fn rewind_zero_window_probe(&mut self, timestamp: Instant) {
         if let Timer::ZeroWindowProbe { mut delay, .. } = *self {
-            delay = (delay * 2).min(Duration::from_millis(RTTE_MAX_RTO as _));
+            delay = Duration::from_millis(back_off_ms(delay.total_millis() as u32) as _);
             *self = Timer::ZeroWindowProbe {
                 expires_at: timestamp + delay,
                 delay,
@@ -8740,12 +8759,30 @@ mod test {
         r.on_retransmit();
         assert_eq!(r.retransmission_timeout(), Duration::from_millis(600));
         r.on_retransmit();
-        assert_eq!(r.retransmission_timeout(), Duration::from_millis(1200));
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(1000));
         assert!(!r.have_measurement);
 
         // Next sample re-initializes SRTT/RTTVAR per RFC 6298 (2.2): 200 + 4*(200/2) = 600 ms.
         r.sample(200);
         assert_eq!(r.retransmission_timeout(), Duration::from_millis(600));
+    }
+
+    #[test]
+    fn test_rtt_estimator_backoff_stays_short_after_long_outage() {
+        let mut r = RttEstimator::default();
+        r.sample(10);
+        for _ in 0..12 {
+            r.on_retransmit();
+        }
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(1000));
+
+        // The limit applies to the back-off only. A timeout that a measured slow
+        // path needs must not become shorter.
+        let mut slow = RttEstimator::default();
+        slow.sample(2000);
+        assert_eq!(slow.retransmission_timeout(), Duration::from_millis(6000));
+        slow.on_retransmit();
+        assert_eq!(slow.retransmission_timeout(), Duration::from_millis(6000));
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::irq::WIFI_IRQ_NOTIFY;
 use crate::lmac_mmio::VifId;
 use crate::lmac_mmio::WifiMmioBus;
 use crate::smoltcp_phy::reclaim_tx_slot_if_drained;
+use crate::smoltcp_phy::EthTxOrigin;
 use crate::smoltcp_phy::RX_ETH_QUEUE_CAP;
 use crate::smoltcp_phy::STA_MAX_TRANSMISSION_UNIT;
 use crate::sta_fsm::StaState;
@@ -60,13 +61,14 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for StaNetDevice<'_, C, 
                 if tx.tx_pending_idle() {
                     reclaim_tx_slot_if_drained(&mut tx.lmac, &mut tx.tx_slot);
                 }
-                true
+                tx.has_eth_tx_place(EthTxOrigin::Reply)
             })
             .unwrap_or(false);
         let has_rx =
             self.rx_spill.as_deref().is_some_and(|s| !s.is_empty()) || self.rx_queue.len() > 0;
         if !ready || !has_rx {
             WIFI_IRQ_NOTIFY.register_vif_rx_waker(VifId::Sta, cx.waker());
+            WIFI_IRQ_NOTIFY.register_vif_tx_waker(VifId::Sta, cx.waker());
             let ready_recheck = self
                 .tx
                 .try_with_mut(|tx| {
@@ -76,7 +78,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for StaNetDevice<'_, C, 
                     if tx.tx_pending_idle() {
                         reclaim_tx_slot_if_drained(&mut tx.lmac, &mut tx.tx_slot);
                     }
-                    true
+                    tx.has_eth_tx_place(EthTxOrigin::Reply)
                 })
                 .unwrap_or(false);
             let has_rx_recheck =
@@ -114,8 +116,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for StaNetDevice<'_, C, 
                     if tx.tx_pending_idle() {
                         reclaim_tx_slot_if_drained(&mut tx.lmac, &mut tx.tx_slot);
                     }
-                    (!tx.tx_slot.is_in_flight() && tx.tx_pending_idle())
-                        || !tx.wmm_tx_queue.is_full()
+                    tx.has_eth_tx_place(EthTxOrigin::New)
                 })
                 .unwrap_or(false)
         };
@@ -180,13 +181,14 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for ApNetDevice<'_, C, B
                 if tx.tx_pending_idle() {
                     reclaim_tx_slot_if_drained(&mut tx.lmac, &mut tx.tx_slot);
                 }
-                true
+                tx.has_eth_tx_place(EthTxOrigin::Reply)
             })
             .unwrap_or(false);
         let has_rx =
             self.rx_spill.as_deref().is_some_and(|s| !s.is_empty()) || self.rx_queue.len() > 0;
         if !ready || !has_rx {
             WIFI_IRQ_NOTIFY.register_vif_rx_waker(VifId::Ap, cx.waker());
+            WIFI_IRQ_NOTIFY.register_vif_tx_waker(VifId::Ap, cx.waker());
             let ready_recheck = self
                 .tx
                 .try_with_mut(|tx| {
@@ -196,7 +198,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for ApNetDevice<'_, C, B
                     if tx.tx_pending_idle() {
                         reclaim_tx_slot_if_drained(&mut tx.lmac, &mut tx.tx_slot);
                     }
-                    true
+                    tx.has_eth_tx_place(EthTxOrigin::Reply)
                 })
                 .unwrap_or(false);
             let has_rx_recheck =
@@ -234,8 +236,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for ApNetDevice<'_, C, B
                     if tx.tx_pending_idle() {
                         reclaim_tx_slot_if_drained(&mut tx.lmac, &mut tx.tx_slot);
                     }
-                    (!tx.tx_slot.is_in_flight() && tx.tx_pending_idle())
-                        || !tx.wmm_tx_queue.is_full()
+                    tx.has_eth_tx_place(EthTxOrigin::New)
                 })
                 .unwrap_or(false)
         };
