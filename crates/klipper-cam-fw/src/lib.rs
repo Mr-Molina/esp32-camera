@@ -2,6 +2,8 @@
 //!
 //! # Modules
 //!
+//! - [`addba_budget`]: Attempt budget for TX BlockAck (A-MPDU) negotiation.
+//! - [`ap_select`]: Multi-pass AP selection and roam policy.
 //! - [`captive_net`]: Pure-Rust SoftAP DHCPv4 server and captive-portal DNS.
 //! - [`config`]: Hardware pinout, camera sensor, network, and security config.
 //! - [`http`]: Non-blocking HTTP control and multipart MJPEG stream servers.
@@ -19,6 +21,7 @@
 #[cfg(test)]
 extern crate alloc;
 
+pub mod addba_budget;
 pub mod ap_select;
 pub mod camera_role;
 pub mod captive_net;
@@ -35,13 +38,15 @@ pub mod spsc_ring;
 #[allow(unsafe_code)]
 pub mod telemetry;
 
+pub use addba_budget::{AddbaBudget, ADDBA_MAX_ATTEMPTS, ADDBA_RETRY_INTERVAL_MS};
 pub use ap_select::{
-    roam_decision, ApCandidate, ApTracker, RoamBackoff, RoamDecision, WeakLinkTimer,
+    roam_decision, roam_scan_trigger, roam_tracker, ApCandidate, ApTracker, LinkHealth,
+    RoamBackoff, RoamDecision, RoamGate, RoamTrigger, TxRateSample, WeakLinkTimer,
     MAX_AP_CANDIDATES, MISSED_PASS_PENALTY_DB, ROAM_CHECK_INTERVAL_MS, ROAM_DEGRADED_HYSTERESIS_DB,
-    ROAM_HYSTERESIS_DB, ROAM_MAX_SCAN_INTERVAL_MS, ROAM_MIN_SCAN_INTERVAL_MS,
-    ROAM_RECOVERY_HYSTERESIS_DB, ROAM_RECOVERY_TX_RATE_MBPS_X2, ROAM_TRIGGER_RSSI_DBM,
-    ROAM_TRIGGER_TX_RATE_MBPS_X2, ROAM_WEAK_DURATION_MS, SCAN_ACTIVE_MAX_MS, SCAN_ACTIVE_MIN_MS,
-    SCAN_PASSES,
+    ROAM_HYSTERESIS_DB, ROAM_MAX_SCAN_INTERVAL_MS, ROAM_MIN_RATE_SAMPLE_FRAMES,
+    ROAM_MIN_SCAN_INTERVAL_MS, ROAM_RECOVERY_HYSTERESIS_DB, ROAM_RECOVERY_TX_RATE_MBPS_X2,
+    ROAM_STREAM_GUARD_RSSI_DBM, ROAM_TRIGGER_RSSI_DBM, ROAM_TRIGGER_TX_RATE_MBPS_X2,
+    ROAM_WEAK_DURATION_MS, SCAN_ACTIVE_MAX_MS, SCAN_ACTIVE_MIN_MS, SCAN_PASSES,
 };
 
 pub use camera_role::{

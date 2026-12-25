@@ -1598,6 +1598,13 @@ impl StaMacCore {
             .current_data_rate_clamped(self.selected_supported_rates_mask())
     }
 
+    /// Returns the highest data rate that the selected AP supports.
+    #[must_use]
+    pub fn max_data_rate(&self) -> WifiPhyRate {
+        self.rate_ctrl
+            .max_data_rate_clamped(self.selected_supported_rates_mask())
+    }
+
     /// Returns the count of STA data frames acknowledged at the primary PHY rate.
     #[must_use]
     pub const fn data_tx_primary_ok(&self) -> u32 {
@@ -2180,6 +2187,8 @@ impl StaMacCore {
         let dialog_token = (seq as u8) | 1;
         let start_seq = self.tid_seq_num[usize::from(tid & 0x07)];
         self.tx_ba.start_negotiation(tid, dialog_token, start_seq);
+        // An older status, possibly from another AP, is no answer to this request.
+        self.last_addba_resp_status = None;
         let len = build_addba_req(
             &mut self.tx_buf,
             cand.bssid,
@@ -4060,6 +4069,8 @@ impl StaMacCore {
                                 }
                                 self.aid = aid;
                                 let ht_enabled = self.uses_ht(&cand);
+                                // Rate and EWMA history belong to the previous AP.
+                                self.rate_ctrl.reset();
                                 self.rate_ctrl.set_ht_capable(ht_enabled, cand.ht_mcs_mask);
                                 // `build_assoc_req_ht` advertises HT20-only (`HT_CAPABILITIES_IE` bit 1 = 0)
                                 // and LMAC transmits CBW20 (`ht40_enabled == false`). Keep SGI off until
@@ -7851,6 +7862,17 @@ mod tests {
             sent: 0,
         };
 
+        // The rate collapsed on the previous AP before the disconnect.
+        fsm.rate_ctrl.set_ht_capable(true, 0xFF);
+        for _ in 0..100 {
+            fsm.rate_ctrl.on_tx_failure();
+        }
+        assert_eq!(
+            fsm.rate_controller().current_data_rate_clamped(0x03FF),
+            WifiPhyRate::Mcs0Lgi
+        );
+        fsm.rate_ctrl.set_ht_capable(false, 0);
+
         fsm.state = StaState::AssocWait;
         fsm.selected_candidate = Some(ScanCandidate {
             bssid,
@@ -7866,7 +7888,8 @@ mod tests {
             ..EMPTY_CANDIDATE
         });
 
-        // AssocResp success enables HT MCS rates on RateController.
+        // AssocResp success enables HT MCS rates on RateController, and the
+        // new link starts at the default rate, not at the old AP's rate.
         let mut assoc_resp = [0u8; 30];
         assoc_resp[0] = 0x10; // AssocResp
         assoc_resp[4..10].copy_from_slice(&sta_mac);
@@ -7903,6 +7926,11 @@ mod tests {
             u16::from_le_bytes([sink.last_buf[27], sink.last_buf[28]]),
             0
         );
+
+        // A new ADDBA Request forgets the refusal of the previous AP.
+        fsm.last_addba_resp_status = Some(37);
+        fsm.initiate_tx_ba(0, &mut sink, 300).expect("addba req");
+        assert_eq!(fsm.tx_ba_diag().1, None);
     }
 
     /// Captures the last transmitted MPDU for the robust-rates tests.

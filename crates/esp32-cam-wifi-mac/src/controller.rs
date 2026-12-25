@@ -2197,6 +2197,22 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         self.tx.get_ref().sta.current_data_rate().to_plcp().mbps_x2
     }
 
+    /// Returns the highest STA data TX PHY rate that the AP supports, in units
+    /// of 0.5 Mbps.
+    #[must_use]
+    pub fn sta_tx_max_rate_mbps_x2(&self) -> u16 {
+        self.tx.get_ref().sta.max_data_rate().to_plcp().mbps_x2
+    }
+
+    /// Returns the count of data frames handled since boot: acknowledged STA
+    /// frames plus failed or dropped frames.
+    #[must_use]
+    pub fn sta_tx_frames_total(&self) -> u32 {
+        self.sta_tx_primary_ok()
+            .saturating_add(self.sta_tx_fallback_ok())
+            .saturating_add(self.pending_eth_tx_failures())
+    }
+
     /// Returns the count of STA data frames acknowledged at the primary PHY rate.
     #[must_use]
     pub fn sta_tx_primary_ok(&self) -> u32 {

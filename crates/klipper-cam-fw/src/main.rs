@@ -2920,7 +2920,7 @@ struct IncrementalRoamScan {
     next_ch: u8,
     last_ch_done_ms: u64,
     start_bssid: [u8; 6],
-    hysteresis_db: i8,
+    trigger: klipper_cam_fw::RoamTrigger,
     count: usize,
     out: [esp32_cam_wifi_mac::RoamScanEntry; esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS],
 }
@@ -2933,14 +2933,14 @@ impl IncrementalRoamScan {
             next_ch: 1,
             last_ch_done_ms: 0,
             start_bssid: [0; 6],
-            hysteresis_db: klipper_cam_fw::ROAM_HYSTERESIS_DB,
+            trigger: klipper_cam_fw::RoamTrigger::WeakSignal,
             count: 0,
             out: [esp32_cam_wifi_mac::RoamScanEntry::empty();
                 esp32_cam_wifi_mac::MAX_DISCOVERED_NETWORKS],
         }
     }
 
-    fn start_with_hysteresis(&mut self, now_ms: u64, current_bssid: [u8; 6], hysteresis_db: i8) {
+    fn start(&mut self, now_ms: u64, current_bssid: [u8; 6], trigger: klipper_cam_fw::RoamTrigger) {
         for slot in self.out.iter_mut() {
             *slot = esp32_cam_wifi_mac::RoamScanEntry::empty();
         }
@@ -2949,7 +2949,7 @@ impl IncrementalRoamScan {
         // Allow channel 1 to start immediately on the next loop pass.
         self.last_ch_done_ms = now_ms.saturating_sub(ROAM_HOME_GAP_MS);
         self.start_bssid = current_bssid;
-        self.hysteresis_db = hysteresis_db;
+        self.trigger = trigger;
         self.count = 0;
     }
 
@@ -2962,16 +2962,23 @@ impl IncrementalRoamScan {
         current_ch: u8,
         current_rssi: i8,
     ) -> klipper_cam_fw::RoamDecision {
-        use klipper_cam_fw::{roam_decision, ApTracker};
+        use klipper_cam_fw::{roam_decision, roam_tracker};
 
         self.active = false;
-        let mut tracker = ApTracker::new();
-        for entry in &self.out[..self.count] {
-            tracker.record(entry.bssid, entry.channel, entry.rssi);
-        }
-        tracker.record(self.start_bssid, current_ch, current_rssi);
+        let scanned = self.out.iter().take(self.count);
+        let tracker = roam_tracker(
+            self.start_bssid,
+            current_ch,
+            current_rssi,
+            scanned.map(|entry| (entry.bssid, entry.channel, entry.rssi)),
+        );
         log_ap_candidates(&tracker, 1);
-        roam_decision(self.start_bssid, current_rssi, &tracker, self.hysteresis_db)
+        roam_decision(
+            self.start_bssid,
+            current_rssi,
+            &tracker,
+            self.trigger.hysteresis_db(),
+        )
     }
 }
 
@@ -5728,9 +5735,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     use esp_hal::delay::Delay;
     use esp_println::println;
     use klipper_cam_fw::{
-        parse_http_request, write_mjpeg_part_header, HttpMethod, RoamBackoff, RoamDecision,
-        StreamSessionGuard, WeakLinkTimer, OTA_PARTITION_MAX_SIZE, ROAM_CHECK_INTERVAL_MS,
-        ROAM_TRIGGER_RSSI_DBM, ROAM_WEAK_DURATION_MS,
+        parse_http_request, roam_scan_trigger, write_mjpeg_part_header, AddbaBudget, HttpMethod,
+        RoamBackoff, RoamDecision, RoamGate, StreamSessionGuard, TxRateSample, WeakLinkTimer,
+        OTA_PARTITION_MAX_SIZE, ROAM_CHECK_INTERVAL_MS, ROAM_TRIGGER_RSSI_DBM,
     };
     use smoltcp::iface::{Config as IfaceConfig, Interface as NetInterface, SocketSet};
     use smoltcp::socket::dhcpv4;
@@ -5973,9 +5980,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut spsc_asm = Core0SpscAssembler::new();
     let mut was_connected = net_device.is_connected();
     let mut last_pwctrl_ms: u64 = connect_ms;
-    let mut last_addba_attempt_ms: u64 = 0;
-    let mut addba_attempts: u8 = 0;
-    let mut addba_refused: bool = false;
+    let mut addba_budget = AddbaBudget::new();
     let mut last_addba_err_log_ms: u64 = 0;
     let mut last_logged_addba_st: Option<u16> = None;
     let mut last_logged_ba_active: bool = false;
@@ -6048,11 +6053,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 connect_ms = now_u64;
                 current_bssid = net_device.bssid();
                 weak_link_timer.reset();
-                roam_backoff.reset();
+                roam_backoff.on_associated();
                 roam_scan.cancel();
-                last_addba_attempt_ms = 0;
-                addba_attempts = 0;
-                addba_refused = false;
+                addba_budget.reset();
                 last_logged_addba_st = None;
                 last_logged_ba_active = false;
                 p81_last_tx_progress_ms = connect_ms;
@@ -6150,24 +6153,14 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         a_probe.noba_gt4
                     );
                 }
-                if addba_attempts > 0 && matches!(addba_st, Some(st) if st != 0) {
-                    addba_refused = true;
-                }
-                if !ba_active
-                    && !addba_refused
-                    && addba_attempts < 5
-                    && now_u64.saturating_sub(last_addba_attempt_ms) >= 5_000
-                {
-                    last_addba_attempt_ms = now_u64;
-                    match net_device.initiate_tx_ba(0, now_u64) {
-                        Ok(()) => {
-                            addba_attempts = addba_attempts.saturating_add(1);
-                        }
-                        Err(err) => {
-                            if now_u64.saturating_sub(last_addba_err_log_ms) >= 30_000 {
-                                last_addba_err_log_ms = now_u64;
-                                println!("[KLIPPER-CAM-RS] [AMPDU] initiate_tx_ba err={err:?}");
-                            }
+                addba_budget.observe_status(addba_st);
+                if addba_budget.may_negotiate(now_u64, ba_active, roam_scan.active) {
+                    let sent = net_device.initiate_tx_ba(0, now_u64);
+                    addba_budget.record_try(now_u64, sent.is_ok());
+                    if let Err(err) = sent {
+                        if now_u64.saturating_sub(last_addba_err_log_ms) >= 30_000 {
+                            last_addba_err_log_ms = now_u64;
+                            println!("[KLIPPER-CAM-RS] [AMPDU] initiate_tx_ba err={err:?}");
                         }
                     }
                 }
@@ -6178,6 +6171,13 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             }
             // Incremental 1-channel-per-tick roam scan with >= 50 ms home-channel gap.
             const LIVE_ROAM_SCAN_ENABLED: bool = true;
+            if roam_scan.active && ota_active_owner.is_some() {
+                // A roam would stop the loop for seconds and can end the upload.
+                println!("[KLIPPER-CAM-RS] [ROAM] OTA upload started; roam scan cancelled");
+                roam_scan.cancel();
+                weak_link_timer.reset();
+                addba_budget.on_scan_end();
+            }
             if roam_scan.active
                 && now_u64.saturating_sub(roam_scan.last_ch_done_ms) >= ROAM_HOME_GAP_MS
             {
@@ -6223,12 +6223,14 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         roam_scan.cancel();
                         roam_backoff.on_no_better_ap();
                         weak_link_timer.reset();
+                        addba_budget.on_scan_end();
                     }
                 }
                 if roam_scan.active && roam_scan.next_ch > 14 {
                     let r_cur = net_device.rssi();
                     cached_wifi_rssi = Some(i32::from(r_cur));
                     let decision = roam_scan.finish_decision(net_device.channel(), r_cur);
+                    addba_budget.on_scan_end();
                     if LIVE_ROAM_SCAN_ENABLED {
                         if let RoamDecision::Roam(target) = decision {
                             let tb = target.bssid();
@@ -6262,8 +6264,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                         );
                                     }
                                 });
+                            roam_backoff.on_roam_result(roam_scan.trigger, roam_res.is_some());
                             match roam_res {
                                 Some(info) => {
+                                    addba_budget.reset();
                                     FW_STATS.record_roam_handoff();
                                     println!(
                                         concat!(
@@ -6292,7 +6296,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     if announce_ip.is_some() {
                                         last_arp_announce_ms = connect_ms;
                                     }
-                                    roam_backoff.reset();
                                 }
                                 None => {
                                     println!(concat!(
@@ -6302,7 +6305,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     current_bssid = None;
                                     cached_wifi_rssi = None;
                                     was_connected = false;
-                                    roam_backoff.on_no_better_ap();
                                 }
                             }
                         } else {
@@ -6328,34 +6330,43 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 let r = net_device.rssi();
                 let tx_rate_x2 = net_device.sta_tx_rate_mbps_x2();
                 cached_wifi_rssi = Some(i32::from(r));
-                let (weak_ms, rate_degraded) = weak_link_timer.update_link_health(
+                let health = weak_link_timer.update_link_health(
                     now_u64,
                     r,
                     ROAM_TRIGGER_RSSI_DBM,
                     klipper_cam_fw::ROAM_RECOVERY_HYSTERESIS_DB,
-                    tx_rate_x2,
+                    TxRateSample {
+                        mbps_x2: tx_rate_x2,
+                        max_mbps_x2: net_device.sta_tx_max_rate_mbps_x2(),
+                        frames_total: net_device.sta_tx_frames_total(),
+                    },
                 );
-                let scan_allowed = last_roam_scan_ms
-                    .is_none_or(|t| now_u64.saturating_sub(t) >= roam_backoff.interval_ms());
-                let stream_blocks_roam = p81_stream_owner.is_some() && r >= -78 && !rate_degraded;
+                roam_backoff.on_link_health(&health);
+                let gate = RoamGate {
+                    interval_elapsed: last_roam_scan_ms
+                        .is_none_or(|t| now_u64.saturating_sub(t) >= roam_backoff.interval_ms()),
+                    stream_active: p81_stream_owner.is_some(),
+                    ota_active: ota_active_owner.is_some(),
+                    rssi: r,
+                };
                 if let Some(bssid) = current_bssid {
-                    if weak_ms >= ROAM_WEAK_DURATION_MS && scan_allowed && !stream_blocks_roam {
-                        let hyst = if rate_degraded {
-                            klipper_cam_fw::ROAM_DEGRADED_HYSTERESIS_DB
-                        } else {
-                            klipper_cam_fw::ROAM_HYSTERESIS_DB
-                        };
+                    if let Some(trigger) = roam_scan_trigger(&health, &gate) {
                         println!(
                             concat!(
                                 "[KLIPPER-CAM-RS] [ROAM] Link weak for {} ms ",
-                                "(rssi={}dBm trig={}dBm, tx_x2={}, rate_deg={}, hyst={}dB); ",
+                                "(rssi={}dBm trig={}dBm, tx_x2={}, {:?}, hyst={}dB); ",
                                 "starting incremental roam scan"
                             ),
-                            weak_ms, r, ROAM_TRIGGER_RSSI_DBM, tx_rate_x2, rate_degraded, hyst
+                            health.weak_ms,
+                            r,
+                            ROAM_TRIGGER_RSSI_DBM,
+                            tx_rate_x2,
+                            trigger,
+                            trigger.hysteresis_db()
                         );
                         last_roam_scan_ms = Some(now_u64);
                         FW_STATS.record_roam_scan();
-                        roam_scan.start_with_hysteresis(now_u64, bssid, hyst);
+                        roam_scan.start(now_u64, bssid, trigger);
                     }
                 }
             }

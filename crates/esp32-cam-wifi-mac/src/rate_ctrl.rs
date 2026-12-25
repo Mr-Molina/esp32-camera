@@ -830,6 +830,14 @@ impl RateController {
         self.current_data_rate()
     }
 
+    /// Returns the highest data rate that the AP's rate masks permit.
+    #[must_use]
+    pub fn max_data_rate_clamped(&self, supported_mask: u16) -> WifiPhyRate {
+        let mut top = *self;
+        top.current_index = RATE_LADDER.len() - 1;
+        top.current_data_rate_clamped(supported_mask)
+    }
+
     /// Returns a robust management frame rate (e.g. 1 Mbps for CCK).
     #[must_use]
     pub const fn mgmt_rate(&self) -> WifiPhyRate {
@@ -1196,6 +1204,24 @@ mod tests {
             rc.on_tx_success();
         }
         assert_eq!(rc.current_data_rate_clamped(0x03FF), WifiPhyRate::Mcs7Lgi);
+    }
+
+    #[test]
+    fn max_data_rate_ignores_the_present_rate() {
+        let mut rc = RateController::new();
+        // 802.11b AP, 802.11b/g AP, and an AP without a known mask.
+        assert_eq!(rc.max_data_rate_clamped(0x000F), WifiPhyRate::Rate11mL);
+        assert_eq!(rc.max_data_rate_clamped(0x03FF), WifiPhyRate::Rate54m);
+        assert_eq!(rc.max_data_rate_clamped(0), WifiPhyRate::Rate54m);
+        rc.set_ht_capable(true, 0xFF);
+        while rc.current_data_rate_clamped(0x03FF) != WifiPhyRate::Mcs0Lgi {
+            rc.on_tx_failure();
+        }
+        let before = rc;
+        assert_eq!(rc.max_data_rate_clamped(0x03FF), WifiPhyRate::Mcs7Lgi);
+        assert_eq!(rc, before);
+        rc.set_ht_capable(true, 0x01);
+        assert_eq!(rc.max_data_rate_clamped(0x03FF), WifiPhyRate::Mcs0Lgi);
     }
 
     #[test]

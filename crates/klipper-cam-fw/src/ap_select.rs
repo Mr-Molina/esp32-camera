@@ -59,6 +59,18 @@ pub const ROAM_RECOVERY_TX_RATE_MBPS_X2: u16 = 39;
 /// a `-64 dBm` AP stuck at `6.5 Mbps`.
 pub const ROAM_DEGRADED_HYSTERESIS_DB: i8 = 4;
 
+/// RSSI at or above which an active MJPEG stream blocks a weak-signal roam
+/// scan, in dBm. A sustained TX-rate collapse overrides this guard.
+pub const ROAM_STREAM_GUARD_RSSI_DBM: i8 = -78;
+
+/// Data frames that must go out between two link checks before the TX rate
+/// counts as a measurement (frames).
+///
+/// The rate controller moves only when frames are sent, so on an idle link it
+/// keeps the last value. The threshold matches the 24 frames that the rate
+/// controller needs for one upward probe.
+pub const ROAM_MIN_RATE_SAMPLE_FRAMES: u32 = 24;
+
 /// RSSI penalty per missed scan pass relative to the highest hit count, in dB.
 pub const MISSED_PASS_PENALTY_DB: i8 = 3;
 
@@ -340,6 +352,30 @@ impl ApTracker {
     }
 }
 
+/// One TX-rate reading for [`WeakLinkTimer::update_link_health`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxRateSample {
+    /// Active data TX rate, in 0.5 Mbps units (`0` when unknown).
+    pub mbps_x2: u16,
+    /// Highest data TX rate that the AP supports, in 0.5 Mbps units.
+    pub max_mbps_x2: u16,
+    /// Data frames handled since boot, delivered or failed (cumulative).
+    pub frames_total: u32,
+}
+
+/// Result of [`WeakLinkTimer::update_link_health`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LinkHealth {
+    /// Longer of the RSSI and TX-rate weak durations, in milliseconds.
+    pub weak_ms: u64,
+    /// `true` when a TX-rate collapse is the longer condition or has itself
+    /// lasted [`ROAM_WEAK_DURATION_MS`].
+    pub rate_degraded: bool,
+    /// `true` when measured traffic has held at least
+    /// [`ROAM_RECOVERY_TX_RATE_MBPS_X2`] for [`ROAM_WEAK_DURATION_MS`].
+    pub rate_recovered: bool,
+}
+
 /// Measures how long the link RSSI has continuously stayed below a threshold,
 /// or how long TX rate has stayed collapsed below
 /// [`ROAM_TRIGGER_TX_RATE_MBPS_X2`].
@@ -347,6 +383,8 @@ impl ApTracker {
 pub struct WeakLinkTimer {
     weak_since_ms: Option<u64>,
     rate_degraded_since_ms: Option<u64>,
+    rate_ok_since_ms: Option<u64>,
+    last_frames_total: u32,
 }
 
 impl WeakLinkTimer {
@@ -356,6 +394,8 @@ impl WeakLinkTimer {
         Self {
             weak_since_ms: None,
             rate_degraded_since_ms: None,
+            rate_ok_since_ms: None,
+            last_frames_total: 0,
         }
     }
 
@@ -397,30 +437,42 @@ impl WeakLinkTimer {
 
     /// Evaluates both RSSI weakness and severe TX-rate collapse.
     ///
-    /// Returns `(trigger_duration_ms, rate_degraded)`. The rate timer starts
-    /// when `tx_mbps_x2 > 0 && tx_mbps_x2 <= ROAM_TRIGGER_TX_RATE_MBPS_X2`, and
-    /// clears once `tx_mbps_x2 == 0 || tx_mbps_x2 >= ROAM_RECOVERY_TX_RATE_MBPS_X2`.
+    /// The rate is a measurement only if at least
+    /// [`ROAM_MIN_RATE_SAMPLE_FRAMES`] frames went out since the last call.
+    /// Without that traffic both rate periods end, because the rate controller
+    /// only repeats its last value.
     ///
-    /// `trigger_duration_ms` is the longer of the two weak durations.
-    /// `rate_degraded` is `true` when the rate collapse is the longer one or
-    /// has itself lasted [`ROAM_WEAK_DURATION_MS`], so a link that is weak on
-    /// both counts still reports the rate collapse.
+    /// A measured rate `<=` [`ROAM_TRIGGER_TX_RATE_MBPS_X2`] starts the
+    /// collapse period, and a rate `>=` [`ROAM_RECOVERY_TX_RATE_MBPS_X2`] ends
+    /// it. An AP that cannot reach the recovery rate has no collapse period.
     pub fn update_link_health(
         &mut self,
         now_ms: u64,
         rssi: i8,
         rssi_threshold_dbm: i8,
         rssi_hysteresis_db: i8,
-        tx_mbps_x2: u16,
-    ) -> (u64, bool) {
+        tx: TxRateSample,
+    ) -> LinkHealth {
         let rssi_weak_ms =
             self.update_with_hysteresis(now_ms, rssi, rssi_threshold_dbm, rssi_hysteresis_db);
-        let clear_rate_ok = tx_mbps_x2 == 0 || tx_mbps_x2 >= ROAM_RECOVERY_TX_RATE_MBPS_X2;
-        let rate_weak = if self.rate_degraded_since_ms.is_some() {
-            !clear_rate_ok
+        let frames = tx.frames_total.saturating_sub(self.last_frames_total);
+        self.last_frames_total = tx.frames_total;
+        let rate_measured = tx.mbps_x2 > 0 && frames >= ROAM_MIN_RATE_SAMPLE_FRAMES;
+
+        let rate_ok_ms = if rate_measured && tx.mbps_x2 >= ROAM_RECOVERY_TX_RATE_MBPS_X2 {
+            now_ms.saturating_sub(*self.rate_ok_since_ms.get_or_insert(now_ms))
         } else {
-            tx_mbps_x2 > 0 && tx_mbps_x2 <= ROAM_TRIGGER_TX_RATE_MBPS_X2
+            self.rate_ok_since_ms = None;
+            0
         };
+        let weak_limit = if self.rate_degraded_since_ms.is_some() {
+            ROAM_RECOVERY_TX_RATE_MBPS_X2 - 1
+        } else {
+            ROAM_TRIGGER_TX_RATE_MBPS_X2
+        };
+        let rate_weak = rate_measured
+            && tx.max_mbps_x2 >= ROAM_RECOVERY_TX_RATE_MBPS_X2
+            && tx.mbps_x2 <= weak_limit;
         let rate_weak_ms = if rate_weak {
             let since = *self.rate_degraded_since_ms.get_or_insert(now_ms);
             now_ms.saturating_sub(since)
@@ -430,14 +482,95 @@ impl WeakLinkTimer {
         };
         let rate_degraded = rate_weak_ms > 0
             && (rate_weak_ms >= rssi_weak_ms || rate_weak_ms >= ROAM_WEAK_DURATION_MS);
-        (rate_weak_ms.max(rssi_weak_ms), rate_degraded)
+        LinkHealth {
+            weak_ms: rate_weak_ms.max(rssi_weak_ms),
+            rate_degraded,
+            rate_recovered: rate_ok_ms >= ROAM_WEAK_DURATION_MS,
+        }
     }
 
     /// Returns the timer to the "link strong" state.
+    ///
+    /// The frame count stays, so that frames from before the reset do not
+    /// count as new traffic.
     pub fn reset(&mut self) {
         self.weak_since_ms = None;
         self.rate_degraded_since_ms = None;
+        self.rate_ok_since_ms = None;
     }
+}
+
+/// Condition that started a roam scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoamTrigger {
+    /// The RSSI stayed below [`ROAM_TRIGGER_RSSI_DBM`].
+    WeakSignal,
+    /// The TX rate stayed collapsed ([`ROAM_TRIGGER_TX_RATE_MBPS_X2`]).
+    RateCollapse,
+}
+
+impl RoamTrigger {
+    /// RSSI advantage that another AP needs for this trigger, in dB.
+    #[must_use]
+    pub const fn hysteresis_db(self) -> i8 {
+        match self {
+            Self::WeakSignal => ROAM_HYSTERESIS_DB,
+            Self::RateCollapse => ROAM_DEGRADED_HYSTERESIS_DB,
+        }
+    }
+}
+
+/// Firmware state that can hold back a roam scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoamGate {
+    /// The [`RoamBackoff`] spacing since the last scan has passed.
+    pub interval_elapsed: bool,
+    /// An MJPEG stream client is connected.
+    pub stream_active: bool,
+    /// An OTA upload is in progress.
+    pub ota_active: bool,
+    /// Smoothed RSSI of the current AP, in dBm.
+    pub rssi: i8,
+}
+
+/// Decides whether a roam scan starts now, and for which reason.
+///
+/// An OTA upload blocks every scan: a roam stops the main loop for seconds and
+/// can end the upload.
+#[must_use]
+pub const fn roam_scan_trigger(health: &LinkHealth, gate: &RoamGate) -> Option<RoamTrigger> {
+    if health.weak_ms < ROAM_WEAK_DURATION_MS || !gate.interval_elapsed || gate.ota_active {
+        return None;
+    }
+    if health.rate_degraded {
+        return Some(RoamTrigger::RateCollapse);
+    }
+    if gate.stream_active && gate.rssi >= ROAM_STREAM_GUARD_RSSI_DBM {
+        return None;
+    }
+    Some(RoamTrigger::WeakSignal)
+}
+
+/// Builds the tracker for a roam decision from single-pass scan results.
+///
+/// The current AP counts once, with its smoothed `current_rssi`. A scan sample
+/// of the same AP is ignored: a second hit would cost every other AP
+/// [`MISSED_PASS_PENALTY_DB`].
+#[must_use]
+pub fn roam_tracker(
+    current_bssid: [u8; 6],
+    current_channel: u8,
+    current_rssi: i8,
+    scanned: impl IntoIterator<Item = ([u8; 6], u8, i8)>,
+) -> ApTracker {
+    let mut tracker = ApTracker::new();
+    for (bssid, channel, rssi) in scanned {
+        if bssid != current_bssid {
+            tracker.record(bssid, channel, rssi);
+        }
+    }
+    tracker.record(current_bssid, current_channel, current_rssi);
+    tracker
 }
 
 /// Exponential backoff for the spacing between roam scans.
@@ -446,9 +579,14 @@ impl WeakLinkTimer {
 /// finds no better AP, and saturates at [`ROAM_MAX_SCAN_INTERVAL_MS`]. This
 /// bounds the main-loop stall caused by scans when the best reachable AP
 /// stays below [`ROAM_TRIGGER_RSSI_DBM`].
+///
+/// A roam for a TX-rate collapse also doubles the interval. The interval then
+/// stays until the rate recovers, so that a congested band cannot move the
+/// camera back and forth between two APs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoamBackoff {
     interval_ms: u64,
+    awaiting_rate_recovery: bool,
 }
 
 impl RoamBackoff {
@@ -458,6 +596,7 @@ impl RoamBackoff {
     pub const fn new() -> Self {
         Self {
             interval_ms: ROAM_MIN_SCAN_INTERVAL_MS,
+            awaiting_rate_recovery: false,
         }
     }
 
@@ -477,10 +616,38 @@ impl RoamBackoff {
             .min(ROAM_MAX_SCAN_INTERVAL_MS);
     }
 
-    /// Returns the interval to [`ROAM_MIN_SCAN_INTERVAL_MS`], e.g. after a
-    /// roam attempt or a fresh (re)association.
+    /// Records the result of a roam attempt that `trigger` started.
+    pub fn on_roam_result(&mut self, trigger: RoamTrigger, associated: bool) {
+        match (trigger, associated) {
+            (RoamTrigger::RateCollapse, _) => {
+                self.on_no_better_ap();
+                self.awaiting_rate_recovery = true;
+            }
+            (RoamTrigger::WeakSignal, true) => self.on_associated(),
+            (RoamTrigger::WeakSignal, false) => self.on_no_better_ap(),
+        }
+    }
+
+    /// Records a fresh (re)association, which restores the minimum interval
+    /// unless a rate-collapse roam still waits for the rate to recover.
+    pub fn on_associated(&mut self) {
+        if !self.awaiting_rate_recovery {
+            self.reset();
+        }
+    }
+
+    /// Feeds the newest link state. A recovered TX rate ends the wait after a
+    /// rate-collapse roam and restores the minimum interval.
+    pub fn on_link_health(&mut self, health: &LinkHealth) {
+        if self.awaiting_rate_recovery && health.rate_recovered {
+            self.reset();
+        }
+    }
+
+    /// Returns the interval to [`ROAM_MIN_SCAN_INTERVAL_MS`].
     pub fn reset(&mut self) {
         self.interval_ms = ROAM_MIN_SCAN_INTERVAL_MS;
+        self.awaiting_rate_recovery = false;
     }
 }
 
@@ -530,6 +697,32 @@ mod tests {
     const AP_B: [u8; 6] = [0xBB, 0, 0, 0, 0, 2];
     const AP_C: [u8; 6] = [0xCC, 0, 0, 0, 0, 3];
 
+    /// TX sample of a busy HT link (100 frames per check interval).
+    fn busy(now_ms: u64, mbps_x2: u16) -> TxRateSample {
+        let checks = u32::try_from(now_ms / ROAM_CHECK_INTERVAL_MS).expect("test time fits");
+        TxRateSample {
+            mbps_x2,
+            max_mbps_x2: 130,
+            frames_total: (checks + 1) * 100,
+        }
+    }
+
+    fn feed(timer: &mut WeakLinkTimer, now_ms: u64, rssi: i8, tx: TxRateSample) -> LinkHealth {
+        timer.update_link_health(
+            now_ms,
+            rssi,
+            ROAM_TRIGGER_RSSI_DBM,
+            ROAM_RECOVERY_HYSTERESIS_DB,
+            tx,
+        )
+    }
+
+    /// `(weak_ms, rate_degraded)` of a busy HT link.
+    fn link_pair(timer: &mut WeakLinkTimer, now_ms: u64, rssi: i8, rate: u16) -> (u64, bool) {
+        let health = feed(timer, now_ms, rssi, busy(now_ms, rate));
+        (health.weak_ms, health.rate_degraded)
+    }
+
     fn bssid_n(n: u8) -> [u8; 6] {
         [0x10, 0, 0, 0, 0, n]
     }
@@ -564,13 +757,7 @@ mod tests {
         tracker.record(AP_B, 1, -57);
         for tick in 0..100u64 {
             let now = tick * ROAM_CHECK_INTERVAL_MS;
-            let (weak_ms, rate_deg) = timer.update_link_health(
-                now,
-                -64,
-                ROAM_TRIGGER_RSSI_DBM,
-                ROAM_RECOVERY_HYSTERESIS_DB,
-                13,
-            );
+            let (weak_ms, rate_deg) = link_pair(&mut timer, now, -64, 13);
             let allowed = last_scan.is_none_or(|t| now.saturating_sub(t) >= backoff.interval_ms());
             if weak_ms >= ROAM_WEAK_DURATION_MS && allowed {
                 scans += 1;
@@ -608,49 +795,22 @@ mod tests {
             } else {
                 130
             };
-            let (weak_ms, _) = t2.update_link_health(
-                now,
-                -57,
-                ROAM_TRIGGER_RSSI_DBM,
-                ROAM_RECOVERY_HYSTERESIS_DB,
-                rate,
-            );
+            let (weak_ms, _) = link_pair(&mut t2, now, -57, rate);
             assert!(weak_ms < ROAM_WEAK_DURATION_MS);
         }
 
         // Scenario 3: Oscillation in hysteresis band [26..38] does not prematurely clear.
         let mut t3 = WeakLinkTimer::new();
-        let (w0, d0) = t3.update_link_health(
-            0,
-            -60,
-            ROAM_TRIGGER_RSSI_DBM,
-            ROAM_RECOVERY_HYSTERESIS_DB,
-            26,
-        );
+        let (w0, d0) = link_pair(&mut t3, 0, -60, 26);
         assert_eq!((w0, d0), (0, false));
         for step in 1..=6u64 {
             let rate = if step % 2 == 0 { 26 } else { 38 };
-            let (w, d) = t3.update_link_health(
-                step * ROAM_CHECK_INTERVAL_MS,
-                -60,
-                ROAM_TRIGGER_RSSI_DBM,
-                ROAM_RECOVERY_HYSTERESIS_DB,
-                rate,
-            );
+            let (w, d) = link_pair(&mut t3, step * ROAM_CHECK_INTERVAL_MS, -60, rate);
             assert_eq!(w, step * ROAM_CHECK_INTERVAL_MS);
             assert!(d);
         }
         // Recovery at 39 resets cleanly.
-        assert_eq!(
-            t3.update_link_health(
-                35_000,
-                -60,
-                ROAM_TRIGGER_RSSI_DBM,
-                ROAM_RECOVERY_HYSTERESIS_DB,
-                39
-            ),
-            (0, false)
-        );
+        assert_eq!(link_pair(&mut t3, 35_000, -60, 39), (0, false));
 
         // Scenario 4: No better AP -> backoff caps at 900 s (no roam storm over 1 hour / 720 ticks).
         let mut t4 = WeakLinkTimer::new();
@@ -662,13 +822,7 @@ mod tests {
         single.record(AP_B, 1, -61); // only +3 dB < +4 dB -> Stay (anti-ping-pong)
         for tick in 0..720u64 {
             let now = tick * ROAM_CHECK_INTERVAL_MS;
-            let (weak_ms, rate_deg) = t4.update_link_health(
-                now,
-                -64,
-                ROAM_TRIGGER_RSSI_DBM,
-                ROAM_RECOVERY_HYSTERESIS_DB,
-                13,
-            );
+            let (weak_ms, rate_deg) = link_pair(&mut t4, now, -64, 13);
             let allowed = last4.is_none_or(|t| now.saturating_sub(t) >= b4.interval_ms());
             if weak_ms >= ROAM_WEAK_DURATION_MS && allowed {
                 scans4 += 1;
@@ -694,13 +848,7 @@ mod tests {
         for tick in 0..500u64 {
             let rate = if tick % 25 == 0 { 0 } else { 130 };
             assert_eq!(
-                t5.update_link_health(
-                    tick * ROAM_CHECK_INTERVAL_MS,
-                    -57,
-                    ROAM_TRIGGER_RSSI_DBM,
-                    ROAM_RECOVERY_HYSTERESIS_DB,
-                    rate,
-                ),
+                link_pair(&mut t5, tick * ROAM_CHECK_INTERVAL_MS, -57, rate),
                 (0, false)
             );
         }
@@ -712,15 +860,7 @@ mod tests {
         // RSSI timer must not hide a rate collapse that is itself sustained,
         // otherwise an active stream blocks the roam (`main.rs`) forever.
         let mut timer = WeakLinkTimer::new();
-        let mut feed = |now_ms: u64, rate: u16| {
-            timer.update_link_health(
-                now_ms,
-                -74,
-                ROAM_TRIGGER_RSSI_DBM,
-                ROAM_RECOVERY_HYSTERESIS_DB,
-                rate,
-            )
-        };
+        let mut feed = |now_ms: u64, rate: u16| link_pair(&mut timer, now_ms, -74, rate);
         assert_eq!(feed(0, 130), (0, false));
         assert_eq!(feed(20_000, 13), (20_000, false));
         // RSSI alone qualifies; the rate collapse is still only 25 s old.
@@ -730,6 +870,231 @@ mod tests {
         assert_eq!(feed(3_600_000, 13), (3_600_000, true));
         // Rate recovery drops back to the RSSI-only trigger.
         assert_eq!(feed(3_605_000, 39), (3_605_000, false));
+    }
+
+    #[test]
+    fn current_ap_counts_once_so_the_roam_margin_is_exact() {
+        // The scan also hears the current AP. A second hit for that AP would
+        // cost every other AP one missed-pass penalty (3 dB).
+        for hyst in [ROAM_DEGRADED_HYSTERESIS_DB, ROAM_HYSTERESIS_DB] {
+            for (advantage, roams) in [(hyst, true), (hyst - 1, false)] {
+                let scanned = [(AP_A, 11, -66), (AP_B, 1, -64 + advantage)];
+                let tracker = roam_tracker(AP_A, 11, -64, scanned);
+                assert_eq!(tracker.len(), 2);
+                assert_eq!(tracker.max_hits(), 1);
+                assert_eq!(
+                    matches!(
+                        roam_decision(AP_A, -64, &tracker, hyst),
+                        RoamDecision::Roam(target) if target.bssid() == AP_B
+                    ),
+                    roams,
+                    "hyst={hyst} advantage={advantage}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stale_rate_on_an_idle_link_is_not_a_collapse() {
+        let mut timer = WeakLinkTimer::new();
+        // A stream ends while the rate is low, then one ARP goes out per check.
+        for tick in 0..720_u32 {
+            let now = u64::from(tick) * ROAM_CHECK_INTERVAL_MS;
+            let health = feed(
+                &mut timer,
+                now,
+                -60,
+                TxRateSample {
+                    mbps_x2: 13,
+                    max_mbps_x2: 130,
+                    frames_total: 5_000 + tick,
+                },
+            );
+            assert!(!health.rate_degraded, "tick {tick}");
+            assert_eq!(health.weak_ms, 0, "tick {tick}");
+        }
+    }
+
+    #[test]
+    fn rate_needs_a_minimum_frame_count_and_survives_a_timer_reset() {
+        let sample = |frames_total| TxRateSample {
+            mbps_x2: 13,
+            max_mbps_x2: 130,
+            frames_total,
+        };
+        let mut timer = WeakLinkTimer::new();
+        feed(&mut timer, 0, -60, sample(1_000));
+        // Exactly the minimum counts as a measurement.
+        let health = feed(&mut timer, 5_000, -60, sample(1_024));
+        assert_eq!((health.weak_ms, health.rate_degraded), (5_000, true));
+        // One frame fewer does not, and it ends the collapse period.
+        let health = feed(&mut timer, 10_000, -60, sample(1_047));
+        assert_eq!((health.weak_ms, health.rate_degraded), (0, false));
+        // `reset` keeps the frame count, so old frames are not new traffic.
+        timer.reset();
+        feed(&mut timer, 15_000, -60, sample(1_050));
+        let health = feed(&mut timer, 20_000, -60, sample(1_080));
+        assert_eq!(health.weak_ms, 0);
+        // A counter that starts again at zero must not wrap.
+        let health = feed(&mut timer, 25_000, -60, sample(0));
+        assert_eq!(health.weak_ms, 0);
+    }
+
+    #[test]
+    fn slow_only_ap_is_never_rate_degraded() {
+        // 11 Mbps (22) is the best an 802.11b AP can do, so it is no collapse.
+        let mut timer = WeakLinkTimer::new();
+        for tick in 0..100_u64 {
+            let now = tick * ROAM_CHECK_INTERVAL_MS;
+            let tx = TxRateSample {
+                max_mbps_x2: 22,
+                ..busy(now, 22)
+            };
+            let health = feed(&mut timer, now, -60, tx);
+            assert_eq!(health, LinkHealth::default(), "tick {tick}");
+        }
+        // The RSSI trigger still works on such an AP.
+        for (now, weak_ms) in [(500_000, 0), (530_000, 30_000)] {
+            let tx = TxRateSample {
+                max_mbps_x2: 22,
+                ..busy(now, 22)
+            };
+            let health = feed(&mut timer, now, -80, tx);
+            assert_eq!((health.weak_ms, health.rate_degraded), (weak_ms, false));
+        }
+    }
+
+    #[test]
+    fn ota_upload_blocks_every_roam_scan() {
+        let gate = RoamGate {
+            interval_elapsed: true,
+            stream_active: false,
+            ota_active: false,
+            rssi: -80,
+        };
+        for rate_degraded in [false, true] {
+            let health = LinkHealth {
+                weak_ms: ROAM_WEAK_DURATION_MS,
+                rate_degraded,
+                rate_recovered: false,
+            };
+            assert!(roam_scan_trigger(&health, &gate).is_some());
+            let ota = RoamGate {
+                ota_active: true,
+                ..gate
+            };
+            assert_eq!(roam_scan_trigger(&health, &ota), None);
+        }
+    }
+
+    #[test]
+    fn roam_scan_trigger_obeys_duration_interval_and_stream_guard() {
+        let weak = LinkHealth {
+            weak_ms: ROAM_WEAK_DURATION_MS,
+            rate_degraded: false,
+            rate_recovered: false,
+        };
+        let slow = LinkHealth {
+            rate_degraded: true,
+            ..weak
+        };
+        let gate = RoamGate {
+            interval_elapsed: true,
+            stream_active: true,
+            ota_active: false,
+            rssi: ROAM_STREAM_GUARD_RSSI_DBM,
+        };
+        assert_eq!(roam_scan_trigger(&weak, &gate), None);
+        assert_eq!(
+            roam_scan_trigger(&slow, &gate),
+            Some(RoamTrigger::RateCollapse)
+        );
+        let weaker = RoamGate { rssi: -79, ..gate };
+        assert_eq!(
+            roam_scan_trigger(&weak, &weaker),
+            Some(RoamTrigger::WeakSignal)
+        );
+        let early = RoamGate {
+            interval_elapsed: false,
+            ..weaker
+        };
+        assert_eq!(roam_scan_trigger(&slow, &early), None);
+        let short = LinkHealth {
+            weak_ms: ROAM_WEAK_DURATION_MS - 1,
+            ..slow
+        };
+        assert_eq!(roam_scan_trigger(&short, &weaker), None);
+        assert_eq!(RoamTrigger::WeakSignal.hysteresis_db(), 8);
+        assert_eq!(RoamTrigger::RateCollapse.hysteresis_db(), 4);
+    }
+
+    #[test]
+    fn rate_roams_on_a_congested_band_back_off() {
+        // Both APs are strong, but the rate collapses on each of them. With a
+        // stream client connected, each roam interrupts the video.
+        let mut timer = WeakLinkTimer::new();
+        let mut backoff = RoamBackoff::new();
+        let mut last_scan: Option<u64> = None;
+        let mut roams = 0_u32;
+        for tick in 0..720_u64 {
+            let now = tick * ROAM_CHECK_INTERVAL_MS;
+            let health = feed(&mut timer, now, -60, busy(now, 13));
+            backoff.on_link_health(&health);
+            let gate = RoamGate {
+                interval_elapsed: last_scan.is_none_or(|t| now - t >= backoff.interval_ms()),
+                stream_active: true,
+                ota_active: false,
+                rssi: -60,
+            };
+            if let Some(trigger) = roam_scan_trigger(&health, &gate) {
+                last_scan = Some(now);
+                roams += 1;
+                // Every second roam fails; the reconnect path then associates.
+                backoff.on_roam_result(trigger, roams % 2 == 1);
+                backoff.on_associated();
+                timer.reset();
+            }
+        }
+        assert_eq!(backoff.interval_ms(), ROAM_MAX_SCAN_INTERVAL_MS);
+        assert!(roams <= 6, "expected <= 6 roams per hour, got {roams}");
+    }
+
+    #[test]
+    fn rate_recovery_after_a_roam_restores_the_backoff() {
+        let mut timer = WeakLinkTimer::new();
+        let mut backoff = RoamBackoff::new();
+        backoff.on_roam_result(RoamTrigger::RateCollapse, true);
+        assert_eq!(backoff.interval_ms(), 240_000);
+
+        // The fresh link starts fast; 25 s of that is no proof of recovery.
+        for tick in 0..6_u64 {
+            let now = tick * ROAM_CHECK_INTERVAL_MS;
+            backoff.on_link_health(&feed(&mut timer, now, -60, busy(now, 78)));
+        }
+        assert_eq!(backoff.interval_ms(), 240_000);
+        backoff.on_link_health(&feed(&mut timer, 30_000, -60, busy(30_000, 78)));
+        assert_eq!(backoff.interval_ms(), ROAM_MIN_SCAN_INTERVAL_MS);
+
+        // An idle link with a good last rate proves nothing.
+        backoff.on_roam_result(RoamTrigger::RateCollapse, true);
+        let idle = busy(30_000, 78);
+        for tick in 7..100_u64 {
+            let now = tick * ROAM_CHECK_INTERVAL_MS;
+            backoff.on_link_health(&feed(&mut timer, now, -60, idle));
+        }
+        assert_eq!(backoff.interval_ms(), 240_000);
+    }
+
+    #[test]
+    fn weak_signal_roam_keeps_the_short_backoff() {
+        let mut backoff = RoamBackoff::new();
+        backoff.on_no_better_ap();
+        backoff.on_roam_result(RoamTrigger::WeakSignal, true);
+        assert_eq!(backoff.interval_ms(), ROAM_MIN_SCAN_INTERVAL_MS);
+        backoff.on_roam_result(RoamTrigger::WeakSignal, false);
+        assert_eq!(backoff.interval_ms(), 240_000);
+        backoff.on_associated();
+        assert_eq!(backoff.interval_ms(), ROAM_MIN_SCAN_INTERVAL_MS);
     }
 
     #[test]
