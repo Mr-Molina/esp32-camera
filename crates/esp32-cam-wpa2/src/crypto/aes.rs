@@ -23,33 +23,35 @@ fn delta_swap_pair(a: &mut u32, b: &mut u32, shift: u32, mask: u32) {
     *a ^= t << shift;
 }
 
-/// Bitslices four little-endian column words into 4 packed Column-Byte words.
+/// Bitslices four little-endian column words into 4 packed Row-Byte words.
 ///
 /// Word `k` (`0..4`) holds bitplane `k` in its low nibbles (`0x0F0F_0F0F`) and
-/// bitplane `k + 4` in its high nibbles (`0xF0F0_F0F0`), with byte `c` storing
-/// column `c`.
+/// bitplane `k + 4` in its high nibbles (`0xF0F0_F0F0`), with byte `r` storing
+/// row `r` (columns `0..4` in nibble bits `0..4`).
 #[inline(always)]
-fn bitslice_u32x4_cb(w0: u32, w1: u32, w2: u32, w3: u32) -> [u32; 4] {
-    let mut q0 = delta_swap(delta_swap(w0, 14, 0x0000_CCCC), 7, 0x00AA_00AA);
-    let mut q1 = delta_swap(delta_swap(w1, 14, 0x0000_CCCC), 7, 0x00AA_00AA);
-    let mut q2 = delta_swap(delta_swap(w2, 14, 0x0000_CCCC), 7, 0x00AA_00AA);
-    let mut q3 = delta_swap(delta_swap(w3, 14, 0x0000_CCCC), 7, 0x00AA_00AA);
-    delta_swap_pair(&mut q0, &mut q2, 16, 0x0000_FFFF);
-    delta_swap_pair(&mut q1, &mut q3, 16, 0x0000_FFFF);
-    delta_swap_pair(&mut q0, &mut q1, 8, 0x00FF_00FF);
-    delta_swap_pair(&mut q2, &mut q3, 8, 0x00FF_00FF);
+fn bitslice_u32x4_rb(mut q0: u32, mut q1: u32, mut q2: u32, mut q3: u32) -> [u32; 4] {
+    delta_swap_pair(&mut q0, &mut q1, 1, 0x5555_5555);
+    delta_swap_pair(&mut q2, &mut q3, 1, 0x5555_5555);
+    delta_swap_pair(&mut q0, &mut q2, 2, 0x3333_3333);
+    delta_swap_pair(&mut q1, &mut q3, 2, 0x3333_3333);
     [q0, q1, q2, q3]
 }
 
-/// Bitslices one 16-byte block into Column-Byte low nibbles (`0x0F0F_0F0F`).
+/// Bitslices one 16-byte block into 4 packed Row-Byte words.
 #[inline(always)]
-pub(crate) fn bitslice_16_lo(b: &[u8; 16]) -> [u32; 8] {
-    let [q0, q1, q2, q3] = bitslice_u32x4_cb(
+pub(crate) fn bitslice_16_quads(b: &[u8; 16]) -> [u32; 4] {
+    bitslice_u32x4_rb(
         u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
         u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
         u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
         u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
-    );
+    )
+}
+
+/// Bitslices one 16-byte block into Row-Byte low nibbles (`0x0F0F_0F0F`).
+#[inline(always)]
+pub(crate) fn bitslice_16_lo(b: &[u8; 16]) -> [u32; 8] {
+    let [q0, q1, q2, q3] = bitslice_16_quads(b);
     [
         q0 & 0x0F0F_0F0F,
         q1 & 0x0F0F_0F0F,
@@ -62,16 +64,34 @@ pub(crate) fn bitslice_16_lo(b: &[u8; 16]) -> [u32; 8] {
     ]
 }
 
+/// Bitslices one 16-byte block directly into lane-1 high nibbles and XORs
+/// into `x_hi`, avoiding intermediate low-nibble split/shift ops.
 #[inline(always)]
-fn unbitslice_cb_quads(mut q0: u32, mut q1: u32, mut q2: u32, mut q3: u32, out: &mut [u8; 16]) {
-    delta_swap_pair(&mut q0, &mut q1, 8, 0x00FF_00FF);
-    delta_swap_pair(&mut q2, &mut q3, 8, 0x00FF_00FF);
-    delta_swap_pair(&mut q0, &mut q2, 16, 0x0000_FFFF);
-    delta_swap_pair(&mut q1, &mut q3, 16, 0x0000_FFFF);
-    q0 = delta_swap(delta_swap(q0, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
-    q1 = delta_swap(delta_swap(q1, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
-    q2 = delta_swap(delta_swap(q2, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
-    q3 = delta_swap(delta_swap(q3, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
+pub(crate) fn bitslice_16_hi_xor(b: &[u8; 16], x_hi: &mut [u32; 8]) {
+    let [q0, q1, q2, q3] = bitslice_16_quads(b);
+    x_hi[0] ^= (q0 << 4) & 0xF0F0_F0F0;
+    x_hi[1] ^= (q1 << 4) & 0xF0F0_F0F0;
+    x_hi[2] ^= (q2 << 4) & 0xF0F0_F0F0;
+    x_hi[3] ^= (q3 << 4) & 0xF0F0_F0F0;
+    x_hi[4] ^= q0 & 0xF0F0_F0F0;
+    x_hi[5] ^= q1 & 0xF0F0_F0F0;
+    x_hi[6] ^= q2 & 0xF0F0_F0F0;
+    x_hi[7] ^= q3 & 0xF0F0_F0F0;
+}
+
+/// Unbitslices 4 packed Row-Byte words to a 16-byte block.
+#[inline(always)]
+pub(crate) fn unbitslice_rb_quads(
+    mut q0: u32,
+    mut q1: u32,
+    mut q2: u32,
+    mut q3: u32,
+    out: &mut [u8; 16],
+) {
+    delta_swap_pair(&mut q0, &mut q2, 2, 0x3333_3333);
+    delta_swap_pair(&mut q1, &mut q3, 2, 0x3333_3333);
+    delta_swap_pair(&mut q0, &mut q1, 1, 0x5555_5555);
+    delta_swap_pair(&mut q2, &mut q3, 1, 0x5555_5555);
     out[0..4].copy_from_slice(&q0.to_le_bytes());
     out[4..8].copy_from_slice(&q1.to_le_bytes());
     out[8..12].copy_from_slice(&q2.to_le_bytes());
@@ -81,7 +101,7 @@ fn unbitslice_cb_quads(mut q0: u32, mut q1: u32, mut q2: u32, mut q3: u32, out: 
 /// Unbitslices a clean lane-0 state (high nibbles zero) to 16 bytes.
 #[inline(always)]
 pub(crate) fn unbitslice_16_lo_clean(bp: &[u32; 8], out: &mut [u8; 16]) {
-    unbitslice_cb_quads(
+    unbitslice_rb_quads(
         bp[0] | (bp[4] << 4),
         bp[1] | (bp[5] << 4),
         bp[2] | (bp[6] << 4),
@@ -90,10 +110,10 @@ pub(crate) fn unbitslice_16_lo_clean(bp: &[u32; 8], out: &mut [u8; 16]) {
     );
 }
 
-/// Unbitslices lane 0 (low nibbles) of a 2-lane Column-Byte state to 16 bytes.
+/// Unbitslices lane 0 (low nibbles) of a 2-lane Row-Byte state to 16 bytes.
 #[inline(always)]
 pub(crate) fn unbitslice_16_lo(state: &[u32; 8], out: &mut [u8; 16]) {
-    unbitslice_cb_quads(
+    unbitslice_rb_quads(
         (state[0] & 0x0F0F_0F0F) | ((state[4] & 0x0F0F_0F0F) << 4),
         (state[1] & 0x0F0F_0F0F) | ((state[5] & 0x0F0F_0F0F) << 4),
         (state[2] & 0x0F0F_0F0F) | ((state[6] & 0x0F0F_0F0F) << 4),
@@ -102,35 +122,10 @@ pub(crate) fn unbitslice_16_lo(state: &[u32; 8], out: &mut [u8; 16]) {
     );
 }
 
-/// Unbitslices lane 0 (low nibbles), XORs with `src`, and writes `dst`.
-#[inline(always)]
-pub(crate) fn unbitslice_16_lo_xor(state: &[u32; 8], src: &[u8; 16], dst: &mut [u8; 16]) {
-    let mut q0 = (state[0] & 0x0F0F_0F0F) | ((state[4] & 0x0F0F_0F0F) << 4);
-    let mut q1 = (state[1] & 0x0F0F_0F0F) | ((state[5] & 0x0F0F_0F0F) << 4);
-    let mut q2 = (state[2] & 0x0F0F_0F0F) | ((state[6] & 0x0F0F_0F0F) << 4);
-    let mut q3 = (state[3] & 0x0F0F_0F0F) | ((state[7] & 0x0F0F_0F0F) << 4);
-    delta_swap_pair(&mut q0, &mut q1, 8, 0x00FF_00FF);
-    delta_swap_pair(&mut q2, &mut q3, 8, 0x00FF_00FF);
-    delta_swap_pair(&mut q0, &mut q2, 16, 0x0000_FFFF);
-    delta_swap_pair(&mut q1, &mut q3, 16, 0x0000_FFFF);
-    q0 = delta_swap(delta_swap(q0, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
-    q1 = delta_swap(delta_swap(q1, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
-    q2 = delta_swap(delta_swap(q2, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
-    q3 = delta_swap(delta_swap(q3, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
-    let x0 = q0 ^ u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-    let x1 = q1 ^ u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
-    let x2 = q2 ^ u32::from_le_bytes([src[8], src[9], src[10], src[11]]);
-    let x3 = q3 ^ u32::from_le_bytes([src[12], src[13], src[14], src[15]]);
-    dst[0..4].copy_from_slice(&x0.to_le_bytes());
-    dst[4..8].copy_from_slice(&x1.to_le_bytes());
-    dst[8..12].copy_from_slice(&x2.to_le_bytes());
-    dst[12..16].copy_from_slice(&x3.to_le_bytes());
-}
-
-/// Unbitslices lane 1 (high nibbles) of a 2-lane Column-Byte state to 16 bytes.
+/// Unbitslices lane 1 (high nibbles) of a 2-lane Row-Byte state to 16 bytes.
 #[inline(always)]
 pub(crate) fn unbitslice_16_hi(state: &[u32; 8], out: &mut [u8; 16]) {
-    unbitslice_cb_quads(
+    unbitslice_rb_quads(
         ((state[0] >> 4) & 0x0F0F_0F0F) | (state[4] & 0xF0F0_F0F0),
         ((state[1] >> 4) & 0x0F0F_0F0F) | (state[5] & 0xF0F0_F0F0),
         ((state[2] >> 4) & 0x0F0F_0F0F) | (state[6] & 0xF0F0_F0F0),
@@ -245,10 +240,10 @@ fn bp_mid_nonlinear(y: [u32; 22]) -> [u32; 18] {
     ]
 }
 
-/// Boyar-Peralta bottom linear and affine layer
-/// (`out[0]` = LSB, `out[7]` = MSB).
+/// Boyar-Peralta bottom linear layer without the `0x63` affine inversions
+/// (`out[0]` = LSB, `out[7]` = MSB; `0x63` is folded into round keys).
 #[inline(always)]
-fn bp_bot_linear(z: [u32; 18]) -> [u32; 8] {
+fn bp_bot_linear_no_aff(z: [u32; 18]) -> [u32; 8] {
     let t46 = z[15] ^ z[16];
     let t47 = z[10] ^ z[11];
     let t48 = z[5] ^ z[13];
@@ -271,21 +266,38 @@ fn bp_bot_linear(z: [u32; 18]) -> [u32; 8] {
     let t65 = t61 ^ t62;
     let t66 = z[1] ^ t63;
     let s0 = t59 ^ t63;
-    let s6 = !(t56 ^ t62);
-    let s7 = !(t48 ^ t60);
+    let s6 = t56 ^ t62;
+    let s7 = t48 ^ t60;
     let t67 = t64 ^ t65;
     let s3 = t53 ^ t66;
     let s4 = t51 ^ t66;
     let s5 = t47 ^ t65;
-    let s1 = !(t64 ^ s3);
-    let s2 = !(t55 ^ t67);
+    let s1 = t64 ^ s3;
+    let s2 = t55 ^ t67;
     [s7, s6, s5, s4, s3, s2, s1, s0]
+}
+
+/// Constant-time Boyar-Peralta S-box without `0x63` affine XOR (32 bytes).
+#[inline(always)]
+fn sbox_2x_no_aff(q: [u32; 8]) -> [u32; 8] {
+    bp_bot_linear_no_aff(bp_mid_nonlinear(bp_top_linear(q)))
+}
+
+/// Outlined S-box wrapper for cold AES-256 block encryption.
+#[inline(never)]
+fn sbox_2x_no_aff_cold(q: [u32; 8]) -> [u32; 8] {
+    sbox_2x_no_aff(q)
 }
 
 /// Constant-time straight-line Boyar-Peralta bitsliced AES S-box (32 bytes).
 #[inline(always)]
 fn sbox_2x(q: [u32; 8]) -> [u32; 8] {
-    bp_bot_linear(bp_mid_nonlinear(bp_top_linear(q)))
+    let mut s = sbox_2x_no_aff(q);
+    s[0] = !s[0];
+    s[1] = !s[1];
+    s[5] = !s[5];
+    s[6] = !s[6];
+    s
 }
 
 /// Constant-time bitsliced AES inverse affine transform over 32 bytes.
@@ -304,35 +316,54 @@ fn inv_affine_2x(y: [u32; 8]) -> [u32; 8] {
 }
 
 /// Constant-time bitsliced AES InvS-box via `InvAff(SBox(InvAff(x)))`.
-#[inline(always)]
+#[inline(never)]
 fn inv_sbox_2x(q: [u32; 8]) -> [u32; 8] {
     inv_affine_2x(sbox_2x(inv_affine_2x(q)))
 }
 
+/// Row-Byte `ShiftRows` (`SR^1`, `out(r, c) = in(r, (c + r) mod 4)`).
 #[inline(always)]
-const fn shift_rows_2x(p: u32) -> u32 {
-    (p & 0x1111_1111)
-        | (p & 0x2222_2222).rotate_right(8)
-        | (p & 0x4444_4444).rotate_right(16)
-        | (p & 0x8888_8888).rotate_left(8)
+const fn shift_rows_rb(p: u32) -> u32 {
+    (p & 0x0000_00FF)
+        | ((p & 0x0000_EE00) >> 1)
+        | ((p & 0x0000_1100) << 3)
+        | ((p & 0x00CC_0000) >> 2)
+        | ((p & 0x0033_0000) << 2)
+        | ((p & 0x7700_0000) << 1)
+        | ((p & 0x8800_0000) >> 3)
+}
+
+/// Row-Byte `ShiftRows^2` (`SR^2 = SR^-2`, swaps column pairs in rows 1 and 3).
+#[inline(always)]
+const fn shift_rows_2_rb(p: u32) -> u32 {
+    (p & 0x00FF_00FF) | ((p & 0xCC00_CC00) >> 2) | ((p & 0x3300_3300) << 2)
+}
+
+/// Row-Byte `InvShiftRows` (`SR^-1`, `out(r, c) = in(r, (c - r) mod 4)`).
+#[inline(always)]
+const fn inv_shift_rows_rb(p: u32) -> u32 {
+    (p & 0x0000_00FF)
+        | ((p & 0x0000_7700) << 1)
+        | ((p & 0x0000_8800) >> 3)
+        | ((p & 0x00CC_0000) >> 2)
+        | ((p & 0x0033_0000) << 2)
+        | ((p & 0xEE00_0000) >> 1)
+        | ((p & 0x1100_0000) << 3)
 }
 
 #[inline(always)]
-const fn inv_shift_rows_2x(p: u32) -> u32 {
-    (p & 0x1111_1111)
-        | (p & 0x2222_2222).rotate_left(8)
-        | (p & 0x4444_4444).rotate_right(16)
-        | (p & 0x8888_8888).rotate_right(8)
-}
-
-#[inline(always)]
-const fn rot1_col_2x(p: u32) -> u32 {
+const fn nib_ror1(p: u32) -> u32 {
     ((p & 0xEEEE_EEEE) >> 1) | ((p & 0x1111_1111) << 3)
 }
 
 #[inline(always)]
-const fn rot2_col_2x(p: u32) -> u32 {
+const fn nib_ror2(p: u32) -> u32 {
     ((p & 0xCCCC_CCCC) >> 2) | ((p & 0x3333_3333) << 2)
+}
+
+#[inline(always)]
+const fn nib_rol1(p: u32) -> u32 {
+    ((p & 0x7777_7777) << 1) | ((p & 0x8888_8888) >> 3)
 }
 
 #[inline(always)]
@@ -342,16 +373,16 @@ const fn xtime_2x(d: [u32; 8]) -> [u32; 8] {
 }
 
 #[inline(always)]
-fn mix_columns_2x(a: [u32; 8]) -> [u32; 8] {
+fn mix_columns_rb_0(a: [u32; 8]) -> [u32; 8] {
     let r1 = [
-        rot1_col_2x(a[0]),
-        rot1_col_2x(a[1]),
-        rot1_col_2x(a[2]),
-        rot1_col_2x(a[3]),
-        rot1_col_2x(a[4]),
-        rot1_col_2x(a[5]),
-        rot1_col_2x(a[6]),
-        rot1_col_2x(a[7]),
+        a[0].rotate_right(8),
+        a[1].rotate_right(8),
+        a[2].rotate_right(8),
+        a[3].rotate_right(8),
+        a[4].rotate_right(8),
+        a[5].rotate_right(8),
+        a[6].rotate_right(8),
+        a[7].rotate_right(8),
     ];
     let d = [
         a[0] ^ r1[0],
@@ -365,40 +396,220 @@ fn mix_columns_2x(a: [u32; 8]) -> [u32; 8] {
     ];
     let x2 = xtime_2x(d);
     [
-        r1[0] ^ rot2_col_2x(d[0]) ^ x2[0],
-        r1[1] ^ rot2_col_2x(d[1]) ^ x2[1],
-        r1[2] ^ rot2_col_2x(d[2]) ^ x2[2],
-        r1[3] ^ rot2_col_2x(d[3]) ^ x2[3],
-        r1[4] ^ rot2_col_2x(d[4]) ^ x2[4],
-        r1[5] ^ rot2_col_2x(d[5]) ^ x2[5],
-        r1[6] ^ rot2_col_2x(d[6]) ^ x2[6],
-        r1[7] ^ rot2_col_2x(d[7]) ^ x2[7],
+        r1[0] ^ d[0].rotate_right(16) ^ x2[0],
+        r1[1] ^ d[1].rotate_right(16) ^ x2[1],
+        r1[2] ^ d[2].rotate_right(16) ^ x2[2],
+        r1[3] ^ d[3].rotate_right(16) ^ x2[3],
+        r1[4] ^ d[4].rotate_right(16) ^ x2[4],
+        r1[5] ^ d[5].rotate_right(16) ^ x2[5],
+        r1[6] ^ d[6].rotate_right(16) ^ x2[6],
+        r1[7] ^ d[7].rotate_right(16) ^ x2[7],
     ]
 }
 
 #[inline(always)]
-fn inv_mix_columns_2x(a: [u32; 8]) -> [u32; 8] {
-    let e = [
-        a[0] ^ rot2_col_2x(a[0]),
-        a[1] ^ rot2_col_2x(a[1]),
-        a[2] ^ rot2_col_2x(a[2]),
-        a[3] ^ rot2_col_2x(a[3]),
-        a[4] ^ rot2_col_2x(a[4]),
-        a[5] ^ rot2_col_2x(a[5]),
-        a[6] ^ rot2_col_2x(a[6]),
-        a[7] ^ rot2_col_2x(a[7]),
+fn mix_columns_rb_1(a: [u32; 8]) -> [u32; 8] {
+    let r1 = [
+        nib_ror1(a[0].rotate_right(8)),
+        nib_ror1(a[1].rotate_right(8)),
+        nib_ror1(a[2].rotate_right(8)),
+        nib_ror1(a[3].rotate_right(8)),
+        nib_ror1(a[4].rotate_right(8)),
+        nib_ror1(a[5].rotate_right(8)),
+        nib_ror1(a[6].rotate_right(8)),
+        nib_ror1(a[7].rotate_right(8)),
     ];
-    let e4 = xtime_2x(xtime_2x(e));
-    mix_columns_2x([
-        a[0] ^ e4[0],
-        a[1] ^ e4[1],
-        a[2] ^ e4[2],
-        a[3] ^ e4[3],
-        a[4] ^ e4[4],
-        a[5] ^ e4[5],
-        a[6] ^ e4[6],
-        a[7] ^ e4[7],
+    let d = [
+        a[0] ^ r1[0],
+        a[1] ^ r1[1],
+        a[2] ^ r1[2],
+        a[3] ^ r1[3],
+        a[4] ^ r1[4],
+        a[5] ^ r1[5],
+        a[6] ^ r1[6],
+        a[7] ^ r1[7],
+    ];
+    let x2 = xtime_2x(d);
+    [
+        r1[0] ^ nib_ror2(d[0].rotate_right(16)) ^ x2[0],
+        r1[1] ^ nib_ror2(d[1].rotate_right(16)) ^ x2[1],
+        r1[2] ^ nib_ror2(d[2].rotate_right(16)) ^ x2[2],
+        r1[3] ^ nib_ror2(d[3].rotate_right(16)) ^ x2[3],
+        r1[4] ^ nib_ror2(d[4].rotate_right(16)) ^ x2[4],
+        r1[5] ^ nib_ror2(d[5].rotate_right(16)) ^ x2[5],
+        r1[6] ^ nib_ror2(d[6].rotate_right(16)) ^ x2[6],
+        r1[7] ^ nib_ror2(d[7].rotate_right(16)) ^ x2[7],
+    ]
+}
+
+#[inline(always)]
+fn mix_columns_rb_2(a: [u32; 8]) -> [u32; 8] {
+    let r1 = [
+        nib_ror2(a[0].rotate_right(8)),
+        nib_ror2(a[1].rotate_right(8)),
+        nib_ror2(a[2].rotate_right(8)),
+        nib_ror2(a[3].rotate_right(8)),
+        nib_ror2(a[4].rotate_right(8)),
+        nib_ror2(a[5].rotate_right(8)),
+        nib_ror2(a[6].rotate_right(8)),
+        nib_ror2(a[7].rotate_right(8)),
+    ];
+    let d = [
+        a[0] ^ r1[0],
+        a[1] ^ r1[1],
+        a[2] ^ r1[2],
+        a[3] ^ r1[3],
+        a[4] ^ r1[4],
+        a[5] ^ r1[5],
+        a[6] ^ r1[6],
+        a[7] ^ r1[7],
+    ];
+    let x2 = xtime_2x(d);
+    [
+        r1[0] ^ d[0].rotate_right(16) ^ x2[0],
+        r1[1] ^ d[1].rotate_right(16) ^ x2[1],
+        r1[2] ^ d[2].rotate_right(16) ^ x2[2],
+        r1[3] ^ d[3].rotate_right(16) ^ x2[3],
+        r1[4] ^ d[4].rotate_right(16) ^ x2[4],
+        r1[5] ^ d[5].rotate_right(16) ^ x2[5],
+        r1[6] ^ d[6].rotate_right(16) ^ x2[6],
+        r1[7] ^ d[7].rotate_right(16) ^ x2[7],
+    ]
+}
+
+#[inline(always)]
+fn mix_columns_rb_3(a: [u32; 8]) -> [u32; 8] {
+    let r1 = [
+        nib_rol1(a[0].rotate_right(8)),
+        nib_rol1(a[1].rotate_right(8)),
+        nib_rol1(a[2].rotate_right(8)),
+        nib_rol1(a[3].rotate_right(8)),
+        nib_rol1(a[4].rotate_right(8)),
+        nib_rol1(a[5].rotate_right(8)),
+        nib_rol1(a[6].rotate_right(8)),
+        nib_rol1(a[7].rotate_right(8)),
+    ];
+    let d = [
+        a[0] ^ r1[0],
+        a[1] ^ r1[1],
+        a[2] ^ r1[2],
+        a[3] ^ r1[3],
+        a[4] ^ r1[4],
+        a[5] ^ r1[5],
+        a[6] ^ r1[6],
+        a[7] ^ r1[7],
+    ];
+    let x2 = xtime_2x(d);
+    [
+        r1[0] ^ nib_ror2(d[0].rotate_right(16)) ^ x2[0],
+        r1[1] ^ nib_ror2(d[1].rotate_right(16)) ^ x2[1],
+        r1[2] ^ nib_ror2(d[2].rotate_right(16)) ^ x2[2],
+        r1[3] ^ nib_ror2(d[3].rotate_right(16)) ^ x2[3],
+        r1[4] ^ nib_ror2(d[4].rotate_right(16)) ^ x2[4],
+        r1[5] ^ nib_ror2(d[5].rotate_right(16)) ^ x2[5],
+        r1[6] ^ nib_ror2(d[6].rotate_right(16)) ^ x2[6],
+        r1[7] ^ nib_ror2(d[7].rotate_right(16)) ^ x2[7],
+    ]
+}
+
+#[inline(always)]
+fn mix_columns_rb(a: [u32; 8], r_mod_4: usize) -> [u32; 8] {
+    match r_mod_4 {
+        1 => mix_columns_rb_1(a),
+        2 => mix_columns_rb_2(a),
+        3 => mix_columns_rb_3(a),
+        _ => mix_columns_rb_0(a),
+    }
+}
+
+#[inline(always)]
+fn apply_aff_rk_rb(mut rk: [u32; 4]) -> [u32; 4] {
+    rk[0] ^= 0x0F0F_0F0F;
+    rk[1] ^= 0xFFFF_FFFF;
+    rk[2] ^= 0xF0F0_F0F0;
+    rk
+}
+
+#[inline(always)]
+fn shift_rk_rb_sr1(rk: [u32; 4]) -> [u32; 4] {
+    apply_aff_rk_rb([
+        inv_shift_rows_rb(rk[0]),
+        inv_shift_rows_rb(rk[1]),
+        inv_shift_rows_rb(rk[2]),
+        inv_shift_rows_rb(rk[3]),
     ])
+}
+
+#[inline(always)]
+fn shift_rk_rb_sr2(rk: [u32; 4]) -> [u32; 4] {
+    apply_aff_rk_rb([
+        shift_rows_2_rb(rk[0]),
+        shift_rows_2_rb(rk[1]),
+        shift_rows_2_rb(rk[2]),
+        shift_rows_2_rb(rk[3]),
+    ])
+}
+
+#[inline(always)]
+fn shift_rk_rb_sr3(rk: [u32; 4]) -> [u32; 4] {
+    apply_aff_rk_rb([
+        shift_rows_rb(rk[0]),
+        shift_rows_rb(rk[1]),
+        shift_rows_rb(rk[2]),
+        shift_rows_rb(rk[3]),
+    ])
+}
+
+/// Folds Fixslicing `SR^{-r}` (for `1 <= r < nr`) and S-box `0x63` affine XOR
+/// (for `1 <= r <= nr`) into a packed Row-Byte round key.
+#[inline(always)]
+fn fixslice_rk_rb(r: usize, nr: usize, rk: [u32; 4]) -> [u32; 4] {
+    if r == 0 {
+        return rk;
+    }
+    if r < nr {
+        match r & 3 {
+            1 => shift_rk_rb_sr1(rk),
+            2 => shift_rk_rb_sr2(rk),
+            3 => shift_rk_rb_sr3(rk),
+            _ => apply_aff_rk_rb(rk),
+        }
+    } else {
+        apply_aff_rk_rb(rk)
+    }
+}
+
+/// Restores a standard Row-Byte round key from a fixsliced key for cold
+/// single-block decryption.
+#[inline(never)]
+fn unfold_rk_rb(r: usize, nr: usize, mut rk: [u32; 4]) -> [u32; 4] {
+    if r == 0 {
+        return rk;
+    }
+    rk[0] ^= 0x0F0F_0F0F;
+    rk[1] ^= 0xFFFF_FFFF;
+    rk[2] ^= 0xF0F0_F0F0;
+    if r < nr {
+        match r & 3 {
+            1 => {
+                for w in &mut rk {
+                    *w = shift_rows_rb(*w);
+                }
+            }
+            2 => {
+                for w in &mut rk {
+                    *w = shift_rows_2_rb(*w);
+                }
+            }
+            3 => {
+                for w in &mut rk {
+                    *w = inv_shift_rows_rb(*w);
+                }
+            }
+            _ => {}
+        }
+    }
+    rk
 }
 
 #[inline(always)]
@@ -415,25 +626,49 @@ fn add_round_key_1x(state: &mut [u32; 8], rk: &[u32; 4]) {
     state[7] ^= rk[3] >> 4;
 }
 
+#[inline(never)]
+fn inv_mix_columns_rb(a: [u32; 8]) -> [u32; 8] {
+    let mut e = [
+        a[0] ^ a[0].rotate_right(16),
+        a[1] ^ a[1].rotate_right(16),
+        a[2] ^ a[2].rotate_right(16),
+        a[3] ^ a[3].rotate_right(16),
+        a[4] ^ a[4].rotate_right(16),
+        a[5] ^ a[5].rotate_right(16),
+        a[6] ^ a[6].rotate_right(16),
+        a[7] ^ a[7].rotate_right(16),
+    ];
+    let mut e4 = xtime_2x(xtime_2x(e));
+    let out = mix_columns_rb(
+        [
+            a[0] ^ e4[0],
+            a[1] ^ e4[1],
+            a[2] ^ e4[2],
+            a[3] ^ e4[3],
+            a[4] ^ e4[4],
+            a[5] ^ e4[5],
+            a[6] ^ e4[6],
+            a[7] ^ e4[7],
+        ],
+        0,
+    );
+    zeroize_u32s(&mut e);
+    zeroize_u32s(&mut e4);
+    out
+}
+
 #[inline(always)]
-fn encrypt_rounds_1x<const NR_PLUS_1: usize>(
-    round_keys_cb: &[[u32; 4]; NR_PLUS_1],
-    state: &mut [u32; 8],
-) {
-    add_round_key_1x(state, &round_keys_cb[0]);
-    for rk in &round_keys_cb[1..NR_PLUS_1 - 1] {
-        *state = sbox_2x(*state);
-        for plane in state.iter_mut() {
-            *plane = shift_rows_2x(*plane);
-        }
-        *state = mix_columns_2x(*state);
-        add_round_key_1x(state, rk);
-    }
-    *state = sbox_2x(*state);
-    for plane in state.iter_mut() {
-        *plane = shift_rows_2x(*plane);
-    }
-    add_round_key_1x(state, &round_keys_cb[NR_PLUS_1 - 1]);
+fn xor_state_2x_val(s: [u32; 8], rk: &[u32; 8]) -> [u32; 8] {
+    [
+        s[0] ^ rk[0],
+        s[1] ^ rk[1],
+        s[2] ^ rk[2],
+        s[3] ^ rk[3],
+        s[4] ^ rk[4],
+        s[5] ^ rk[5],
+        s[6] ^ rk[6],
+        s[7] ^ rk[7],
+    ]
 }
 
 /// Stack-resident 2-lane expanded AES-128 round keys (352 bytes, zeroized on
@@ -449,28 +684,31 @@ impl Drop for Aes128Key2x {
 }
 
 impl Aes128Key2x {
+    /// Runs 10 Fixsliced Row-Byte AES-128 rounds by value inside one kernel.
+    #[inline(always)]
+    fn encrypt_rounds_val(&self, state: [u32; 8]) -> [u32; 8] {
+        let mut s = xor_state_2x_val(state, &self.rk[0]);
+        for (idx, rk) in self.rk[1..10].iter().enumerate() {
+            let r = idx + 1;
+            s = xor_state_2x_val(mix_columns_rb(sbox_2x_no_aff(s), r & 3), rk);
+        }
+        s = sbox_2x_no_aff(s);
+        let k = &self.rk[10];
+        [
+            shift_rows_2_rb(s[0]) ^ k[0],
+            shift_rows_2_rb(s[1]) ^ k[1],
+            shift_rows_2_rb(s[2]) ^ k[2],
+            shift_rows_2_rb(s[3]) ^ k[3],
+            shift_rows_2_rb(s[4]) ^ k[4],
+            shift_rows_2_rb(s[5]) ^ k[5],
+            shift_rows_2_rb(s[6]) ^ k[6],
+            shift_rows_2_rb(s[7]) ^ k[7],
+        ]
+    }
+
     #[inline(never)]
     pub(crate) fn encrypt_rounds(&self, state: &mut [u32; 8]) {
-        for (plane, &k) in state.iter_mut().zip(self.rk[0].iter()) {
-            *plane ^= k;
-        }
-        for rk in &self.rk[1..10] {
-            *state = sbox_2x(*state);
-            for plane in state.iter_mut() {
-                *plane = shift_rows_2x(*plane);
-            }
-            *state = mix_columns_2x(*state);
-            for (plane, &k) in state.iter_mut().zip(rk.iter()) {
-                *plane ^= k;
-            }
-        }
-        *state = sbox_2x(*state);
-        for plane in state.iter_mut() {
-            *plane = shift_rows_2x(*plane);
-        }
-        for (plane, &k) in state.iter_mut().zip(self.rk[10].iter()) {
-            *plane ^= k;
-        }
+        *state = self.encrypt_rounds_val(*state);
     }
 }
 
@@ -504,19 +742,20 @@ fn sub_word(word: u32) -> u32 {
     sub_word_le(word.swap_bytes()).swap_bytes()
 }
 
-/// AES-256 expanded key schedule (14 rounds, pre-bitsliced, 240 bytes).
+/// AES-256 expanded key schedule (14 rounds, fixsliced Row-Byte, 240 bytes).
 pub struct Aes256Key {
-    round_keys_cb: [[u32; 4]; 15],
+    round_keys_rb: [[u32; 4]; 15],
 }
 
 impl Drop for Aes256Key {
     fn drop(&mut self) {
-        zeroize_u32s(self.round_keys_cb.as_flattened_mut());
+        zeroize_u32s(self.round_keys_rb.as_flattened_mut());
     }
 }
 
 impl Aes256Key {
-    /// Expands a 256-bit key into 15 pre-bitsliced round keys.
+    /// Expands a 256-bit key into 15 pre-fixsliced Row-Byte round keys.
+    #[inline(never)]
     pub fn new(key: &[u8; 32]) -> Self {
         let mut w = [0u32; 60];
         for i in 0..8 {
@@ -532,28 +771,41 @@ impl Aes256Key {
             }
             w[i] = w[i - 8] ^ temp;
         }
-        let mut round_keys_cb = [[0u32; 4]; 15];
-        for (r, rk_cb) in round_keys_cb.iter_mut().enumerate() {
+        let mut round_keys_rb = [[0u32; 4]; 15];
+        for (r, rk_rb) in round_keys_rb.iter_mut().enumerate() {
             let base = r * 4;
-            *rk_cb = bitslice_u32x4_cb(w[base], w[base + 1], w[base + 2], w[base + 3]);
+            let mut raw = bitslice_u32x4_rb(w[base], w[base + 1], w[base + 2], w[base + 3]);
+            *rk_rb = fixslice_rk_rb(r, 14, raw);
+            zeroize_u32s(&mut raw);
         }
         zeroize_u32s(&mut w);
-        Self { round_keys_cb }
+        Self { round_keys_rb }
     }
 
-    /// Encrypts a single 16-byte block using constant-time bitsliced AES.
+    /// Encrypts a single 16-byte block using constant-time Fixsliced AES.
+    #[inline(never)]
     pub fn encrypt_block(&self, block: &[u8; 16], out: &mut [u8; 16]) {
         let mut state = bitslice_16_lo(block);
-        encrypt_rounds_1x(&self.round_keys_cb, &mut state);
+        add_round_key_1x(&mut state, &self.round_keys_rb[0]);
+        for (idx, rk) in self.round_keys_rb[1..14].iter().enumerate() {
+            state = sbox_2x_no_aff_cold(state);
+            state = mix_columns_rb(state, (idx + 1) & 3);
+            add_round_key_1x(&mut state, rk);
+        }
+        state = sbox_2x_no_aff_cold(state);
+        for plane in &mut state {
+            *plane = shift_rows_2_rb(*plane);
+        }
+        add_round_key_1x(&mut state, &self.round_keys_rb[14]);
         unbitslice_16_lo(&state, out);
         zeroize_u32s(&mut state);
     }
 }
 
-/// AES-128 expanded key schedule (10 rounds, pre-bitsliced, 176 bytes).
+/// AES-128 expanded key schedule (10 rounds, fixsliced Row-Byte, 176 bytes).
 #[derive(Clone)]
 pub struct Aes128Key {
-    round_keys_cb: [[u32; 4]; 11],
+    round_keys_rb: [[u32; 4]; 11],
 }
 
 #[cfg(debug_assertions)]
@@ -569,13 +821,25 @@ pub fn aes128_key_expansion_count() -> usize {
 
 impl Drop for Aes128Key {
     fn drop(&mut self) {
-        zeroize_u32s(self.round_keys_cb.as_flattened_mut());
+        zeroize_u32s(self.round_keys_rb.as_flattened_mut());
     }
 }
 
+#[inline(always)]
+fn aes128_step_rk_rb(rk: &mut [u32; 4], rc: u8) -> [u32; 4] {
+    let temp = sub_word_le(rk[3].rotate_right(8)) ^ u32::from(rc);
+    rk[0] ^= temp;
+    rk[1] ^= rk[0];
+    rk[2] ^= rk[1];
+    rk[3] ^= rk[2];
+    bitslice_u32x4_rb(rk[0], rk[1], rk[2], rk[3])
+}
+
 impl Aes128Key {
-    /// Expands a 128-bit key into 11 pre-bitsliced round keys.
+    /// Expands a 128-bit key into 11 pre-fixsliced Row-Byte round keys.
+    #[inline(never)]
     pub fn new(key: &[u8; 16]) -> Self {
+        // Test-only telemetry counter; prior value is intentionally discarded.
         #[cfg(debug_assertions)]
         let _ = AES128_KEY_EXPANSIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut rk = [
@@ -584,25 +848,26 @@ impl Aes128Key {
             u32::from_le_bytes([key[8], key[9], key[10], key[11]]),
             u32::from_le_bytes([key[12], key[13], key[14], key[15]]),
         ];
-        let mut round_keys_cb = [[0u32; 4]; 11];
-        round_keys_cb[0] = bitslice_u32x4_cb(rk[0], rk[1], rk[2], rk[3]);
-        for (r, &rc) in RCON.iter().enumerate() {
-            let temp = sub_word_le(rk[3].rotate_right(8)) ^ u32::from(rc);
-            rk[0] ^= temp;
-            rk[1] ^= rk[0];
-            rk[2] ^= rk[1];
-            rk[3] ^= rk[2];
-            round_keys_cb[r + 1] = bitslice_u32x4_cb(rk[0], rk[1], rk[2], rk[3]);
+        let mut round_keys_rb = [[0u32; 4]; 11];
+        round_keys_rb[0] = bitslice_u32x4_rb(rk[0], rk[1], rk[2], rk[3]);
+        for q in 0..2 {
+            let base = 1 + q * 4;
+            round_keys_rb[base] = shift_rk_rb_sr1(aes128_step_rk_rb(&mut rk, RCON[base - 1]));
+            round_keys_rb[base + 1] = shift_rk_rb_sr2(aes128_step_rk_rb(&mut rk, RCON[base]));
+            round_keys_rb[base + 2] = shift_rk_rb_sr3(aes128_step_rk_rb(&mut rk, RCON[base + 1]));
+            round_keys_rb[base + 3] = apply_aff_rk_rb(aes128_step_rk_rb(&mut rk, RCON[base + 2]));
         }
+        round_keys_rb[9] = shift_rk_rb_sr1(aes128_step_rk_rb(&mut rk, RCON[8]));
+        round_keys_rb[10] = apply_aff_rk_rb(aes128_step_rk_rb(&mut rk, RCON[9]));
         zeroize_u32s(&mut rk);
-        Self { round_keys_cb }
+        Self { round_keys_rb }
     }
 
     /// Expands packed round keys into 2-lane replicated form once per packet.
     #[inline]
     pub(crate) fn expand_2x(&self) -> Aes128Key2x {
         let mut rk = [[0u32; 8]; 11];
-        for (dst, src) in rk.iter_mut().zip(self.round_keys_cb.iter()) {
+        for (dst, src) in rk.iter_mut().zip(self.round_keys_rb.iter()) {
             let l0 = src[0] & 0x0F0F_0F0F;
             let l1 = src[1] & 0x0F0F_0F0F;
             let l2 = src[2] & 0x0F0F_0F0F;
@@ -625,31 +890,47 @@ impl Aes128Key {
         Aes128Key2x { rk }
     }
 
-    /// Encrypts a single 16-byte block using constant-time bitsliced AES.
+    /// Encrypts a single 16-byte block using constant-time Fixsliced AES.
+    #[inline(never)]
     pub fn encrypt_block(&self, block: &[u8; 16], out: &mut [u8; 16]) {
         let mut state = bitslice_16_lo(block);
-        encrypt_rounds_1x(&self.round_keys_cb, &mut state);
+        add_round_key_1x(&mut state, &self.round_keys_rb[0]);
+        for (idx, rk) in self.round_keys_rb[1..10].iter().enumerate() {
+            state = sbox_2x_no_aff_cold(state);
+            state = mix_columns_rb(state, (idx + 1) & 3);
+            add_round_key_1x(&mut state, rk);
+        }
+        state = sbox_2x_no_aff_cold(state);
+        for plane in &mut state {
+            *plane = shift_rows_2_rb(*plane);
+        }
+        add_round_key_1x(&mut state, &self.round_keys_rb[10]);
         unbitslice_16_lo(&state, out);
         zeroize_u32s(&mut state);
     }
 
     /// Decrypts a single 16-byte block using constant-time bitsliced AES.
+    #[inline(never)]
     pub fn decrypt_block(&self, block: &[u8; 16], out: &mut [u8; 16]) {
         let mut state = bitslice_16_lo(block);
-        add_round_key_1x(&mut state, &self.round_keys_cb[10]);
+        let mut k10 = unfold_rk_rb(10, 10, self.round_keys_rb[10]);
+        add_round_key_1x(&mut state, &k10);
+        zeroize_u32s(&mut k10);
         for rnd in (1..10).rev() {
             for plane in &mut state {
-                *plane = inv_shift_rows_2x(*plane);
+                *plane = inv_shift_rows_rb(*plane);
             }
             state = inv_sbox_2x(state);
-            add_round_key_1x(&mut state, &self.round_keys_cb[rnd]);
-            state = inv_mix_columns_2x(state);
+            let mut kr = unfold_rk_rb(rnd, 10, self.round_keys_rb[rnd]);
+            add_round_key_1x(&mut state, &kr);
+            zeroize_u32s(&mut kr);
+            state = inv_mix_columns_rb(state);
         }
         for plane in &mut state {
-            *plane = inv_shift_rows_2x(*plane);
+            *plane = inv_shift_rows_rb(*plane);
         }
         state = inv_sbox_2x(state);
-        add_round_key_1x(&mut state, &self.round_keys_cb[0]);
+        add_round_key_1x(&mut state, &self.round_keys_rb[0]);
         unbitslice_16_lo(&state, out);
         zeroize_u32s(&mut state);
     }

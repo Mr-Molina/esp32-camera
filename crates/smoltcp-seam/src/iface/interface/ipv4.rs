@@ -188,7 +188,8 @@ impl InterfaceInner {
             }
         }
 
-        if !self.has_ip_addr(ipv4_repr.dst_addr)
+        let dst_is_local = self.has_ip_addr(ipv4_repr.dst_addr);
+        if !dst_is_local
             && !self.has_multicast_group(ipv4_repr.dst_addr)
             && !self.is_broadcast_v4(ipv4_repr.dst_addr)
         {
@@ -217,7 +218,9 @@ impl InterfaceInner {
         }
 
         #[cfg(feature = "medium-ethernet")]
-        if self.is_unicast_v4(ipv4_repr.dst_addr) {
+        if (dst_is_local && !self.any_ip && ipv4_repr.dst_addr.x_is_unicast())
+            || self.is_unicast_v4(ipv4_repr.dst_addr)
+        {
             self.neighbor_cache.reset_expiry_if_existing(
                 IpAddress::Ipv4(ipv4_repr.src_addr),
                 source_hardware_addr,
@@ -432,9 +435,7 @@ impl InterfaceInner {
 
     #[cfg(feature = "proto-ipv4-fragmentation")]
     pub(super) fn dispatch_ipv4_frag<Tx: TxToken>(&mut self, tx_token: Tx, frag: &mut Fragmenter) {
-        let caps = self.caps.clone();
-
-        let max_fragment_size = caps.max_ipv4_fragment_size(frag.ipv4.repr.buffer_len());
+        let max_fragment_size = self.caps.max_ipv4_fragment_size(frag.ipv4.repr.buffer_len());
         let payload_len = (frag.packet_len - frag.sent_bytes).min(max_fragment_size);
         let ip_len = payload_len + frag.ipv4.repr.buffer_len();
 
@@ -444,7 +445,7 @@ impl InterfaceInner {
 
         let mut tx_len = ip_len;
         #[cfg(feature = "medium-ethernet")]
-        if matches!(caps.medium, Medium::Ethernet) {
+        if matches!(self.caps.medium, Medium::Ethernet) {
             tx_len += EthernetFrame::<&[u8]>::header_len();
         }
 
@@ -474,13 +475,13 @@ impl InterfaceInner {
 
             let mut packet =
                 Ipv4Packet::new_unchecked(&mut tx_buffer[..frag.ipv4.repr.buffer_len()]);
-            frag.ipv4.repr.emit(&mut packet, &caps.checksum);
+            frag.ipv4.repr.emit(&mut packet, &self.caps.checksum);
             packet.set_ident(frag.ipv4.ident);
             packet.set_more_frags(more_frags);
             packet.set_dont_frag(false);
             packet.set_frag_offset(frag.ipv4.frag_offset);
 
-            if caps.checksum.ipv4.tx() {
+            if self.caps.checksum.ipv4.tx() {
                 packet.fill_checksum();
             }
 

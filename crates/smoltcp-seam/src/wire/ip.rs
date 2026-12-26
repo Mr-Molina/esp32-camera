@@ -768,6 +768,20 @@ pub mod checksum {
         ((sum >> 16) as u16) + (sum as u16)
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    const fn adc_u64(acc: u64, x: u64) -> u64 {
+        let (sum, carry) = acc.overflowing_add(x);
+        sum.wrapping_add(carry as u64)
+    }
+
+    #[inline(always)]
+    const fn adc_u32(acc: u32, x: u32) -> u32 {
+        let (sum, carry) = acc.overflowing_add(x);
+        sum.wrapping_add(carry as u32)
+    }
+
+    #[cfg(target_pointer_width = "64")]
     #[inline]
     const fn fold_u64(sum: u64) -> u16 {
         let folded = (sum & 0xffff_ffff) + (sum >> 32);
@@ -776,6 +790,7 @@ pub mod checksum {
     }
 
     /// Compute an RFC 1071 compliant checksum (without the final complement).
+    #[cfg(target_pointer_width = "64")]
     pub fn data(mut data: &[u8]) -> u16 {
         if data.is_empty() {
             return 0;
@@ -793,49 +808,136 @@ pub mod checksum {
             data = &data[2..];
         }
 
+        if (data.as_ptr() as usize) & 4 != 0 && data.len() >= 4 {
+            accum += u64::from(u32::from_ne_bytes([data[0], data[1], data[2], data[3]]));
+            data = &data[4..];
+        }
+
         let mut acc0: u64 = 0;
         let mut acc1: u64 = 0;
         let (chunks32, rem32) = data.as_chunks::<32>();
         for chunk in chunks32 {
-            let w0 = u64::from(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            let w1 = u64::from(u32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
-            let w2 = u64::from(u32::from_ne_bytes([
-                chunk[8], chunk[9], chunk[10], chunk[11],
-            ]));
-            let w3 = u64::from(u32::from_ne_bytes([
-                chunk[12], chunk[13], chunk[14], chunk[15],
-            ]));
-            let w4 = u64::from(u32::from_ne_bytes([
-                chunk[16], chunk[17], chunk[18], chunk[19],
-            ]));
-            let w5 = u64::from(u32::from_ne_bytes([
-                chunk[20], chunk[21], chunk[22], chunk[23],
-            ]));
-            let w6 = u64::from(u32::from_ne_bytes([
-                chunk[24], chunk[25], chunk[26], chunk[27],
-            ]));
-            let w7 = u64::from(u32::from_ne_bytes([
-                chunk[28], chunk[29], chunk[30], chunk[31],
-            ]));
-            acc0 += (w0 + w1) + (w2 + w3);
-            acc1 += (w4 + w5) + (w6 + w7);
+            let w0 = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let w1 = u64::from_ne_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
+            let w2 = u64::from_ne_bytes([
+                chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22],
+                chunk[23],
+            ]);
+            let w3 = u64::from_ne_bytes([
+                chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30],
+                chunk[31],
+            ]);
+            acc0 = adc_u64(acc0, w0);
+            acc1 = adc_u64(acc1, w1);
+            acc0 = adc_u64(acc0, w2);
+            acc1 = adc_u64(acc1, w3);
         }
-        accum += acc0 + acc1;
+        accum = adc_u64(accum, adc_u64(acc0, acc1));
 
-        let (chunks4, mut rem) = rem32.as_chunks::<4>();
+        let (chunks8, rem8) = rem32.as_chunks::<8>();
+        for &chunk in chunks8 {
+            accum = adc_u64(accum, u64::from_ne_bytes(chunk));
+        }
+
+        let (chunks4, mut rem) = rem8.as_chunks::<4>();
         for &chunk in chunks4 {
-            accum += u64::from(u32::from_ne_bytes(chunk));
+            accum = adc_u64(accum, u64::from(u32::from_ne_bytes(chunk)));
         }
 
         if rem.len() >= 2 {
-            accum += u64::from(u16::from_ne_bytes([rem[0], rem[1]]));
+            accum = adc_u64(accum, u64::from(u16::from_ne_bytes([rem[0], rem[1]])));
             rem = &rem[2..];
         }
         if let Some(&byte) = rem.first() {
-            accum += u64::from(u16::from_ne_bytes([byte, 0]));
+            accum = adc_u64(accum, u64::from(u16::from_ne_bytes([byte, 0])));
         }
 
         let folded = fold_u64(accum);
+        if odd_prefix {
+            u16::from_le_bytes(folded.to_ne_bytes())
+        } else {
+            u16::from_be_bytes(folded.to_ne_bytes())
+        }
+    }
+
+    /// Compute an RFC 1071 compliant checksum (without the final complement).
+    #[cfg(not(target_pointer_width = "64"))]
+    pub fn data(mut data: &[u8]) -> u16 {
+        if data.is_empty() {
+            return 0;
+        }
+
+        let mut accum: u32 = 0;
+        let odd_prefix = (data.as_ptr() as usize) & 1 != 0;
+        if odd_prefix {
+            accum = u32::from(u16::from_ne_bytes([0, data[0]]));
+            data = &data[1..];
+        }
+
+        if (data.as_ptr() as usize) & 2 != 0 && data.len() >= 2 {
+            accum = adc_u32(accum, u32::from(u16::from_ne_bytes([data[0], data[1]])));
+            data = &data[2..];
+        }
+
+        // Process <= 8 KiB blocks so split 16-bit lane accumulators never
+        // overflow `u32` (at most 2048 * 65535 < 2^27 per lane), eliminating
+        // 64-bit carry chains on 32-bit targets such as Xtensa.
+        let (chunks32, rem32) = data.as_chunks::<32>();
+        let mut idx = 0usize;
+        while idx < chunks32.len() {
+            let end = (idx + 256).min(chunks32.len());
+            let mut lo: u32 = 0;
+            let mut hi: u32 = 0;
+            for chunk in &chunks32[idx..end] {
+                let w0 = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let w1 = u32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let w2 = u32::from_ne_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                let w3 = u32::from_ne_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+                let w4 = u32::from_ne_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+                let w5 = u32::from_ne_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+                let w6 = u32::from_ne_bytes([chunk[24], chunk[25], chunk[26], chunk[27]]);
+                let w7 = u32::from_ne_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]);
+                lo += (w0 & 0xffff)
+                    + (w1 & 0xffff)
+                    + (w2 & 0xffff)
+                    + (w3 & 0xffff)
+                    + (w4 & 0xffff)
+                    + (w5 & 0xffff)
+                    + (w6 & 0xffff)
+                    + (w7 & 0xffff);
+                hi += (w0 >> 16)
+                    + (w1 >> 16)
+                    + (w2 >> 16)
+                    + (w3 >> 16)
+                    + (w4 >> 16)
+                    + (w5 >> 16)
+                    + (w6 >> 16)
+                    + (w7 >> 16);
+            }
+            accum = adc_u32(accum, lo);
+            accum = adc_u32(accum, hi);
+            idx = end;
+        }
+
+        let (chunks4, mut rem) = rem32.as_chunks::<4>();
+        for &chunk in chunks4 {
+            accum = adc_u32(accum, u32::from_ne_bytes(chunk));
+        }
+
+        if rem.len() >= 2 {
+            accum = adc_u32(accum, u32::from(u16::from_ne_bytes([rem[0], rem[1]])));
+            rem = &rem[2..];
+        }
+        if let Some(&byte) = rem.first() {
+            accum = adc_u32(accum, u32::from(u16::from_ne_bytes([byte, 0])));
+        }
+
+        let folded = propagate_carries(accum);
         if odd_prefix {
             u16::from_le_bytes(folded.to_ne_bytes())
         } else {
@@ -860,10 +962,10 @@ pub mod checksum {
         next_header: Protocol,
         length: u32,
     ) -> u16 {
-        let src = u64::from(u32::from_be_bytes(src_addr.octets()));
-        let dst = u64::from(u32::from_be_bytes(dst_addr.octets()));
-        let proto_len = u64::from((u32::from(u8::from(next_header)) << 16) | (length & 0xffff));
-        fold_u64(src + dst + proto_len)
+        let src = u32::from_be_bytes(src_addr.octets());
+        let dst = u32::from_be_bytes(dst_addr.octets());
+        let proto_len = (u32::from(u8::from(next_header)) << 16) | (length & 0xffff);
+        propagate_carries(adc_u32(adc_u32(src, dst), proto_len))
     }
 
     #[cfg(feature = "proto-ipv6")]

@@ -109,12 +109,14 @@ pub enum PollIngressSingleResult {
     SocketStateChanged,
 }
 
+const ACTIVE_SLOT_CACHE_CAP: usize = 16;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 struct EgressPassResult {
     poll_result: PollResult,
     exhausted: bool,
     active_count: usize,
-    last_active_slot: Option<usize>,
+    active_slots: [usize; ACTIVE_SLOT_CACHE_CAP],
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -518,11 +520,16 @@ impl Interface {
         }
 
         // Process egress. Stop immediately when the device reports TX
-        // exhaustion so we never run a redundant full-table pass. When a pass
-        // finds only one active socket and the device is not exhausted, drain
-        // its remaining burst directly without re-scanning idle sockets.
+        // exhaustion so we never run a redundant full-table pass. Reuse the
+        // stack-local neighbor cache across passes and drain active slots
+        // directly without re-scanning idle sockets.
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        let mut hw_cache: Option<(IpAddress, HardwareAddress)> = None;
         loop {
-            let pass = self.poll_egress_inner(timestamp, device, sockets);
+            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            let mut pass = self.poll_egress_inner(timestamp, device, sockets, &mut hw_cache);
+            #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+            let mut pass = self.poll_egress_inner(timestamp, device, sockets);
             match pass.poll_result {
                 PollResult::None => break,
                 PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
@@ -530,10 +537,37 @@ impl Interface {
             if pass.exhausted {
                 break;
             }
-            if pass.active_count == 1
-                && let Some(slot_idx) = pass.last_active_slot
-            {
-                match self.dispatch_single_socket_burst(slot_idx, device, sockets) {
+            if pass.active_count == 1 {
+                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                let outcome = self.dispatch_single_socket_burst(
+                    pass.active_slots[0],
+                    device,
+                    sockets,
+                    &mut hw_cache,
+                );
+                #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+                let outcome =
+                    self.dispatch_single_socket_burst(pass.active_slots[0], device, sockets);
+                match outcome {
+                    SingleBurstOutcome::Drained | SingleBurstOutcome::Exhausted => break,
+                    SingleBurstOutcome::Continue => {}
+                }
+            } else if pass.active_count > 1 && pass.active_count <= ACTIVE_SLOT_CACHE_CAP {
+                let active_len = pass.active_count;
+                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                let outcome = self.dispatch_active_slots_burst(
+                    &mut pass.active_slots[..active_len],
+                    device,
+                    sockets,
+                    &mut hw_cache,
+                );
+                #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+                let outcome = self.dispatch_active_slots_burst(
+                    &mut pass.active_slots[..active_len],
+                    device,
+                    sockets,
+                );
+                match outcome {
                     SingleBurstOutcome::Drained | SingleBurstOutcome::Exhausted => break,
                     SingleBurstOutcome::Continue => {}
                 }
@@ -555,8 +589,18 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
     ) -> PollResult {
-        self.poll_egress_inner(timestamp, device, sockets)
-            .poll_result
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        let mut hw_cache: Option<(IpAddress, HardwareAddress)> = None;
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        {
+            self.poll_egress_inner(timestamp, device, sockets, &mut hw_cache)
+                .poll_result
+        }
+        #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+        {
+            self.poll_egress_inner(timestamp, device, sockets)
+                .poll_result
+        }
     }
 
     fn poll_egress_inner(
@@ -564,6 +608,9 @@ impl Interface {
         timestamp: Instant,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))] hw_cache: &mut Option<
+            (IpAddress, HardwareAddress),
+        >,
     ) -> EgressPassResult {
         self.inner.now = timestamp;
 
@@ -588,7 +635,14 @@ impl Interface {
         #[cfg(feature = "multicast")]
         self.multicast_egress(device);
 
-        self.socket_egress(device, sockets)
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        {
+            self.socket_egress(device, sockets, hw_cache)
+        }
+        #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+        {
+            self.socket_egress(device, sockets)
+        }
     }
 
     /// Process one incoming packet queued in the device.
@@ -881,6 +935,9 @@ impl Interface {
         slot_idx: usize,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))] hw_cache: &mut Option<
+            (IpAddress, HardwareAddress),
+        >,
     ) -> SingleBurstOutcome {
         const SINGLE_SOCKET_BURST_MAX: usize = 64;
 
@@ -893,9 +950,6 @@ impl Interface {
             return SingleBurstOutcome::Drained;
         }
 
-        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-        let mut hw_cache: Option<(IpAddress, HardwareAddress)> = None;
-
         for _ in 0..SINGLE_SOCKET_BURST_MAX {
             #[cfg(feature = "_proto-fragmentation")]
             if !self.fragmenter.is_empty() {
@@ -904,7 +958,7 @@ impl Interface {
             }
 
             #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-            let outcome = self.dispatch_socket_item(device, item, &mut hw_cache);
+            let outcome = self.dispatch_socket_item(device, item, hw_cache);
             #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
             let outcome = self.dispatch_socket_item(device, item);
 
@@ -925,10 +979,83 @@ impl Interface {
         SingleBurstOutcome::Continue
     }
 
+    fn dispatch_active_slots_burst(
+        &mut self,
+        active_slots: &mut [usize],
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet<'_>,
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))] hw_cache: &mut Option<
+            (IpAddress, HardwareAddress),
+        >,
+    ) -> SingleBurstOutcome {
+        const MULTI_SOCKET_BURST_ROUNDS: usize = 64;
+        let mut active_len = active_slots.len();
+
+        for _ in 0..MULTI_SOCKET_BURST_ROUNDS {
+            let mut next_len = 0usize;
+            for i in 0..active_len {
+                let slot_idx = active_slots[i];
+                #[cfg(feature = "_proto-fragmentation")]
+                if !self.fragmenter.is_empty() {
+                    self.egress_rr_cursor = slot_idx;
+                    return SingleBurstOutcome::Continue;
+                }
+                let Some((found_idx, item)) = sockets.items_mut_from(slot_idx).next() else {
+                    self.egress_rr_cursor = slot_idx.wrapping_add(1);
+                    continue;
+                };
+                if found_idx != slot_idx {
+                    self.egress_rr_cursor = slot_idx.wrapping_add(1);
+                    continue;
+                }
+
+                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                let outcome = self.dispatch_socket_item(device, item, hw_cache);
+                #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+                let outcome = self.dispatch_socket_item(device, item);
+
+                match outcome {
+                    SocketDispatchOutcome::Emitted => {
+                        active_slots[next_len] = slot_idx;
+                        next_len += 1;
+                        self.egress_rr_cursor = slot_idx.wrapping_add(1);
+                    }
+                    SocketDispatchOutcome::Exhausted => {
+                        self.egress_rr_cursor = slot_idx;
+                        return SingleBurstOutcome::Exhausted;
+                    }
+                    SocketDispatchOutcome::None | SocketDispatchOutcome::NeighborMissing => {
+                        self.egress_rr_cursor = slot_idx.wrapping_add(1);
+                    }
+                }
+            }
+            active_len = next_len;
+            if active_len == 0 {
+                return SingleBurstOutcome::Drained;
+            }
+            if active_len == 1 {
+                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                return self.dispatch_single_socket_burst(
+                    active_slots[0],
+                    device,
+                    sockets,
+                    hw_cache,
+                );
+                #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+                return self.dispatch_single_socket_burst(active_slots[0], device, sockets);
+            }
+        }
+
+        SingleBurstOutcome::Continue
+    }
+
     fn socket_egress(
         &mut self,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))] hw_cache: &mut Option<
+            (IpAddress, HardwareAddress),
+        >,
     ) -> EgressPassResult {
         #[cfg(test)]
         {
@@ -938,13 +1065,11 @@ impl Interface {
         let mut poll_result = PollResult::None;
         let mut exhausted = false;
         let mut active_count: usize = 0;
-        let mut last_active_slot: Option<usize> = None;
+        let mut active_slots = [0usize; ACTIVE_SLOT_CACHE_CAP];
         let mut next_cursor = self.egress_rr_cursor;
-        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-        let mut hw_cache: Option<(IpAddress, HardwareAddress)> = None;
         for (slot_idx, item) in sockets.items_mut_from(self.egress_rr_cursor) {
             #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-            let outcome = self.dispatch_socket_item(device, item, &mut hw_cache);
+            let outcome = self.dispatch_socket_item(device, item, hw_cache);
             #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
             let outcome = self.dispatch_socket_item(device, item);
 
@@ -956,8 +1081,10 @@ impl Interface {
                 }
                 SocketDispatchOutcome::Emitted => {
                     poll_result = PollResult::SocketStateChanged;
+                    if active_count < ACTIVE_SLOT_CACHE_CAP {
+                        active_slots[active_count] = slot_idx;
+                    }
                     active_count += 1;
-                    last_active_slot = Some(slot_idx);
                 }
                 SocketDispatchOutcome::NeighborMissing | SocketDispatchOutcome::None => {}
             }
@@ -968,7 +1095,7 @@ impl Interface {
             poll_result,
             exhausted,
             active_count,
-            last_active_slot,
+            active_slots,
         }
     }
 }
@@ -1404,11 +1531,9 @@ impl InterfaceInner {
 
         // Dispatch IP/Ethernet:
 
-        #[cfg(feature = "proto-ipv4-fragmentation")]
-        let ipv4_id = self.next_ipv4_frag_ident();
-
         // First we calculate the total length that we will have to emit.
-        let mut total_len = ip_repr.buffer_len();
+        let total_ip_len = ip_repr.buffer_len();
+        let mut total_len = total_ip_len;
 
         // Add the size of the Ethernet header if the medium is Ethernet.
         #[cfg(feature = "medium-ethernet")]
@@ -1442,6 +1567,13 @@ impl InterfaceInner {
             _ => (EthernetAddress([0; 6]), tx_token),
         };
 
+        #[cfg(feature = "proto-ipv4-fragmentation")]
+        let ipv4_id = if matches!(ip_repr, IpRepr::Ipv4(_)) && total_ip_len > self.caps.ip_mtu() {
+            self.next_ipv4_frag_ident()
+        } else {
+            0
+        };
+
         // Emit function for the Ethernet header.
         #[cfg(feature = "medium-ethernet")]
         let emit_ethernet = |repr: &IpRepr, tx_buffer: &mut [u8]| {
@@ -1466,8 +1598,6 @@ impl InterfaceInner {
             let payload = &mut tx_buffer[repr.header_len()..];
             packet.emit_payload(repr, payload, &self.caps)
         };
-
-        let total_ip_len = ip_repr.buffer_len();
 
         match &mut ip_repr {
             #[cfg(feature = "proto-ipv4")]

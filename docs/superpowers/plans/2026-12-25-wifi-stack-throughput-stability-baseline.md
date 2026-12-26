@@ -347,9 +347,104 @@ Wave 9 targets CPU, memory-copy, and footprint overhead across all four layers w
 
 ---
 
-## 8. Next-Session Handoff Notes
+## 8. Wave 10 Wi-Fi Stack Baseline (`2026-12-26`, Uncommitted over `894f40d`) & Complete Multi-Facet Verification Protocol
 
-1. **Optional 300-Second Live Soak (`172.22.1.55`)**: Wave 9 (`c325f60`, `app_sha256` `f1dba962dc9e`) is active on `ota_0` and certified on the six-phase hardware benchmark suite; run a `300 s` loaded soak later if long-duration drift telemetry is needed.
-2. **CI Watch**: Make sure GitHub `Rust CI` and `Pre-Commit` pass on `c325f60` (`master`) and synced sibling `esp32-wifi-mac-rs` `7a4739e` (`main`).
-3. **Planned Rebrand Sprint**: Keep `klipper-cam-fw` unchanged until the user starts the dedicated rebrand sprint.
-4. **Local Unstaged File**: Keep `.claude/settings.json` unstaged unless the user decides to restore the two flash/OTA deny rules.
+Wave 10 updates `7` Rust files (`+1,125 / -425` lines) across `esp32-cam-wpa2` (`aes.rs`, `ccm.rs` — fixsliced row-byte AES-128/256, fused CCMP, and `sbox_2x_no_aff_cold` reuse in `Aes128Key::encrypt_block`) and `smoltcp-seam` (`iface/interface/ipv4.rs`, `iface/interface/mod.rs`, `socket/tcp.rs`, `socket/tcp/congestion.rs`, `wire/ip.rs` — checksum, IPv4 egress, congestion, and TCP in-order/SACK fast paths). `esp32-cam-wifi-mac`, `klipper-cam-fw`, `Cargo.toml`, `Cargo.lock`, `[profile.release]` (`lto = "fat"`), and `.claude/settings.json` stay untouched. All changes remain uncommitted in the local working tree on `master`, while the packaged image `fw_probe5_zeroshift.bin` runs live in `ota_0` on `172.22.1.55`.
+
+### 8.1 Xtensa ESP32-WROVER Footprint & Hot-Symbol ELF Layout Baseline
+
+| Metric (`elf_probe5_zeroshift` / `fw_probe5_zeroshift.bin`) | Locked Wave 9 (`c325f60`) | Wave 10 (`fw_probe5_zeroshift`) | Delta | Gate |
+|---|---:|---:|---:|---|
+| Packaged firmware `.bin` (`<= 1,769,472 B` / `0x1B0000`) | `1,186,720 B` (`67.07%`) | **`1,186,640 B`** (`67.06%`) | **`-80 B`** | `PASS` |
+| Static DRAM (`.data` `11,432` + `.bss`/stack/uninit `250,704`) | `262,136 B` | **`262,136 B`** | **`0 B`** | `PASS` |
+| IRAM (`.vectors` + `.rwtext*`) | `51,056 B` | **`51,056 B`** (`0xC770`) | `0 B` | `PASS` |
+| Flash IROM `.text` (`@ 0x400d0020`) | `1,042,357 B` (est. `+128 B`) | **`1,042,229 B`** (`0xfe735`) | **`-128 B`** | `PASS` |
+| Flash DROM (`.flash.appdesc` + `.rodata` `@ 0x3f400020`) | `81,812 B` | **`81,812 B`** | `0 B` | `PASS` |
+| Live `free_dram` / `free_psram` (`172.22.1.55`) | `81,920 B` / `1,283,272 B` | **`81,920 B` / `1,283,272 B`** | `0 B` / `0 B` | `PASS` |
+| `StaMacCore::handle_tx_done_action` (`13,945 B`) | `0x40155930` (`elf_bisect5`) | **`0x40155930`** | **`+0 B`** | `PASS` |
+| `StaMacCore::poll_tick` (`7,908 B`) | `0x4015da28` (`elf_bisect5`) | **`0x4015da28`** | **`+0 B`** | `PASS` |
+
+- **Binary hashes**: Full `.bin` SHA-256 `108b2c8e566c531a59494507f1050eac7b5555d476369bef1e46c5931693bce4`; live `app_sha256` (`ota_0` @ `0x20000`) `290de6ce216fc69120518e57973dbbce031ac896771cc740d072615163e3b2b9`.
+- **Key crypto symbols**: `sbox_2x_no_aff_cold` @ `0x401cb2e8` (`520 B`), `Aes128Key2x::encrypt_rounds` @ `0x4019a0e8` (`3,066 B`).
+- **Strike-3 Bimodal Layout Finding**: Earlier Wave 10 builds called `rk2.encrypt_rounds` from `Aes128Key::encrypt_block`, which grew the literal pool at `0x401554b4` by `+8 B`, shifted `StaMacCore::handle_tx_done_action` (`0x40155930 -> 0x40155938`) and `poll_tick` (`0x4015da28 -> 0x4015da30`), and triggered a `SPI0` `32 KB` cache-set bimodal `ampdu_partial_ba` jump (`7.4% -> 41.4%`, `3x–5.4x` burst-tail subframe drops on positions `3..7`). Switching `Aes128Key::encrypt_block` to `sbox_2x_no_aff_cold` pinned `StaMacCore` at `+0 B` and restored the `6.51%–11.11%` (`8.11%` cumulative) low-partial regime.
+
+### 8.2 Host-Proxy `GLB-046` Best-of-5 Benchmark Baseline (`HOST_PROXY_CANDIDATE_ONLY`)
+
+Host `x86_64` benchmarks (`5` `--release` passes against `894f40d`) recorded **`37` improved, `0` regressed across `83` host metrics** (exit code `0`). Per Project Invariant `P-1`, host `x86_64` results prove only host-side CPU speedup and never certify target-silicon non-degradation.
+
+| Layer & Metric (`x86_64` Host Proxy) | Wave 9 Baseline (`894f40d`) | Wave 10 Candidate | Delta | Speedup |
+|---|---:|---:|---:|---:|
+| `esp32-cam-wpa2`: `ccmp_1514b_enc_raw_ns` | `34,866.64 ns` | **`20,312.00 ns`** | **`-41.74%`** | **`1.72x`** |
+| `esp32-cam-wpa2`: `frame_bench_eth_to_80211_data_ccmp_1514B` | `35,226.00 ns` | **`20,616.00 ns`** | **`-41.48%`** | **`1.71x`** |
+| `esp32-cam-wpa2`: `ccmp_1514b_dec_raw_ns` | `34,405.10 ns` | **`20,323.03 ns`** | **`-40.93%`** | **`1.69x`** |
+| `esp32-cam-wpa2`: `rx_80211_sw_ccmp_1514b_ns` | `33,940.18 ns` | **`20,289.42 ns`** | **`-40.22%`** | **`1.67x`** |
+| `esp32-cam-wpa2`: `ccmp_encrypt_frame_1514b_ns` | `35,009.55 ns` | **`21,371.37 ns`** | **`-38.96%`** | **`1.64x`** |
+| `esp32-cam-wpa2`: `aes128_encrypt_block_ns` / `key_expand` | `346.28` / `334.80 ns` | **`234.88` / `244.26 ns`** | **`-32.2%` / `-27.0%`** | **`1.47x` / `1.37x`** |
+| `smoltcp-seam`: `checksum_1460b_ns_per_seg` | `82.00 ns` | **`45.76 ns`** | **`-44.20%`** | **`1.79x`** |
+| `smoltcp-seam`: `pseudo_hdr_v4_ns_per_call` | `3.56 ns` | **`2.35 ns`** | **`-34.14%`** | **`1.52x`** |
+| `smoltcp-seam`: `iface_egress_ns_per_poll` | `6,492.00 ns` | **`4,442.00 ns`** | **`-31.58%`** | **`1.46x`** |
+| `smoltcp-seam`: `tcp_inorder_ack_ns_per_ack` | `32.15 ns` | **`23.50 ns`** | **`-26.92%`** | **`1.37x`** |
+| `smoltcp-seam`: `iface_single_burst_ns_per_burst` | `2,845.52 ns` | **`2,095.62 ns`** | **`-26.35%`** | **`1.36x`** |
+| `smoltcp-seam`: `tcp_inorder_rx_1460b_ns_per_seg` | `62.89 ns` | **`47.61 ns`** | **`-24.29%`** | **`1.32x`** |
+| `smoltcp-seam`: `tcp_sack_hole_scan_ns_per_call` | `11.55 ns` | **`9.14 ns`** | **`-20.85%`** | **`1.26x`** |
+
+### 8.3 Wave 10 Live Silicon Hardware Measurements (`2026-12-26 16:01 EST`, `172.22.1.55`)
+
+- **Deployment & RF Conditions**:
+  - Flashed `fw_probe5_zeroshift.bin` (`app_sha256` `290de6ce216f`) to `ota_0` (`0x20000`) over physical USB serial (`/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`, MAC `d4:d4:da:5a:e7:3c`), then restored passive serial with `cargo xtask ensure-serial-passive --no-http-check` (`TIOCMGET=0x0000`, `DTR=0, RTS=0`, `HUPCL` off).
+  - Target ran `role = balanced_hd`, `framesize = 1280x720`, Channel `6`, `RSSI = -61` to `-62 dBm` (`4–5 dB` weaker than Wave 9's `-57 dBm` run), mean JPEG size `29.2–29.4 KB` (`26.6%` smaller than Wave 9's `39.8 KB`), and ambient RF `101–124` OFDM/s, `101–124` CCK/s, `612–704` RX aborts/s.
+
+| Phase | Workload (`172.22.1.55`, `fw_probe5_zeroshift`) | Throughput & Latency | RF / MAC Efficiency & Stability |
+|---|---|---|---|
+| **Phase 0: Idle Ping** | `50` pings @ `10 Hz` | `50/50` (`0.0%` loss); `6.155` / **`11.321`** / **`32.533 ms`** (min/avg/max, `6.037 ms` mdev) | `0` RX rescues, `0` HW errors, `110.99 ms` max loop, `end MCS=6` |
+| **Phase 1: Solo Stream** | `20.023 s` Port 81 `/stream` (`299` frames, `29,226.9 B` mean) | **`3.511 Mbps`** (`8.79 MB`, `14.93 FPS`); gaps `p50 66.0`, `p95 83.0`, **`max 102.8 ms`**, `0 > 150 ms`, `0` errors | `76.21%` sub ACK (`6,220/8,162`), `77.65%` burst OK, `82.80%` RTS-BA, `74.79%` RTS-CTS, `0` HW BA miss, `0` RX rescues, `0` `ring_full`, `end MCS=7` |
+| **Phase 2: Loaded Concurrent** | `20.027 s` Port 81 `/stream` + `180` pings @ `10 Hz` + Port 80 `/status` & `/snapshot` | **`3.367 Mbps`** combined (`3.224` stream [`275` frames, `13.73 FPS`, `p50 69.0`, `p95 106.1`, `max 130.0 ms`, `0 > 150 ms`] + `0.143` HTTP); ping `180/180` (`0.0%`), `5.912` / `22.776` / **`54.196 ms`**; HTTP `25/25 OK` (`13` `/status` `p50 69.6` / `max 98.9 ms` + `12` `/snapshot`) | `75.61%` sub ACK (`6,103/8,072`), `77.18%` burst OK, `81.07%` RTS-BA, `1` HW BA miss, **`0` RX rescues**, **`0` `ring_full`**, `end MCS=7` |
+| **Phase 3: 3-Socket Saturation** | `15.009 s`: `1x` Port 81 `/stream` + `1x` Port 80 `/snapshot` + `1x` Port 80 `/status` | **`2.993 Mbps`** aggregate (`1.811` stream [`115` frames, `7.66 FPS`, `gap_max 198.2 ms`] + `1.118` `/snapshot` + `0.064` `/status`); HTTP `158/158 OK` (`72/72` `/snapshot` + `86/86` `/status`, `0` fail) | `73.91%` sub ACK (`4,545/6,149`), `73.91%` burst OK, `78.31%` RTS-BA, `0` HW BA miss, **`9` RX rescues**, **`2` `ring_full`**, `end MCS=7` |
+| **Phase 4: 25-Cycle Reconnect** | `25` cycles Port 81 connect -> first valid JPEG -> close | **`25/25 OK` (`100%`)**; **`p50 94.3 ms`**, **`p95 107.2 ms`**, **`max 137.6 ms`**, `0 > 300 ms`, `0 > 800 ms` | `68.07%` sub ACK (`729/1,071`), `69.18%` burst OK, `79.35%` RTS-BA, `0` HW BA miss, `4` RX rescues, `0` `ring_full`, `end MCS=6` |
+| **Phase 5: `/status` Latency** | `50` sequential Port 80 `GET /status` | `50/50 OK` (`0` fail); `min 30.79 ms`, `p50 39.95 ms`, `p95 65.38 ms`, `max 97.39 ms` | Zero errors; `ampdu_ba_active = 1` |
+
+- **4-Pass Solo Stability (`ab_probe5_zeroshift.json`, `-61 dBm`, `27.6–28.9 KB` frames)**: `3.332 / 3.410 / 3.443 / 3.463 Mbps` (`14.89–15.00 FPS`), `partial_ba = 6.51% / 6.94% / 11.11% / 7.71%` (mean `8.07%`), `sub_ack = 74.48%–76.37%`, `burst_ok = 75.80%–78.21%`, `rts_ba = 82.10%–83.57%`, `0` `hw_ba_miss`.
+- **Cumulative Status (`381.4 s`, `6,667` BlockAcks, `55,331` subframes)**: `partial_ba = 541 / 6,667` (`8.11%`), `sub_ack = 41,572 / 55,331` (`75.13%`), `0` reboots, `0 B` heap drift (`free_dram = 81,920 B`, `free_psram = 1,283,272 B`), and `0` across all `10` hardware error counters (`wifi_rx_overflow`, `wifi_rx_eth_drops`, `wifi_rx_recycle_err`, `tx_global_reset`, `ampdu_fail_drain`, `ampdu_fail_hw_err`, `ampdu_fail_timeout`, `send_partial`, `soi_miss`, `sccb_errors`).
+
+### 8.4 Pareto Verdict & Trade-offs / Confounds (`IMP-2026-1226-001` / Project Invariant `P-1`)
+
+Evaluating Wave 9 (`c325f60`) vs. Wave 10 (`fw_probe5_zeroshift`) with `~/.gemini/config/scripts/verify_pareto_claim.py --require-paired-aba` returns exit code **`4`**:
+
+- **Verdict**: `CONFOUNDED_INCONCLUSIVE` / `MIXED_TRADEOFF` (`domain`: `target_runtime`, `zero_degradation_allowed`: `False`)
+- **Confounds (Preventing `"Parity"` or `"Zero Regressions"` Claims)**:
+  - **RF RSSI drift (`5.00 dB > 2.00 dB` limit)**: Wave 9 ran at `-57 dBm` vs. Wave 10 at `-62 dBm`.
+  - **JPEG payload drift (`26.6% > 15.0%` limit)**: Wave 9 Phase 1 frames averaged `39.8 KB` (`60.5 KB` in the `-61 dBm` control) vs. Wave 10 `29.2 KB`.
+  - **Unpaired suite (`paired_aba = false`)**: Phases 0–5 did not run back-to-back `A -> B -> A` on matched RF/scene conditions.
+- **Individual Wave 10 Metrics Lower or Slower than Wave 9 (`c325f60`, `-57 dBm`)**:
+  - Phase 1 solo goodput `-1.18%` (`3.553 -> 3.511 Mbps`), `sub_ack -7.73 pp` (`83.94% -> 76.21%`), `burst_ok -7.64 pp`, `rts_ba -7.21 pp`.
+  - Phase 2 combined `-1.49%` (`3.418 -> 3.367 Mbps`), loaded ping avg `+1.88%` (`22.36 -> 22.78 ms`), `ampdu_hw_ba_miss` `0 -> 1`.
+  - Phase 3 HTTP OK count `-10.7%` (`177 -> 158` requests in `15 s`).
+  - Phase 4 `wifi_rx_rescues` `0 -> 4`, `sub_ack` `88.06% -> 68.07%`, `end MCS` `7 -> 6`.
+  - Phase 5 `/status` `p50 +2.20%` (`39.09 -> 39.95 ms`), **`max +108.86%`** (`46.63 -> 97.39 ms`); `max_loop_latency_ms` `81.86 -> 110.99 ms`.
+- **Individual Wave 10 Improvements (Within the Same Runs)**:
+  - Flash `-80 B` (`1,186,640 B`), Phase 0 ping `-42.1%` avg / `-18.1%` max, Phase 1 `gap_max -22.5%` (`132.7 -> 102.8 ms`), Phase 2 ping max `-40.0%` (`90.23 -> 54.20 ms`) with `-100%` rescues and `ring_full`, Phase 3 rescues `-25.0%` (`12 -> 9`) and `ring_full` `33 -> 2`, and Phase 4 reconnect `-20.3%` p50 / `-26.7%` p95 / `-12.1%` max.
+- **Promotion Bar**: Wave 9 (`c325f60` / `894f40d`) remains the locked certified floor until a back-to-back paired `A -> B -> A` six-phase silicon run passes `verify_pareto_claim.py --require-paired-aba --assert-no-degradation` with `PARETO_BETTER_VERIFIED` (`exit 0`).
+
+### 8.5 Complete Multi-Facet Verification Process (Mandatory Certification Runbook)
+
+Every candidate optimization wave must pass all eight facets in order before asserting `PARETO_BETTER_VERIFIED`:
+
+| Facet | Scope & Purpose | Exact Commands / Mechanism | Hard Pass Criteria |
+|---|---|---|---|
+| **1. Host Correctness, Style & Policy** | Formatting, zero warnings, workspace + `smoltcp-seam` tests, license/advisory audit, pure-Rust & static invariants | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings && cargo test --workspace --target x86_64-unknown-linux-gnu --locked && cargo test --manifest-path crates/smoltcp-seam/Cargo.toml --no-default-features --features "proto-ipv4 medium-ip proto-ipv4-fragmentation socket-tcp" --target x86_64-unknown-linux-gnu && cargo deny check && cargo xtask verify-pure-rust --allow-phase1 && cargo xtask verify-invariants` + `google_rust_audit.py --strict` on edited Rust files | Exit code `0`, `0` warnings, `0` audit errors, `0` disallowed non-Rust files |
+| **2. Memory Safety & UB (Miri)** | Pointer provenance, 4-byte DMA alignment (`#[repr(C, align(4))]`), volatile zeroization | `cargo +nightly miri test --target x86_64-unknown-linux-gnu -p esp32-cam-ll -p esp32-cam-conversions -p esp32-cam-types -p esp32-cam-bootloader -p esp32-cam-rf-clock -p esp32-cam-wpa2 -p esp32-cam-wifi-mac` + `smoltcp-seam` non-bench `--skip bench` | Exit code `0`, `0` UB, `0` leaks |
+| **3. Xtensa Build, Size & ELF Layout** | Release cross-compile (`lto = "fat"` frozen per Invariant 68), bootloader `<= 0x7000`, image `<= 0x1B0000` & `<= baseline`, hot-symbol layout check | `cargo +esp clippy --target xtensa-esp32-none-elf -Zbuild-std=core,alloc --workspace --features klipper-cam-fw/provisioning-ap --release --locked -- -D warnings && cargo +esp build --target xtensa-esp32-none-elf -Zbuild-std=core,alloc -p klipper-cam-fw --features provisioning-ap --release --locked && cargo xtask build-bootloader && espflash save-image --chip esp32 target/xtensa-esp32-none-elf/release/klipper-cam-fw fw.bin` + `readelf -SW` & `readelf -sW` diff vs. baseline ELF | `0` warnings; `.bin` & `.data+.bss` `<=` locked floor; flag any non-zero shift in `StaMacCore::handle_tx_done_action` / `poll_tick` as `SPI0` `32 KB` cache-set risk |
+| **4. Host-Proxy `GLB-046` Benchmarks** | 5-pass host `--release` microbenchmarks across all 83 metrics (`wpa2_baseline_perf`, `wifi_baseline_perf`, `wifi_pipeline_perf`, `smoltcp-seam` perf) | Run `--nocapture --test-threads=1` across all 4 suites (`5` passes) against saved baseline JSON using median/tail stats (never `min()` under `loadavg > 2.0`) | `0` regressed host metrics; verdict strictly capped at **`HOST_PROXY_CANDIDATE_ONLY`** (never claim silicon non-degradation) |
+| **5. Independent Challenger Audit** | Adversarial review of full diff for control-loop symmetry, key zeroization, `unsafe` invariants, and Power-of-Ten bounds | Dispatch disjoint read-only Challenger subagent on exact diff slices (`<= 8` files/items) | `0` unresolved HIGH/MEDIUM findings; re-run Facets 1–4 after fixes |
+| **6. Physical USB Flash & Passive Serial** | Hardware safety (Invariants 66, 69, 70); explicit user approval required before touching hardware | Backup baseline `ota_0` on control-loop changes; verify USB port & MAC; `espflash write-bin --port /dev/serial/by-id/... --before default-reset --after hard-reset 0x20000 fw.bin && cargo xtask ensure-serial-passive --port /dev/serial/by-id/... --no-http-check` | Fresh `app_sha256` live on `ota_0`; `TIOCMGET=0x0000` (`DTR=0, RTS=0`, `HUPCL` off); cold `0V -> 5V` POR check if boot/PSRAM touched |
+| **7. Paired `A -> B -> A` Six-Phase Silicon Suite** | Back-to-back baseline (`A`) vs. candidate (`B`) vs. baseline (`A`) across Idle Ping, Solo Stream, Loaded Concurrent, Clean 3-Socket Saturation, 25-Cycle Reconnect, and `50x` `/status` (plus optional `300 s` soak) | Run identical suite on `172.22.1.55` with no external Port 81 viewer; record `bssid`, `channel`, `wifi_rssi`, mean JPEG bytes, `p50/p95/max` gaps/pings/`/status`/reconnect, `ampdu_partial_ba`, `sub_ack`, `burst_ok`, `rts_ba`, `wifi_rx_rescues`, `ring_full`, `free_dram`, `free_psram`, and all 10 hardware error counters | Same AP BSSID & channel; `|ΔRSSI| <= 2 dB`; `|ΔJPEG_bytes| <= 15%`; `0` reboots; `0 B` heap drift; `0` HW error counters |
+| **8. Pareto Verdict & Report Gate (`P-1`)** | Machine-enforced 5-dimension Pareto dominance and `PreToolUse` anti-premature-claim guard | `python3 ~/.gemini/config/scripts/verify_pareto_claim.py --baseline base_hw.json --candidate cand_hw.json --require-paired-aba --assert-no-degradation --markdown`; report writes guarded by `pre_tool_guard.py` (`DENY_GLB_007_UNVERIFIED_ZERO_DEGRADATION`) | Exit code `0` (`PARETO_BETTER_VERIFIED`) required; never claim `"strictly better"` or `"zero degradations"` on any other exit code; embed `## Pareto Verdict & Trade-offs / Confounds` |
+
+---
+
+## 9. Next-Session Handoff Notes
+
+1. **Paired `A -> B -> A` Wave 10 Silicon Certification (`172.22.1.55`)**: `fw_probe5_zeroshift.bin` (`app_sha256` `290de6ce216f`, `1,186,640 B`) runs live on `ota_0`, while the `7` modified Rust files stay uncommitted on `master`. To promote Wave 10 from `CONFOUNDED_INCONCLUSIVE / MIXED_TRADEOFF` to `PARETO_BETTER_VERIFIED`, run a back-to-back paired `A -> B -> A` six-phase benchmark against `c325f60` under matched RSSI (`<= 2 dB`) and matched JPEG frame size (`<= 15%`) and gate with `verify_pareto_claim.py --require-paired-aba --assert-no-degradation`.
+2. **Wave 9 Locked Floor**: Until Wave 10 passes paired `A -> B -> A` certification, Wave 9 (`c325f60` / `894f40d`) stays the locked non-regression floor.
+3. **CI Watch & Sibling Parity**: Keep `esp32-wifi-mac-rs` (`7a4739e` on `main`) synced after any committed `esp32-cam-wpa2` or `esp32-cam-wifi-mac` release.
+4. **Planned Rebrand Sprint & Local Unstaged File**: Keep `klipper-cam-fw` unchanged until the user starts the dedicated rebrand sprint, and keep `.claude/settings.json` unstaged untouched.

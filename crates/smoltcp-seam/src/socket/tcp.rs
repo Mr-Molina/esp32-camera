@@ -18,6 +18,7 @@ use crate::wire::{
 };
 
 mod congestion;
+use self::congestion::Controller as _;
 
 macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
@@ -2011,18 +2012,22 @@ impl<'a> Socket<'a> {
                 };
 
                 if segment_in_window {
-                    let overlap_start = window_start.max(segment_start);
-                    let overlap_end = window_end.min(segment_end);
-
-                    // the checks done above imply this.
-                    debug_assert!(overlap_start <= overlap_end);
-
                     self.local_rx_last_seq = Some(repr.seq_number);
+                    if repr.payload.is_empty() {
+                        (&[][..], 0)
+                    } else {
+                        let overlap_start = window_start.max(segment_start);
+                        let overlap_end = window_end.min(segment_end);
 
-                    (
-                        &repr.payload[overlap_start - segment_start..overlap_end - segment_start],
-                        overlap_start - window_start,
-                    )
+                        // the checks done above imply this.
+                        debug_assert!(overlap_start <= overlap_end);
+
+                        (
+                            &repr.payload
+                                [overlap_start - segment_start..overlap_end - segment_start],
+                            overlap_start - window_start,
+                        )
+                    }
                 } else {
                     // If we're in the TIME-WAIT state, restart the TIME-WAIT timeout, since
                     // the remote end may not have realized we've closed the connection.
@@ -2457,13 +2462,21 @@ impl<'a> Socket<'a> {
         }
 
         let assembler_was_empty = self.assembler.is_empty();
+        let in_order_fast = payload_offset == 0 && assembler_was_empty;
 
         // Fast-path contiguous in-order RX when the out-of-order assembler is
-        // empty, bypassing range insertion and immediate front removal.
-        let contig_len = if payload_offset == 0 && assembler_was_empty {
-            payload_len
+        // empty, using `enqueue_slice` directly (resets `read_at = 0` on empty
+        // ring and skips double ring-window checks and assembler operations).
+        if in_order_fast {
+            tcp_trace!("rx buffer: receiving {} octets in-order", payload_len);
+            let len_written = self.rx_buffer.enqueue_slice(payload);
+            debug_assert!(len_written == payload_len);
+
+            // There's new data in rx_buffer, notify waiting task if any.
+            #[cfg(feature = "async")]
+            self.rx_waker.wake();
         } else {
-            let Ok(len) = self
+            let Ok(contig_len) = self
                 .assembler
                 .add_then_remove_front(payload_offset, payload_len)
             else {
@@ -2474,35 +2487,34 @@ impl<'a> Socket<'a> {
                 );
                 return None;
             };
-            len
-        };
 
-        // Place payload octets into the buffer.
-        tcp_trace!(
-            "rx buffer: receiving {} octets at offset {}",
-            payload_len,
-            payload_offset
-        );
-        let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
-        debug_assert!(len_written == payload_len);
-
-        if contig_len != 0 {
-            // Enqueue the contiguous data octets in front of the buffer.
+            // Place payload octets into the buffer.
             tcp_trace!(
-                "rx buffer: enqueueing {} octets (now {})",
-                contig_len,
-                self.rx_buffer.len() + contig_len
+                "rx buffer: receiving {} octets at offset {}",
+                payload_len,
+                payload_offset
             );
-            self.rx_buffer.enqueue_unallocated(contig_len);
+            let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+            debug_assert!(len_written == payload_len);
 
-            // There's new data in rx_buffer, notify waiting task if any.
-            #[cfg(feature = "async")]
-            self.rx_waker.wake();
-        }
+            if contig_len != 0 {
+                // Enqueue the contiguous data octets in front of the buffer.
+                tcp_trace!(
+                    "rx buffer: enqueueing {} octets (now {})",
+                    contig_len,
+                    self.rx_buffer.len() + contig_len
+                );
+                self.rx_buffer.enqueue_unallocated(contig_len);
 
-        if !self.assembler.is_empty() {
-            // Print the ranges recorded in the assembler.
-            tcp_trace!("assembler: {}", self.assembler);
+                // There's new data in rx_buffer, notify waiting task if any.
+                #[cfg(feature = "async")]
+                self.rx_waker.wake();
+            }
+
+            if !self.assembler.is_empty() {
+                // Print the ranges recorded in the assembler.
+                tcp_trace!("assembler: {}", self.assembler);
+            }
         }
 
         // Handle delayed acks
@@ -2532,7 +2544,7 @@ impl<'a> Socket<'a> {
         // Per RFC 5681, we should send an immediate ACK when either:
         //  1) an out-of-order segment is received, or
         //  2) a segment arrives that fills in all or part of a gap in sequence space.
-        if !self.assembler.is_empty() || !assembler_was_empty {
+        if !in_order_fast && (!self.assembler.is_empty() || !assembler_was_empty) {
             // Note that we change the transmitter state here.
             // This is fine because smoltcp assumes that it can always transmit zero or one
             // packets for every packet it receives.
