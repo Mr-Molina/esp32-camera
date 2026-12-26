@@ -1,10 +1,11 @@
 # Wi-Fi Stack Throughput and Stability Baseline (`2026-12-25`)
 
-> **Status**: Certified Waves 1–6 live-silicon baseline (`9bcb6cc`, building directly on `a8bd961`) + Wave 7 stack baseline (`130fcc5`) + **Wave 8 new stack baseline (`2026-12-26`, post-`130fcc5`; host/Miri/Xtensa verified, pending live-silicon soak on `172.22.1.55`)**.
+> **Status**: Certified Waves 1–6 live-silicon baseline (`9bcb6cc`, over `a8bd961`) + Wave 7 stack baseline (`130fcc5`) + Wave 8 stack baseline (`d162b97`) + **Wave 9 certified live-silicon baseline (`2026-12-26`, `c325f60` on `master`, sibling `esp32-wifi-mac-rs` `7a4739e` on `main`; host/Miri/Xtensa/Challenger/GLB-046 verified, flashed, and hardware-benchmarked on `172.22.1.55`)**.
 > **Hardware Target**: `ESP32-WROVER-DEV` (`172.22.1.55`, MAC `d4:d4:da:5a:e7:3c`, USB `/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`, passive serial `TIOCMGET=0x0000`, `DTR=0, RTS=0`, `HUPCL` off).
 > **Waves 1–6 Live Firmware Binary (`9bcb6cc`)**: `app_sha256` `01475efe0f9b37472439cfed9d9ff0307211228d1d54462e471f7aeee04b4fc9` (`--features provisioning-ap`, `ota_0` @ `0x20000`), image size `1,194,496 / 1,769,472 B` (`67.51%`), `free_dram = 81,920 B`, `free_psram = 1,283,064 B` (`+36.8 KiB` net free PSRAM vs. `a8bd961`).
 > **Wave 7 Release Firmware Build (`130fcc5`)**: `--features provisioning-ap --release --locked`, image size `1,197,104 / 1,769,472 B` (`67.65%`, `+2,528 B` vs. `9bcb6cc`), static RAM `.data + .bss = 262,136 B` (`-8 B` net, `-576 B` `.bss`; `text = 1,185,493 B`, `data = 11,496 B`, `bss = 250,640 B`), bootloader `27,504 / 28,672 B`.
-> **Wave 8 Release Firmware Build (Not Yet Flashed)**: `--features provisioning-ap --release --locked`, image size `1,216,128 / 1,769,472 B` (`68.73%`, `553,344 B` headroom, SHA-256 `cd958e84906ecada177a417bd0a1421106883b88ef07e9bb0a64e1aa070b84ba`), static RAM `.data + .bss = 262,144 B` (`-56 B` `.data`; `text = 1,204,585 B`, `data = 11,440 B`, `bss = 250,704 B`), bootloader `27,504 / 28,672 B`.
+> **Wave 8 Release Firmware Build (`d162b97`, Superseded by Wave 9)**: `--features provisioning-ap --release --locked`, image size `1,216,128 / 1,769,472 B` (`68.73%`, `553,344 B` headroom, SHA-256 `cd958e84906ecada177a417bd0a1421106883b88ef07e9bb0a64e1aa070b84ba`), static RAM `.data + .bss = 262,144 B` (`-56 B` `.data`; `text = 1,204,585 B`, `data = 11,440 B`, `bss = 250,704 B`), bootloader `27,504 / 28,672 B`.
+> **Wave 9 Live Firmware Binary (`c325f60`, Active on `172.22.1.55`)**: `app_sha256` `f1dba962dc9e7d1e04ce1a9cec159e479f61468ec48b0f36a549683fa060a5ed` (secret-free `--features provisioning-ap --release --locked`, `ota_0` @ `0x20000`, full `.bin` SHA-256 `5a028c2b85392398a037d536ac99e1d05abefbb8dd15e709398cf00125804e6c`), image size `1,186,720 / 1,769,472 B` (`67.07%`, `-29,408 B` vs. Wave 8 `d162b97`, `-7,776 B` vs. Waves 1–6 `9bcb6cc`), static RAM `.data + .bss = 262,136 B` (`-8 B` vs. Wave 8; `text = 1,175,225 B`, `data = 11,432 B`, `bss = 250,704 B`), bootloader `27,504 / 28,672 B`, live `free_dram = 81,920 B`, live `free_psram = 1,283,272 B` (`+208 B` vs. `9bcb6cc`).
 
 ---
 
@@ -298,9 +299,9 @@ cargo test --release --target x86_64-unknown-linux-gnu -p klipper-cam-fw --test 
 
 ---
 
-## 7. Wave 9 Post-`d162b97` Wi-Fi Stack Optimization Baseline (`2026-12-26`)
+## 7. Wave 9 Wi-Fi Stack Optimization & Live Silicon Baseline (`2026-12-26`, `c325f60`)
 
-Wave 9 targets remaining CPU, memory-copy, and footprint overhead across all four layers with zero new `unsafe` code, zero key RAM growth, and `-29,360 B` smaller Xtensa flash size (`1,186,768 B`, `67.07%` of `1,769,472 B`; static DRAM `262,136 B`, `-8 B`).
+Wave 9 targets CPU, memory-copy, and footprint overhead across all four layers with zero new `unsafe` code, zero key RAM growth, and `-29,408 B` smaller flashed Xtensa binary size (`1,186,720 B` on `c325f60`, `67.07%` of `1,769,472 B`; pre-commit `fw_wave9.bin` `1,186,768 B`, `-29,360 B`; static DRAM `262,136 B`, `-8 B`). Commit `c325f60` sits on `master` (pushed to `origin/master`), and synced sibling `esp32-wifi-mac-rs` commit `7a4739e` sits on `main` (pushed to `origin/main`).
 
 ### 7.1 `GLB-046` Best-of-5 Highlights (`35` Improved, `0` Regressed / `83` Metrics)
 
@@ -318,17 +319,37 @@ Wave 9 targets remaining CPU, memory-copy, and footprint overhead across all fou
 | `smoltcp-seam`: `tcp_inorder_rx_1460b_ns_per_seg` | `53.82 ns` | **`49.67 ns`** | **`-7.70%`** | **`1.08x`** |
 | `smoltcp-seam`: `iface_single_burst` / `iface_egress` | `2,458.13` / `5,470 ns` | **`2,277.10` / `5,146 ns`** | **`-7.36%` / `-5.92%`** | **`1.08x` / `1.06x`** |
 | `klipper-cam-fw`: `http_status_json` / `http_control_json` | `947.91` / `208.73 ns` | **`568.28` / `177.02 ns`** | **`-40.05%` / `-15.19%`** | **`1.67x` / `1.18x`** |
-| Xtensa `fw.bin` (`<= 1,769,472 B`) & static RAM | `1,216,128 B` / `262,144 B` | **`1,186,768 B` / `262,136 B`** | **`-29,360 B` / `-8 B`** | Within budget |
+| Xtensa flashed `klipper-cam-fw.bin` (`c325f60`) & static RAM | `1,216,128 B` / `262,144 B` | **`1,186,720 B` / `262,136 B`** | **`-29,408 B` / `-8 B`** | Within budget |
 
 ### 7.2 Wave 9 Verification & Challenger Audit
 
-- **Host, Style, Miri, Xtensa & Invariants**: All host gates (`fmt`, `clippy -D warnings`, workspace tests, `cargo deny`, `verify-pure-rust --allow-phase1`, `smoltcp-seam` targeted + `medium-ip` feature check), strict `google_rust_audit.py --strict` (`0` errors / `0` warnings across all 5 leaf files), Miri (`0` UB / `0` leaks), Xtensa `clippy` + `--features provisioning-ap --release --locked` build (`1,186,768 B`), `cargo xtask build-bootloader` (`27,504 B`), and `cargo xtask verify-invariants` (`8/8 PASS`) passed.
+- **Host, Style, Miri, Xtensa & Invariants**: All host gates (`fmt`, `clippy -D warnings`, workspace tests, `cargo deny`, `verify-pure-rust --allow-phase1`, `smoltcp-seam` targeted + `medium-ip` feature check), strict `google_rust_audit.py --strict` (`0` errors / `0` warnings across all 5 leaf files), Miri (`0` UB / `0` leaks), Xtensa `clippy` + secret-free `--features provisioning-ap --release --locked` build (`1,186,720 B`), `cargo xtask build-bootloader` (`27,504 B`), and `cargo xtask verify-invariants` (`8/8 PASS`) passed.
 - **Two Read-Only Challenger Audits**: Returned `0` HIGH, `4` MEDIUM (`ba_reorder` `flush_until` / empty-buffer `BAR` drain, `main.rs` `idle_no_work` short-circuit, `smoltcp_phy` `needs_wmm_drain` in-flight slot flags, `ccm.rs` partial-block keystream + stream bitplane zeroization), and `7` LOW items; all remediated and re-verified under the final gates and `GLB-046` benchmark run.
+
+### 7.3 Wave 9 Live Silicon Hardware Benchmark Baseline (`2026-12-26 10:39 EST`, `172.22.1.55`)
+
+- **Deployment & Live Conditions**:
+  - Deployed commit `c325f60` (`app_sha256` `f1dba962dc9e7d1e04ce1a9cec159e479f61468ec48b0f36a549683fa060a5ed`) to `ota_0` (`0x20000`) over MAC-verified USB serial (`/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`, `d4:d4:da:5a:e7:3c`, passive serial restored `TIOCMGET=0x0000`, `DTR=0, RTS=0`, `HUPCL` off) after wireless OTA stopped on an absent local token (Invariant 66).
+  - Target ran `role = balanced_hd`, `framesize = 1280x720`, mean JPEG size `39.8 KB` (`1.56x` Wave 5 `~25.5 KB` frames), `RSSI = -57 dBm`, and ambient RF noise `154.9–309.0` OFDM/s, `155.5–309.2` CCK/s, `284.5–344.1` RX aborts/s. (Wave 5 ran at `-65 dBm` and `502` OFDM/s; interpret cross-wave RF comparisons with this RF and payload difference in mind.)
+  - An external LAN Port 81 viewer stayed active during Phase 0 (`55` frames sent) and Phase 5, and preempted `stream1` in the first `2x` Port 81 Phase 3 pass; a clean 15-second 3-socket rerun (`1x` Port 81 `/stream` + `1x` Port 80 `/snapshot` loop + `1x` Port 80 `/status` loop) gives the certified Phase 3 row below.
+
+| Phase | Workload (`172.22.1.55`, `c325f60`) | Throughput & Latency | RF / MAC Efficiency & Stability |
+|---|---|---|---|
+| **Phase 0: Ping + Ambient** | `50` pings @ `10 Hz` (external Port 81 viewer active) | `50/50` (`0.0%` loss); `6.762` / `19.540` / `39.705 ms` (min/avg/max, `7.966 ms` mdev) | `87.62%` sub ACK (`1,557/1,777`), `90.76%` burst OK, `92.04%` RTS-BA, `78.75%` RTS-CTS, `0` HW BA miss, `0` RX rescues, `69.02 ms` max loop, `end MCS=7` |
+| **Phase 1: Solo Stream** | `20.028 s` Port 81 `/stream` (`222` frames, `39,796.7 B` mean) | **`3.553 Mbps`** (`8.89 MB`, `11.08 FPS`, **`+12.1%`** vs. Wave 5 `3.170 Mbps`); gaps `p50 88.0`, `p95 103.4`, **`max 132.7 ms`**, **`0 > 150 ms`**, `0` errors | **`83.94%`** sub ACK (`6,256/7,453`), **`85.29%`** burst OK, **`90.01%`** RTS-BA, `71.62%` RTS-CTS, `0` HW BA miss, `0` RX rescues, `1` `ring_full`, `77` superseded, `69.02 ms` max loop, `end MCS=7` |
+| **Phase 2: Loaded Concurrent** | `20.021 s` Port 81 `/stream` + `180` pings @ `10 Hz` + Port 80 `/status` & `/snapshot` | **`3.418 Mbps`** combined (`3.222` stream [`202` frames, `10.09 FPS`, `p50 93.3`, `p95 140.2`, `max 186.3 ms`, `5 > 150 ms`] + `0.196` HTTP; **`+12.8%`** vs. Wave 5 `3.031 Mbps`, **`+4.5%`** vs. Wave 4D `3.270 Mbps`); ping **`180/180` (`0.0%`)**, `6.495` / **`22.361`** / **`90.233 ms`**; HTTP **`24/24 OK`** (`12` `/status` `p50 56.4` / `max 98.5 ms` + `12` `/snapshot`) | **`86.15%`** sub ACK (`6,069/7,045`), **`87.44%`** burst OK, **`92.29%`** RTS-BA, `70.33%` RTS-CTS, `0` HW BA miss, `11` RX rescues, `6` `ring_full`, `73.44 ms` max loop, `end MCS=7` |
+| **Phase 3: 3-Socket Saturation (Clean Rerun)** | `15.0 s`: `1x` Port 81 `/stream` + `1x` Port 80 `/snapshot` loop + `1x` Port 80 `/status` loop | **`2.988 Mbps`** aggregate (`1.655` stream [`81` frames, `5.39 FPS`, `gap_max 446.5 ms`] + `1.248` `/snapshot` + `0.085` `/status`); HTTP **`177/177 OK`** (`62/62` valid `/snapshot` + `115/115` `/status`, `0` fail) | **`88.89%`** sub ACK, **`88.97%`** burst OK, `0` HW BA miss, **`12` RX rescues** (**`-91.8%`** vs. Wave 5 `147`), `33` `ring_full`, **`81.86 ms`** max loop (**`-26.4%`** vs. Wave 5 `111.2 ms`), `end MCS=7` |
+| **Phase 4: 25-Cycle Reconnect** | `25` cycles Port 81 connect -> first valid JPEG -> close | **`25/25 OK` (`100%`)**; **`p50 118.3 ms`**, **`p95 146.3 ms`**, **`max 156.6 ms`**, **`0 > 300 ms`**, **`0 > 800 ms`** | `88.06%` sub ACK (`892/1,013`), `88.49%` burst OK, `93.18%` RTS-BA, `0` HW BA miss, `0` RX rescues, `0` `ring_full`, `end MCS=7` |
+| **Phase 5: `/status` Latency** | `50` sequential Port 80 `GET /status` (external viewer active) | **`50/50 OK` (`0` fail)**; `min 29.88 ms`, `p50 39.09 ms`, `p95 45.72 ms`, `max 46.63 ms` | Zero errors; `ampdu_ba_active = 1` |
+
+- **Initial Preempted Phase 3 Note**: In the initial `2x` Port 81 pass (where the external Port 81 viewer preempted `stream1`), the remaining `1x` Port 81 + Port 80 pair achieved `3.328 Mbps` aggregate (`2.882` stream + `0.446` HTTP `58/58 OK`), `90.32%` sub ACK, `91.17%` burst OK, `94.73%` RTS-BA, `1` RX rescue, and `74.0 ms` max loop latency.
+- **All-Phase Hardware Stability Counters**: `0` reboots (`rebooted_during_suite = false`), `0 B` DRAM/PSRAM drift (`free_dram = 81,920 B`, `free_psram = 1,283,272 B`), `wifi_rx_overflow = 0`, `wifi_rx_eth_drops = 0`, `wifi_rx_recycle_err = 0`, `tx_global_reset = 0`, `ampdu_fail_drain = 0`, `ampdu_fail_hw_err = 0`, `ampdu_fail_timeout = 0`, `ampdu_hw_ba_miss = 0`, `send_partial = 0`, `soi_miss = 0`, `overflow_aborts = 0`, `sccb_errors = 0`, `ampdu_ba_active = 1`, `burst_mcs_end = 7` across Phases 0–4 and the clean Phase 3 rerun (`final_status.burst_mcs = 5` at quiet post-Phase-5 read).
 
 ---
 
 ## 8. Next-Session Handoff Notes
 
-1. **Live OTA Deployment (`172.22.1.55`)**: Run the local `.env.local` release build and `cargo xtask ota-deploy` (`ota_0` -> `ota_1`, `--expected-dims 640x480`) to certify Wave 9 on live silicon.
-2. **CI Watch**: Verify GitHub `Rust CI` and `Pre-Commit` pass on the Wave 9 baseline commit on `master` and on synced sibling `esp32-wifi-mac-rs` `main`.
-3. **Local Unstaged File**: Keep `.claude/settings.json` unstaged unless the user decides to restore the two flash/OTA deny rules.
+1. **Optional 300-Second Live Soak (`172.22.1.55`)**: Wave 9 (`c325f60`, `app_sha256` `f1dba962dc9e`) is active on `ota_0` and certified on the six-phase hardware benchmark suite; run a `300 s` loaded soak later if long-duration drift telemetry is needed.
+2. **CI Watch**: Make sure GitHub `Rust CI` and `Pre-Commit` pass on `c325f60` (`master`) and synced sibling `esp32-wifi-mac-rs` `7a4739e` (`main`).
+3. **Planned Rebrand Sprint**: Keep `klipper-cam-fw` unchanged until the user starts the dedicated rebrand sprint.
+4. **Local Unstaged File**: Keep `.claude/settings.json` unstaged unless the user decides to restore the two flash/OTA deny rules.
