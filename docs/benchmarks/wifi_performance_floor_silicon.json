@@ -1,0 +1,389 @@
+{
+  "label": "wave10_33c5292_immutable_silicon_floor",
+  "immutable_floor": true,
+  "locked_by": "user_mandate",
+  "locked_date": "2026-12-26",
+  "policy": "No future change may degrade below this locked Wave 10 floor on any Pareto dimension. Never edit, lower, or relax tolerances in this file without explicit user approval and a PARETO_BETTER_VERIFIED (exit 0) paired A -> B -> A run.",
+  "metadata": {
+    "repository": "esp32-camera",
+    "branch": "master",
+    "commit": "33c5292c76a3f81cb537f20bf87f613997af2672",
+    "commit_short": "33c5292",
+    "binary_name": "fw_probe5_zeroshift.bin",
+    "bin_sha256": "108b2c8e566c531a59494507f1050eac7b5555d476369bef1e46c5931693bce4",
+    "app_sha256": "290de6ce216fc69120518e57973dbbce031ac896771cc740d072615163e3b2b9",
+    "hardware_target": "ESP32-WROVER-DEV",
+    "device_ip": "172.22.1.55",
+    "device_mac": "d4:d4:da:5a:e7:3c",
+    "active_partition": "ota_0",
+    "partition_offset": "0x20000",
+    "role": "balanced_hd",
+    "framesize": "1280x720",
+    "measurement_timestamp": "2026-12-26 16:01:34 EST",
+    "historical_wave9_comparison_verdict": "CONFOUNDED_INCONCLUSIVE / MIXED_TRADEOFF (unpaired, -5 dB RSSI drift, 26.6% JPEG size drift); Wave 10 locked as new immutable floor by explicit user mandate.",
+    "elf_hot_symbols": {
+      "StaMacCore::handle_tx_done_action": {
+        "address": "0x40155930",
+        "size_bytes": 13945
+      },
+      "StaMacCore::poll_tick": {
+        "address": "0x4015da28",
+        "size_bytes": 7908
+      },
+      "sbox_2x_no_aff_cold": {
+        "address": "0x401cb2e8",
+        "size_bytes": 520
+      },
+      "Aes128Key2x::encrypt_rounds": {
+        "address": "0x4019a0e8",
+        "size_bytes": 3066
+      }
+    }
+  },
+  "domain": "target_runtime",
+  "stat_method": "median",
+  "paired_aba": false,
+  "environment": {
+    "channel": 6,
+    "rssi_dbm": -62.0,
+    "payload_bytes": 29226.9,
+    "ambient_ofdm_per_s": 124.3,
+    "ambient_cck_per_s": 124.0,
+    "ambient_abort_per_s": 612.2
+  },
+  "dimensions": {
+    "throughput": {
+      "phase1_solo_goodput_mbps": {
+        "value": 3.511,
+        "direction": "higher_is_better",
+        "tolerance_pct": 1.0
+      },
+      "phase1_solo_fps": {
+        "value": 14.93,
+        "direction": "higher_is_better",
+        "tolerance_pct": 1.0
+      },
+      "phase2_loaded_combined_mbps": {
+        "value": 3.367,
+        "direction": "higher_is_better",
+        "tolerance_pct": 1.0
+      },
+      "phase2_loaded_stream_mbps": {
+        "value": 3.224,
+        "direction": "higher_is_better",
+        "tolerance_pct": 1.0
+      },
+      "phase3_sat_aggregate_mbps": {
+        "value": 2.993,
+        "direction": "higher_is_better",
+        "tolerance_pct": 1.5
+      },
+      "phase3_sat_http_ok": {
+        "value": 158,
+        "direction": "higher_is_better",
+        "tolerance_pct": 2.0
+      }
+    },
+    "latency_distribution": {
+      "phase0_idle_ping_avg_ms": {
+        "value": 11.321,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase0_idle_ping_max_ms": {
+        "value": 32.533,
+        "direction": "lower_is_better",
+        "tolerance_pct": 10.0
+      },
+      "phase1_gap_p50_ms": {
+        "value": 66.0,
+        "direction": "lower_is_better",
+        "tolerance_pct": 2.0
+      },
+      "phase1_gap_p95_ms": {
+        "value": 83.0,
+        "direction": "lower_is_better",
+        "tolerance_pct": 3.0
+      },
+      "phase1_gap_max_ms": {
+        "value": 102.8,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase2_gap_p95_ms": {
+        "value": 106.1,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase2_gap_max_ms": {
+        "value": 130.0,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase2_ping_avg_ms": {
+        "value": 22.776,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase2_ping_max_ms": {
+        "value": 54.196,
+        "direction": "lower_is_better",
+        "tolerance_pct": 10.0
+      },
+      "phase3_gap_max_ms": {
+        "value": 198.2,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase4_reconnect_p50_ms": {
+        "value": 94.3,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase4_reconnect_p95_ms": {
+        "value": 107.2,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase4_reconnect_max_ms": {
+        "value": 137.6,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase5_status_p50_ms": {
+        "value": 39.95,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase5_status_p95_ms": {
+        "value": 65.38,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "phase5_status_max_ms": {
+        "value": 97.39,
+        "direction": "lower_is_better",
+        "tolerance_pct": 5.0
+      },
+      "max_loop_latency_ms": {
+        "value": 110.99,
+        "direction": "lower_is_better",
+        "tolerance_pct": 2.0
+      }
+    },
+    "reliability_link": {
+      "phase0_ping_loss_pct": {
+        "value": 0.0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase2_ping_loss_pct": {
+        "value": 0.0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase1_gaps_over_150ms": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase2_gaps_over_150ms": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase1_sub_ack_pct": {
+        "value": 76.21,
+        "direction": "higher_is_better",
+        "tolerance_abs": 1.5,
+        "hard_floor": false
+      },
+      "phase1_burst_ok_pct": {
+        "value": 77.65,
+        "direction": "higher_is_better",
+        "tolerance_abs": 1.5,
+        "hard_floor": false
+      },
+      "phase1_rts_ba_ok_pct": {
+        "value": 82.8,
+        "direction": "higher_is_better",
+        "tolerance_abs": 1.5,
+        "hard_floor": false
+      },
+      "phase2_sub_ack_pct": {
+        "value": 75.61,
+        "direction": "higher_is_better",
+        "tolerance_abs": 1.5,
+        "hard_floor": false
+      },
+      "phase3_sub_ack_pct": {
+        "value": 73.91,
+        "direction": "higher_is_better",
+        "tolerance_abs": 1.5,
+        "hard_floor": false
+      },
+      "cumulative_ampdu_partial_ba_pct": {
+        "value": 8.11,
+        "direction": "lower_is_better",
+        "tolerance_abs": 1.0,
+        "hard_floor": true
+      },
+      "phase1_ampdu_hw_ba_miss": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase2_ampdu_hw_ba_miss": {
+        "value": 1,
+        "direction": "lower_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": false
+      },
+      "phase1_wifi_rx_rescues": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase2_wifi_rx_rescues": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase3_wifi_rx_rescues": {
+        "value": 9,
+        "direction": "lower_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": false
+      },
+      "phase1_ring_full_events": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase2_ring_full_events": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase3_ring_full_events": {
+        "value": 2,
+        "direction": "lower_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": false
+      },
+      "phase4_reconnect_ok": {
+        "value": 25,
+        "direction": "exact",
+        "tolerance_abs": 0,
+        "hard_floor": true
+      },
+      "phase4_reconnect_over_300ms": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "phase5_status_fail": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "ampdu_ba_active_end": {
+        "value": 1,
+        "direction": "exact",
+        "tolerance_abs": 0,
+        "hard_floor": true
+      },
+      "hw_errors_total": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      }
+    },
+    "footprint_layout": {
+      "packaged_bin_bytes": {
+        "value": 1186640,
+        "direction": "lower_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": true
+      },
+      "static_dram_bytes": {
+        "value": 262136,
+        "direction": "lower_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": true
+      },
+      "iram_bytes": {
+        "value": 51056,
+        "direction": "lower_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": true
+      },
+      "flash_text_bytes": {
+        "value": 1042229,
+        "direction": "lower_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": false
+      },
+      "flash_drom_bytes": {
+        "value": 81812,
+        "direction": "lower_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": false
+      },
+      "live_free_dram_bytes": {
+        "value": 81920,
+        "direction": "higher_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": true
+      },
+      "live_free_psram_bytes": {
+        "value": 1283272,
+        "direction": "higher_is_better",
+        "tolerance_abs": 0,
+        "hard_floor": true
+      },
+      "hot_symbol_shift_bytes": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      }
+    },
+    "correctness": {
+      "reboots_during_suite": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "heap_drift_bytes": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "http_failures_total": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "stream_errors_total": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "miri_ub_errors": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "clippy_warnings": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      },
+      "invariant_gate_failures": {
+        "value": 0,
+        "direction": "zero_only",
+        "hard_floor": true
+      }
+    }
+  }
+}
