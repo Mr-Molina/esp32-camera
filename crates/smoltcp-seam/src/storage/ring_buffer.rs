@@ -9,6 +9,12 @@ use crate::storage::Resettable;
 
 use super::{Empty, Full};
 
+#[inline]
+fn wrap_add(base: usize, offset: usize, cap: usize) -> usize {
+    let sum = base + offset;
+    if sum >= cap { sum - cap } else { sum }
+}
+
 /// A ring buffer.
 ///
 /// This ring buffer implementation provides many ways to interact with it:
@@ -80,7 +86,12 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Return the largest number of elements that can be added to the buffer
     /// without wrapping around (i.e. in a single `enqueue_many` call).
     pub fn contiguous_window(&self) -> usize {
-        cmp::min(self.window(), self.capacity() - self.get_idx(self.length))
+        let cap = self.capacity();
+        if cap == 0 {
+            return 0;
+        }
+        let write_at = wrap_add(self.read_at, self.length, cap);
+        cmp::min(cap - self.length, cap - write_at)
     }
 
     /// Query whether the buffer is empty.
@@ -91,23 +102,6 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Query whether the buffer is full.
     pub fn is_full(&self) -> bool {
         self.window() == 0
-    }
-
-    /// Shorthand for `(self.read + idx) % self.capacity()` with an
-    /// additional check to ensure that the capacity is not zero.
-    fn get_idx(&self, idx: usize) -> usize {
-        let len = self.capacity();
-        if len > 0 {
-            (self.read_at + idx) % len
-        } else {
-            0
-        }
-    }
-
-    /// Shorthand for `(self.read + idx) % self.capacity()` with no
-    /// additional checks to ensure the capacity is not zero.
-    fn get_idx_unchecked(&self, idx: usize) -> usize {
-        (self.read_at + idx) % self.capacity()
     }
 }
 
@@ -124,7 +118,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             return Err(Full);
         }
 
-        let index = self.get_idx_unchecked(self.length);
+        let index = wrap_add(self.read_at, self.length, self.capacity());
         let res = f(&mut self.storage[index]);
         if res.is_ok() {
             self.length += 1;
@@ -150,7 +144,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             return Err(Empty);
         }
 
-        let next_at = self.get_idx_unchecked(1);
+        let next_at = wrap_add(self.read_at, 1, self.capacity());
         let res = f(&mut self.storage[self.read_at]);
 
         if res.is_ok() {
@@ -188,8 +182,14 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             self.read_at = 0;
         }
 
-        let write_at = self.get_idx(self.length);
-        let max_size = self.contiguous_window();
+        let cap = self.capacity();
+        let (write_at, max_size) = if cap > 0 {
+            let write_at = wrap_add(self.read_at, self.length, cap);
+            let max_size = cmp::min(cap - self.length, cap - write_at);
+            (write_at, max_size)
+        } else {
+            (0, 0)
+        };
         let (size, result) = f(&mut self.storage[write_at..write_at + max_size]);
         assert!(size <= max_size);
         self.length += size;
@@ -222,6 +222,9 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             buf[..size].copy_from_slice(&data[..size]);
             (size, &data[size..])
         });
+        if data.is_empty() {
+            return size_1;
+        }
         let (size_2, ()) = self.enqueue_many_with(|buf| {
             let size = cmp::min(buf.len(), data.len());
             buf[..size].copy_from_slice(&data[..size]);
@@ -245,7 +248,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         let (size, result) = f(&mut self.storage[self.read_at..self.read_at + max_size]);
         assert!(size <= max_size);
         self.read_at = if capacity > 0 {
-            (self.read_at + size) % capacity
+            wrap_add(self.read_at, size, capacity)
         } else {
             0
         };
@@ -279,6 +282,9 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             data[..size].copy_from_slice(&buf[..size]);
             (size, &mut data[size..])
         });
+        if data.is_empty() {
+            return size_1;
+        }
         let (size_2, ()) = self.dequeue_many_with(|buf| {
             let size = cmp::min(buf.len(), data.len());
             data[..size].copy_from_slice(&buf[..size]);
@@ -295,18 +301,20 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// at the given offset past the last allocated element, and up to the given size.
     #[must_use]
     pub fn get_unallocated(&mut self, offset: usize, mut size: usize) -> &mut [T] {
-        let start_at = self.get_idx(self.length + offset);
+        let cap = self.capacity();
+        let window = cap - self.length;
         // We can't access past the end of unallocated data.
-        if offset > self.window() {
+        if offset > window || cap == 0 {
             return &mut [];
         }
+        let start_at = wrap_add(self.read_at, self.length + offset, cap);
         // We can't enqueue more than there is free space.
-        let clamped_window = self.window() - offset;
+        let clamped_window = window - offset;
         if size > clamped_window {
             size = clamped_window
         }
         // We can't contiguously enqueue past the end of the storage.
-        let until_end = self.capacity() - start_at;
+        let until_end = cap - start_at;
         if size > until_end {
             size = until_end
         }
@@ -328,6 +336,9 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             slice.copy_from_slice(&data[..slice_len]);
             (slice_len, offset + slice_len, &data[slice_len..])
         };
+        if data.is_empty() {
+            return size_1;
+        }
         let size_2 = {
             let slice = self.get_unallocated(offset, data.len());
             let slice_len = slice.len();
@@ -350,18 +361,22 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// at the given offset past the first allocated element, and up to the given size.
     #[must_use]
     pub fn get_allocated(&self, offset: usize, mut size: usize) -> &[T] {
-        let start_at = self.get_idx(offset);
         // We can't read past the end of the allocated data.
         if offset > self.length {
-            return &mut [];
+            return &[];
         }
+        let cap = self.capacity();
+        if cap == 0 {
+            return &[];
+        }
+        let start_at = wrap_add(self.read_at, offset, cap);
         // We can't read more than we have allocated.
         let clamped_length = self.length - offset;
         if size > clamped_length {
             size = clamped_length
         }
         // We can't contiguously dequeue past the end of the storage.
-        let until_end = self.capacity() - start_at;
+        let until_end = cap - start_at;
         if size > until_end {
             size = until_end
         }
@@ -382,6 +397,9 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             data[..slice.len()].copy_from_slice(slice);
             (slice.len(), offset + slice.len(), &mut data[slice.len()..])
         };
+        if data.is_empty() {
+            return size_1;
+        }
         let size_2 = {
             let slice = self.get_allocated(offset, data.len());
             data[..slice.len()].copy_from_slice(slice);
@@ -397,7 +415,12 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     pub fn dequeue_allocated(&mut self, count: usize) {
         assert!(count <= self.len());
         self.length -= count;
-        self.read_at = self.get_idx(count);
+        let cap = self.capacity();
+        self.read_at = if cap > 0 {
+            wrap_add(self.read_at, count, cap)
+        } else {
+            0
+        };
     }
 }
 
@@ -799,5 +822,127 @@ mod test {
 
         let large = ring.enqueue_many(8);
         assert_eq!(large.len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod ring_baseline_bench {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant as StdInstant;
+
+    const SEG_LEN: usize = 1460;
+    const PREFILL_SEGS: usize = 4;
+    const INTEGRITY_CYCLES: usize = 2_000;
+    const BENCH_CYCLES: usize = 100_000;
+
+    fn make_segment(seed: usize) -> [u8; SEG_LEN] {
+        let mut buf = [0u8; SEG_LEN];
+        let base = seed.wrapping_mul(37) as u8;
+        for (idx, slot) in buf.iter_mut().enumerate() {
+            *slot = base.wrapping_add((idx.wrapping_mul(13) ^ (idx >> 3)) as u8);
+        }
+        buf
+    }
+
+    fn verify_wrap_around_integrity(capacity: usize) {
+        let mut ring = RingBuffer::new(vec![0u8; capacity]);
+
+        // Pre-fill 4 segments so `len > 0` across all cycles, forcing continuous wrap-around.
+        for seed in 0..PREFILL_SEGS {
+            let seg = make_segment(seed);
+            assert_eq!(ring.enqueue_slice(&seg), SEG_LEN);
+        }
+        assert_eq!(ring.len(), PREFILL_SEGS * SEG_LEN);
+
+        let mut read_back = [0u8; SEG_LEN];
+        let mut wrapped_reads = 0usize;
+
+        for cycle in 0..INTEGRITY_CYCLES {
+            let seg = make_segment(PREFILL_SEGS + cycle);
+            assert_eq!(ring.enqueue_slice(&seg), SEG_LEN);
+            assert_eq!(ring.len(), (PREFILL_SEGS + 1) * SEG_LEN);
+
+            let check_slot = cycle % (PREFILL_SEGS + 1);
+            let off = check_slot * SEG_LEN;
+            let first = ring.get_allocated(off, SEG_LEN);
+            read_back[..first.len()].copy_from_slice(first);
+            if first.len() < SEG_LEN {
+                wrapped_reads += 1;
+                let second = ring.get_allocated(off + first.len(), SEG_LEN - first.len());
+                assert_eq!(first.len() + second.len(), SEG_LEN);
+                read_back[first.len()..].copy_from_slice(second);
+            }
+            assert_eq!(
+                read_back,
+                make_segment(cycle + check_slot),
+                "wrap-around data mismatch cap={capacity} cycle={cycle} slot={check_slot}"
+            );
+
+            ring.dequeue_allocated(SEG_LEN);
+            assert_eq!(ring.len(), PREFILL_SEGS * SEG_LEN);
+        }
+
+        assert!(
+            wrapped_reads > 0,
+            "expected split wrap-around reads for cap={capacity}"
+        );
+
+        for rem in 0..PREFILL_SEGS {
+            let first = ring.get_allocated(0, SEG_LEN);
+            read_back[..first.len()].copy_from_slice(first);
+            if first.len() < SEG_LEN {
+                let second = ring.get_allocated(first.len(), SEG_LEN - first.len());
+                assert_eq!(first.len() + second.len(), SEG_LEN);
+                read_back[first.len()..].copy_from_slice(second);
+            }
+            assert_eq!(read_back, make_segment(INTEGRITY_CYCLES + rem));
+            ring.dequeue_allocated(SEG_LEN);
+        }
+        assert!(ring.is_empty());
+    }
+
+    fn bench_ring_cycles(capacity: usize) -> f64 {
+        let mut ring = RingBuffer::new(vec![0u8; capacity]);
+        let seg = make_segment(1);
+        for _ in 0..PREFILL_SEGS {
+            assert_eq!(ring.enqueue_slice(&seg), SEG_LEN);
+        }
+
+        let mut acc: usize = 0;
+        let t0 = StdInstant::now();
+        for i in 0..BENCH_CYCLES {
+            let written = ring.enqueue_slice(black_box(&seg));
+            debug_assert_eq!(written, SEG_LEN);
+
+            let off = (i & 3) * SEG_LEN;
+            let first = ring.get_allocated(off, SEG_LEN);
+            let mut read_len = first.len();
+            acc = acc.wrapping_add(usize::from(first[0]));
+            if read_len < SEG_LEN {
+                let second = ring.get_allocated(off + read_len, SEG_LEN - read_len);
+                read_len += second.len();
+                acc = acc.wrapping_add(usize::from(second[0]));
+            }
+            debug_assert_eq!(read_len, SEG_LEN);
+
+            ring.dequeue_allocated(SEG_LEN);
+        }
+        let elapsed = t0.elapsed();
+        black_box(acc);
+        assert_eq!(ring.len(), PREFILL_SEGS * SEG_LEN);
+        elapsed.as_nanos() as f64 / BENCH_CYCLES as f64
+    }
+
+    #[test]
+    fn bench_ring_buffer_streaming_cycles() {
+        verify_wrap_around_integrity(24_576);
+        verify_wrap_around_integrity(16_384);
+
+        let ns_24k = bench_ring_cycles(24_576);
+        let ns_16k = bench_ring_cycles(16_384);
+
+        println!("METRIC ring_buf_24k_ns_per_cycle={ns_24k:.3}");
+        println!("METRIC ring_buf_16k_ns_per_cycle={ns_16k:.3}");
     }
 }

@@ -927,17 +927,32 @@ pub const ISR_RAW_MPDU_MAX: usize = 1600;
 #[repr(C, align(4))]
 struct RawRxSlot {
     ctrl: WifiRxCtrl,
-    len: u16,
     mpdu: [u8; ISR_RAW_MPDU_MAX],
+    len: u16,
 }
+
+const _: () = assert!(core::mem::offset_of!(RawRxSlot, mpdu) % 4 == 0);
+const _: () = assert!(core::mem::size_of::<RawRxSlot>() == 1624);
 
 impl RawRxSlot {
     const fn zeroed() -> Self {
         Self {
             ctrl: WifiRxCtrl::zeroed(),
-            len: 0,
             mpdu: [0u8; ISR_RAW_MPDU_MAX],
+            len: 0,
         }
+    }
+}
+
+struct HeadReleaseGuard<'a> {
+    head: &'a AtomicUsize,
+    next: usize,
+}
+
+impl Drop for HeadReleaseGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.head.store(self.next, Ordering::Release);
     }
 }
 
@@ -1114,6 +1129,40 @@ impl<const N: usize> IsrRawRxQueue<N> {
         let next = if head + 1 >= N { 0 } else { head + 1 };
         self.head.store(next, Ordering::Release);
         Some((ctrl, copy_len))
+    }
+
+    /// Pops the next queued raw MPDU in-place without copying it out of the
+    /// ring slot, passing `(ctrl, mpdu)` to `f` before releasing the slot.
+    pub fn pop_with<R>(&self, f: impl FnOnce(WifiRxCtrl, &[u8]) -> R) -> Option<R> {
+        if N <= 1 {
+            return None;
+        }
+        let head = self.head.load(Ordering::Relaxed);
+        if head >= N || head == self.tail.load(Ordering::Acquire) {
+            return None;
+        }
+        let next = if head + 1 >= N { 0 } else { head + 1 };
+        let _release = HeadReleaseGuard {
+            head: &self.head,
+            next,
+        };
+        // JUSTIFICATION: Zero-copy consumer access avoids a 1,600-byte stack
+        // buffer and `memcpy` per RX frame on the controller hot path.
+        // SAFETY:
+        // 1. `N > 1` and `head < N` was checked above before indexing.
+        // 2. `head != tail` with `Ordering::Acquire` synchronizes with the
+        //    producer's `Ordering::Release` store of `tail`.
+        // 3. The single ISR producer never writes `slots[head]` until `head`
+        //    advances past it.
+        // 4. Only a shared `&RawRxSlot` reference is created (no `&mut` alias).
+        // 5. `len` is clamped to `ISR_RAW_MPDU_MAX` before slicing `slot.mpdu`.
+        // 6. `_release` is declared before `slot`, so `slot` and the borrow in
+        //    `f` end before `HeadReleaseGuard::drop` stores `next` with
+        //    `Ordering::Release` (even if `f` unwinds).
+        let slot = unsafe { &(*self.slots.get())[head] };
+        let ctrl = slot.ctrl;
+        let len = usize::from(slot.len).min(ISR_RAW_MPDU_MAX);
+        Some(f(ctrl, &slot.mpdu[..len]))
     }
 }
 
@@ -2601,18 +2650,43 @@ mod tests {
             2 * core::mem::size_of::<AtomicUsize>() + 12_992
         );
 
+        assert_eq!(core::mem::offset_of!(RawRxSlot, mpdu) % 4, 0);
+        assert_eq!(core::mem::size_of::<RawRxSlot>(), 1624);
+
         let q0 = IsrRawRxQueue::<0>::new();
         assert_eq!(q0.capacity(), 0);
         assert!(q0.is_empty());
         assert!(!q0.push(WifiRxCtrl::zeroed(), &[1, 2, 3]));
         let mut out = [0u8; 8];
         assert!(q0.pop(&mut out).is_none());
+        assert!(q0.pop_with(|_, _| 1u8).is_none());
 
         let q1 = IsrRawRxQueue::<1>::new();
         assert_eq!(q1.capacity(), 0);
         assert!(q1.is_empty());
         assert!(!q1.push(WifiRxCtrl::zeroed(), &[1, 2, 3]));
         assert!(q1.pop(&mut out).is_none());
+        assert!(q1.pop_with(|_, _| 1u8).is_none());
+    }
+
+    #[test]
+    fn test_isr_raw_rx_queue_pop_with_zero_copy_and_wraparound() {
+        let q = IsrRawRxQueue::<4>::new();
+        assert!(q.pop_with(|_, _| ()).is_none());
+        for round in 0u8..10 {
+            let mut ctrl = WifiRxCtrl::zeroed();
+            ctrl.rssi = -50 - (round as i8);
+            let payload = [round, round.wrapping_add(1), round.wrapping_add(2), 0xA5];
+            assert!(q.push(ctrl, &payload));
+            assert_eq!(q.len(), 1);
+            let seen = q.pop_with(|c, mpdu| {
+                assert_eq!(c.rssi, ctrl.rssi);
+                assert_eq!(mpdu, &payload);
+                mpdu.len()
+            });
+            assert_eq!(seen, Some(payload.len()));
+            assert!(q.is_empty());
+        }
     }
 
     #[test]

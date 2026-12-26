@@ -1555,16 +1555,18 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             sig_len.saturating_sub(4)
         };
         let mut rx_accepted = false;
-        Self::notify_sniffer_and_vendor_ie(
-            self.promiscuous_enabled,
-            self.promiscuous_filter,
-            self.promiscuous_ctrl_filter,
-            self.promiscuous_cb,
-            self.vendor_ie_cb,
-            ctrl,
-            mpdu,
-            payload_no_fcs_len,
-        );
+        if self.promiscuous_enabled || self.vendor_ie_cb.is_some() {
+            Self::notify_sniffer_and_vendor_ie(
+                self.promiscuous_enabled,
+                self.promiscuous_filter,
+                self.promiscuous_ctrl_filter,
+                self.promiscuous_cb,
+                self.vendor_ie_cb,
+                ctrl,
+                mpdu,
+                payload_no_fcs_len,
+            );
+        }
         if is_valid_rx_mpdu(ctrl, mpdu, payload_no_fcs_len) {
             let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
             #[cfg(feature = "esp-now")]
@@ -1681,18 +1683,19 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             if !isr_queue.is_empty() {
                 rx_held = spill.is_none() && self.hold_raw_rx(now_ms);
                 if !rx_held {
-                    let mut mpdu_buf = [0u8; crate::irq::ISR_RAW_MPDU_MAX];
                     for _ in 0..N.saturating_sub(1) {
                         rx_held = spill.is_none() && self.hold_raw_rx(now_ms);
                         if rx_held {
                             break;
                         }
-                        let Some((ctrl, len)) = isr_queue.pop(&mut mpdu_buf) else {
+                        let popped = isr_queue.pop_with(|ctrl, mpdu| {
+                            processed += 1;
+                            self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
+                            let _ = self.process_rx_frame(&ctrl, mpdu, now_ms, spill);
+                        });
+                        if popped.is_none() {
                             break;
-                        };
-                        processed += 1;
-                        self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-                        let _ = self.process_rx_frame(&ctrl, &mpdu_buf[..len], now_ms, spill);
+                        }
                     }
                 }
                 rx_drained_empty = isr_queue.is_empty();
@@ -1976,16 +1979,18 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                     sig_len.saturating_sub(4)
                 };
                 let mut rx_accepted = false;
-                Self::notify_sniffer_and_vendor_ie(
-                    self.promiscuous_enabled,
-                    self.promiscuous_filter,
-                    self.promiscuous_ctrl_filter,
-                    self.promiscuous_cb,
-                    self.vendor_ie_cb,
-                    &ctrl,
-                    mpdu,
-                    payload_no_fcs_len,
-                );
+                if self.promiscuous_enabled || self.vendor_ie_cb.is_some() {
+                    Self::notify_sniffer_and_vendor_ie(
+                        self.promiscuous_enabled,
+                        self.promiscuous_filter,
+                        self.promiscuous_ctrl_filter,
+                        self.promiscuous_cb,
+                        self.vendor_ie_cb,
+                        &ctrl,
+                        mpdu,
+                        payload_no_fcs_len,
+                    );
+                }
                 if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
                     let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
                     #[cfg(feature = "esp-now")]
@@ -2571,26 +2576,28 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                             tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
                         }
                     } else if let Some(isr_queue) = isr_rx {
-                        let mpdu_buf = tx.sta.tx_buf_mut();
                         for _ in 0..N.saturating_sub(1) {
-                            let Some((mut ctrl, len)) = isr_queue.pop(mpdu_buf) else {
+                            let popped = isr_queue.pop_with(|mut ctrl, mpdu| {
+                                self.diag.rx_popped_total =
+                                    self.diag.rx_popped_total.saturating_add(1);
+                                if ctrl.channel == 0 {
+                                    ctrl.channel = ch;
+                                }
+                                if ctrl.noise_floor == 0 {
+                                    ctrl.noise_floor = -95;
+                                }
+                                record_discovered_scan_beacon(
+                                    out,
+                                    &mut count,
+                                    ch,
+                                    exclude_ssid,
+                                    &ctrl,
+                                    mpdu,
+                                );
+                            });
+                            if popped.is_none() {
                                 break;
-                            };
-                            self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-                            if ctrl.channel == 0 {
-                                ctrl.channel = ch;
                             }
-                            if ctrl.noise_floor == 0 {
-                                ctrl.noise_floor = -95;
-                            }
-                            record_discovered_scan_beacon(
-                                out,
-                                &mut count,
-                                ch,
-                                exclude_ssid,
-                                &ctrl,
-                                &mpdu_buf[..len],
-                            );
                         }
                     }
                 }
@@ -2740,27 +2747,21 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                         .load(core::sync::atomic::Ordering::Acquire)
                     {
                         if let Some(isr_queue) = isr_rx {
-                            let mpdu_buf = tx.sta.tx_buf_mut();
                             for _ in 0..N.saturating_sub(1) {
-                                let Some((mut ctrl, len)) = isr_queue.pop(mpdu_buf) else {
+                                let popped = isr_queue.pop_with(|mut ctrl, mpdu| {
+                                    self.diag.rx_popped_total =
+                                        self.diag.rx_popped_total.saturating_add(1);
+                                    if ctrl.channel == 0 {
+                                        ctrl.channel = ch;
+                                    }
+                                    if ctrl.noise_floor == 0 {
+                                        ctrl.noise_floor = -95;
+                                    }
+                                    record_roam_scan_beacon(out, &mut count, ch, ssid, &ctrl, mpdu);
+                                });
+                                if popped.is_none() {
                                     break;
-                                };
-                                self.diag.rx_popped_total =
-                                    self.diag.rx_popped_total.saturating_add(1);
-                                if ctrl.channel == 0 {
-                                    ctrl.channel = ch;
                                 }
-                                if ctrl.noise_floor == 0 {
-                                    ctrl.noise_floor = -95;
-                                }
-                                record_roam_scan_beacon(
-                                    out,
-                                    &mut count,
-                                    ch,
-                                    ssid,
-                                    &ctrl,
-                                    &mpdu_buf[..len],
-                                );
                             }
                         }
                         continue;
@@ -2988,19 +2989,21 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                     .load(core::sync::atomic::Ordering::Acquire)
                 {
                     if let Some(isr_queue) = isr_rx {
-                        let mpdu_buf = tx.sta.tx_buf_mut();
                         for _ in 0..N.saturating_sub(1) {
-                            let Some((mut ctrl, len)) = isr_queue.pop(mpdu_buf) else {
+                            let popped = isr_queue.pop_with(|mut ctrl, mpdu| {
+                                self.diag.rx_popped_total =
+                                    self.diag.rx_popped_total.saturating_add(1);
+                                if ctrl.channel == 0 {
+                                    ctrl.channel = ch;
+                                }
+                                if ctrl.noise_floor == 0 {
+                                    ctrl.noise_floor = -95;
+                                }
+                                record_roam_scan_beacon(out, count, ch, ssid, &ctrl, mpdu);
+                            });
+                            if popped.is_none() {
                                 break;
-                            };
-                            self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-                            if ctrl.channel == 0 {
-                                ctrl.channel = ch;
                             }
-                            if ctrl.noise_floor == 0 {
-                                ctrl.noise_floor = -95;
-                            }
-                            record_roam_scan_beacon(out, count, ch, ssid, &ctrl, &mpdu_buf[..len]);
                         }
                     }
                     continue;

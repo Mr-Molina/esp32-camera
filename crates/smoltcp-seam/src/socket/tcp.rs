@@ -1289,23 +1289,28 @@ impl<'a> Socket<'a> {
     }
 
     fn skip_sacked_seq(&self, mut seq: TcpSeqNumber, limit: TcpSeqNumber) -> TcpSeqNumber {
-        for _ in 0..REMOTE_SACK_SLOTS {
-            let mut advanced = false;
-            for (s, e) in self.remote_sack_ranges.into_iter().flatten() {
-                if s <= seq && seq < e {
-                    seq = if e < limit { e } else { limit };
-                    advanced = true;
-                }
-            }
-            if !advanced || seq >= limit {
+        for slot in self.remote_sack_ranges {
+            let Some((s, e)) = slot else {
                 break;
+            };
+            if s > seq {
+                break;
+            }
+            if seq < e {
+                seq = if e < limit { e } else { limit };
+                if seq >= limit {
+                    break;
+                }
             }
         }
         seq
     }
 
     fn has_remote_sack_above(&self, seq: TcpSeqNumber) -> bool {
-        for (s, e) in self.remote_sack_ranges.into_iter().flatten() {
+        for slot in self.remote_sack_ranges {
+            let Some((s, e)) = slot else {
+                break;
+            };
             if s > seq && e > seq {
                 return true;
             }
@@ -1352,13 +1357,15 @@ impl<'a> Socket<'a> {
     }
 
     fn next_sack_start_after(&self, seq: TcpSeqNumber) -> Option<TcpSeqNumber> {
-        let mut best: Option<TcpSeqNumber> = None;
-        for (s, _) in self.remote_sack_ranges.into_iter().flatten() {
-            if s > seq && best.is_none_or(|b| s < b) {
-                best = Some(s);
+        for slot in self.remote_sack_ranges {
+            let Some((s, _)) = slot else {
+                break;
+            };
+            if s > seq {
+                return Some(s);
             }
         }
-        best
+        None
     }
 
     /// Return whether the socket is passively listening for incoming connections.
@@ -1728,7 +1735,7 @@ impl<'a> Socket<'a> {
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
-        if self.remote_has_sack {
+        if self.remote_has_sack && !self.assembler.is_empty() {
             net_debug!("sending sACK option with current assembler ranges");
 
             // RFC 2018: The first SACK block (i.e., the one immediately following the kind and
@@ -2368,11 +2375,15 @@ impl<'a> Socket<'a> {
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
             }
-            self.prune_remote_sack_ranges();
-            if self.remote_has_sack {
-                let carried_sack = repr.sack_ranges.iter().any(Option::is_some);
+            if self.remote_sack_ranges[0].is_some()
+                || self.sack_recovery_point.is_some()
+                || self.high_water_seq.is_some()
+            {
+                self.prune_remote_sack_ranges();
+            }
+            if self.remote_has_sack && repr.sack_ranges.iter().any(Option::is_some) {
                 self.record_remote_sack_ranges(repr.sack_ranges);
-                if carried_sack && self.should_early_retransmit(self.local_seq_no) {
+                if self.should_early_retransmit(self.local_seq_no) {
                     self.timer.set_for_fast_retransmit();
                     net_debug!("started SACK early retransmit");
                 }
@@ -2688,9 +2699,11 @@ impl<'a> Socket<'a> {
             self.remote_last_ts = Some(cx.now());
         }
 
-        self.congestion_controller
-            .inner_mut()
-            .pre_transmit(cx.now());
+        if !self.tx_buffer.is_empty() {
+            self.congestion_controller
+                .inner_mut()
+                .pre_transmit(cx.now());
+        }
 
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) {
@@ -10202,6 +10215,145 @@ mod test {
             assert_eq!(s.socket.sack_recovery_point, None);
             assert_eq!(s.socket.high_water_seq, None);
             assert!(!s.socket.sack_recovery_active);
+        }
+
+        #[test]
+        fn bench_tcp_inorder_sack_acks_and_hole_skip() {
+            use std::hint::black_box;
+            use std::time::Instant as StdInstant;
+
+            const ACK_BATCHES: usize = 500;
+            const ACK_BATCH_SEGS: usize = 40;
+            const ACK_ITERS: usize = ACK_BATCHES * ACK_BATCH_SEGS; // 20,000
+            const SACK_QUERY_ITERS: usize = 50_000;
+
+            let (mut tx, _rx, mut now_ms) = make_established_loopback();
+            assert!(tx.socket.remote_has_sack);
+            assert_eq!(tx.socket.remote_mss, MSS);
+
+            let remote_ip = IpRepr::new(
+                REMOTE_ADDR.into(),
+                LOCAL_ADDR.into(),
+                IpProtocol::Tcp,
+                0,
+                64,
+            );
+            let rx_seq = tx.socket.remote_seq_no;
+            let start_seq = tx.socket.local_seq_no;
+            let batch_payload = vec![0x5Au8; ACK_BATCH_SEGS * MSS];
+
+            let mut total_ack_ns: u128 = 0;
+            for _batch in 0..ACK_BATCHES {
+                now_ms += 1;
+                let now = Instant::from_millis(now_ms);
+                tx.cx.set_now(now);
+
+                let batch_base = tx.socket.local_seq_no;
+                assert_eq!(
+                    tx.socket.send_slice(&batch_payload),
+                    Ok(ACK_BATCH_SEGS * MSS)
+                );
+                tx.socket.remote_last_seq = batch_base + ACK_BATCH_SEGS * MSS;
+                let rto = tx.socket.rtte.retransmission_timeout();
+                tx.socket.timer.set_for_retransmit(now, rto);
+
+                let t0 = StdInstant::now();
+                for seg_idx in 1..=ACK_BATCH_SEGS {
+                    let ack_repr = TcpRepr {
+                        src_port: REMOTE_PORT,
+                        dst_port: LOCAL_PORT,
+                        control: TcpControl::None,
+                        seq_number: rx_seq,
+                        ack_number: Some(batch_base + seg_idx * MSS),
+                        window_len: 65535,
+                        window_scale: None,
+                        max_seg_size: None,
+                        sack_permitted: false,
+                        sack_ranges: [None; 3],
+                        timestamp: None,
+                        payload: &[],
+                    };
+                    let reply = tx
+                        .socket
+                        .process(&mut tx.cx, &remote_ip, black_box(&ack_repr));
+                    debug_assert!(reply.is_none());
+                    black_box(reply);
+                }
+                total_ack_ns += t0.elapsed().as_nanos();
+
+                assert_eq!(tx.socket.local_seq_no, batch_base + ACK_BATCH_SEGS * MSS);
+                assert!(tx.socket.tx_buffer.is_empty());
+            }
+            assert_eq!(tx.socket.local_seq_no, start_seq + ACK_ITERS * MSS);
+
+            // Populate an 8-block sorted non-overlapping SACK scoreboard:
+            // holes at even MSS multiples 0..=14; SACK blocks at odd MSS multiples 1..=15.
+            tx.socket.clear_sack_state();
+            let base = tx.socket.local_seq_no;
+            let limit = base + 17 * MSS;
+            for k in (0..REMOTE_SACK_SLOTS).rev() {
+                let s = base + (2 * k + 1) * MSS;
+                let e = base + (2 * k + 2) * MSS;
+                tx.socket.insert_sack_range(s, e);
+            }
+            tx.socket.sort_remote_sack_ranges();
+            assert!(tx.socket.remote_sack_ranges.iter().all(Option::is_some));
+
+            // Verify exact results across all holes, SACK starts, SACK midpoints, limit clamps, and tail.
+            for k in 0..REMOTE_SACK_SLOTS {
+                let hole = base + (2 * k) * MSS;
+                let sack_start = base + (2 * k + 1) * MSS;
+                let sack_mid = sack_start + MSS / 2;
+                let sack_end = base + (2 * k + 2) * MSS;
+                let next_sack = if k + 1 < REMOTE_SACK_SLOTS {
+                    Some(base + (2 * (k + 1) + 1) * MSS)
+                } else {
+                    None
+                };
+
+                assert_eq!(tx.socket.skip_sacked_seq(hole, limit), hole);
+                assert_eq!(tx.socket.next_sack_start_after(hole), Some(sack_start));
+
+                assert_eq!(tx.socket.skip_sacked_seq(sack_start, limit), sack_end);
+                assert_eq!(tx.socket.skip_sacked_seq(sack_mid, limit), sack_end);
+                assert_eq!(
+                    tx.socket.skip_sacked_seq(sack_mid, sack_start + 900),
+                    sack_start + 900
+                );
+                assert_eq!(tx.socket.next_sack_start_after(sack_start), next_sack);
+                assert_eq!(tx.socket.next_sack_start_after(sack_mid), next_sack);
+            }
+            let after_all = base + 16 * MSS;
+            assert_eq!(tx.socket.skip_sacked_seq(after_all, limit), after_all);
+            assert_eq!(tx.socket.next_sack_start_after(after_all), None);
+
+            let mut probes = [(TcpSeqNumber(0), TcpSeqNumber(0), None); 17];
+            for (idx, entry) in probes.iter_mut().enumerate() {
+                let seq = base + idx * MSS;
+                let expected_skip = tx.socket.skip_sacked_seq(seq, limit);
+                let expected_next = tx.socket.next_sack_start_after(seq);
+                *entry = (seq, expected_skip, expected_next);
+            }
+
+            let mut checksum: i64 = 0;
+            let t1 = StdInstant::now();
+            for i in 0..SACK_QUERY_ITERS {
+                let (seq, expected_skip, expected_next) = probes[i % probes.len()];
+                let skipped = tx.socket.skip_sacked_seq(black_box(seq), black_box(limit));
+                let next = tx.socket.next_sack_start_after(black_box(seq));
+                debug_assert_eq!(skipped, expected_skip);
+                debug_assert_eq!(next, expected_next);
+                checksum = checksum
+                    .wrapping_add(i64::from(skipped.0))
+                    .wrapping_add(i64::from(next.map_or(0, |n| n.0)));
+            }
+            let sack_elapsed = t1.elapsed();
+            black_box(checksum);
+
+            let ack_ns_per_ack = total_ack_ns as f64 / ACK_ITERS as f64;
+            let sack_ns_per_call = sack_elapsed.as_nanos() as f64 / SACK_QUERY_ITERS as f64;
+            println!("METRIC tcp_inorder_ack_ns_per_ack={ack_ns_per_ack:.3}");
+            println!("METRIC tcp_sack_hole_scan_ns_per_call={sack_ns_per_call:.3}");
         }
     }
 }

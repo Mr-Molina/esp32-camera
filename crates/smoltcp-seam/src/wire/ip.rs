@@ -760,45 +760,87 @@ impl Repr {
 }
 
 pub mod checksum {
-    use byteorder::{ByteOrder, NetworkEndian};
-
     use super::*;
 
+    #[inline]
     const fn propagate_carries(word: u32) -> u16 {
         let sum = (word >> 16) + (word & 0xffff);
         ((sum >> 16) as u16) + (sum as u16)
     }
 
+    #[inline]
+    const fn fold_u64(sum: u64) -> u16 {
+        let folded = (sum & 0xffff_ffff) + (sum >> 32);
+        let sum32 = (folded as u32) + ((folded >> 32) as u32);
+        propagate_carries(sum32)
+    }
+
     /// Compute an RFC 1071 compliant checksum (without the final complement).
     pub fn data(mut data: &[u8]) -> u16 {
-        let mut accum = 0;
-
-        // For each 32-byte chunk...
-        const CHUNK_SIZE: usize = 32;
-        while data.len() >= CHUNK_SIZE {
-            let mut d = &data[..CHUNK_SIZE];
-            // ... take by 2 bytes and sum them.
-            while d.len() >= 2 {
-                accum += NetworkEndian::read_u16(d) as u32;
-                d = &d[2..];
-            }
-
-            data = &data[CHUNK_SIZE..];
+        if data.is_empty() {
+            return 0;
         }
 
-        // Sum the rest that does not fit the last 32-byte chunk,
-        // taking by 2 bytes.
-        while data.len() >= 2 {
-            accum += NetworkEndian::read_u16(data) as u32;
+        let mut accum: u64 = 0;
+        let odd_prefix = (data.as_ptr() as usize) & 1 != 0;
+        if odd_prefix {
+            accum = u64::from(u16::from_ne_bytes([0, data[0]]));
+            data = &data[1..];
+        }
+
+        if (data.as_ptr() as usize) & 2 != 0 && data.len() >= 2 {
+            accum += u64::from(u16::from_ne_bytes([data[0], data[1]]));
             data = &data[2..];
         }
 
-        // Add the last remaining odd byte, if any.
-        if let Some(&value) = data.first() {
-            accum += (value as u32) << 8;
+        let mut acc0: u64 = 0;
+        let mut acc1: u64 = 0;
+        let (chunks32, rem32) = data.as_chunks::<32>();
+        for chunk in chunks32 {
+            let w0 = u64::from(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            let w1 = u64::from(u32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+            let w2 = u64::from(u32::from_ne_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11],
+            ]));
+            let w3 = u64::from(u32::from_ne_bytes([
+                chunk[12], chunk[13], chunk[14], chunk[15],
+            ]));
+            let w4 = u64::from(u32::from_ne_bytes([
+                chunk[16], chunk[17], chunk[18], chunk[19],
+            ]));
+            let w5 = u64::from(u32::from_ne_bytes([
+                chunk[20], chunk[21], chunk[22], chunk[23],
+            ]));
+            let w6 = u64::from(u32::from_ne_bytes([
+                chunk[24], chunk[25], chunk[26], chunk[27],
+            ]));
+            let w7 = u64::from(u32::from_ne_bytes([
+                chunk[28], chunk[29], chunk[30], chunk[31],
+            ]));
+            acc0 += (w0 + w1) + (w2 + w3);
+            acc1 += (w4 + w5) + (w6 + w7);
+        }
+        accum += acc0 + acc1;
+
+        let (chunks4, mut rem) = rem32.as_chunks::<4>();
+        for &chunk in chunks4 {
+            accum += u64::from(u32::from_ne_bytes(chunk));
         }
 
-        propagate_carries(accum)
+        if rem.len() >= 2 {
+            accum += u64::from(u16::from_ne_bytes([rem[0], rem[1]]));
+            rem = &rem[2..];
+        }
+        if let Some(&byte) = rem.first() {
+            accum += u64::from(u16::from_ne_bytes([byte, 0]));
+        }
+
+        let folded = fold_u64(accum);
+        if odd_prefix {
+            u16::from_le_bytes(folded.to_ne_bytes())
+        } else {
+            u16::from_be_bytes(folded.to_ne_bytes())
+        }
     }
 
     /// Combine several RFC 1071 compliant checksums.
@@ -811,21 +853,17 @@ pub mod checksum {
     }
 
     #[cfg(feature = "proto-ipv4")]
+    #[inline]
     pub fn pseudo_header_v4(
         src_addr: &Ipv4Address,
         dst_addr: &Ipv4Address,
         next_header: Protocol,
         length: u32,
     ) -> u16 {
-        let mut proto_len = [0u8; 4];
-        proto_len[1] = next_header.into();
-        NetworkEndian::write_u16(&mut proto_len[2..4], length as u16);
-
-        combine(&[
-            data(&src_addr.octets()),
-            data(&dst_addr.octets()),
-            data(&proto_len[..]),
-        ])
+        let src = u64::from(u32::from_be_bytes(src_addr.octets()));
+        let dst = u64::from(u32::from_be_bytes(dst_addr.octets()));
+        let proto_len = u64::from((u32::from(u8::from(next_header)) << 16) | (length & 0xffff));
+        fold_u64(src + dst + proto_len)
     }
 
     #[cfg(feature = "proto-ipv6")]
@@ -835,9 +873,8 @@ pub mod checksum {
         next_header: Protocol,
         length: u32,
     ) -> u16 {
-        let mut proto_len = [0u8; 4];
-        proto_len[1] = next_header.into();
-        NetworkEndian::write_u16(&mut proto_len[2..4], length as u16);
+        let len_be = (length as u16).to_be_bytes();
+        let proto_len = [0u8, next_header.into(), len_be[0], len_be[1]];
 
         combine(&[
             data(&src_addr.octets()),
@@ -1154,5 +1191,218 @@ pub(crate) mod test {
         let packet = Packet::new_unchecked(&packet_bytes[..]);
         let ip_repr_result = IpRepr::parse(&packet, &ChecksumCapabilities::default());
         assert!(ip_repr_result.is_err());
+    }
+}
+
+#[cfg(all(test, feature = "proto-ipv4"))]
+mod checksum_baseline_bench {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant as StdInstant;
+
+    #[repr(align(8))]
+    struct AlignedBuf([u8; 1508]);
+
+    fn reference_rfc1071_data(bytes: &[u8]) -> u16 {
+        let mut accum: u32 = 0;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            accum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            i += 2;
+        }
+        if i < bytes.len() {
+            accum += u32::from(bytes[i]) << 8;
+        }
+        while (accum >> 16) != 0 {
+            accum = (accum & 0xffff) + (accum >> 16);
+        }
+        accum as u16
+    }
+
+    fn reference_pseudo_header_v4(
+        src_addr: &Ipv4Address,
+        dst_addr: &Ipv4Address,
+        next_header: Protocol,
+        length: u32,
+    ) -> u16 {
+        let s = src_addr.octets();
+        let d = dst_addr.octets();
+        let len_be = (length as u16).to_be_bytes();
+        let buf = [
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            d[0],
+            d[1],
+            d[2],
+            d[3],
+            0,
+            u8::from(next_header),
+            len_be[0],
+            len_be[1],
+        ];
+        reference_rfc1071_data(&buf)
+    }
+
+    #[test]
+    fn bench_checksum_1460b_and_oracle() {
+        const MAX_LEN: usize = 1500;
+        const SEG_LEN: usize = 1460;
+        const DATA_ITERS: usize = 20_000;
+        const PSEUDO_ITERS: usize = 200_000;
+
+        let mut prng_buf = AlignedBuf([0u8; 1508]);
+        let mut state: u32 = 0x1357_9bdf;
+        for byte in &mut prng_buf.0 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        let ff_buf = AlignedBuf([0xff; 1508]);
+        let zero_buf = AlignedBuf([0x00; 1508]);
+
+        // Assert bit-exact equality with reference RFC 1071 oracle for all lengths 0..=1500
+        // across all 4 byte alignments (offset 0..=3 in an 8-byte aligned buffer).
+        for offset in 0..4usize {
+            for len in 0..=MAX_LEN {
+                let slice = &prng_buf.0[offset..offset + len];
+                let expected = reference_rfc1071_data(slice);
+                let actual = checksum::data(slice);
+                assert_eq!(
+                    actual, expected,
+                    "checksum::data mismatch (prng) at offset={offset} len={len}"
+                );
+            }
+            for &len in &[0usize, 1, 2, 3, 4, 7, 31, 32, 33, 63, 64, 1459, 1460, 1500] {
+                let ff_slice = &ff_buf.0[offset..offset + len];
+                assert_eq!(
+                    checksum::data(ff_slice),
+                    reference_rfc1071_data(ff_slice),
+                    "checksum::data mismatch (0xff) at offset={offset} len={len}"
+                );
+                let zero_slice = &zero_buf.0[offset..offset + len];
+                assert_eq!(
+                    checksum::data(zero_slice),
+                    reference_rfc1071_data(zero_slice),
+                    "checksum::data mismatch (0x00) at offset={offset} len={len}"
+                );
+            }
+        }
+
+        // Assert bit-exact equality of checksum::pseudo_header_v4 across diverse inputs.
+        let test_ips = [
+            Ipv4Address::new(0, 0, 0, 0),
+            Ipv4Address::new(255, 255, 255, 255),
+            Ipv4Address::new(192, 168, 1, 1),
+            Ipv4Address::new(192, 168, 1, 100),
+            Ipv4Address::new(10, 0, 0, 1),
+            Ipv4Address::new(172, 16, 254, 253),
+            Ipv4Address::new(127, 0, 0, 1),
+            Ipv4Address::new(254, 253, 252, 251),
+        ];
+        let test_protos = [
+            Protocol::HopByHop,
+            Protocol::Icmp,
+            Protocol::Tcp,
+            Protocol::Udp,
+            Protocol::Unknown(0xff),
+        ];
+        let test_lens: [u32; 10] = [0, 1, 20, 40, 536, 1460, 1480, 1500, 65535, 65536];
+
+        for src in &test_ips {
+            for dst in &test_ips {
+                for &proto in &test_protos {
+                    for &length in &test_lens {
+                        let expected = reference_pseudo_header_v4(src, dst, proto, length);
+                        let actual = checksum::pseudo_header_v4(src, dst, proto, length);
+                        assert_eq!(
+                            actual, expected,
+                            "pseudo_header_v4 mismatch src={src} dst={dst} proto={proto} len={length}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Time 20,000 x checksum::data on 1,460 B buffers across alignments 0..=3.
+        let mut data_acc: u32 = 0;
+        let t0 = StdInstant::now();
+        for i in 0..DATA_ITERS {
+            let offset = i & 3;
+            let slice = black_box(&prng_buf.0[offset..offset + SEG_LEN]);
+            data_acc = data_acc.wrapping_add(u32::from(checksum::data(slice)));
+        }
+        let data_elapsed = t0.elapsed();
+        black_box(data_acc);
+
+        // Time 200,000 x checksum::pseudo_header_v4.
+        let pseudo_cases: [(Ipv4Address, Ipv4Address, Protocol, u32); 8] = [
+            (
+                Ipv4Address::new(192, 168, 1, 1),
+                Ipv4Address::new(192, 168, 1, 2),
+                Protocol::Tcp,
+                1480,
+            ),
+            (
+                Ipv4Address::new(10, 0, 0, 1),
+                Ipv4Address::new(10, 0, 0, 254),
+                Protocol::Udp,
+                512,
+            ),
+            (
+                Ipv4Address::new(172, 16, 0, 10),
+                Ipv4Address::new(172, 16, 255, 254),
+                Protocol::Tcp,
+                20,
+            ),
+            (
+                Ipv4Address::new(255, 255, 255, 255),
+                Ipv4Address::new(255, 255, 255, 255),
+                Protocol::Tcp,
+                1500,
+            ),
+            (
+                Ipv4Address::new(0, 0, 0, 0),
+                Ipv4Address::new(127, 0, 0, 1),
+                Protocol::Icmp,
+                64,
+            ),
+            (
+                Ipv4Address::new(192, 168, 4, 1),
+                Ipv4Address::new(192, 168, 4, 2),
+                Protocol::Tcp,
+                1460,
+            ),
+            (
+                Ipv4Address::new(198, 51, 100, 7),
+                Ipv4Address::new(203, 0, 113, 99),
+                Protocol::Udp,
+                1280,
+            ),
+            (
+                Ipv4Address::new(254, 253, 252, 251),
+                Ipv4Address::new(1, 2, 3, 4),
+                Protocol::Tcp,
+                65535,
+            ),
+        ];
+        let mut pseudo_acc: u32 = 0;
+        let t1 = StdInstant::now();
+        for i in 0..PSEUDO_ITERS {
+            let (src, dst, proto, len) = &pseudo_cases[i & 7];
+            pseudo_acc = pseudo_acc.wrapping_add(u32::from(checksum::pseudo_header_v4(
+                black_box(src),
+                black_box(dst),
+                black_box(*proto),
+                black_box(*len),
+            )));
+        }
+        let pseudo_elapsed = t1.elapsed();
+        black_box(pseudo_acc);
+
+        let checksum_ns_per_seg = data_elapsed.as_nanos() as f64 / DATA_ITERS as f64;
+        let pseudo_ns_per_call = pseudo_elapsed.as_nanos() as f64 / PSEUDO_ITERS as f64;
+        println!("METRIC checksum_1460b_ns_per_seg={checksum_ns_per_seg:.3}");
+        println!("METRIC pseudo_hdr_v4_ns_per_call={pseudo_ns_per_call:.3}");
     }
 }

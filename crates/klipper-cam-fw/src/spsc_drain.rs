@@ -125,6 +125,12 @@ impl SpscFrameAssembler {
         self.in_frame
     }
 
+    /// Returns `true` when a completed frame awaits `ready_idx` unpin.
+    #[must_use]
+    pub const fn has_pending_commit(&self) -> bool {
+        self.pending_commit_len.is_some()
+    }
+
     /// Returns the count of completed deferred frames overwritten because
     /// `ready_idx` remained pinned while newer Core 1 chunks arrived.
     #[must_use]
@@ -192,28 +198,32 @@ impl SpscFrameAssembler {
             chunk.len() <= JPEG_SPSC_CHUNK_BYTES,
             SpscDrainError::ChunkTooLarge,
         )?;
-        let slot_cap = triple_fb.write_slot_mut().len();
-        ensure(slot_cap > 0, SpscDrainError::EmptyWriteSlot)?;
-        ensure(
-            self.write_len <= slot_cap,
-            SpscDrainError::WriteLengthOutOfBounds,
-        )?;
         if !triple_fb.can_write_slot() {
             self.in_frame = false;
             self.write_len = 0;
             return Ok(false);
         }
         let dst = triple_fb.write_slot_mut();
+        let slot_cap = dst.len();
+        ensure(slot_cap > 0, SpscDrainError::EmptyWriteSlot)?;
+        ensure(
+            self.write_len <= slot_cap,
+            SpscDrainError::WriteLengthOutOfBounds,
+        )?;
         let Some(end) = self.write_len.checked_add(chunk.len()) else {
             self.in_frame = false;
             self.write_len = 0;
             return Ok(false);
         };
-        if end > dst.len() {
+        if end > slot_cap {
             self.in_frame = false;
             self.write_len = 0;
             return Ok(false);
         }
+        ensure(
+            end >= self.write_len,
+            SpscDrainError::WriteLengthOutOfBounds,
+        )?;
         dst[self.write_len..end].copy_from_slice(chunk);
         self.write_len = end;
         ensure(
@@ -310,6 +320,7 @@ mod tests {
         assert!(fb.can_write_slot());
 
         let mut asm = SpscFrameAssembler::new();
+        assert!(!asm.has_pending_commit());
         let mut committed = 0usize;
         assert!(asm
             .prepare_pass(&mut fb, 10, 31, |t, n| {
@@ -328,6 +339,7 @@ mod tests {
             .expect("sof"),
             ChunkIngestOutcome::Accumulated
         );
+        assert!(!asm.has_pending_commit());
         assert_eq!(
             asm.ingest_chunk(&mut fb, &c2, SPSC_FLAG_EOF, |t, n| {
                 let _ = t.commit_write_slot(n);
@@ -336,6 +348,7 @@ mod tests {
             .expect("eof"),
             ChunkIngestOutcome::DeferredCommit(1536)
         );
+        assert!(asm.has_pending_commit());
         assert_eq!(committed, 0);
 
         fb.unpin_slot(pin);
@@ -345,6 +358,7 @@ mod tests {
                 committed += 1;
             })
             .expect("commit after unpin"));
+        assert!(!asm.has_pending_commit());
         assert_eq!(committed, 1);
         assert_eq!(fb.latest_snapshot_frame().len(), 1536);
     }

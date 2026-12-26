@@ -1,9 +1,10 @@
 # Wi-Fi Stack Throughput and Stability Baseline (`2026-12-25`)
 
-> **Status**: Certified Waves 1–6 live-silicon baseline (`9bcb6cc`, building directly on `a8bd961`) + **Wave 7 new stack baseline (`2026-12-25`, post-`9bcb6cc`; host/Miri/Xtensa verified, pending live-silicon soak on `172.22.1.55`)**.
+> **Status**: Certified Waves 1–6 live-silicon baseline (`9bcb6cc`, building directly on `a8bd961`) + Wave 7 stack baseline (`130fcc5`) + **Wave 8 new stack baseline (`2026-12-26`, post-`130fcc5`; host/Miri/Xtensa verified, pending live-silicon soak on `172.22.1.55`)**.
 > **Hardware Target**: `ESP32-WROVER-DEV` (`172.22.1.55`, MAC `d4:d4:da:5a:e7:3c`, USB `/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`, passive serial `TIOCMGET=0x0000`, `DTR=0, RTS=0`, `HUPCL` off).
 > **Waves 1–6 Live Firmware Binary (`9bcb6cc`)**: `app_sha256` `01475efe0f9b37472439cfed9d9ff0307211228d1d54462e471f7aeee04b4fc9` (`--features provisioning-ap`, `ota_0` @ `0x20000`), image size `1,194,496 / 1,769,472 B` (`67.51%`), `free_dram = 81,920 B`, `free_psram = 1,283,064 B` (`+36.8 KiB` net free PSRAM vs. `a8bd961`).
-> **Wave 7 Release Firmware Build (Not Yet Flashed)**: `--features provisioning-ap --release --locked`, image size `1,197,104 / 1,769,472 B` (`67.65%`, `+2,528 B` vs. `9bcb6cc`), static RAM `.data + .bss = 262,136 B` (`-8 B` net, `-576 B` `.bss`; `text = 1,185,493 B`, `data = 11,496 B`, `bss = 250,640 B`), bootloader `27,504 / 28,672 B`.
+> **Wave 7 Release Firmware Build (`130fcc5`)**: `--features provisioning-ap --release --locked`, image size `1,197,104 / 1,769,472 B` (`67.65%`, `+2,528 B` vs. `9bcb6cc`), static RAM `.data + .bss = 262,136 B` (`-8 B` net, `-576 B` `.bss`; `text = 1,185,493 B`, `data = 11,496 B`, `bss = 250,640 B`), bootloader `27,504 / 28,672 B`.
+> **Wave 8 Release Firmware Build (Not Yet Flashed)**: `--features provisioning-ap --release --locked`, image size `1,216,128 / 1,769,472 B` (`68.73%`, `553,344 B` headroom, SHA-256 `cd958e84906ecada177a417bd0a1421106883b88ef07e9bb0a64e1aa070b84ba`), static RAM `.data + .bss = 262,144 B` (`-56 B` `.data`; `text = 1,204,585 B`, `data = 11,440 B`, `bss = 250,704 B`), bootloader `27,504 / 28,672 B`.
 
 ---
 
@@ -199,9 +200,106 @@ cargo bench --target x86_64-unknown-linux-gnu -p esp32-cam-wifi-mac --bench fram
 
 ---
 
-## 6. Next-Session Handoff Notes
+## 6. Wave 8 Deterministic Stack Optimization Baseline (`2026-12-26`, Post-`130fcc5`)
 
-1. **Live Silicon Certification (`172.22.1.55`)**: On explicit user approval, flash Wave 7 over physical serial (`/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`, passive `DTR=0, RTS=0`, `HUPCL` off) and run the solo, loaded, 3-socket saturation (`25 KB` and `59 KB`), 25-cycle reconnect, and `300 s` loaded soak suites to record live silicon numbers against Section 2 and Section 3.
-2. **Sibling Parity (`esp32-wifi-mac-rs`)**: Backport the Waves 1–6 and Wave 7 `crates/esp32-cam-wifi-mac/src/{controller,dma_ring,irq,smoltcp_phy,sta_fsm,tx_adapt}.rs` and `tests/wifi_baseline_perf.rs` commits to sibling repository `esp32-wifi-mac-rs`.
-3. **CI Watch**: Verify GitHub `Rust CI` and `Pre-Commit` pass on the Wave 7 baseline commit on `master`.
-4. **Local Unstaged File**: Keep `.claude/settings.json` unstaged unless the user decides to restore the two flash/OTA deny rules.
+Wave 8 targets twelve hot-path crypto, ISR/DMA alignment, A-MPDU/WMM queue, TCP/IP checksum/ring/SACK/egress, and Port 80/81 firmware pipeline bottlenecks on top of `130fcc5`. All Wave 8 measurements below come from reproducible release-mode host benchmarks (`GLB-046` best-of-5 unpreempted gate, `0` regressions, `20` proven improvements), `247/247` Miri UB checks, and Xtensa firmware builds; live RF silicon certification on `172.22.1.55` remains pending explicit flash approval.
+
+### 6.1 Scope of Wave 8 Changes (`18` Modified + `1` New Test File)
+
+- **`esp32-cam-wpa2`**:
+  - `crates/esp32-cam-wpa2/src/crypto/aes.rs` & `hash.rs`: Replaced nested-loop `gf256_mul_bs` with straight-line Boyar-Peralta `GF(2^4)^2` constant-time bitsliced `[u32; 8]` S-box and InvS-box (zero LUTs, zero `unsafe`, exhaustive 256-value FIPS-197 unit test), kept state in 8 bitplanes across all rounds, pre-bitsliced `Aes128Key` (`176 B`, `0 B` growth) and `Aes256Key` (`240 B`), added `zeroize_u16s`, and exposed `encrypt_block_raw` / `encrypt_2_blocks_raw`.
+  - `crates/esp32-cam-wpa2/src/crypto/ccm.rs`: Pipelined 2-lane fused CTR + CBC-MAC via `encrypt_2_blocks_raw` (`(A_i, X_{i-1} ^ P_i)` on encrypt; `(A_{i+1}, X_{i-1} ^ P_i)` and final `(A_0, X_N)` on decrypt), replaced byte-wise XOR with `u32::from_ne_bytes`/`to_ne_bytes`, and moved working-buffer scrubbing to end-of-frame RAII `CcmWork::drop`.
+  - `crates/esp32-cam-wpa2/tests/wpa2_baseline_perf.rs` (new): Deterministic AES-128 key expand/block and 1514B CCMP encrypt/decrypt (pre-expanded and raw key) benchmark and edge-length/tamper regression suite.
+- **`esp32-cam-wifi-mac`**:
+  - `crates/esp32-cam-wifi-mac/src/irq.rs` & `controller.rs`: Reordered `RawRxSlot` to `{ ctrl, mpdu, len }` (`offset_of!(RawRxSlot, mpdu) % 4 == 0` at offset 20, `size_of == 1624 B`, `0 B` extra DRAM, unlocking 32-bit word copy in `copy_bytes_iram`), added unwind-safe zero-copy `IsrRawRxQueue::pop_with` wired into `poll_inner` and all three ISR scan loops, and guarded `notify_sniffer_and_vendor_ie` behind `promiscuous_enabled || vendor_ie_cb.is_some()`.
+  - `crates/esp32-cam-wifi-mac/src/ampdu_tx.rs` & `smoltcp_phy.rs`: Added `TxBaSession::occupied_mask: u64` (O(1) `pending_count()`, direct slot loop for `WIN <= 8`, sparse bitmask loop for `WIN > 8`, exhaustive `init_in_place` field guard) and O(WIN) `copy_frame_from_seq` direct retry copy; replaced `WmmTxQueue` scans with division-free O(1) per-AC rings (`wmm_wrap_add`) and cached `tids`, and encoded drained WMM slots directly into `tx_slot`.
+  - `crates/esp32-cam-wifi-mac/tests/wifi_baseline_perf.rs`: Extended with `bench_isr_raw_rx_queue_and_poll`, `bench_tx_ba_session_win8_and_win64`, and `bench_wmm_queued_1460b_drain`.
+- **`smoltcp-seam`**:
+  - `crates/smoltcp-seam/src/wire/ip.rs`: Rewrote `checksum::data` in 100% safe Rust with alignment peel, `as_chunks::<32>()` 8× `u32::from_ne_bytes` dual `u64` accumulators, and inlined `pseudo_header_v4` (verified bit-exact against 0..=1500B × 4-alignment oracle).
+  - `crates/smoltcp-seam/src/storage/ring_buffer.rs` & `assembler.rs`: Replaced `% capacity` divisions with `wrap_add`, eliminated double-index calculation in `enqueue_many_with`, short-circuited empty second passes, and changed `Assembler::iter_data` to `map_while`.
+  - `crates/smoltcp-seam/src/socket/tcp.rs`: Skipped `prune_remote_sack_ranges` / `record_remote_sack_ranges` on empty non-SACK ACKs, replaced `O(N^2)` SACK hole scans with single-pass early-exit loops, guarded SACK option emission with `!self.assembler.is_empty()`, and guarded `pre_transmit` with `!self.tx_buffer.is_empty()`.
+  - `crates/smoltcp-seam/src/iface/interface/mod.rs`: Added `dispatch_single_socket_burst` for single-active-socket bursts (`active_count == 1 && !exhausted`) while preserving strict round-robin fairness when `active_count >= 2`.
+- **`klipper-cam-fw`**:
+  - `crates/klipper-cam-fw/src/http.rs`, `lib.rs`, `main.rs`: Added O(1) delimiter-checked `extract_http_status_code` and single-parse Port 80/81 HTTP dispatch (`handle_request_with_flash`), coalesced Port 81 frame-boundary refills before `poll_net_burst`, hoisted Port 80 `poll_net_burst`, moved PSRAM `FW_STATS` reads to `sync_wifi_fw_stats` (100 ms + disconnect edge + unconditional `GET /status`), and deleted dead `cached_wifi_rssi`.
+  - `crates/klipper-cam-fw/src/spsc_drain.rs` & `main.rs`: Added `SpscFrameAssembler::has_pending_commit()` idle short-circuit in `drain_core1_spsc_to_triple` and reduced `write_slot_mut()` to one lookup per chunk (`19 / 9 = 2.11 >= 2.0` `ensure` density, `#![forbid(unsafe_code)]`, `google_rust_audit.py --strict` `0` errors / `0` warnings).
+  - `crates/klipper-cam-fw/tests/wifi_pipeline_perf.rs`: Extended with `bench_http_p80_dispatch_parse_overhead` and `bench_spsc_idle_poll_and_60kb_assembly`.
+
+### 6.2 Deterministic Before (`130fcc5`) vs. After (Wave 8) Benchmark Baseline
+
+#### `esp32-cam-wpa2` (`wpa2_baseline_perf` & `frame_bench`)
+
+| Metric | Baseline (`130fcc5`) | Wave 8 New Baseline | Delta | Status |
+|---|---:|---:|---:|---|
+| `aes128_key_expand_ns` | `1,338.06 ns` | **`299.35 ns`** | **`-77.6%` (`4.47x`)** | Improved |
+| `aes128_encrypt_block_ns` | `1,357.37 ns` | **`317.20 ns`** | **`-76.6%` (`4.28x`)** | Improved |
+| `ccmp_1514b_enc_with_key_ns` | `259,786.13 ns` | **`31,936.85 ns`** | **`-87.7%` (`8.13x`)** | Improved |
+| `ccmp_1514b_dec_with_key_ns` | `258,002.92 ns` | **`32,655.13 ns`** | **`-87.3%` (`7.90x`)** | Improved |
+| `ccmp_1514b_enc_raw_ns` | `261,866.49 ns` | **`32,598.12 ns`** | **`-87.6%` (`8.03x`)** | Improved |
+| `ccmp_1514b_dec_raw_ns` | `262,660.79 ns` | **`33,062.81 ns`** | **`-87.4%` (`7.94x`)** | Improved |
+| `frame_bench` `eth_to_80211_data_ccmp_1514B` | `259,609 ns` | **`33,417 ns`** | **`-87.1%` (`7.77x`)** | Improved |
+| `frame_bench` `rx_80211_data_to_eth_ccmp_1514B` | `254,093 ns` | **`33,072 ns`** | **`-87.0%` (`7.68x`)** | Improved |
+| `frame_bench` `eth_to_80211_data_open_1514B` | `18 ns` | `18 ns` | `0.0%` | Zero regression |
+
+#### `esp32-cam-wifi-mac` (`wifi_baseline_perf`)
+
+| Metric | Baseline (`130fcc5`) | Wave 8 New Baseline | Delta | Status |
+|---|---:|---:|---:|---|
+| `isr_rx_push_pop_1460b_ns_per_frame` | `56.12 ns` | **`47.74 ns`** | **`-14.9%` (`1.18x`)** | Improved |
+| `offset_of!(RawRxSlot, mpdu) % 4` (`1,624 B`) | `2` (misaligned) | **`0` (4B aligned)** | Unlocks 32-bit IRAM copy | Improved |
+| `tx_ba_win64_ns_per_cycle` | `713.73 ns` | **`337.30 ns`** | **`-52.7%` (`2.12x`)** | Improved |
+| `wmm_poll_ns_per_frame` | `5,052.04 ns` | **`4,739.07 ns`** | **`-6.2%` (`1.07x`)** | Improved |
+| `wmm_queued_1460b_ns_per_frame` | `5,080.67 ns` | **`4,739.77 ns`** | **`-6.7%` (`1.07x`)** | Improved |
+| `rx_empty_peek_ns_per_iter` (untouched control) | `7.07 ns` | `7.07 ns` | `0.0%` | Zero regression |
+| All Wave 7 MAC / reconnect / 16 `tx_adapt` controls | Exact match | Exact match | `0%` | Zero regression |
+
+#### `smoltcp-seam` (No-Log CPU Timings)
+
+| Metric | Baseline (`130fcc5`) | Wave 8 New Baseline | Delta | Status |
+|---|---:|---:|---:|---|
+| `nolog_checksum_1460b_ns_per_seg` | `200.61 ns` | **`65.32 ns`** | **`-67.4%` (`3.07x`)** | Improved |
+| `nolog_pseudo_hdr_v4_ns_per_call` | `5.165 ns` | **`2.587 ns`** | **`-49.9%` (`2.00x`)** | Improved |
+| `nolog_ring_buf_24k_ns_per_cycle` | `33.76 ns` | **`20.87 ns`** | **`-38.2%` (`1.62x`)** | Improved |
+| `nolog_ring_buf_16k_ns_per_cycle` | `33.94 ns` | **`21.41 ns`** | **`-36.9%` (`1.59x`)** | Improved |
+| `nolog_tcp_inorder_ack_ns_per_ack` | `42.55 ns` | **`24.40 ns`** | **`-42.7%` (`1.74x`)** | Improved |
+| `nolog_tcp_sack_hole_scan_ns_per_call` | `37.38 ns` | **`9.25 ns`** | **`-75.3%` (`4.04x`)** | Improved |
+| `nolog_iface_single_burst_socket_checks` | `110` | **`10`** | **`-90.9%` (`11.0x`)** | Improved |
+| `nolog_iface_single_burst_ns_per_burst` | `3,920.19 ns` | **`2,499.71 ns`** | **`-36.2%` (`1.57x`)** | Improved |
+| `nolog_iface_egress_ns_per_poll` | `8,336 ns` | **`5,490 ns`** | **`-34.1%` (`1.52x`)** | Improved |
+| `nolog_iface_dual_burst_fairness_pct` / `egress_fairness` | `100%` / `99%` | `100%` / `99%` | `0%` | Zero regression |
+
+#### `klipper-cam-fw` (`wifi_pipeline_perf` & Xtensa Footprint)
+
+| Metric | Baseline (`130fcc5`) | Wave 8 New Baseline | Delta | Status |
+|---|---:|---:|---:|---|
+| Port 80 HTTP dispatch (`3x` parse vs `1x` parse) | `2,077.68 ns` | **`1,001.51 ns`** | **`-51.8%` (`2.07x`)** | Improved |
+| `spsc_idle_poll_ns` | `2.56 ns` | **`2.45 ns`** | **`-4.3%`** | Improved |
+| `spsc_60kb_asm_ns_per_frame` | `1,826.26 ns` | **`1,800.93 ns`** | **`-1.4%`** | Improved |
+| All Wave 7 SPSC / ADDBA / roam EWMA metrics | Exact match | Exact match | `0%` | Zero regression |
+| Xtensa `fw.bin` (`<= 1,769,472 B`) | `1,197,104 B` (`67.65%`) | `1,216,128 B` (`68.73%`) | `+19,024 B` (`+1.08%`) | Within budget (`553 KiB` free) |
+| Xtensa static RAM (`.data + .bss`) | `262,136 B` | `262,144 B` | `+8 B` (`-56 B` `.data`) | Identical to `9bcb6cc` |
+| Pure-Rust bootloader (`<= 28,672 B`) | `27,504 B` | `27,504 B` | `0 B` | Within budget |
+
+### 6.3 Wave 8 Benchmark Reproduction Commands
+
+```bash
+cargo test --release --target x86_64-unknown-linux-gnu -p esp32-cam-wpa2 --test wpa2_baseline_perf --locked -- --nocapture --test-threads=1
+cargo test --release --target x86_64-unknown-linux-gnu -p esp32-cam-wifi-mac --test wifi_baseline_perf --locked -- --nocapture --test-threads=1
+cargo bench --target x86_64-unknown-linux-gnu -p esp32-cam-wifi-mac --bench frame_bench --locked
+cargo test --release --manifest-path crates/smoltcp-seam/Cargo.toml --target x86_64-unknown-linux-gnu --no-default-features --features "std medium-ethernet medium-ip proto-ipv4 proto-ipv6 proto-dhcpv4 socket-tcp socket-udp socket-dhcpv4 socket-raw socket-icmp multicast auto-icmp-echo-reply" --lib -- checksum_baseline_bench ring_baseline_bench wifi_baseline_bench egress_baseline_bench --nocapture --test-threads=1
+cargo test --release --target x86_64-unknown-linux-gnu -p klipper-cam-fw --test wifi_pipeline_perf --locked -- --nocapture --test-threads=1
+```
+
+### 6.4 Wave 8 Verification Gates, Challenger Audit, and Power-of-Ten Status
+
+- **Host & Xtensa Gates (all exit code `0`, `0` compiler warnings)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu --locked -- -D warnings`, `cargo test --workspace --target x86_64-unknown-linux-gnu --locked` (`1,828/1,828` pass), `crates/smoltcp-seam` (`19/19` targeted pass; `663` pass with exact `9` prior local-RTO fails, `0` new), `cargo deny check`, `cargo xtask verify-pure-rust --allow-phase1`, `google_rust_audit.py --strict` (`0` errors / `0` warnings on `spsc_drain.rs`, `aes.rs`, `ccm.rs`, `hash.rs`), Xtensa `clippy` & `--features provisioning-ap --release --locked` build (`1,216,128 B`), `cargo xtask build-bootloader` (`27,504 B`), and `cargo xtask verify-invariants` (`8/8 PASS`).
+- **Miri Undefined-Behavior Gate (`247 / 247 PASS`, `0` UB, `0` leaks)**: `esp32-cam-wpa2` (`25/25`), `esp32-cam-wifi-mac` (`46/46`), `smoltcp-seam` (`39/39` non-bench), and `klipper-cam-fw` (`137/137`).
+- **Independent Challenger Audit**: Returned `0` HIGH, `1` MEDIUM, `5` LOW, **PASS** across all core subsystems. Every finding (`sync_wifi_fw_stats` on disconnect edge & `GET /status`, dead `cached_wifi_rssi` removal, `extract_http_status_code` delimiter check, `<= 80`-char comments, `encrypt_*_raw` doc note, and `TxBaSession::init_in_place` exhaustive field guard) was repaired and re-verified.
+- **Power-of-Ten (`C-1..C-18`)**: `crates/klipper-cam-fw/src/spsc_drain.rs` passes `C-1..C-14` (`#![forbid(unsafe_code)]`, max `<= 60` LOC/fn, `19 / 9 = 2.11 >= 2.0` `ensure` density, `0` new deviations); prior `S-6` items remain confined to legacy modules.
+
+---
+
+## 7. Next-Session Handoff Notes
+
+1. **Live Silicon Certification (`172.22.1.55`)**: On explicit user approval, flash Wave 8 over physical serial (`/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`, passive `DTR=0, RTS=0`, `HUPCL` off) and run the solo, loaded, 3-socket saturation (`25 KB` and `59 KB`), 25-cycle reconnect, and `300 s` loaded soak suites to record live silicon numbers against Section 2 and Section 3.
+2. **CI Watch**: Verify GitHub `Rust CI` and `Pre-Commit` pass on the Wave 8 baseline commit on `master` and on synced sibling `esp32-wifi-mac-rs` `main`.
+3. **Local Unstaged File**: Keep `.claude/settings.json` unstaged unless the user decides to restore the two flash/OTA deny rules.

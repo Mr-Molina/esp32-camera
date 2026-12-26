@@ -1065,6 +1065,28 @@ impl<'a> HttpResponseView<'a> {
     }
 }
 
+/// Extracts the 3-digit HTTP/1.x status code in O(1) without scanning headers.
+#[must_use]
+pub fn extract_http_status_code(resp: &[u8]) -> Option<u16> {
+    if resp.len() < 12 || !resp.starts_with(b"HTTP/1.") || resp[8] != b' ' {
+        return None;
+    }
+    if resp[7] != b'1' && resp[7] != b'0' {
+        return None;
+    }
+    if resp
+        .get(12)
+        .is_some_and(|&b| b != b' ' && b != b'\r' && b != b'\n')
+    {
+        return None;
+    }
+    let (d0, d1, d2) = (resp[9], resp[10], resp[11]);
+    if !(b'1'..=b'5').contains(&d0) || !d1.is_ascii_digit() || !d2.is_ascii_digit() {
+        return None;
+    }
+    Some(u16::from(d0 - b'0') * 100 + u16::from(d1 - b'0') * 10 + u16::from(d2 - b'0'))
+}
+
 /// Telemetry snapshot used to populate `GET /status` on Port 80.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TelemetrySnapshot<'a> {
@@ -9699,5 +9721,32 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
             0
         );
         assert_eq!(applier2.quality_calls, 1);
+    }
+
+    #[test]
+    fn test_extract_http_status_code() {
+        assert_eq!(
+            extract_http_status_code(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            Some(200)
+        );
+        assert_eq!(
+            extract_http_status_code(b"HTTP/1.0 404 Not Found\r\n\r\n"),
+            Some(404)
+        );
+        assert_eq!(extract_http_status_code(b"HTTP/1.1 503"), Some(503));
+        assert_eq!(
+            extract_http_status_code(b"HTTP/1.1 307 Temporary Redirect\r\n\r\n"),
+            Some(307)
+        );
+        assert_eq!(extract_http_status_code(b"HTTP/1.1 100"), Some(100));
+        assert_eq!(extract_http_status_code(b"HTTP/1.1 20"), None);
+        assert_eq!(extract_http_status_code(b"HTTP/2.0 200 OK"), None);
+        assert_eq!(extract_http_status_code(b"HTTP/1.9 200 OK"), None);
+        assert_eq!(extract_http_status_code(b"HTTP/1.1X200 OK"), None);
+        assert_eq!(extract_http_status_code(b"HTTP/1.1 000 OK"), None);
+        assert_eq!(extract_http_status_code(b"HTTP/1.1 600 OK"), None);
+        assert_eq!(extract_http_status_code(b"HTTP/1.1 2000 OK\r\n\r\n"), None);
+        assert_eq!(extract_http_status_code(b"HTTP/1.1 200XYZ"), None);
+        assert_eq!(extract_http_status_code(b"HTTP/1.1 2a0 OK"), None);
     }
 }

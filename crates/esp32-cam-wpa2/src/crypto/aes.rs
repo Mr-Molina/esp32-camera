@@ -2,7 +2,7 @@
 //!
 //! Compliant with FIPS-197, RFC 3602, RFC 4493, RFC 3394, and NIST SP 800-38D.
 
-use super::hash::{ct_eq, zeroize_bytes, zeroize_u32s};
+use super::hash::{ct_eq, zeroize_bytes, zeroize_u16s, zeroize_u32s};
 
 /// Error type for AES operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,104 +10,290 @@ pub struct AesError;
 
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
-const fn const_gmul2(x: u8) -> u8 {
-    (x << 1) ^ (0u8.wrapping_sub(x >> 7) & 0x1b)
+#[inline(always)]
+const fn delta_swap(x: u32, shift: u32, mask: u32) -> u32 {
+    let t = ((x >> shift) ^ x) & mask;
+    x ^ t ^ (t << shift)
 }
 
-#[inline]
-fn bitslice_16(bytes: &[u8; 16]) -> [u16; 8] {
-    let mut bp = [0u16; 8];
-    for (i, &byte) in bytes.iter().enumerate() {
-        for (bit, plane) in bp.iter_mut().enumerate() {
-            *plane |= u16::from((byte >> bit) & 1) << i;
-        }
-    }
-    bp
+#[inline(always)]
+fn delta_swap_pair(a: &mut u32, b: &mut u32, shift: u32, mask: u32) {
+    let t = ((*a >> shift) ^ *b) & mask;
+    *b ^= t;
+    *a ^= t << shift;
 }
 
-#[inline]
+/// Bitslices four little-endian byte words into 8 `u16` bitplanes.
+#[inline(always)]
+fn bitslice_u32x4(w0: u32, w1: u32, w2: u32, w3: u32) -> [u16; 8] {
+    let mut q0 = delta_swap(delta_swap(w0, 14, 0x0000_CCCC), 7, 0x00AA_00AA);
+    let mut q1 = delta_swap(delta_swap(w1, 14, 0x0000_CCCC), 7, 0x00AA_00AA);
+    let mut q2 = delta_swap(delta_swap(w2, 14, 0x0000_CCCC), 7, 0x00AA_00AA);
+    let mut q3 = delta_swap(delta_swap(w3, 14, 0x0000_CCCC), 7, 0x00AA_00AA);
+    delta_swap_pair(&mut q0, &mut q2, 8, 0x00FF_00FF);
+    delta_swap_pair(&mut q1, &mut q3, 8, 0x00FF_00FF);
+    delta_swap_pair(&mut q0, &mut q1, 4, 0x0F0F_0F0F);
+    delta_swap_pair(&mut q2, &mut q3, 4, 0x0F0F_0F0F);
+    [
+        q0 as u16,
+        q2 as u16,
+        (q0 >> 16) as u16,
+        (q2 >> 16) as u16,
+        q1 as u16,
+        q3 as u16,
+        (q1 >> 16) as u16,
+        (q3 >> 16) as u16,
+    ]
+}
+
+#[inline(always)]
+fn bitslice_16(b: &[u8; 16]) -> [u16; 8] {
+    bitslice_u32x4(
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+    )
+}
+
+#[inline(always)]
 fn unbitslice_16(bp: &[u16; 8], out: &mut [u8; 16]) {
-    for (i, slot) in out.iter_mut().enumerate() {
-        let mut v = 0u8;
-        for (bit, &plane) in bp.iter().enumerate() {
-            v |= (((plane >> i) & 1) as u8) << bit;
-        }
-        *slot = v;
-    }
+    let mut q0 = u32::from(bp[0]) | (u32::from(bp[2]) << 16);
+    let mut q1 = u32::from(bp[4]) | (u32::from(bp[6]) << 16);
+    let mut q2 = u32::from(bp[1]) | (u32::from(bp[3]) << 16);
+    let mut q3 = u32::from(bp[5]) | (u32::from(bp[7]) << 16);
+    delta_swap_pair(&mut q0, &mut q1, 4, 0x0F0F_0F0F);
+    delta_swap_pair(&mut q2, &mut q3, 4, 0x0F0F_0F0F);
+    delta_swap_pair(&mut q0, &mut q2, 8, 0x00FF_00FF);
+    delta_swap_pair(&mut q1, &mut q3, 8, 0x00FF_00FF);
+    q0 = delta_swap(delta_swap(q0, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
+    q1 = delta_swap(delta_swap(q1, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
+    q2 = delta_swap(delta_swap(q2, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
+    q3 = delta_swap(delta_swap(q3, 7, 0x00AA_00AA), 14, 0x0000_CCCC);
+    out[0..4].copy_from_slice(&q0.to_le_bytes());
+    out[4..8].copy_from_slice(&q1.to_le_bytes());
+    out[8..12].copy_from_slice(&q2.to_le_bytes());
+    out[12..16].copy_from_slice(&q3.to_le_bytes());
 }
 
-#[inline]
-fn gf256_sq_bs(a: [u16; 8]) -> [u16; 8] {
+#[inline(always)]
+fn bitslice_16_to_u32(b: &[u8; 16]) -> [u32; 8] {
+    let p = bitslice_16(b);
     [
-        a[0] ^ a[4] ^ a[6],
-        a[4] ^ a[6] ^ a[7],
-        a[1] ^ a[5],
-        a[4] ^ a[5] ^ a[6] ^ a[7],
-        a[2] ^ a[4] ^ a[7],
-        a[5] ^ a[6],
-        a[3] ^ a[5],
-        a[6] ^ a[7],
+        u32::from(p[0]),
+        u32::from(p[1]),
+        u32::from(p[2]),
+        u32::from(p[3]),
+        u32::from(p[4]),
+        u32::from(p[5]),
+        u32::from(p[6]),
+        u32::from(p[7]),
     ]
 }
 
-#[inline]
-fn gf256_mul_bs(a: [u16; 8], b: [u16; 8]) -> [u16; 8] {
-    let mut p = [0u16; 8];
-    let mut cur = a;
-    for bi in b {
-        for k in 0..8 {
-            p[k] ^= cur[k] & bi;
-        }
-        let hi = cur[7];
-        cur = [
-            hi,
-            cur[0] ^ hi,
-            cur[1],
-            cur[2] ^ hi,
-            cur[3] ^ hi,
-            cur[4],
-            cur[5],
-            cur[6],
-        ];
-    }
-    p
-}
-
-#[inline]
-fn gf256_inv_bs(x: [u16; 8]) -> [u16; 8] {
-    let x2 = gf256_sq_bs(x);
-    let x3 = gf256_mul_bs(x2, x);
-    let x6 = gf256_sq_bs(x3);
-    let x12 = gf256_sq_bs(x6);
-    let x14 = gf256_mul_bs(x12, x2);
-    let x15 = gf256_mul_bs(x12, x3);
-    let x30 = gf256_sq_bs(x15);
-    let x60 = gf256_sq_bs(x30);
-    let x120 = gf256_sq_bs(x60);
-    let x240 = gf256_sq_bs(x120);
-    gf256_mul_bs(x240, x14)
-}
-
-#[inline]
-fn aes_affine_bs(b: [u16; 8]) -> [u16; 8] {
+#[inline(always)]
+fn bitslice_2x(b0: &[u8; 16], b1: &[u8; 16]) -> [u32; 8] {
+    let p0 = bitslice_16(b0);
+    let p1 = bitslice_16(b1);
     [
-        b[0] ^ b[4] ^ b[5] ^ b[6] ^ b[7] ^ 0xFFFF,
-        b[1] ^ b[5] ^ b[6] ^ b[7] ^ b[0] ^ 0xFFFF,
-        b[2] ^ b[6] ^ b[7] ^ b[0] ^ b[1],
-        b[3] ^ b[7] ^ b[0] ^ b[1] ^ b[2],
-        b[4] ^ b[0] ^ b[1] ^ b[2] ^ b[3],
-        b[5] ^ b[1] ^ b[2] ^ b[3] ^ b[4] ^ 0xFFFF,
-        b[6] ^ b[2] ^ b[3] ^ b[4] ^ b[5] ^ 0xFFFF,
-        b[7] ^ b[3] ^ b[4] ^ b[5] ^ b[6],
+        u32::from(p0[0]) | (u32::from(p1[0]) << 16),
+        u32::from(p0[1]) | (u32::from(p1[1]) << 16),
+        u32::from(p0[2]) | (u32::from(p1[2]) << 16),
+        u32::from(p0[3]) | (u32::from(p1[3]) << 16),
+        u32::from(p0[4]) | (u32::from(p1[4]) << 16),
+        u32::from(p0[5]) | (u32::from(p1[5]) << 16),
+        u32::from(p0[6]) | (u32::from(p1[6]) << 16),
+        u32::from(p0[7]) | (u32::from(p1[7]) << 16),
     ]
 }
 
-#[inline]
-fn aes_inv_affine_bs(y: [u16; 8]) -> [u16; 8] {
+#[inline(always)]
+fn unbitslice_16_from_u32(state: &[u32; 8], out: &mut [u8; 16]) {
+    let bp = [
+        state[0] as u16,
+        state[1] as u16,
+        state[2] as u16,
+        state[3] as u16,
+        state[4] as u16,
+        state[5] as u16,
+        state[6] as u16,
+        state[7] as u16,
+    ];
+    unbitslice_16(&bp, out);
+}
+
+#[inline(always)]
+fn unbitslice_2x(state: &[u32; 8], out0: &mut [u8; 16], out1: &mut [u8; 16]) {
+    unbitslice_16_from_u32(state, out0);
+    let bp1 = [
+        (state[0] >> 16) as u16,
+        (state[1] >> 16) as u16,
+        (state[2] >> 16) as u16,
+        (state[3] >> 16) as u16,
+        (state[4] >> 16) as u16,
+        (state[5] >> 16) as u16,
+        (state[6] >> 16) as u16,
+        (state[7] >> 16) as u16,
+    ];
+    unbitslice_16(&bp1, out1);
+}
+
+/// Boyar-Peralta top linear transformation (`q[0]` = LSB `x7`, `q[7]` = MSB).
+#[inline(always)]
+fn bp_top_linear(q: [u32; 8]) -> [u32; 22] {
+    let [x7, x6, x5, x4, x3, x2, x1, x0] = q;
+    let y14 = x3 ^ x5;
+    let y13 = x0 ^ x6;
+    let y9 = x0 ^ x3;
+    let y8 = x0 ^ x5;
+    let t0 = x1 ^ x2;
+    let y1 = t0 ^ x7;
+    let y4 = y1 ^ x3;
+    let y12 = y13 ^ y14;
+    let y2 = y1 ^ x0;
+    let y5 = y1 ^ x6;
+    let y3 = y5 ^ y8;
+    let t1 = x4 ^ y12;
+    let y15 = t1 ^ x5;
+    let y20 = t1 ^ x1;
+    let y6 = y15 ^ x7;
+    let y10 = y15 ^ t0;
+    let y11 = y20 ^ y9;
+    let y7 = x7 ^ y11;
+    let y17 = y10 ^ y11;
+    let y19 = y10 ^ y8;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let y18 = x0 ^ y16;
     [
-        y[2] ^ y[5] ^ y[7] ^ 0xFFFF,
+        x7, y1, y2, y3, y4, y5, y6, y7, y8, y9, y10, y11, y12, y13, y14, y15, y16, y17, y18, y19,
+        y20, y21,
+    ]
+}
+
+/// Boyar-Peralta `GF(2^4)` inverter core.
+#[inline(always)]
+fn bp_gf16_inv(t21: u32, t22: u32, t23: u32, t24: u32) -> [u32; 9] {
+    let t25 = t21 ^ t22;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t28 = t25 & t27;
+    let t29 = t28 ^ t22;
+    let t30 = t23 ^ t24;
+    let t31 = t22 ^ t26;
+    let t32 = t31 & t30;
+    let t33 = t32 ^ t24;
+    let t34 = t23 ^ t33;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t37 = t36 ^ t34;
+    let t38 = t27 ^ t36;
+    let t39 = t29 & t38;
+    let t40 = t25 ^ t39;
+    let t41 = t40 ^ t37;
+    let t42 = t29 ^ t33;
+    let t43 = t29 ^ t40;
+    let t44 = t33 ^ t37;
+    let t45 = t42 ^ t41;
+    [t29, t33, t37, t40, t41, t42, t43, t44, t45]
+}
+
+/// Boyar-Peralta middle non-linear `GF(2^4)^2` inversion layer.
+#[inline(always)]
+fn bp_mid_nonlinear(y: [u32; 22]) -> [u32; 18] {
+    let t2 = y[12] & y[15];
+    let t3 = y[3] & y[6];
+    let t4 = t3 ^ t2;
+    let t5 = y[4] & y[0];
+    let t6 = t5 ^ t2;
+    let t7 = y[13] & y[16];
+    let t8 = y[5] & y[1];
+    let t9 = t8 ^ t7;
+    let t10 = y[2] & y[7];
+    let t11 = t10 ^ t7;
+    let t12 = y[9] & y[11];
+    let t13 = y[14] & y[17];
+    let t14 = t13 ^ t12;
+    let t15 = y[8] & y[10];
+    let t16 = t15 ^ t12;
+    let t17 = t4 ^ y[20];
+    let t18 = t6 ^ t16;
+    let t19 = t9 ^ t14;
+    let t20 = t11 ^ t16;
+    let [t29, t33, t37, t40, t41, t42, t43, t44, t45] =
+        bp_gf16_inv(t17 ^ t14, t18 ^ y[19], t19 ^ y[21], t20 ^ y[18]);
+    [
+        t44 & y[15],
+        t37 & y[6],
+        t33 & y[0],
+        t43 & y[16],
+        t40 & y[1],
+        t29 & y[7],
+        t42 & y[11],
+        t45 & y[17],
+        t41 & y[10],
+        t44 & y[12],
+        t37 & y[3],
+        t33 & y[4],
+        t43 & y[13],
+        t40 & y[5],
+        t29 & y[2],
+        t42 & y[9],
+        t45 & y[14],
+        t41 & y[8],
+    ]
+}
+
+/// Boyar-Peralta bottom linear and affine layer
+/// (`out[0]` = LSB, `out[7]` = MSB).
+#[inline(always)]
+fn bp_bot_linear(z: [u32; 18]) -> [u32; 8] {
+    let t46 = z[15] ^ z[16];
+    let t47 = z[10] ^ z[11];
+    let t48 = z[5] ^ z[13];
+    let t49 = z[9] ^ z[10];
+    let t50 = z[2] ^ z[12];
+    let t51 = z[2] ^ z[5];
+    let t52 = z[7] ^ z[8];
+    let t53 = z[0] ^ z[3];
+    let t54 = z[6] ^ z[7];
+    let t55 = z[16] ^ z[17];
+    let t56 = z[12] ^ t48;
+    let t57 = t50 ^ t53;
+    let t58 = z[4] ^ t46;
+    let t59 = z[3] ^ t54;
+    let t60 = t46 ^ t57;
+    let t61 = z[14] ^ t57;
+    let t62 = t52 ^ t58;
+    let t63 = t49 ^ t58;
+    let t64 = z[4] ^ t59;
+    let t65 = t61 ^ t62;
+    let t66 = z[1] ^ t63;
+    let s0 = t59 ^ t63;
+    let s6 = !(t56 ^ t62);
+    let s7 = !(t48 ^ t60);
+    let t67 = t64 ^ t65;
+    let s3 = t53 ^ t66;
+    let s4 = t51 ^ t66;
+    let s5 = t47 ^ t65;
+    let s1 = !(t64 ^ s3);
+    let s2 = !(t55 ^ t67);
+    [s7, s6, s5, s4, s3, s2, s1, s0]
+}
+
+/// Constant-time straight-line Boyar-Peralta bitsliced AES S-box (32 bytes).
+#[inline(always)]
+fn sbox_2x(q: [u32; 8]) -> [u32; 8] {
+    bp_bot_linear(bp_mid_nonlinear(bp_top_linear(q)))
+}
+
+/// Constant-time bitsliced AES inverse affine transform over 32 bytes.
+#[inline(always)]
+fn inv_affine_2x(y: [u32; 8]) -> [u32; 8] {
+    [
+        !(y[2] ^ y[5] ^ y[7]),
         y[3] ^ y[6] ^ y[0],
-        y[4] ^ y[7] ^ y[1] ^ 0xFFFF,
+        !(y[4] ^ y[7] ^ y[1]),
         y[5] ^ y[0] ^ y[2],
         y[6] ^ y[1] ^ y[3],
         y[7] ^ y[2] ^ y[4],
@@ -116,67 +302,181 @@ fn aes_inv_affine_bs(y: [u16; 8]) -> [u16; 8] {
     ]
 }
 
-/// Constant-time bitsliced AES SubBytes across all 16 state bytes.
-#[inline]
-fn sub_bytes_ct(s: &mut [u8; 16]) {
-    let bp = bitslice_16(s);
-    let inv = gf256_inv_bs(bp);
-    let out = aes_affine_bs(inv);
-    unbitslice_16(&out, s);
+/// Constant-time bitsliced AES InvS-box via `InvAff(SBox(InvAff(x)))`.
+#[inline(always)]
+fn inv_sbox_2x(q: [u32; 8]) -> [u32; 8] {
+    inv_affine_2x(sbox_2x(inv_affine_2x(q)))
 }
 
-/// Constant-time bitsliced AES InvSubBytes across all 16 state bytes.
-#[inline]
-fn inv_sub_bytes_ct(s: &mut [u8; 16]) {
-    let bp = bitslice_16(s);
-    let aff = aes_inv_affine_bs(bp);
-    let out = gf256_inv_bs(aff);
-    unbitslice_16(&out, s);
+#[inline(always)]
+const fn shift_rows_2x(p: u32) -> u32 {
+    (p & 0x1111_1111)
+        | ((p & 0x2220_2220) >> 4)
+        | ((p & 0x0002_0002) << 12)
+        | ((p & 0x4400_4400) >> 8)
+        | ((p & 0x0044_0044) << 8)
+        | ((p & 0x0888_0888) << 4)
+        | ((p & 0x8000_8000) >> 12)
 }
 
-#[inline]
-fn add_round_key(s: &mut [u8; 16], rk: &[u32]) {
-    for c in 0..4 {
-        let kw = rk[c].to_be_bytes();
-        s[4 * c] ^= kw[0];
-        s[4 * c + 1] ^= kw[1];
-        s[4 * c + 2] ^= kw[2];
-        s[4 * c + 3] ^= kw[3];
+#[inline(always)]
+const fn inv_shift_rows_2x(p: u32) -> u32 {
+    (p & 0x1111_1111)
+        | ((p & 0x2000_2000) >> 12)
+        | ((p & 0x0222_0222) << 4)
+        | ((p & 0x4400_4400) >> 8)
+        | ((p & 0x0044_0044) << 8)
+        | ((p & 0x8880_8880) >> 4)
+        | ((p & 0x0008_0008) << 12)
+}
+
+#[inline(always)]
+const fn rot1_col_2x(p: u32) -> u32 {
+    ((p & 0xEEEE_EEEE) >> 1) | ((p & 0x1111_1111) << 3)
+}
+
+#[inline(always)]
+const fn rot2_col_2x(p: u32) -> u32 {
+    ((p & 0xCCCC_CCCC) >> 2) | ((p & 0x3333_3333) << 2)
+}
+
+#[inline(always)]
+const fn xtime_2x(d: [u32; 8]) -> [u32; 8] {
+    let hi = d[7];
+    [hi, d[0] ^ hi, d[1], d[2] ^ hi, d[3] ^ hi, d[4], d[5], d[6]]
+}
+
+#[inline(always)]
+fn mix_columns_2x(a: [u32; 8]) -> [u32; 8] {
+    let r1 = [
+        rot1_col_2x(a[0]),
+        rot1_col_2x(a[1]),
+        rot1_col_2x(a[2]),
+        rot1_col_2x(a[3]),
+        rot1_col_2x(a[4]),
+        rot1_col_2x(a[5]),
+        rot1_col_2x(a[6]),
+        rot1_col_2x(a[7]),
+    ];
+    let d = [
+        a[0] ^ r1[0],
+        a[1] ^ r1[1],
+        a[2] ^ r1[2],
+        a[3] ^ r1[3],
+        a[4] ^ r1[4],
+        a[5] ^ r1[5],
+        a[6] ^ r1[6],
+        a[7] ^ r1[7],
+    ];
+    let x2 = xtime_2x(d);
+    [
+        r1[0] ^ rot2_col_2x(d[0]) ^ x2[0],
+        r1[1] ^ rot2_col_2x(d[1]) ^ x2[1],
+        r1[2] ^ rot2_col_2x(d[2]) ^ x2[2],
+        r1[3] ^ rot2_col_2x(d[3]) ^ x2[3],
+        r1[4] ^ rot2_col_2x(d[4]) ^ x2[4],
+        r1[5] ^ rot2_col_2x(d[5]) ^ x2[5],
+        r1[6] ^ rot2_col_2x(d[6]) ^ x2[6],
+        r1[7] ^ rot2_col_2x(d[7]) ^ x2[7],
+    ]
+}
+
+#[inline(always)]
+fn inv_mix_columns_2x(a: [u32; 8]) -> [u32; 8] {
+    let e = [
+        a[0] ^ rot2_col_2x(a[0]),
+        a[1] ^ rot2_col_2x(a[1]),
+        a[2] ^ rot2_col_2x(a[2]),
+        a[3] ^ rot2_col_2x(a[3]),
+        a[4] ^ rot2_col_2x(a[4]),
+        a[5] ^ rot2_col_2x(a[5]),
+        a[6] ^ rot2_col_2x(a[6]),
+        a[7] ^ rot2_col_2x(a[7]),
+    ];
+    let e4 = xtime_2x(xtime_2x(e));
+    mix_columns_2x([
+        a[0] ^ e4[0],
+        a[1] ^ e4[1],
+        a[2] ^ e4[2],
+        a[3] ^ e4[3],
+        a[4] ^ e4[4],
+        a[5] ^ e4[5],
+        a[6] ^ e4[6],
+        a[7] ^ e4[7],
+    ])
+}
+
+#[inline(always)]
+fn add_round_key_2x(state: &mut [u32; 8], rk: &[u16; 8]) {
+    for (plane, &k) in state.iter_mut().zip(rk.iter()) {
+        let r = u32::from(k);
+        *plane ^= r | (r << 16);
     }
 }
 
-fn gmul2(x: u8) -> u8 {
-    const_gmul2(x)
-}
-
-fn gmul(b: u8, x: u8) -> u8 {
-    let g2 = gmul2(x);
-    let g4 = gmul2(g2);
-    let g8 = gmul2(g4);
-    match b {
-        2 => g2,
-        3 => g2 ^ x,
-        9 => g8 ^ x,
-        11 => g8 ^ g2 ^ x,
-        13 => g8 ^ g4 ^ x,
-        14 => g8 ^ g4 ^ g2,
-        _ => 0,
+#[inline(always)]
+fn encrypt_rounds_2x<const NR_PLUS_1: usize>(
+    round_keys_bs: &[[u16; 8]; NR_PLUS_1],
+    state: &mut [u32; 8],
+) {
+    add_round_key_2x(state, &round_keys_bs[0]);
+    for rk in &round_keys_bs[1..NR_PLUS_1 - 1] {
+        *state = sbox_2x(*state);
+        for plane in state.iter_mut() {
+            *plane = shift_rows_2x(*plane);
+        }
+        *state = mix_columns_2x(*state);
+        add_round_key_2x(state, rk);
     }
+    *state = sbox_2x(*state);
+    for plane in state.iter_mut() {
+        *plane = shift_rows_2x(*plane);
+    }
+    add_round_key_2x(state, &round_keys_bs[NR_PLUS_1 - 1]);
 }
 
-/// AES-256 expanded key schedule (14 rounds).
+#[inline]
+fn sub_word(word: u32) -> u32 {
+    let w = delta_swap(
+        delta_swap(word.swap_bytes(), 14, 0x0000_CCCC),
+        7,
+        0x00AA_00AA,
+    );
+    let q = [
+        w,
+        w >> 8,
+        w >> 16,
+        w >> 24,
+        w >> 4,
+        w >> 12,
+        w >> 20,
+        w >> 28,
+    ];
+    let s = sbox_2x(q);
+    let packed = (s[0] & 0xF)
+        | ((s[4] & 0xF) << 4)
+        | ((s[1] & 0xF) << 8)
+        | ((s[5] & 0xF) << 12)
+        | ((s[2] & 0xF) << 16)
+        | ((s[6] & 0xF) << 20)
+        | ((s[3] & 0xF) << 24)
+        | ((s[7] & 0xF) << 28);
+    delta_swap(delta_swap(packed, 7, 0x00AA_00AA), 14, 0x0000_CCCC).swap_bytes()
+}
+
+/// AES-256 expanded key schedule (14 rounds, pre-bitsliced).
 pub struct Aes256Key {
-    round_keys: [u32; 60],
+    round_keys_bs: [[u16; 8]; 15],
 }
 
 impl Drop for Aes256Key {
     fn drop(&mut self) {
-        zeroize_u32s(&mut self.round_keys);
+        zeroize_u16s(self.round_keys_bs.as_flattened_mut());
     }
 }
 
 impl Aes256Key {
-    /// Expands a 256-bit key into 15 round keys (60 words).
+    /// Expands a 256-bit key into 15 pre-bitsliced round keys.
     pub fn new(key: &[u8; 32]) -> Self {
         let mut w = [0u32; 60];
         for i in 0..8 {
@@ -192,60 +492,33 @@ impl Aes256Key {
             }
             w[i] = w[i - 8] ^ temp;
         }
-        Self { round_keys: w }
+        let mut round_keys_bs = [[0u16; 8]; 15];
+        for (r, rk_bs) in round_keys_bs.iter_mut().enumerate() {
+            let base = r * 4;
+            *rk_bs = bitslice_u32x4(
+                w[base].swap_bytes(),
+                w[base + 1].swap_bytes(),
+                w[base + 2].swap_bytes(),
+                w[base + 3].swap_bytes(),
+            );
+        }
+        zeroize_u32s(&mut w);
+        Self { round_keys_bs }
     }
 
     /// Encrypts a single 16-byte block using constant-time bitsliced AES.
     pub fn encrypt_block(&self, block: &[u8; 16], out: &mut [u8; 16]) {
-        encrypt_block_rounds(&self.round_keys, 14, block, out);
+        let mut state = bitslice_16_to_u32(block);
+        encrypt_rounds_2x(&self.round_keys_bs, &mut state);
+        unbitslice_16_from_u32(&state, out);
+        zeroize_u32s(&mut state);
     }
 }
 
-#[inline]
-fn sub_word(word: u32) -> u32 {
-    let mut blk = [0u8; 16];
-    blk[0..4].copy_from_slice(&word.to_be_bytes());
-    sub_bytes_ct(&mut blk);
-    let out = u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]);
-    zeroize_bytes(&mut blk);
-    out
-}
-
-fn encrypt_block_rounds(round_keys: &[u32], rounds: usize, block: &[u8; 16], out: &mut [u8; 16]) {
-    let mut s = *block;
-    add_round_key(&mut s, &round_keys[0..4]);
-    for rnd in 1..rounds {
-        sub_bytes_ct(&mut s);
-        s = [
-            s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
-            s[1], s[6], s[11],
-        ];
-        for c in 0..4 {
-            let (a, b, cv, d) = (s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
-            let t = a ^ b ^ cv ^ d;
-            s[4 * c] = a ^ t ^ const_gmul2(a ^ b);
-            s[4 * c + 1] = b ^ t ^ const_gmul2(b ^ cv);
-            s[4 * c + 2] = cv ^ t ^ const_gmul2(cv ^ d);
-            s[4 * c + 3] = d ^ t ^ const_gmul2(d ^ a);
-        }
-        let rk = rnd * 4;
-        add_round_key(&mut s, &round_keys[rk..rk + 4]);
-    }
-    sub_bytes_ct(&mut s);
-    s = [
-        s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12], s[1],
-        s[6], s[11],
-    ];
-    let last_rk = rounds * 4;
-    add_round_key(&mut s, &round_keys[last_rk..last_rk + 4]);
-    *out = s;
-    zeroize_bytes(&mut s);
-}
-
-/// AES-128 expanded key schedule.
+/// AES-128 expanded key schedule (10 rounds, pre-bitsliced, 176 bytes).
 #[derive(Clone)]
 pub struct Aes128Key {
-    round_keys: [u32; 44],
+    round_keys_bs: [[u16; 8]; 11],
 }
 
 #[cfg(debug_assertions)]
@@ -261,73 +534,101 @@ pub fn aes128_key_expansion_count() -> usize {
 
 impl Drop for Aes128Key {
     fn drop(&mut self) {
-        zeroize_u32s(&mut self.round_keys);
+        zeroize_u16s(self.round_keys_bs.as_flattened_mut());
     }
 }
 
 impl Aes128Key {
-    /// Expands a 128-bit key into round keys.
+    /// Expands a 128-bit key into 11 pre-bitsliced round keys.
     pub fn new(key: &[u8; 16]) -> Self {
         #[cfg(debug_assertions)]
         let _ = AES128_KEY_EXPANSIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let mut w = [0u32; 44];
-        for i in 0..4 {
-            w[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+        let mut rk = [
+            u32::from_be_bytes([key[0], key[1], key[2], key[3]]),
+            u32::from_be_bytes([key[4], key[5], key[6], key[7]]),
+            u32::from_be_bytes([key[8], key[9], key[10], key[11]]),
+            u32::from_be_bytes([key[12], key[13], key[14], key[15]]),
+        ];
+        let mut round_keys_bs = [[0u16; 8]; 11];
+        round_keys_bs[0] = bitslice_u32x4(
+            rk[0].swap_bytes(),
+            rk[1].swap_bytes(),
+            rk[2].swap_bytes(),
+            rk[3].swap_bytes(),
+        );
+        for (r, &rc) in RCON.iter().enumerate() {
+            let temp = sub_word(rk[3].rotate_left(8)) ^ (u32::from(rc) << 24);
+            rk[0] ^= temp;
+            rk[1] ^= rk[0];
+            rk[2] ^= rk[1];
+            rk[3] ^= rk[2];
+            round_keys_bs[r + 1] = bitslice_u32x4(
+                rk[0].swap_bytes(),
+                rk[1].swap_bytes(),
+                rk[2].swap_bytes(),
+                rk[3].swap_bytes(),
+            );
         }
-        for i in 4..44 {
-            let mut temp = w[i - 1];
-            if i % 4 == 0 {
-                temp = temp.rotate_left(8);
-                temp = sub_word(temp) ^ (u32::from(RCON[(i / 4) - 1]) << 24);
-            }
-            w[i] = w[i - 4] ^ temp;
-        }
-        Self { round_keys: w }
+        zeroize_u32s(&mut rk);
+        Self { round_keys_bs }
+    }
+
+    /// Encrypts one 16-byte block without per-block volatile stack zeroization.
+    ///
+    /// Callers scrub caller-owned working buffers at the end of the operation;
+    /// internal register/stack spills are not zeroized per block.
+    #[inline]
+    pub(crate) fn encrypt_block_raw(&self, block: &[u8; 16], out: &mut [u8; 16]) {
+        let mut state = bitslice_16_to_u32(block);
+        encrypt_rounds_2x(&self.round_keys_bs, &mut state);
+        unbitslice_16_from_u32(&state, out);
+    }
+
+    /// Encrypts two independent 16-byte blocks in one bitsliced pass without
+    /// per-block volatile stack zeroization.
+    ///
+    /// Callers scrub caller-owned working buffers at the end of the operation;
+    /// internal register/stack spills are not zeroized per block.
+    #[inline]
+    pub(crate) fn encrypt_2_blocks_raw(
+        &self,
+        b0: &[u8; 16],
+        b1: &[u8; 16],
+        out0: &mut [u8; 16],
+        out1: &mut [u8; 16],
+    ) {
+        let mut state = bitslice_2x(b0, b1);
+        encrypt_rounds_2x(&self.round_keys_bs, &mut state);
+        unbitslice_2x(&state, out0, out1);
     }
 
     /// Encrypts a single 16-byte block using constant-time bitsliced AES.
     pub fn encrypt_block(&self, block: &[u8; 16], out: &mut [u8; 16]) {
-        encrypt_block_rounds(&self.round_keys, 10, block, out);
-    }
-
-    /// Encrypts a single 16-byte block in place, zeroizing temporary stack state.
-    pub(crate) fn encrypt_block_in_place(&self, block: &mut [u8; 16]) {
-        let mut in_blk = *block;
-        self.encrypt_block(&in_blk, block);
-        zeroize_bytes(&mut in_blk);
+        let mut state = bitslice_16_to_u32(block);
+        encrypt_rounds_2x(&self.round_keys_bs, &mut state);
+        unbitslice_16_from_u32(&state, out);
+        zeroize_u32s(&mut state);
     }
 
     /// Decrypts a single 16-byte block using constant-time bitsliced AES.
     pub fn decrypt_block(&self, block: &[u8; 16], out: &mut [u8; 16]) {
-        let mut s = *block;
-        let mut new_s = [0u8; 16];
-        add_round_key(&mut s, &self.round_keys[40..44]);
+        let mut state = bitslice_16_to_u32(block);
+        add_round_key_2x(&mut state, &self.round_keys_bs[10]);
         for rnd in (1..10).rev() {
-            s = [
-                s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12],
-                s[9], s[6], s[3],
-            ];
-            inv_sub_bytes_ct(&mut s);
-            let rk = rnd * 4;
-            add_round_key(&mut s, &self.round_keys[rk..rk + 4]);
-            for c in 0..4 {
-                let (a, b, cv, d) = (s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
-                new_s[4 * c] = gmul(14, a) ^ gmul(11, b) ^ gmul(13, cv) ^ gmul(9, d);
-                new_s[4 * c + 1] = gmul(9, a) ^ gmul(14, b) ^ gmul(11, cv) ^ gmul(13, d);
-                new_s[4 * c + 2] = gmul(13, a) ^ gmul(9, b) ^ gmul(14, cv) ^ gmul(11, d);
-                new_s[4 * c + 3] = gmul(11, a) ^ gmul(13, b) ^ gmul(9, cv) ^ gmul(14, d);
+            for plane in &mut state {
+                *plane = inv_shift_rows_2x(*plane);
             }
-            s = new_s;
+            state = inv_sbox_2x(state);
+            add_round_key_2x(&mut state, &self.round_keys_bs[rnd]);
+            state = inv_mix_columns_2x(state);
         }
-        s = [
-            s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12],
-            s[9], s[6], s[3],
-        ];
-        inv_sub_bytes_ct(&mut s);
-        add_round_key(&mut s, &self.round_keys[0..4]);
-        *out = s;
-        zeroize_bytes(&mut s);
-        zeroize_bytes(&mut new_s);
+        for plane in &mut state {
+            *plane = inv_shift_rows_2x(*plane);
+        }
+        state = inv_sbox_2x(state);
+        add_round_key_2x(&mut state, &self.round_keys_bs[0]);
+        unbitslice_16_from_u32(&state, out);
+        zeroize_u32s(&mut state);
     }
 }
 
@@ -813,21 +1114,141 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_aes_bitsliced_sbox_all_256_roundtrip() {
-        for base in (0..256).step_by(16) {
-            let mut blk = [0u8; 16];
-            for (i, slot) in blk.iter_mut().enumerate() {
-                *slot = (base + i) as u8;
+    fn gf256_mul_ref(mut a: u8, mut b: u8) -> u8 {
+        let mut p = 0u8;
+        for _ in 0..8 {
+            if (b & 1) != 0 {
+                p ^= a;
             }
-            let orig = blk;
-            sub_bytes_ct(&mut blk);
-            if base == 0 {
-                assert_eq!(blk[0], 0x63);
-                assert_eq!(blk[1], 0x7c);
+            let hi = (a & 0x80) != 0;
+            a <<= 1;
+            if hi {
+                a ^= 0x1b;
             }
-            inv_sub_bytes_ct(&mut blk);
-            assert_eq!(blk, orig);
+            b >>= 1;
         }
+        p
+    }
+
+    fn fips197_sbox_ref(x: u8) -> u8 {
+        let mut inv = 1u8;
+        let mut base = x;
+        let mut exp = 254u8;
+        while exp > 0 {
+            if (exp & 1) != 0 {
+                inv = gf256_mul_ref(inv, base);
+            }
+            base = gf256_mul_ref(base, base);
+            exp >>= 1;
+        }
+        if x == 0 {
+            inv = 0;
+        }
+        inv ^ inv.rotate_left(1)
+            ^ inv.rotate_left(2)
+            ^ inv.rotate_left(3)
+            ^ inv.rotate_left(4)
+            ^ 0x63
+    }
+
+    #[test]
+    fn test_aes_bitsliced_sbox_all_256_exact_fips197() {
+        assert_eq!(core::mem::size_of::<Aes128Key>(), 176);
+        assert_eq!(fips197_sbox_ref(0x00), 0x63);
+        assert_eq!(fips197_sbox_ref(0x01), 0x7c);
+        assert_eq!(fips197_sbox_ref(0x53), 0xed);
+        assert_eq!(fips197_sbox_ref(0xff), 0x16);
+
+        for base in (0..256).step_by(32) {
+            let mut b0 = [0u8; 16];
+            let mut b1 = [0u8; 16];
+            for i in 0..16 {
+                b0[i] = (base + i) as u8;
+                b1[i] = (base + 16 + i) as u8;
+            }
+            let st = bitslice_2x(&b0, &b1);
+            let sub = sbox_2x(st);
+            let mut s0 = [0u8; 16];
+            let mut s1 = [0u8; 16];
+            unbitslice_2x(&sub, &mut s0, &mut s1);
+            for i in 0..16 {
+                assert_eq!(s0[i], fips197_sbox_ref(b0[i]), "lane0 byte {}", b0[i]);
+                assert_eq!(s1[i], fips197_sbox_ref(b1[i]), "lane1 byte {}", b1[i]);
+            }
+            let inv = inv_sbox_2x(sub);
+            let mut r0 = [0u8; 16];
+            let mut r1 = [0u8; 16];
+            unbitslice_2x(&inv, &mut r0, &mut r1);
+            assert_eq!(r0, b0);
+            assert_eq!(r1, b1);
+        }
+        for base in (0..256).step_by(4) {
+            let w = u32::from_be_bytes([
+                base as u8,
+                (base + 1) as u8,
+                (base + 2) as u8,
+                (base + 3) as u8,
+            ]);
+            let expected = u32::from_be_bytes([
+                fips197_sbox_ref(base as u8),
+                fips197_sbox_ref((base + 1) as u8),
+                fips197_sbox_ref((base + 2) as u8),
+                fips197_sbox_ref((base + 3) as u8),
+            ]);
+            assert_eq!(sub_word(w), expected);
+        }
+    }
+
+    #[test]
+    fn test_aes_2x_matches_single_and_aes256_fips197() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_block = || -> [u8; 16] {
+            let mut blk = [0u8; 16];
+            for slot in &mut blk {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                *slot = (seed >> 33) as u8;
+            }
+            blk
+        };
+        for _ in 0..32 {
+            let key = next_block();
+            let b0 = next_block();
+            let b1 = next_block();
+            let aes = Aes128Key::new(&key);
+            let mut s0 = [0u8; 16];
+            let mut s1 = [0u8; 16];
+            aes.encrypt_block(&b0, &mut s0);
+            aes.encrypt_block(&b1, &mut s1);
+            let mut p0 = [0u8; 16];
+            let mut p1 = [0u8; 16];
+            aes.encrypt_2_blocks_raw(&b0, &b1, &mut p0, &mut p1);
+            assert_eq!(p0, s0);
+            assert_eq!(p1, s1);
+            let mut d0 = [0u8; 16];
+            let mut d1 = [0u8; 16];
+            aes.decrypt_block(&p0, &mut d0);
+            aes.decrypt_block(&p1, &mut d1);
+            assert_eq!(d0, b0);
+            assert_eq!(d1, b1);
+        }
+
+        // FIPS-197 Appendix C.3 AES-256 test vector.
+        let mut key256 = [0u8; 32];
+        for (i, slot) in key256.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        let pt = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let mut ct = [0u8; 16];
+        Aes256Key::new(&key256).encrypt_block(&pt, &mut ct);
+        assert_eq!(
+            ct,
+            [
+                0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49,
+                0x60, 0x89
+            ]
+        );
     }
 }

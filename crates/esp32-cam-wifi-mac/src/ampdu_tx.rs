@@ -179,6 +179,7 @@ pub struct TxBaSession<const WIN: usize = 8> {
     win_start: u16,
     next_seq: u16,
     win_size: u8,
+    occupied_mask: u64,
     slots: [TxBaPendingFrame; WIN],
 }
 
@@ -206,6 +207,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
             win_start: 0,
             next_seq: 0,
             win_size: WIN as u8,
+            occupied_mask: 0,
             slots: [TxBaPendingFrame::empty(); WIN],
         }
     }
@@ -216,6 +218,21 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// `ptr` must be non-null, properly aligned, and point to writable memory for `Self`.
     pub unsafe fn init_in_place(ptr: *mut Self) {
         let () = Self::ASSERT_VALID_WIN;
+        let _ = |s: &Self| {
+            let Self {
+                active: _,
+                pending_addba: _,
+                tid: _,
+                dialog_token: _,
+                win_start: _,
+                next_seq: _,
+                win_size: _,
+                occupied_mask: _,
+                slots: _,
+            } = s;
+        };
+        // JUSTIFICATION: Direct in-place field writes avoid large stack copies
+        // when initializing `TxBaSession` inside `StaMacCore` / `ApMacCore`.
         // SAFETY: Caller guarantees `ptr` is valid for writes of `Self`.
         unsafe {
             core::ptr::addr_of_mut!((*ptr).active).write(false);
@@ -225,6 +242,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
             core::ptr::addr_of_mut!((*ptr).win_start).write(0);
             core::ptr::addr_of_mut!((*ptr).next_seq).write(0);
             core::ptr::addr_of_mut!((*ptr).win_size).write(WIN as u8);
+            core::ptr::addr_of_mut!((*ptr).occupied_mask).write(0u64);
             let slots_ptr = core::ptr::addr_of_mut!((*ptr).slots).cast::<TxBaPendingFrame>();
             let mut i = 0;
             while i < WIN {
@@ -243,8 +261,26 @@ impl<const WIN: usize> TxBaSession<WIN> {
     }
 
     fn clear_slots_in_place(&mut self) {
-        for slot in &mut self.slots {
-            slot.occupied = false;
+        let mut rem = self.occupied_mask;
+        if rem == 0 {
+            return;
+        }
+        self.occupied_mask = 0;
+        if WIN <= 8 {
+            for slot in &mut self.slots {
+                slot.occupied = false;
+            }
+            return;
+        }
+        for _ in 0..WIN {
+            if rem == 0 {
+                break;
+            }
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if let Some(slot) = self.slots.get_mut(idx) {
+                slot.occupied = false;
+            }
         }
     }
 
@@ -363,6 +399,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
             return Err(AmpduTxError::WindowFull);
         }
         slot.occupied = true;
+        self.occupied_mask |= 1u64 << slot_idx;
         slot.seq = seq12;
         slot.len = mpdu.len() as u16;
         slot.data[..mpdu.len()].copy_from_slice(mpdu);
@@ -542,13 +579,17 @@ impl<const WIN: usize> TxBaSession<WIN> {
     #[must_use]
     pub fn pending_bitmap(&self) -> u64 {
         let () = Self::ASSERT_VALID_WIN;
-        if !self.active {
+        if !self.active || self.occupied_mask == 0 {
             return 0;
         }
         let mut bitmap = 0u64;
         for step in 0..u16::from(self.win_size) {
             let seq = (self.win_start.wrapping_add(step)) & 0x0FFF;
-            let frame = &self.slots[(seq as usize) % WIN];
+            let slot_idx = (seq as usize) % WIN;
+            if ((self.occupied_mask >> slot_idx) & 1) == 0 {
+                continue;
+            }
+            let frame = &self.slots[slot_idx];
             if frame.occupied && frame.seq == seq {
                 bitmap |= 1u64 << step;
             }
@@ -582,23 +623,54 @@ impl<const WIN: usize> TxBaSession<WIN> {
             return 0;
         }
         let mut acked = 0usize;
-        for frame in &mut self.slots {
-            if frame.occupied {
-                let diff = (frame.seq.wrapping_sub(start12)) & 0x0FFF;
-                let retired_by_ssn = ssn_in_active_window && diff >= 2048;
-                let acked_by_bitmap = diff < 64 && ((bitmap >> diff) & 1) != 0;
-                if retired_by_ssn || acked_by_bitmap {
-                    frame.occupied = false;
-                    acked += 1;
-                } else if ssn_in_active_window && diff < 64 && frame.len >= 2 {
-                    frame.data[1] |= 0x08;
+        let mut cleared = 0u64;
+        if WIN <= 8 {
+            if self.occupied_mask != 0 {
+                for (idx, frame) in self.slots.iter_mut().enumerate() {
+                    if frame.occupied {
+                        let diff = (frame.seq.wrapping_sub(start12)) & 0x0FFF;
+                        let retired_by_ssn = ssn_in_active_window && diff >= 2048;
+                        let acked_by_bitmap = diff < 64 && ((bitmap >> diff) & 1) != 0;
+                        if retired_by_ssn || acked_by_bitmap {
+                            frame.occupied = false;
+                            cleared |= 1u64 << idx;
+                            acked += 1;
+                        } else if ssn_in_active_window && diff < 64 && frame.len >= 2 {
+                            frame.data[1] |= 0x08;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut rem = self.occupied_mask;
+            for _ in 0..WIN {
+                if rem == 0 {
+                    break;
+                }
+                let idx = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let Some(frame) = self.slots.get_mut(idx) else {
+                    break;
+                };
+                if frame.occupied {
+                    let diff = (frame.seq.wrapping_sub(start12)) & 0x0FFF;
+                    let retired_by_ssn = ssn_in_active_window && diff >= 2048;
+                    let acked_by_bitmap = diff < 64 && ((bitmap >> diff) & 1) != 0;
+                    if retired_by_ssn || acked_by_bitmap {
+                        frame.occupied = false;
+                        cleared |= 1u64 << idx;
+                        acked += 1;
+                    } else if ssn_in_active_window && diff < 64 && frame.len >= 2 {
+                        frame.data[1] |= 0x08;
+                    }
                 }
             }
         }
-        // Advance win_start across retired leading slots without crossing unqueued next_seq.
+        self.occupied_mask &= !cleared;
+        // Advance win_start across retired leading slots without touching PSRAM.
         while self.win_start != self.next_seq {
             let slot_idx = (self.win_start as usize) % WIN;
-            if !self.slots[slot_idx].occupied {
+            if ((self.occupied_mask >> slot_idx) & 1) == 0 {
                 self.win_start = (self.win_start + 1) & 0x0FFF;
             } else {
                 break;
@@ -611,10 +683,27 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// currently occupied unacknowledged subframes.
     pub fn mark_pending_retry(&mut self) {
         let () = Self::ASSERT_VALID_WIN;
-        if !self.active {
+        if !self.active || self.occupied_mask == 0 {
             return;
         }
-        for frame in &mut self.slots {
+        if WIN <= 8 {
+            for frame in &mut self.slots {
+                if frame.occupied && frame.len >= 2 {
+                    frame.data[1] |= 0x08;
+                }
+            }
+            return;
+        }
+        let mut rem = self.occupied_mask;
+        for _ in 0..WIN {
+            if rem == 0 {
+                break;
+            }
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let Some(frame) = self.slots.get_mut(idx) else {
+                break;
+            };
             if frame.occupied && frame.len >= 2 {
                 frame.data[1] |= 0x08;
             }
@@ -625,14 +714,64 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// occupied unacknowledged subframes. The CCMP AAD does not contain it.
     pub fn set_pending_duration(&mut self, dur_us: u16) {
         let () = Self::ASSERT_VALID_WIN;
-        if !self.active {
+        if !self.active || self.occupied_mask == 0 {
             return;
         }
-        for frame in &mut self.slots {
+        let dur_bytes = dur_us.to_le_bytes();
+        if WIN <= 8 {
+            for frame in &mut self.slots {
+                if frame.occupied && frame.len >= 4 {
+                    frame.data[2..4].copy_from_slice(&dur_bytes);
+                }
+            }
+            return;
+        }
+        let mut rem = self.occupied_mask;
+        for _ in 0..WIN {
+            if rem == 0 {
+                break;
+            }
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let Some(frame) = self.slots.get_mut(idx) else {
+                break;
+            };
             if frame.occupied && frame.len >= 4 {
-                frame.data[2..4].copy_from_slice(&dur_us.to_le_bytes());
+                frame.data[2..4].copy_from_slice(&dur_bytes);
             }
         }
+    }
+
+    /// Copies the first occupied MPDU in `[win_start, win_start + win_size)`
+    /// whose 12-bit sequence number is at or after `min_seq` (modulo 4096)
+    /// directly into `out`, returning `Some((seq, len))`.
+    pub fn copy_frame_from_seq(&self, min_seq: u16, out: &mut [u8]) -> Option<(u16, usize)> {
+        let () = Self::ASSERT_VALID_WIN;
+        if !self.active || self.occupied_mask == 0 {
+            return None;
+        }
+        let min12 = min_seq & 0x0FFF;
+        for step in 0..u16::from(self.win_size) {
+            let seq = (self.win_start.wrapping_add(step)) & 0x0FFF;
+            let slot_idx = (seq as usize) % WIN;
+            if ((self.occupied_mask >> slot_idx) & 1) == 0 {
+                continue;
+            }
+            let frame = &self.slots[slot_idx];
+            if !frame.occupied || frame.seq != seq {
+                continue;
+            }
+            let delta = (seq.wrapping_sub(min12)) & 0x0FFF;
+            if delta < 2048 {
+                let len = frame.len as usize;
+                if out.len() < len {
+                    return None;
+                }
+                out[..len].copy_from_slice(&frame.data[..len]);
+                return Some((frame.seq, len));
+            }
+        }
+        None
     }
 
     /// Copies the `index`-th unacknowledged MPDU (with `FC Retry = 1`) into `out`.
@@ -640,13 +779,16 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// Returns `Some((seq, len))` if an unacknowledged frame exists at `index`.
     pub fn next_retry_frame(&self, index: usize, out: &mut [u8]) -> Option<(u16, usize)> {
         let () = Self::ASSERT_VALID_WIN;
-        if !self.active {
+        if !self.active || self.occupied_mask == 0 {
             return None;
         }
         let mut seen = 0usize;
         for step in 0..u16::from(self.win_size) {
             let seq = (self.win_start.wrapping_add(step)) & 0x0FFF;
             let slot_idx = (seq as usize) % WIN;
+            if ((self.occupied_mask >> slot_idx) & 1) == 0 {
+                continue;
+            }
             let frame = &self.slots[slot_idx];
             if frame.occupied {
                 if frame.seq != seq {
@@ -672,7 +814,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
         if !self.active {
             return 0;
         }
-        self.slots.iter().filter(|s| s.occupied).count()
+        self.occupied_mask.count_ones() as usize
     }
 
     /// Copies up to `M` occupied subframe slices starting at `win_start` into `out`.
@@ -1106,7 +1248,49 @@ mod tests {
     fn test_pending_count_guards_inactive_session() {
         let mut session = TxBaSession::<8>::new();
         session.slots[0].occupied = true;
+        session.occupied_mask |= 1;
         assert!(!session.is_active());
         assert_eq!(session.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_copy_frame_from_seq_and_init_in_place_occupied_mask() {
+        let mut raw = core::mem::MaybeUninit::<TxBaSession<8>>::uninit();
+        // JUSTIFICATION: Verifies `init_in_place` initializes `occupied_mask`
+        // and every field cleanly under Miri.
+        // SAFETY: `raw.as_mut_ptr()` is aligned and writable for `TxBaSession<8>`.
+        let session = unsafe {
+            TxBaSession::<8>::init_in_place(raw.as_mut_ptr());
+            raw.assume_init_mut()
+        };
+        assert_eq!(session.pending_count(), 0);
+        session.activate(0, 4094, 8);
+        for &seq in &[4094u16, 4095, 1, 2] {
+            session
+                .queue_frame(seq, &make_qos_data_mpdu(seq, (seq & 0xFF) as u8))
+                .expect("queue");
+        }
+        assert_eq!(session.pending_count(), 4);
+        session.mark_pending_retry();
+        session.set_pending_duration(0x0123);
+
+        let mut out = [0u8; 64];
+        assert_eq!(
+            session.copy_frame_from_seq(4094, &mut out),
+            Some((4094, 32))
+        );
+        assert_eq!(out[1] & 0x08, 0x08);
+        assert_eq!(&out[2..4], &0x0123u16.to_le_bytes());
+        assert_eq!(session.copy_frame_from_seq(0, &mut out), Some((1, 32)));
+        assert_eq!(session.copy_frame_from_seq(2, &mut out), Some((2, 32)));
+        assert_eq!(session.copy_frame_from_seq(3, &mut out), None);
+        let mut tiny = [0u8; 8];
+        assert_eq!(session.copy_frame_from_seq(4094, &mut tiny), None);
+
+        assert_eq!(session.process_block_ack(4094, 0b0001), 1);
+        assert_eq!(session.pending_count(), 3);
+        session.clear_pending_and_advance();
+        assert_eq!(session.pending_count(), 0);
+        assert_eq!(session.copy_frame_from_seq(0, &mut out), None);
     }
 }

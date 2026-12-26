@@ -5662,16 +5662,15 @@ fn drain_core1_spsc_to_triple(
     const DRAIN_BATCH_CHUNKS: usize = CORE1_SPSC_SLOTS / 2;
     const MAX_DRAIN_PASSES: usize = klipper_cam_fw::SPSC_IDLE_MAX_PASSES;
 
-    let t0 = ccount();
     let ring_cap = CORE1_SPSC.capacity();
-    let pass_limit = drain_pass_budget(
-        p81_active,
-        CORE1_SPSC.pending_chunks().min(ring_cap),
-        ring_cap,
-        asm.is_in_frame(),
-    )
-    .unwrap_or(1)
-    .min(MAX_DRAIN_PASSES);
+    let pending = CORE1_SPSC.pending_chunks().min(ring_cap);
+    if pending == 0 && !asm.has_pending_commit() {
+        return;
+    }
+    let t0 = ccount();
+    let pass_limit = drain_pass_budget(p81_active, pending, ring_cap, asm.is_in_frame())
+        .unwrap_or(1)
+        .min(MAX_DRAIN_PASSES);
 
     for pass in 0..MAX_DRAIN_PASSES {
         if pass >= pass_limit {
@@ -5707,6 +5706,53 @@ fn drain_core1_spsc_to_triple(
         }
     }
     FW_STATS.add_c0_spsc_cycles(ccount().wrapping_sub(t0));
+}
+
+#[cfg(target_arch = "xtensa")]
+fn sync_wifi_fw_stats(net_device: &mut FwWifiDriver) {
+    FW_STATS.update_wifi_tx_stats(
+        u32::from(net_device.sta_tx_rate_mbps_x2()),
+        net_device.sta_tx_primary_ok(),
+        net_device.sta_tx_fallback_ok(),
+    );
+    let (a_part, a_miss) = net_device.ampdu_ext_diag();
+    let a_probe = net_device.ampdu_probe_diag();
+    FW_STATS.update_ampdu_stats(net_device.ampdu_diag());
+    FW_STATS.update_ampdu_fail_buckets(net_device.ampdu_fail_buckets());
+    FW_STATS.update_ampdu_probe(klipper_cam_fw::telemetry::AmpduProbeTelemetry {
+        partial_ba: a_part,
+        hw_ba_miss: a_miss,
+        ap_ht_cap: u32::from(a_probe.ap_ht_cap),
+        ap_ht_ampdu: u32::from(a_probe.ap_ht_ampdu),
+        max_sub: u32::from(a_probe.max_subframes),
+        delims: u32::from(a_probe.empty_delims),
+        ack_st_mask: u32::from(a_probe.ack_fail_mask),
+        ack_st_last: u32::from(a_probe.ack_fail_last),
+        ok_le4: a_probe.ok_le4,
+        ok_gt4: a_probe.ok_gt4,
+        noba_le4: a_probe.noba_le4,
+        noba_gt4: a_probe.noba_gt4,
+        rts_ok: a_probe.adapt.rts_ok,
+        rts_no_cts: a_probe.adapt.rts_no_cts,
+        rts_no_ba: a_probe.adapt.rts_no_ba,
+        direct_ok: a_probe.adapt.direct_ok,
+        direct_no_ba: a_probe.adapt.direct_no_ba,
+        rts_sel: u32::from(a_probe.rts_selected),
+        be_aifsn: u32::from(a_probe.be_edca.aifsn),
+        be_cw_min: u32::from(a_probe.be_edca.cw_min),
+        be_cw: u32::from(a_probe.be_cw),
+        burst_mcs: a_probe.burst_mcs.map_or(999, u32::from),
+    });
+    FW_STATS.update_mac_hw(net_device.mac_hw_stats());
+    let irq = &esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY;
+    FW_STATS.update_wifi_rx_recycle_err(irq.rx_recycle_errors());
+    FW_STATS.update_wifi_rx_irq_diags(irq.raw_rx_overflows(), irq.rx_reload_timeouts());
+    FW_STATS.update_wifi_rx_eth_drops(net_device.rx_dropped_overflow());
+    FW_STATS.update_wifi_rx_ring_heals(irq.rx_skipped_heads(), irq.rx_services());
+    if let Some(diag) = net_device.take_last_tx_hw_fault_diag() {
+        FW_STATS.update_tx_err_diag(diag);
+    }
+    FW_STATS.update_tx_global_reset(net_device.tx_global_resets());
 }
 
 // DEVIATION R8-8: Xtensa-only zero-copy Port 80 snapshot sender uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
@@ -5778,9 +5824,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     use esp_hal::delay::Delay;
     use esp_println::println;
     use klipper_cam_fw::{
-        parse_http_request, roam_scan_trigger, write_mjpeg_part_header, AddbaBudget, HttpMethod,
-        RoamBackoff, RoamDecision, RoamGate, StreamSessionGuard, TxRateSample, WeakLinkTimer,
-        OTA_PARTITION_MAX_SIZE, ROAM_CHECK_INTERVAL_MS, ROAM_TRIGGER_RSSI_DBM,
+        extract_http_status_code, parse_http_request, roam_scan_trigger, write_mjpeg_part_header,
+        AddbaBudget, HttpMethod, RoamBackoff, RoamDecision, RoamGate, StreamSessionGuard,
+        TxRateSample, WeakLinkTimer, OTA_PARTITION_MAX_SIZE, ROAM_CHECK_INTERVAL_MS,
+        ROAM_TRIGGER_RSSI_DBM,
     };
     use smoltcp::iface::{Config as IfaceConfig, Interface as NetInterface, SocketSet};
     use smoltcp::socket::dhcpv4;
@@ -6045,7 +6092,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut last_logged_a_fail: u32 = 0;
     let mut has_logged_ampdu: bool = false;
     let mut last_ampdu_log_ms: u64 = 0;
-    let mut cached_wifi_rssi: Option<i32>;
     let mut core1_stack_base: *const u8 = core::ptr::null();
     let mut core1_stack_len: usize = 0;
 
@@ -6137,64 +6183,15 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 if announce_ip.is_some() {
                     last_arp_announce_ms = connect_ms;
                 }
+                last_mac_hw_ms = 0;
             }
             last_wifi_connected_ms = now_u64;
-            cached_wifi_rssi = Some(i32::from(net_device.rssi()));
-            FW_STATS.update_wifi_tx_stats(
-                u32::from(net_device.sta_tx_rate_mbps_x2()),
-                net_device.sta_tx_primary_ok(),
-                net_device.sta_tx_fallback_ok(),
-            );
-            let ampdu_diag = net_device.ampdu_diag();
-            let (a_part, a_miss) = net_device.ampdu_ext_diag();
-            let a_probe = net_device.ampdu_probe_diag();
-            FW_STATS.update_ampdu_stats(ampdu_diag);
-            FW_STATS.update_ampdu_fail_buckets(net_device.ampdu_fail_buckets());
-            FW_STATS.update_ampdu_probe(klipper_cam_fw::telemetry::AmpduProbeTelemetry {
-                partial_ba: a_part,
-                hw_ba_miss: a_miss,
-                ap_ht_cap: u32::from(a_probe.ap_ht_cap),
-                ap_ht_ampdu: u32::from(a_probe.ap_ht_ampdu),
-                max_sub: u32::from(a_probe.max_subframes),
-                delims: u32::from(a_probe.empty_delims),
-                ack_st_mask: u32::from(a_probe.ack_fail_mask),
-                ack_st_last: u32::from(a_probe.ack_fail_last),
-                ok_le4: a_probe.ok_le4,
-                ok_gt4: a_probe.ok_gt4,
-                noba_le4: a_probe.noba_le4,
-                noba_gt4: a_probe.noba_gt4,
-                rts_ok: a_probe.adapt.rts_ok,
-                rts_no_cts: a_probe.adapt.rts_no_cts,
-                rts_no_ba: a_probe.adapt.rts_no_ba,
-                direct_ok: a_probe.adapt.direct_ok,
-                direct_no_ba: a_probe.adapt.direct_no_ba,
-                rts_sel: u32::from(a_probe.rts_selected),
-                be_aifsn: u32::from(a_probe.be_edca.aifsn),
-                be_cw_min: u32::from(a_probe.be_edca.cw_min),
-                be_cw: u32::from(a_probe.be_cw),
-                burst_mcs: a_probe.burst_mcs.map_or(999, u32::from),
-            });
             if now_u64.saturating_sub(last_mac_hw_ms) >= MAC_HW_STATS_INTERVAL_MS {
                 last_mac_hw_ms = now_u64;
-                FW_STATS.update_mac_hw(net_device.mac_hw_stats());
+                sync_wifi_fw_stats(net_device);
             }
-            FW_STATS.update_wifi_rx_recycle_err(
-                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_recycle_errors(),
-            );
-            FW_STATS.update_wifi_rx_irq_diags(
-                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.raw_rx_overflows(),
-                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_reload_timeouts(),
-            );
-            FW_STATS.update_wifi_rx_eth_drops(net_device.rx_dropped_overflow());
-            FW_STATS.update_wifi_rx_ring_heals(
-                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_skipped_heads(),
-                esp32_cam_wifi_mac::irq::WIFI_IRQ_NOTIFY.rx_services(),
-            );
-            if let Some(diag) = net_device.take_last_tx_hw_fault_diag() {
-                FW_STATS.update_tx_err_diag(diag);
-            }
-            FW_STATS.update_tx_global_reset(net_device.tx_global_resets());
             if net_device.ampdu_tx_enabled() {
+                let ampdu_diag = net_device.ampdu_diag();
                 let (ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked) = ampdu_diag;
                 let state_changed = ba_active != last_logged_ba_active
                     || addba_st != last_logged_addba_st
@@ -6207,6 +6204,8 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     last_logged_a_fail = a_fail;
                     has_logged_ampdu = true;
                     last_ampdu_log_ms = now_u64;
+                    let (a_part, a_miss) = net_device.ampdu_ext_diag();
+                    let a_probe = net_device.ampdu_probe_diag();
                     let hw_ba = net_device.read_tx_blockack();
                     println!(
                         "[KLIPPER-CAM-RS] [AMPDU] ba={} st={:?} ok={} fail={} sub={} ba_rx={} ba_ack={} part={} miss={} hw_ba={:x?} ht={:#x}/{:#x} ack_m={:#x} last={} ok4={}/{} nb4={}/{}",
@@ -6309,7 +6308,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 }
                 if roam_scan.active && roam_scan.next_ch > ROAM_MAX_CHANNEL {
                     let r_cur = net_device.rssi();
-                    cached_wifi_rssi = Some(i32::from(r_cur));
                     let decision = roam_scan.finish_decision(net_device.channel(), r_cur);
                     addba_budget.on_scan_end();
                     if LIVE_ROAM_SCAN_ENABLED {
@@ -6358,7 +6356,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                         info.channel, info.aid
                                     );
                                     current_bssid = Some(info.bssid);
-                                    cached_wifi_rssi = Some(i32::from(net_device.rssi()));
                                     roam_rssi_ewma_x16 = None;
                                     connect_ms = now_millis();
                                     last_wifi_connected_ms = connect_ms;
@@ -6385,7 +6382,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                         "base config restored, reconnect path will recover"
                                     ));
                                     current_bssid = None;
-                                    cached_wifi_rssi = None;
                                     was_connected = false;
                                 }
                             }
@@ -6413,7 +6409,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 let (next_x16, r_smooth) = smooth_rssi_ewma_x16(roam_rssi_ewma_x16, r);
                 roam_rssi_ewma_x16 = Some(next_x16);
                 let tx_rate_x2 = net_device.sta_tx_rate_mbps_x2();
-                cached_wifi_rssi = Some(i32::from(r));
                 let health = weak_link_timer.update_link_health(
                     now_u64,
                     r_smooth,
@@ -6459,11 +6454,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             weak_link_timer.reset();
             roam_rssi_ewma_x16 = None;
             if was_connected {
+                sync_wifi_fw_stats(net_device);
                 was_connected = false;
                 current_bssid = None;
                 runtime.on_wifi_sta_disconnected();
             }
-            cached_wifi_rssi = None;
             if now_u64.saturating_sub(last_wifi_connected_ms) >= 90_000
                 && ota_active_owner.is_none()
                 && !runtime.server.is_reboot_scheduled()
@@ -6711,6 +6706,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         // ============================================================
         let p80_t0 = ccount();
         let p80_net0 = FW_STATS.c0_net_cycles();
+        let mut p80_did_work = false;
         for idx in 0..PORT80_SOCKET_COUNT {
             let mut did_flash_op = false;
             let mut did_tx_enqueue = false;
@@ -6944,9 +6940,8 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                                 p80_resp_bufs[idx],
                                             )
                                         {
-                                            let st_code = HttpResponseView::parse(r)
-                                                .map(|v| v.status_code)
-                                                .unwrap_or(500);
+                                            let st_code =
+                                                extract_http_status_code(r).unwrap_or(500);
                                             ota_reply_len = Some((r.len(), st_code));
                                         } else {
                                             sock80.abort();
@@ -6996,9 +6991,8 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                                     p80_resp_bufs[idx],
                                                 )
                                             {
-                                                let st_code = HttpResponseView::parse(r)
-                                                    .map(|v| v.status_code)
-                                                    .unwrap_or(500);
+                                                let st_code =
+                                                    extract_http_status_code(r).unwrap_or(500);
                                                 ota_reply_len = Some((r.len(), st_code));
                                             } else {
                                                 sock80.abort();
@@ -7074,9 +7068,8 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                                     p80_resp_bufs[idx],
                                                 )
                                             {
-                                                let st_code = HttpResponseView::parse(r)
-                                                    .map(|v| v.status_code)
-                                                    .unwrap_or(500);
+                                                let st_code =
+                                                    extract_http_status_code(r).unwrap_or(500);
                                                 ota_reply_len = Some((r.len(), st_code));
                                             } else {
                                                 sock80.abort();
@@ -7183,7 +7176,8 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         // session creation, Core 1 pause, or flash read.
                         let mut ota_start_err: Option<(u16, &str, &str)> = None;
                         let mut ota_ready_to_begin: Option<(usize, usize)> = None;
-                        if let Ok(parsed) = parse_http_request(&p80_hdr_bufs[idx][..st.req_len]) {
+                        let parsed_req = parse_http_request(&p80_hdr_bufs[idx][..st.req_len]);
+                        if let Ok(ref parsed) = parsed_req {
                             let is_update_post =
                                 parsed.method == HttpMethod::Post && parsed.path == "/update";
                             let needed_body = match parsed.content_length {
@@ -7434,54 +7428,50 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                 *st = Port80WorkerState::default();
                                 aborted_early = true;
                             }
-                        }
-
-                        if !aborted_early
-                            && !st.ota_streaming
-                            && !waiting_ota_header_body
-                            && st.tx_len == 0
-                        {
+                        } else if !waiting_ota_header_body {
                             let mut req_complete = false;
                             let mut flash_needs_pause = false;
                             let mut is_snapshot_req = false;
                             let mut is_status_req = false;
                             let peer_closed_rx = matches!(sock80.state(), TcpState::CloseWait);
-                            {
-                                let req_slice = &p80_hdr_bufs[idx][..st.req_len];
-                                if let Ok(parsed) = parse_http_request(req_slice) {
-                                    let needed_body = match parsed.content_length {
-                                        Some(cl) if cl > 0 => cl.min(OTA_PARTITION_MAX_SIZE + 4096),
-                                        _ => 0,
-                                    };
-                                    if parsed.body.len() >= needed_body || peer_closed_rx {
-                                        req_complete = true;
-                                        flash_needs_pause =
-                                            runtime.server.request_needs_core1_flash_pause(&parsed);
-                                        if parsed.method == HttpMethod::Get
-                                            && (parsed.path == "/snapshot"
-                                                || (parsed.path == "/"
-                                                    && parsed.query.is_some_and(|q| {
-                                                        klipper_cam_fw::http::query_has_pair(
-                                                            q,
-                                                            "action=snapshot",
-                                                        )
-                                                    })))
-                                        {
-                                            is_snapshot_req = true;
-                                        } else if parsed.method == HttpMethod::Get
-                                            && parsed.path == "/status"
-                                        {
-                                            is_status_req = true;
-                                        }
-                                    }
-                                } else if st.req_len >= p80_hdr_bufs[idx].len() || peer_closed_rx {
+                            if let Ok(ref parsed) = parsed_req {
+                                let needed_body = match parsed.content_length {
+                                    Some(cl) if cl > 0 => cl.min(OTA_PARTITION_MAX_SIZE + 4096),
+                                    _ => 0,
+                                };
+                                if parsed.body.len() >= needed_body || peer_closed_rx {
                                     req_complete = true;
+                                    flash_needs_pause =
+                                        runtime.server.request_needs_core1_flash_pause(parsed);
+                                    if parsed.method == HttpMethod::Get
+                                        && (parsed.path == "/snapshot"
+                                            || (parsed.path == "/"
+                                                && parsed.query.is_some_and(|q| {
+                                                    klipper_cam_fw::http::query_has_pair(
+                                                        q,
+                                                        "action=snapshot",
+                                                    )
+                                                })))
+                                    {
+                                        is_snapshot_req = true;
+                                    } else if parsed.method == HttpMethod::Get
+                                        && parsed.path == "/status"
+                                    {
+                                        is_status_req = true;
+                                    }
                                 }
+                            } else if st.req_len >= p80_hdr_bufs[idx].len() || peer_closed_rx {
+                                req_complete = true;
                             }
 
                             if req_complete {
-                                let req_slice = &p80_hdr_bufs[idx][..st.req_len];
                                 if is_status_req {
+                                    sync_wifi_fw_stats(net_device);
+                                    let status_wifi_rssi = if net_device.is_connected() {
+                                        Some(i32::from(net_device.rssi()))
+                                    } else {
+                                        None
+                                    };
                                     let free_dram = esp_alloc::HEAP
                                         .free_caps(esp_alloc::MemoryCapability::Internal.into())
                                         as u32;
@@ -7510,7 +7500,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                         now_u64 as i64,
                                         free_dram,
                                         free_psram_bytes,
-                                        cached_wifi_rssi,
+                                        status_wifi_rssi,
                                     );
                                     runtime.server.set_diagnostics(
                                         reset_reason_label(
@@ -7572,15 +7562,26 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                         if let Ok(outer_guard) =
                                             klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
                                         {
-                                            let res = runtime
-                                                .server
-                                                .handle_raw_request_with_flash(
-                                                    ServerPort::Control,
-                                                    req_slice,
-                                                    p80_resp_bufs[idx],
-                                                    &mut flash_adapter,
-                                                )
-                                                .map(|s| s.len());
+                                            let res = match parsed_req {
+                                                Ok(ref parsed) => runtime
+                                                    .server
+                                                    .handle_request_with_flash(
+                                                        ServerPort::Control,
+                                                        parsed,
+                                                        p80_resp_bufs[idx],
+                                                        &mut flash_adapter,
+                                                    )
+                                                    .map(|s| s.len()),
+                                                Err(_) => runtime
+                                                    .server
+                                                    .handle_raw_request_with_flash(
+                                                        ServerPort::Control,
+                                                        &p80_hdr_bufs[idx][..st.req_len],
+                                                        p80_resp_bufs[idx],
+                                                        &mut flash_adapter,
+                                                    )
+                                                    .map(|s| s.len()),
+                                            };
                                             if runtime.server.is_reboot_scheduled() {
                                                 // M-019: Keep Core 1 parked across TX flush and reset.
                                                 core::mem::forget(outer_guard);
@@ -7607,27 +7608,36 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                             .map(|s| s.len())
                                         }
                                     } else {
-                                        runtime
-                                            .server
-                                            .handle_raw_request_with_flash(
-                                                ServerPort::Control,
-                                                req_slice,
-                                                p80_resp_bufs[idx],
-                                                &mut flash_adapter,
-                                            )
-                                            .map(|s| s.len())
+                                        match parsed_req {
+                                            Ok(ref parsed) => runtime
+                                                .server
+                                                .handle_request_with_flash(
+                                                    ServerPort::Control,
+                                                    parsed,
+                                                    p80_resp_bufs[idx],
+                                                    &mut flash_adapter,
+                                                )
+                                                .map(|s| s.len()),
+                                            Err(_) => runtime
+                                                .server
+                                                .handle_raw_request_with_flash(
+                                                    ServerPort::Control,
+                                                    &p80_hdr_bufs[idx][..st.req_len],
+                                                    p80_resp_bufs[idx],
+                                                    &mut flash_adapter,
+                                                )
+                                                .map(|s| s.len()),
+                                        }
                                     };
 
                                     match handle_res {
                                         Ok(resp_len) => {
-                                            if let Ok(view) = HttpResponseView::parse(
+                                            if let Some(status_code) = extract_http_status_code(
                                                 &p80_resp_bufs[idx][..resp_len],
                                             ) {
-                                                runtime.on_http_request_served_status(
-                                                    view.status_code,
-                                                );
+                                                runtime.on_http_request_served_status(status_code);
                                                 if static_ip_arp_pending
-                                                    && (200..=299).contains(&view.status_code)
+                                                    && (200..=299).contains(&status_code)
                                                 {
                                                     if let Some(ip_octets) = current_ip_octets {
                                                         runtime.on_wifi_ip_confirmed(
@@ -7694,9 +7704,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     }
                 }
             }
-            if did_flash_op || did_tx_enqueue {
+            if did_flash_op {
                 poll_net_burst(&mut iface, net_device, &mut sockets);
             }
+            p80_did_work |= did_tx_enqueue;
         }
         let p80_nested = FW_STATS.c0_net_cycles().wrapping_sub(p80_net0);
         let p80_excl = u64::from(ccount().wrapping_sub(p80_t0)).saturating_sub(p80_nested);
@@ -7719,7 +7730,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         let p80_ctrl_tx_active = p80_states
             .iter()
             .any(|s| s.tx_len > 0 && !s.closing && !s.is_snapshot);
-        if p80_tx_active {
+        if p80_did_work || p80_tx_active {
             poll_net_burst(&mut iface, net_device, &mut sockets);
         }
         if !p80_ctrl_tx_active
@@ -7881,7 +7892,13 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         }
                     }
 
-                    if enqueued_more {
+                    let can_coalesce_next = all_enqueued && triple_fb.has_new_ready() && {
+                        let s = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
+                        s.can_send() && s.send_queue() <= P81_PIPELINE_LOW_WATER_BYTES
+                    };
+
+                    let mut flushed_p81 = false;
+                    if enqueued_more && !can_coalesce_next {
                         feed_rtc_wdt();
                         poll_net_burst(&mut iface, net_device, &mut sockets);
                         feed_rtc_wdt();
@@ -7892,9 +7909,12 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                             runtime.server.control_state.framesize,
                             true,
                         );
+                        flushed_p81 = true;
                     }
 
-                    let tx_drained = {
+                    let tx_drained = if can_coalesce_next {
+                        true
+                    } else {
                         let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
                         all_enqueued
                             && sock81.can_send()
@@ -7963,7 +7983,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                 } else {
                                     triple_fb.unpin_slot(tok);
                                 }
+                                feed_rtc_wdt();
                                 poll_net_burst(&mut iface, net_device, &mut sockets);
+                                feed_rtc_wdt();
                                 drain_core1_spsc_to_triple(
                                     &mut spsc_asm,
                                     triple_fb,
@@ -7971,10 +7993,24 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     runtime.server.control_state.framesize,
                                     true,
                                 );
+                                flushed_p81 = true;
                             } else {
                                 triple_fb.unpin_slot(tok);
                             }
                         }
+                    }
+
+                    if enqueued_more && !flushed_p81 {
+                        feed_rtc_wdt();
+                        poll_net_burst(&mut iface, net_device, &mut sockets);
+                        feed_rtc_wdt();
+                        drain_core1_spsc_to_triple(
+                            &mut spsc_asm,
+                            triple_fb,
+                            &mut runtime.server.camera,
+                            runtime.server.control_state.framesize,
+                            true,
+                        );
                     }
                 } else {
                     let mut preempt_and_start = false;
@@ -8038,9 +8074,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                         {
                                             preempt_and_start = true;
                                         } else {
-                                            if let Ok(resp) = runtime.server.handle_raw_request(
+                                            if let Ok(resp) = runtime.server.handle_request(
                                                 ServerPort::Stream,
-                                                &p81_req_bufs[idx][..st.req_len],
+                                                &parsed,
                                                 p81_err_buf,
                                             ) {
                                                 match sock81.send_slice(resp) {

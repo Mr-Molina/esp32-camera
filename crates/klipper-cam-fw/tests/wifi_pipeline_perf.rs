@@ -12,12 +12,18 @@
 //!    steady-state `-75 -> -76 dBm` convergence of the `main.rs:6421-6427`
 //!    RSSI EWMA formula.
 
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
 use klipper_cam_fw::esp32_cam_ll::find_jpeg_eoi_tail;
 use klipper_cam_fw::frame_buffer::PinnedFrameSlot;
+use klipper_cam_fw::http::query_has_pair;
 use klipper_cam_fw::{
-    drain_pass_budget, smooth_rssi_ewma_x16, verify_jpeg_soi, AddbaBudget, Core1JpegSpsc,
-    SpscFrameAssembler, TripleFrameBuffer, ADDBA_RETRY_MAX_MS, ADDBA_RETRY_MIN_MS,
-    JPEG_SPSC_CHUNK_BYTES, SPSC_FLAG_ABORT, SPSC_FLAG_EOF, SPSC_FLAG_SOF, SPSC_IDLE_MAX_PASSES,
+    drain_pass_budget, parse_http_request, smooth_rssi_ewma_x16, verify_jpeg_soi, AddbaBudget,
+    ChunkIngestOutcome, Core1JpegSpsc, HttpMethod, HttpResponseView, KlipperCamServer,
+    NoOpFlashStorage, ServerPort, SpscFrameAssembler, TripleFrameBuffer, ADDBA_RETRY_MAX_MS,
+    ADDBA_RETRY_MIN_MS, JPEG_SPSC_CHUNK_BYTES, SPSC_FLAG_ABORT, SPSC_FLAG_EOF, SPSC_FLAG_SOF,
+    SPSC_IDLE_MAX_PASSES,
 };
 
 /// Builds a valid `FRAME_BYTES`-byte synthetic JPEG payload containing a single
@@ -369,4 +375,341 @@ fn bench_roam_ewma_negative_bias() {
 
     assert!((-76..=-75).contains(&steady_neg76_out));
     assert!(trunc_error_x100 >= 0);
+}
+
+/// Fast O(1) HTTP status-code extraction from the `HTTP/1.x NNN` prefix without
+/// re-parsing serialized response headers.
+fn parse_status_code_prefix(resp: &[u8]) -> Option<u16> {
+    if resp.len() < 12 {
+        return None;
+    }
+    let (d0, d1, d2) = (resp[9], resp[10], resp[11]);
+    if (b'1'..=b'5').contains(&d0) && d1.is_ascii_digit() && d2.is_ascii_digit() {
+        Some(u16::from(d0 - b'0') * 100 + u16::from(d1 - b'0') * 10 + u16::from(d2 - b'0'))
+    } else {
+        None
+    }
+}
+
+/// Executes the unmodified `130fcc5` `main.rs` Port 80 dispatch pattern:
+/// 2x `parse_http_request` + `handle_raw_request_with_flash` (3rd parse) +
+/// `HttpResponseView::parse` for status extraction.
+fn dispatch_p80_3x_parse<'b>(
+    server: &mut KlipperCamServer<'_>,
+    raw_req: &[u8],
+    resp_buf: &'b mut [u8],
+    flash: &mut NoOpFlashStorage,
+) -> (u16, &'b [u8]) {
+    // Parse 1 (`main.rs:7186-7306`): OTA / Content-Length pre-check.
+    if let Ok(parsed) = parse_http_request(raw_req) {
+        let is_update_post = parsed.method == HttpMethod::Post && parsed.path == "/update";
+        let needed_body = match parsed.content_length {
+            Some(cl) if cl > 0 => cl,
+            _ => 0,
+        };
+        let hdr_bytes = raw_req.len().saturating_sub(parsed.body.len());
+        let total_needed = hdr_bytes.saturating_add(needed_body);
+        let _ = black_box((is_update_post, total_needed));
+    }
+
+    // Parse 2 (`main.rs:7451-7476`): completeness, flash-pause, and route flags.
+    if let Ok(parsed) = parse_http_request(raw_req) {
+        let needed_body = match parsed.content_length {
+            Some(cl) if cl > 0 => cl,
+            _ => 0,
+        };
+        let req_complete = parsed.body.len() >= needed_body;
+        let flash_needs_pause = server.request_needs_core1_flash_pause(&parsed);
+        let is_snapshot_req = parsed.method == HttpMethod::Get
+            && (parsed.path == "/snapshot"
+                || (parsed.path == "/"
+                    && parsed
+                        .query
+                        .is_some_and(|q| query_has_pair(q, "action=snapshot"))));
+        let is_status_req = parsed.method == HttpMethod::Get && parsed.path == "/status";
+        let _ = black_box((
+            req_complete,
+            flash_needs_pause,
+            is_snapshot_req,
+            is_status_req,
+        ));
+    }
+
+    // Parse 3 (`main.rs:7610-7618`): `handle_raw_request_with_flash` re-parses.
+    let resp = server
+        .handle_raw_request_with_flash(ServerPort::Control, raw_req, resp_buf, flash)
+        .expect("handle_raw_request_with_flash");
+
+    // Parse 4 (`main.rs:7623-7628`): `HttpResponseView::parse` extracts status.
+    let view = HttpResponseView::parse(resp).expect("HttpResponseView::parse");
+    (view.status_code, resp)
+}
+
+/// Executes the single-parse Port 80 dispatch pattern:
+/// 1x `parse_http_request` + `handle_request_with_flash` + O(1) status prefix.
+fn dispatch_p80_1x_parse<'b>(
+    server: &mut KlipperCamServer<'_>,
+    raw_req: &[u8],
+    resp_buf: &'b mut [u8],
+    flash: &mut NoOpFlashStorage,
+) -> (u16, &'b [u8]) {
+    let parsed = parse_http_request(raw_req).expect("parse_http_request");
+    let is_update_post = parsed.method == HttpMethod::Post && parsed.path == "/update";
+    let needed_body = match parsed.content_length {
+        Some(cl) if cl > 0 => cl,
+        _ => 0,
+    };
+    let hdr_bytes = raw_req.len().saturating_sub(parsed.body.len());
+    let total_needed = hdr_bytes.saturating_add(needed_body);
+    let req_complete = parsed.body.len() >= needed_body;
+    let flash_needs_pause = server.request_needs_core1_flash_pause(&parsed);
+    let is_snapshot_req = parsed.method == HttpMethod::Get
+        && (parsed.path == "/snapshot"
+            || (parsed.path == "/"
+                && parsed
+                    .query
+                    .is_some_and(|q| query_has_pair(q, "action=snapshot"))));
+    let is_status_req = parsed.method == HttpMethod::Get && parsed.path == "/status";
+    let _ = black_box((
+        is_update_post,
+        total_needed,
+        req_complete,
+        flash_needs_pause,
+        is_snapshot_req,
+        is_status_req,
+    ));
+
+    let resp = server
+        .handle_request_with_flash(ServerPort::Control, &parsed, resp_buf, flash)
+        .expect("handle_request_with_flash");
+    let status = parse_status_code_prefix(resp).expect("valid HTTP status prefix");
+    (status, resp)
+}
+
+#[test]
+fn bench_http_p80_dispatch_parse_overhead() {
+    const REQUEST_COUNT: usize = 10_000;
+    const RESP_BUF_BYTES: usize = 4_096;
+    const REQ_STATUS: &[u8] = b"GET /status HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+User-Agent: Moonraker/0.9\r\n\
+Accept: application/json\r\n\
+Connection: close\r\n\r\n";
+    const REQ_CONTROL: &[u8] = b"GET /control?var=quality&val=12 HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+X-Requested-With: XMLHttpRequest\r\n\
+User-Agent: Moonraker/0.9\r\n\
+Accept: application/json\r\n\
+Connection: close\r\n\r\n";
+
+    let reqs = [REQ_STATUS, REQ_CONTROL];
+
+    // Pre-check: verify byte-for-byte response equality and identical 200 status
+    // codes for both endpoints before timing.
+    {
+        let mut srv_3x = KlipperCamServer::new_default();
+        let mut srv_1x = KlipperCamServer::new_default();
+        let mut flash_3x = NoOpFlashStorage;
+        let mut flash_1x = NoOpFlashStorage;
+        let mut buf_3x = [0u8; RESP_BUF_BYTES];
+        let mut buf_1x = [0u8; RESP_BUF_BYTES];
+
+        for raw_req in reqs {
+            let (st_3x, resp_3x) =
+                dispatch_p80_3x_parse(&mut srv_3x, raw_req, &mut buf_3x, &mut flash_3x);
+            let (st_1x, resp_1x) =
+                dispatch_p80_1x_parse(&mut srv_1x, raw_req, &mut buf_1x, &mut flash_1x);
+            assert_eq!(st_3x, 200);
+            assert_eq!(st_1x, st_3x);
+            assert_eq!(resp_1x, resp_3x);
+        }
+    }
+
+    // 1. Measure 3x-parse + `HttpResponseView::parse` (`130fcc5` `main.rs`).
+    let mut srv_3x = KlipperCamServer::new_default();
+    let mut flash_3x = NoOpFlashStorage;
+    let mut buf_3x = [0u8; RESP_BUF_BYTES];
+    let mut total_bytes_3x: usize = 0;
+    let mut status_sum_3x: usize = 0;
+    let mut last_len_3x: usize = 0;
+
+    let t0_3x = Instant::now();
+    for idx in 0..REQUEST_COUNT {
+        let raw_req = black_box(reqs[idx & 1]);
+        let (status, resp) =
+            dispatch_p80_3x_parse(&mut srv_3x, raw_req, &mut buf_3x, &mut flash_3x);
+        last_len_3x = black_box(resp.len());
+        total_bytes_3x += last_len_3x;
+        status_sum_3x += usize::from(black_box(status));
+    }
+    let elapsed_3x = t0_3x.elapsed();
+
+    // 2. Measure single-parse `parse_http_request` + `handle_request_with_flash`.
+    let mut srv_1x = KlipperCamServer::new_default();
+    let mut flash_1x = NoOpFlashStorage;
+    let mut buf_1x = [0u8; RESP_BUF_BYTES];
+    let mut total_bytes_1x: usize = 0;
+    let mut status_sum_1x: usize = 0;
+    let mut last_len_1x: usize = 0;
+
+    let t0_1x = Instant::now();
+    for idx in 0..REQUEST_COUNT {
+        let raw_req = black_box(reqs[idx & 1]);
+        let (status, resp) =
+            dispatch_p80_1x_parse(&mut srv_1x, raw_req, &mut buf_1x, &mut flash_1x);
+        last_len_1x = black_box(resp.len());
+        total_bytes_1x += last_len_1x;
+        status_sum_1x += usize::from(black_box(status));
+    }
+    let elapsed_1x = t0_1x.elapsed();
+
+    assert_eq!(status_sum_3x, REQUEST_COUNT * 200);
+    assert_eq!(status_sum_1x, status_sum_3x);
+    assert_eq!(total_bytes_1x, total_bytes_3x);
+    assert_eq!(last_len_1x, last_len_3x);
+    assert_eq!(&buf_1x[..last_len_1x], &buf_3x[..last_len_3x]);
+
+    let reqs_f64 = f64::from(u32::try_from(REQUEST_COUNT).expect("REQUEST_COUNT fits u32"));
+    let ns_per_req_3x = (elapsed_3x.as_secs_f64() * 1e9) / reqs_f64;
+    let ns_per_req_1x = (elapsed_1x.as_secs_f64() * 1e9) / reqs_f64;
+
+    println!("METRIC http_p80_3x_parse_ns_per_req={ns_per_req_3x:.2}");
+    println!("METRIC http_p80_1x_parse_ns_per_req={ns_per_req_1x:.2}");
+}
+
+/// Builds a valid `len`-byte synthetic JPEG whose interior payload bytes depend
+/// on both chunk offset and `variant` so slot reuse cannot mask stale bytes.
+fn make_tagged_60kb_jpeg(len: usize, variant: u8) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    for (idx, byte) in buf.iter_mut().enumerate() {
+        let chunk_tag = ((idx >> 10) as u8).wrapping_mul(17);
+        let var_tag = variant.wrapping_mul(53);
+        *byte = chunk_tag.wrapping_add(var_tag).wrapping_add(idx as u8) & 0x7F;
+    }
+    buf[0] = 0xFF;
+    buf[1] = 0xD8;
+    buf[2] = 0xFF;
+    buf[3] = 0xE0;
+    buf[4] = variant & 0x7F;
+    buf[len - 2] = 0xFF;
+    buf[len - 1] = 0xD9;
+    buf
+}
+
+#[test]
+fn bench_spsc_idle_poll_and_60kb_assembly() {
+    const IDLE_TICKS: usize = 100_000;
+    const FRAMES: usize = 1_000;
+    const CHUNKS_PER_FRAME: usize = 60;
+    const FRAME_BYTES: usize = CHUNKS_PER_FRAME * JPEG_SPSC_CHUNK_BYTES;
+    const SLOT_BYTES: usize = 65_536;
+    const RING_CAP: usize = 31;
+
+    assert_eq!(FRAME_BYTES, 61_440);
+
+    let seed_frame = make_tagged_60kb_jpeg(FRAME_BYTES, 0);
+    let frames = [
+        make_tagged_60kb_jpeg(FRAME_BYTES, 1),
+        make_tagged_60kb_jpeg(FRAME_BYTES, 2),
+        make_tagged_60kb_jpeg(FRAME_BYTES, 3),
+        make_tagged_60kb_jpeg(FRAME_BYTES, 4),
+    ];
+
+    let mut slot_a = vec![0u8; SLOT_BYTES];
+    let mut slot_b = vec![0u8; SLOT_BYTES];
+    let mut slot_c = vec![0u8; SLOT_BYTES];
+    let mut triple_fb = TripleFrameBuffer::new(&mut slot_a, &mut slot_b, &mut slot_c, &seed_frame)
+        .expect("initialize TripleFrameBuffer");
+    let mut asm = SpscFrameAssembler::new();
+
+    // (a) 100,000 idle ticks (`pending_chunks == 0`, no deferred commit).
+    let mut idle_can_drain_count: usize = 0;
+    let mut idle_pass_sum: usize = 0;
+    let mut idle_commits: usize = 0;
+    let t0_idle = Instant::now();
+    for _ in 0..IDLE_TICKS {
+        let pending = black_box(0usize);
+        let ring_cap = black_box(RING_CAP);
+        let pass_limit = drain_pass_budget(black_box(true), pending, ring_cap, asm.is_in_frame())
+            .expect("valid idle drain_pass_budget");
+        let can_drain = asm
+            .prepare_pass(&mut triple_fb, pending, ring_cap, |fb, n| {
+                let _ = fb.commit_write_slot(n);
+                idle_commits += 1;
+            })
+            .expect("valid idle prepare_pass");
+        idle_pass_sum += black_box(pass_limit);
+        idle_can_drain_count += usize::from(black_box(can_drain));
+    }
+    let elapsed_idle = t0_idle.elapsed();
+
+    assert_eq!(idle_commits, 0);
+    assert!(idle_can_drain_count <= IDLE_TICKS);
+    assert!(idle_pass_sum <= IDLE_TICKS * SPSC_IDLE_MAX_PASSES);
+
+    let idle_ticks_f64 = f64::from(u32::try_from(IDLE_TICKS).expect("IDLE_TICKS fits u32"));
+    let idle_poll_ns = (elapsed_idle.as_secs_f64() * 1e9) / idle_ticks_f64;
+
+    // (b) 1,000 complete 60 KiB frames (60 x 1,024 B: SOF -> 58 middle -> EOF).
+    let mut frames_committed: usize = 0;
+    let mut asm_elapsed = Duration::ZERO;
+    for frame_idx in 0..FRAMES {
+        let frame = &frames[frame_idx % frames.len()];
+        let t0_frame = Instant::now();
+        let can_drain = asm
+            .prepare_pass(
+                &mut triple_fb,
+                black_box(RING_CAP),
+                black_box(RING_CAP),
+                |fb, n| {
+                    fb.commit_write_slot(n).expect("commit deferred frame");
+                    frames_committed += 1;
+                },
+            )
+            .expect("prepare_pass before 60 KiB frame");
+        assert!(can_drain);
+
+        for chunk_idx in 0..CHUNKS_PER_FRAME {
+            let start = chunk_idx * JPEG_SPSC_CHUNK_BYTES;
+            let chunk = black_box(&frame[start..start + JPEG_SPSC_CHUNK_BYTES]);
+            let flags = if chunk_idx == 0 {
+                SPSC_FLAG_SOF
+            } else if chunk_idx + 1 == CHUNKS_PER_FRAME {
+                SPSC_FLAG_EOF
+            } else {
+                0
+            };
+            let outcome = asm
+                .ingest_chunk(&mut triple_fb, chunk, flags, |fb, written_len| {
+                    assert_eq!(written_len, FRAME_BYTES);
+                    fb.commit_write_slot(written_len)
+                        .expect("commit assembled 60 KiB frame");
+                    frames_committed += 1;
+                })
+                .expect("ingest 1 KiB chunk");
+            if chunk_idx + 1 == CHUNKS_PER_FRAME {
+                assert_eq!(
+                    black_box(outcome),
+                    ChunkIngestOutcome::Committed(FRAME_BYTES)
+                );
+            } else {
+                assert_eq!(black_box(outcome), ChunkIngestOutcome::Accumulated);
+            }
+        }
+        asm_elapsed += t0_frame.elapsed();
+
+        let committed = triple_fb.latest_snapshot_frame();
+        assert_eq!(committed.len(), FRAME_BYTES);
+        assert_eq!(committed, frame.as_slice());
+    }
+
+    assert_eq!(frames_committed, FRAMES);
+    assert!(!asm.is_in_frame());
+    assert_eq!(asm.deferred_overwrites(), 0);
+
+    let frames_f64 = f64::from(u32::try_from(FRAMES).expect("FRAMES fits u32"));
+    let asm_ns_per_frame = (asm_elapsed.as_secs_f64() * 1e9) / frames_f64;
+
+    println!("METRIC spsc_idle_poll_ns={idle_poll_ns:.2}");
+    println!("METRIC spsc_60kb_asm_ns_per_frame={asm_ns_per_frame:.2}");
 }

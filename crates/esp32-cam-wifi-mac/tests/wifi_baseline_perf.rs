@@ -27,8 +27,10 @@ use esp32_cam_wifi_mac::StaError;
 use esp32_cam_wifi_mac::StaMacCore;
 use esp32_cam_wifi_mac::StaState;
 use esp32_cam_wifi_mac::StaTxSink;
+use esp32_cam_wifi_mac::TxBaSession;
 use esp32_cam_wifi_mac::WifiController;
 use esp32_cam_wifi_mac::WifiPhyRate;
+use esp32_cam_wifi_mac::WifiRxCtrl;
 use esp32_cam_wifi_mac::WifiRxRing;
 use esp32_cam_wifi_mac::WIFI_IRQ_NOTIFY;
 use smoltcp::phy::Device;
@@ -727,4 +729,359 @@ fn bench_wmm_tx_queue_and_poll_throughput() {
 
     let ns_per_frame = (elapsed.as_secs_f64() * 1e9) / f64::from(TOTAL_FRAMES);
     println!("METRIC wmm_poll_ns_per_frame={ns_per_frame:.2}");
+}
+
+#[test]
+fn bench_isr_raw_rx_queue_and_poll() {
+    let raw_queue = Box::new(IsrRawRxQueue::<16>::new());
+    assert_eq!(raw_queue.capacity(), 15);
+
+    const BURST_FRAMES: usize = 8;
+    const FRAME_LEN: usize = 1_460;
+    const BURSTS: usize = 2_000;
+
+    let mut mpdus = vec![[0u8; FRAME_LEN]; BURST_FRAMES];
+    let mut ctrls = [WifiRxCtrl::zeroed(); BURST_FRAMES];
+    for i in 0..BURST_FRAMES {
+        for (j, byte) in mpdus[i].iter_mut().enumerate() {
+            *byte = ((j as u8).wrapping_mul(17)) ^ ((i as u8).wrapping_mul(53).wrapping_add(11));
+        }
+        mpdus[i][0] = 0x88;
+        mpdus[i][1] = 0x02;
+        ctrls[i] = WifiRxCtrl {
+            rssi: -45 - (i as i8),
+            rate: 0x10 + (i as u8),
+            sig_mode: 2,
+            mcs: (i as u8) & 0x07,
+            cwb: false,
+            aggregation: true,
+            sgi: false,
+            noise_floor: -95,
+            ampdu_cnt: BURST_FRAMES as u8,
+            channel: AP_CHANNEL,
+            secondary_channel: 0,
+            timestamp_us: 100_000 + (i as u32) * 128,
+            ant: 0,
+            sig_len: (FRAME_LEN + 4) as u16,
+            rx_state: 0,
+        };
+    }
+
+    let mut pop_buf = [0u8; 1600];
+
+    // Full byte-for-byte integrity and wrap-around verification across 4 bursts (32 frames).
+    for _ in 0..4 {
+        for i in 0..BURST_FRAMES {
+            assert!(
+                raw_queue.push(ctrls[i], &mpdus[i]),
+                "IsrRawRxQueue<16> push failed during verification"
+            );
+        }
+        assert_eq!(raw_queue.len(), BURST_FRAMES);
+        for i in 0..BURST_FRAMES {
+            let (got_ctrl, got_len) = raw_queue
+                .pop(&mut pop_buf)
+                .expect("IsrRawRxQueue<16> pop failed during verification");
+            assert_eq!(got_ctrl, ctrls[i], "WifiRxCtrl mismatch at burst frame {i}");
+            assert_eq!(
+                got_len, FRAME_LEN,
+                "MPDU length mismatch at burst frame {i}"
+            );
+            assert_eq!(
+                &pop_buf[..got_len],
+                &mpdus[i][..],
+                "MPDU byte mismatch at burst frame {i}"
+            );
+        }
+        assert!(raw_queue.is_empty());
+    }
+
+    // Timed 2,000 bursts of 8 x 1,460 B push + pop.
+    let start = StdInstant::now();
+    for burst in 0..BURSTS {
+        for i in 0..BURST_FRAMES {
+            let ok = raw_queue.push(black_box(ctrls[i]), black_box(&mpdus[i]));
+            assert!(ok, "queue push failed at burst {burst} frame {i}");
+        }
+        for i in 0..BURST_FRAMES {
+            let (got_ctrl, got_len) = raw_queue
+                .pop(&mut pop_buf)
+                .expect("queue pop failed during timed burst");
+            assert_eq!(got_ctrl, ctrls[i]);
+            assert_eq!(got_len, FRAME_LEN);
+            if burst == 0 || burst + 1 == BURSTS {
+                assert_eq!(&pop_buf[..got_len], &mpdus[i][..]);
+            } else {
+                black_box((pop_buf[0], pop_buf[FRAME_LEN / 2], pop_buf[FRAME_LEN - 1]));
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+    assert!(raw_queue.is_empty());
+
+    let total_frames = (BURSTS * BURST_FRAMES) as f64;
+    let ns_per_frame = (elapsed.as_secs_f64() * 1e9) / total_frames;
+    println!("METRIC isr_rx_push_pop_1460b_ns_per_frame={ns_per_frame:.2}");
+
+    // Exercise `WifiController::poll_with_isr_rx` consuming from `IsrRawRxQueue<16>`.
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .expect("host mock lock not poisoned");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+    WIFI_IRQ_NOTIFY.reset();
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+
+    let mut slot = Box::new(MaybeUninit::<WifiController<Esp32Chip, MockWifiMmioBus>>::uninit());
+    let ctrl = WifiController::init_in_place(&mut slot, bus);
+    // JUSTIFICATION: Heap-allocated controller stays pinned at a fixed address for the test lifetime.
+    // SAFETY: `slot` is heap-allocated via `Box` and is never moved before drop.
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init_pinned");
+    ctrl.set_isr_rx_owned(true);
+    ctrl.lmac_mut()
+        .bus_mut()
+        .set_reg(RX_NEXT_DSCR_REG, 0x3FFB_B1D8);
+
+    let (beacon, beacon_len) =
+        build_open_beacon_or_probe_resp(false, [0xFF; 6], AP_BSSID, SSID, AP_CHANNEL, 1);
+    let mut beacon_with_fcs = [0u8; 132];
+    beacon_with_fcs[..beacon_len].copy_from_slice(&beacon[..beacon_len]);
+    let mut beacon_ctrl = WifiRxCtrl::zeroed();
+    beacon_ctrl.rssi = -55;
+    beacon_ctrl.channel = AP_CHANNEL;
+    beacon_ctrl.sig_len = (beacon_len + 4) as u16;
+    assert!(raw_queue.push(beacon_ctrl, &beacon_with_fcs[..beacon_len + 4]));
+    ctrl.poll_with_isr_rx(1_000, &raw_queue, None)
+        .expect("poll_with_isr_rx drain");
+    assert!(
+        raw_queue.is_empty(),
+        "poll_with_isr_rx must drain raw_queue"
+    );
+    WIFI_IRQ_NOTIFY.reset();
+}
+
+fn run_tx_ba_bench<const WIN: usize>() -> f64 {
+    const CYCLES: usize = 4_000;
+    const BURST: usize = 8;
+    const FRAME_LEN: usize = 1_460;
+
+    let mut slot = Box::new(MaybeUninit::<TxBaSession<WIN>>::uninit());
+    // JUSTIFICATION: `TxBaSession<64>` exceeds 100 KiB; initializing in place inside
+    // a heap-allocated `MaybeUninit` avoids large stack temporaries.
+    // SAFETY: `slot.as_mut_ptr()` is valid, non-null, aligned, and initialized completely
+    // by `TxBaSession::init_in_place` before `assume_init_mut()`.
+    let session = unsafe {
+        TxBaSession::<WIN>::init_in_place(slot.as_mut_ptr());
+        slot.assume_init_mut()
+    };
+    session.activate(0, 0, WIN as u8);
+
+    let mut mpdu = [0u8; FRAME_LEN];
+    mpdu[0] = 0x88; // QoS Data
+    mpdu[1] = 0x01; // ToDS
+    mpdu[4..10].copy_from_slice(&AP_BSSID);
+    mpdu[10..16].copy_from_slice(&STA_MAC);
+    mpdu[16..22].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]);
+    for (idx, byte) in mpdu[26..].iter_mut().enumerate() {
+        *byte = (idx as u8).wrapping_mul(29).wrapping_add(3);
+    }
+
+    let mut retry_buf = [0u8; 1600];
+    let mut base_seq = 0u16;
+
+    // Retire 5 frames (offsets 0, 2, 3, 5, 7) and leave 3 holes (offsets 1, 4, 6).
+    const PARTIAL_BA_BITMAP: u64 = 0b1010_1101;
+
+    let start = StdInstant::now();
+    for _ in 0..CYCLES {
+        for i in 0..BURST {
+            let seq = (base_seq.wrapping_add(i as u16)) & 0x0FFF;
+            mpdu[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
+            session
+                .queue_frame(seq, black_box(&mpdu))
+                .expect("queue_frame");
+        }
+
+        session.set_pending_duration(black_box(128));
+
+        let mut pending_sum = 0usize;
+        for _ in 0..16 {
+            pending_sum += black_box(session.pending_count());
+        }
+        assert_eq!(pending_sum, 16 * BURST);
+
+        let partial_acked = session.process_block_ack(base_seq, black_box(PARTIAL_BA_BITMAP));
+        assert_eq!(partial_acked, 5);
+        assert_eq!(session.pending_count(), 3);
+
+        session.mark_pending_retry();
+        for retry_idx in 0..3 {
+            let (rseq, rlen) = session
+                .next_retry_frame(retry_idx, &mut retry_buf)
+                .expect("next_retry_frame");
+            assert_eq!(rlen, FRAME_LEN);
+            assert_ne!(retry_buf[1] & 0x08, 0, "FC Retry bit must be set");
+            black_box((rseq, rlen, retry_buf[2]));
+        }
+
+        let final_acked = session.process_block_ack(session.win_start(), black_box(0xFF));
+        assert_eq!(final_acked, 3);
+        assert_eq!(session.pending_count(), 0);
+
+        base_seq = (base_seq.wrapping_add(BURST as u16)) & 0x0FFF;
+        assert_eq!(session.win_start(), base_seq);
+    }
+    let elapsed = start.elapsed();
+
+    (elapsed.as_secs_f64() * 1e9) / (CYCLES as f64)
+}
+
+#[test]
+fn bench_tx_ba_session_win8_and_win64() {
+    let win8_ns = run_tx_ba_bench::<8>();
+    let win64_ns = run_tx_ba_bench::<64>();
+    println!("METRIC tx_ba_win8_ns_per_cycle={win8_ns:.2}");
+    println!("METRIC tx_ba_win64_ns_per_cycle={win64_ns:.2}");
+}
+
+#[test]
+fn bench_wmm_queued_1460b_drain() {
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .expect("host mock lock not poisoned");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+    bus.auto_tx_status = 0;
+
+    let mut slot = Box::new(MaybeUninit::<WifiController<Esp32Chip, MockWifiMmioBus>>::uninit());
+    let ctrl = WifiController::init_in_place(&mut slot, bus);
+    // JUSTIFICATION: Heap-allocated controller stays pinned at a fixed address for the test lifetime.
+    // SAFETY: `slot` is heap-allocated via `Box` and is never moved before drop.
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init_pinned");
+
+    let cfg = StaConnectConfig::from_slices(SSID, b"", None, -90).expect("valid open config");
+    let mut now = 1_000u64;
+    ctrl.connect(cfg, now).expect("connect open AP");
+    assert_eq!(ctrl.state(), StaState::Scanning);
+
+    let mut ap_seq = 1u16;
+    let (beacon, beacon_len) =
+        build_open_beacon_or_probe_resp(false, [0xFF; 6], AP_BSSID, SSID, AP_CHANNEL, ap_seq);
+    for _ in 0..20 {
+        if host_mock_snapshot().channel == AP_CHANNEL {
+            ctrl.push_mock_rx_mpdu(&beacon[..beacon_len], -55)
+                .expect("push beacon");
+        }
+        now += 115;
+        ctrl.poll(now).expect("scan poll");
+        if ctrl.state() == StaState::AuthWait {
+            break;
+        }
+    }
+    assert_eq!(ctrl.state(), StaState::AuthWait);
+
+    ap_seq += 1;
+    let auth_resp = build_auth_resp(AP_BSSID, STA_MAC, ap_seq);
+    now += 10;
+    ctrl.push_mock_rx_mpdu(&auth_resp, -55)
+        .expect("push auth resp");
+    ctrl.poll(now).expect("poll auth resp");
+    assert_eq!(ctrl.state(), StaState::AssocWait);
+
+    ap_seq += 1;
+    let assoc_resp = build_assoc_resp(AP_BSSID, STA_MAC, 1, ap_seq);
+    now += 10;
+    ctrl.push_mock_rx_mpdu(&assoc_resp, -55)
+        .expect("push assoc resp");
+    ctrl.poll(now).expect("poll assoc resp");
+    assert_eq!(ctrl.state(), StaState::Connected);
+
+    // Deterministic 1,460-byte IPv4 Ethernet payload.
+    let mut eth_frame = [0u8; 1_460];
+    eth_frame[0..6].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]);
+    eth_frame[6..12].copy_from_slice(&STA_MAC);
+    eth_frame[12..14].copy_from_slice(&[0x08, 0x00]);
+    eth_frame[14] = 0x45;
+    eth_frame[15] = 0x00;
+    for (idx, b) in eth_frame[16..].iter_mut().enumerate() {
+        *b = (idx as u8).wrapping_mul(31).wrapping_add(7);
+    }
+
+    const ROUNDS: u32 = 100;
+    const FRAMES_PER_ROUND: u32 = 24;
+    const TOTAL_FRAMES: u32 = ROUNDS * FRAMES_PER_ROUND;
+
+    let baseline_tx = ctrl.sta_tx_frames_total();
+    let baseline_failures = ctrl.pending_eth_tx_failures();
+
+    let start = StdInstant::now();
+    let mut total_enqueued = 0u32;
+    let mut observed_queued = 0usize;
+    for _ in 0..ROUNDS {
+        let mut round_enqueued = 0u32;
+        while round_enqueued < FRAMES_PER_ROUND {
+            // Hold TX busy so frames stage in `WmmTxQueue` instead of bypassing it.
+            ctrl.lmac_mut().bus_mut().auto_tx_done = false;
+            {
+                let (mut sta_dev, _ap_dev) = ctrl.split_devices();
+                let smol_now = SmolInstant::from_millis(now as i64);
+                while round_enqueued < FRAMES_PER_ROUND {
+                    let Some(tok) = sta_dev.transmit(smol_now) else {
+                        break;
+                    };
+                    tok.consume(eth_frame.len(), |buf| {
+                        buf.copy_from_slice(black_box(&eth_frame));
+                    });
+                    round_enqueued += 1;
+                    total_enqueued += 1;
+                }
+            }
+            observed_queued += ctrl.wmm_tx_queue_len();
+
+            // Release TX completion and drain all staged WMM frames.
+            ctrl.lmac_mut().bus_mut().auto_tx_done = true;
+            now += 1;
+            ctrl.poll(now).expect("poll drain wmm batch");
+        }
+    }
+
+    let mut drain_polls = 0u32;
+    while ctrl.wmm_tx_queue_len() > 0 || ctrl.is_tx_in_flight() {
+        now += 1;
+        ctrl.poll(now).expect("poll final wmm drain");
+        drain_polls += 1;
+        assert!(drain_polls < 1_000, "WMM queued 1460B drain stalled");
+    }
+    let elapsed = start.elapsed();
+
+    assert_eq!(ctrl.state(), StaState::Connected);
+    assert_eq!(total_enqueued, TOTAL_FRAMES);
+    assert!(
+        observed_queued >= (ROUNDS as usize) * 20,
+        "expected WMM TX staging while busy, saw {observed_queued} queued slots"
+    );
+    assert_eq!(
+        ctrl.pending_eth_tx_failures(),
+        baseline_failures,
+        "WMM queued 1460B drain must have zero drops"
+    );
+    assert_eq!(
+        ctrl.sta_tx_frames_total().saturating_sub(baseline_tx),
+        TOTAL_FRAMES,
+        "WMM queued 1460B drain frame count mismatch"
+    );
+
+    let ns_per_frame = (elapsed.as_secs_f64() * 1e9) / f64::from(TOTAL_FRAMES);
+    println!("METRIC wmm_queued_1460b_ns_per_frame={ns_per_frame:.2}");
 }

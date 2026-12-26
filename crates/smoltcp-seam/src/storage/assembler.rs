@@ -325,16 +325,15 @@ impl Assembler {
     /// Would return the ranges: ``(0, 100), (300, 400)``
     pub fn iter_data(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         let mut offset = 0;
-        self.contigs.iter().filter_map(move |contig| {
+        self.contigs.iter().map_while(move |contig| {
+            if !contig.has_data() {
+                return None;
+            }
             offset += contig.hole_size;
             let left = offset;
             offset += contig.data_size;
             let right = offset;
-            if left < right {
-                Some((left, right))
-            } else {
-                None
-            }
+            Some((left, right))
         })
     }
 }
