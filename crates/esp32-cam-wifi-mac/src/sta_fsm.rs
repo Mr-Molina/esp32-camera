@@ -5794,6 +5794,7 @@ impl StaMacCore {
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<(), StaError> {
+        let was_connected = self.state == StaState::Connected;
         if matches!(
             self.state,
             StaState::AuthWait
@@ -5816,13 +5817,22 @@ impl StaMacCore {
         self.last_beacon_probe_ms = 0;
         self.consecutive_keepalive_failures = 0;
         self.state = StaState::Disconnected;
-        let delay = if self.backoff_ms == 0 {
-            RECONNECT_BACKOFF_STEP_MS
+        if was_connected && self.backoff_ms == 0 {
+            // Fast 50 ms initial reconnect after an unexpected live link drop
+            // (10x faster than RECONNECT_BACKOFF_STEP_MS while giving the AP a
+            // brief teardown window and keeping `Disconnected` observable).
+            const FIRST_DROP_RECONNECT_MS: u64 = 50;
+            self.reconnect_due_ms = now_ms.saturating_add(FIRST_DROP_RECONNECT_MS);
+            self.backoff_ms = RECONNECT_BACKOFF_STEP_MS;
         } else {
-            self.backoff_ms
-        };
-        self.reconnect_due_ms = now_ms.saturating_add(delay);
-        self.backoff_ms = Self::next_backoff_ms(delay);
+            let delay = if self.backoff_ms == 0 {
+                RECONNECT_BACKOFF_STEP_MS
+            } else {
+                self.backoff_ms
+            };
+            self.reconnect_due_ms = now_ms.saturating_add(delay);
+            self.backoff_ms = Self::next_backoff_ms(delay);
+        }
         Ok(())
     }
 
@@ -6944,6 +6954,47 @@ mod tests {
             .is_ok());
         assert_eq!(fsm.reconnect_due_ms, saved_due);
         assert_eq!(fsm.backoff_ms, saved_backoff);
+    }
+
+    #[test]
+    fn test_first_disconnect_from_connected_schedules_immediate_reconnect() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+        fsm.state = StaState::Connected;
+        fsm.backoff_ms = INITIAL_BACKOFF_MS;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 11,
+            rssi: -65,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            score: 0,
+            ..EMPTY_CANDIDATE
+        });
+
+        let mut deauth = [0u8; 26];
+        deauth[0] = 0xC0;
+        deauth[4..10].copy_from_slice(&sta_mac);
+        deauth[10..16].copy_from_slice(&bssid);
+        deauth[16..22].copy_from_slice(&bssid);
+        fsm.handle_rx_mpdu(&deauth, -65, 2_000, &mut sink, |_| {})
+            .expect("deauth");
+        assert_eq!(fsm.state(), StaState::Disconnected);
+        // Fast 50 ms initial reconnect on first unexpected drop from Connected.
+        assert_eq!(fsm.reconnect_due_ms, 2_050);
+        assert_eq!(fsm.backoff_ms, RECONNECT_BACKOFF_STEP_MS);
+
+        // Subsequent failure during handshake applies exponential backoff.
+        fsm.state = StaState::AuthWait;
+        fsm.handle_disconnection(2_100, &mut sink)
+            .expect("second disconnect");
+        assert_eq!(fsm.reconnect_due_ms, 2_100 + RECONNECT_BACKOFF_STEP_MS);
+        assert_eq!(fsm.backoff_ms, RECONNECT_BACKOFF_STEP_MS * 2);
     }
 
     #[test]

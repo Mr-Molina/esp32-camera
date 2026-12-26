@@ -1463,6 +1463,23 @@ const fn isr_int_clear_mask(status: u32) -> u32 {
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 unsafe fn copy_bytes_iram(dst: *mut u8, src: *const u8, len: usize) {
     let mut i = 0usize;
+    if (((dst as usize) | (src as usize)) & 3) == 0 {
+        let words = len / 4;
+        let dst_w = dst.cast::<u32>();
+        let src_w = src.cast::<u32>();
+        let mut w = 0usize;
+        while w < words {
+            // JUSTIFICATION: Aligned 32-bit word copy stays in `.iram1.text`
+            // without flash-resident `memcpy` calls in hard ISR context.
+            // SAFETY: Both pointers are 4-byte aligned, non-overlapping, and
+            // `words * 4 <= len` stays within the caller-guaranteed region.
+            unsafe {
+                dst_w.add(w).write(src_w.add(w).read());
+            }
+            w += 1;
+        }
+        i = words * 4;
+    }
     while i < len {
         // JUSTIFICATION: Byte-wise loop stays inside `.iram1.text` and avoids
         // flash-resident `memcpy` calls or slice-bounds panic paths in hard ISR context.
@@ -1567,7 +1584,7 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                 let service = WIFI_IRQ_NOTIFY.take_rx_service_request();
 
                 for _ in 0..ISR_MAX_RX_DRAIN {
-                    let is_frame = match rx_ring.pop_received() {
+                    let _is_frame = match rx_ring.pop_received() {
                         RxPop::Empty => {
                             // Hardware can skip an empty slot. Without this step
                             // the full slots behind it stay unread, the ring
@@ -1624,7 +1641,7 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                             true
                         }
                     };
-                    match rx_ring.recycle_current_scrub(is_frame) {
+                    match rx_ring.recycle_current_scrub(false) {
                         Ok(()) => recycled += 1,
                         Err(_) => {
                             WIFI_IRQ_NOTIFY.record_rx_recycle_error();

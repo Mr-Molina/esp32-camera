@@ -362,6 +362,19 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
         &mut self,
         _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let head_is_pure_ack = if let Some(spill) = self.rx_spill {
+            if !spill.is_empty() {
+                spill.head_is_pure_tcp_ack()
+            } else {
+                self.rx_queue
+                    .peek_slice()
+                    .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+            }
+        } else {
+            self.rx_queue
+                .peek_slice()
+                .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+        };
         let ready = self
             .tx
             .try_with_mut(|tx| {
@@ -371,7 +384,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
                 if tx.tx_pending_idle() {
                     reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
                 }
-                tx.has_eth_tx_place(EthTxOrigin::Reply)
+                head_is_pure_ack || tx.has_eth_tx_place(EthTxOrigin::Reply)
             })
             .unwrap_or(false);
         if !ready {
@@ -1665,20 +1678,25 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         let mut rx_drained_empty = true;
         let mut rx_held = false;
         if let Some(isr_queue) = isr_rx {
-            let mut mpdu_buf = [0u8; crate::irq::ISR_RAW_MPDU_MAX];
-            for _ in 0..N.saturating_sub(1) {
+            if !isr_queue.is_empty() {
                 rx_held = spill.is_none() && self.hold_raw_rx(now_ms);
-                if rx_held {
-                    break;
+                if !rx_held {
+                    let mut mpdu_buf = [0u8; crate::irq::ISR_RAW_MPDU_MAX];
+                    for _ in 0..N.saturating_sub(1) {
+                        rx_held = spill.is_none() && self.hold_raw_rx(now_ms);
+                        if rx_held {
+                            break;
+                        }
+                        let Some((ctrl, len)) = isr_queue.pop(&mut mpdu_buf) else {
+                            break;
+                        };
+                        processed += 1;
+                        self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
+                        let _ = self.process_rx_frame(&ctrl, &mpdu_buf[..len], now_ms, spill);
+                    }
                 }
-                let Some((ctrl, len)) = isr_queue.pop(&mut mpdu_buf) else {
-                    break;
-                };
-                processed += 1;
-                self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-                let _ = self.process_rx_frame(&ctrl, &mpdu_buf[..len], now_ms, spill);
+                rx_drained_empty = isr_queue.is_empty();
             }
-            rx_drained_empty = isr_queue.is_empty();
         }
 
         let tx = self.tx.get_mut();
@@ -2237,6 +2255,37 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 tx.initialized && tx.sta_active && tx.has_eth_tx_place(EthTxOrigin::New)
             })
             .unwrap_or(false)
+    }
+
+    /// Flushes any staged WMM TX frames (including partial A-MPDU bursts or
+    /// single-frame replies) onto the hardware TX queue immediately.
+    pub fn flush_tx_burst(&mut self) {
+        self.tx.get_mut().drain_wmm_tx_queue();
+    }
+
+    /// Returns `true` when a single-MPDU or A-MPDU hardware TX is currently in flight.
+    #[must_use]
+    pub fn is_tx_in_flight(&self) -> bool {
+        let tx = self.tx.get_ref();
+        tx.ampdu_in_flight.is_some()
+            || !tx.tx_pending_idle()
+            || tx.tx_slot.as_tx_slot().is_in_flight()
+    }
+
+    /// Returns the number of Ethernet frames currently staged in `WmmTxQueue`.
+    #[must_use]
+    pub fn wmm_tx_queue_len(&self) -> usize {
+        self.tx.get_ref().wmm_tx_queue.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push_sta_rx_eth(&mut self, frame: &[u8]) -> bool {
+        if self.sta_rx_queue.is_full() || frame.len() > self.sta_rx_queue.tail_buf_mut().len() {
+            return false;
+        }
+        self.sta_rx_queue.tail_buf_mut()[..frame.len()].copy_from_slice(frame);
+        self.sta_rx_queue.commit_tail(frame.len());
+        true
     }
 
     /// Returns the last measured RSSI from the associated AP, or -127 dBm.
@@ -4157,6 +4206,20 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     }
 
     pub(crate) fn legacy_receive(&mut self) -> Option<(StaRxToken<'_>, StaTxToken<'_, C, B, D>)> {
+        let ap_active = self.tx.get_ref().ap_active;
+        let head_is_pure_ack = if ap_active && self.ap_rx_queue.len() > 0 {
+            self.ap_rx_queue
+                .peek_slice()
+                .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+        } else if self.sta_rx_queue.len() > 0 {
+            self.sta_rx_queue
+                .peek_slice()
+                .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+        } else {
+            self.ap_rx_queue
+                .peek_slice()
+                .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+        };
         let tx = self.tx.get_mut();
         if !tx.initialized {
             return None;
@@ -4164,7 +4227,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         if tx.tx_pending_idle() {
             reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
         }
-        if !tx.has_eth_tx_place(EthTxOrigin::Reply) {
+        if !head_is_pure_ack && !tx.has_eth_tx_place(EthTxOrigin::Reply) {
             return None;
         }
         let frame = if tx.ap_active && self.ap_rx_queue.len() > 0 {

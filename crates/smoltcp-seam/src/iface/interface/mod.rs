@@ -118,6 +118,7 @@ pub struct Interface {
     pub(crate) inner: InterfaceInner,
     fragments: FragmentsBuffer,
     fragmenter: Fragmenter,
+    egress_rr_cursor: usize,
 }
 
 /// The device independent part of an Ethernet network interface.
@@ -259,6 +260,7 @@ impl Interface {
                 reassembly_timeout: Duration::from_secs(60),
             },
             fragmenter: Fragmenter::new(),
+            egress_rr_cursor: 0,
             inner: InterfaceInner {
                 now,
                 caps,
@@ -712,11 +714,13 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        for item in sockets.items_mut() {
+        let mut next_cursor = self.egress_rr_cursor;
+        for (slot_idx, item) in sockets.items_mut_from(self.egress_rr_cursor) {
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
             {
+                next_cursor = slot_idx.wrapping_add(1);
                 continue;
             }
 
@@ -800,7 +804,10 @@ impl Interface {
             };
 
             match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
+                Err(EgressError::Exhausted) => {
+                    next_cursor = slot_idx;
+                    break; // Device buffer full; resume from this socket next poll.
+                }
                 Err(EgressError::Dispatch) => {
                     // `NeighborCache` already takes care of rate limiting the neighbor discovery
                     // requests from the socket. However, without an additional rate limiting
@@ -813,7 +820,9 @@ impl Interface {
                 }
                 Ok(()) => {}
             }
+            next_cursor = slot_idx.wrapping_add(1);
         }
+        self.egress_rr_cursor = next_cursor;
         result
     }
 }

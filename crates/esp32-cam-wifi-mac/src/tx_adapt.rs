@@ -169,8 +169,14 @@ impl RtsPolicy {
 
     /// Selects protection for the next burst of `total_len` bytes.
     pub fn select(&mut self, total_len: usize) -> bool {
+        self.select_for_burst(total_len, false)
+    }
+
+    /// Selects protection for a burst of `total_len` bytes, protecting short
+    /// retries with RTS when the learned policy already favors RTS.
+    pub fn select_for_burst(&mut self, total_len: usize, is_retry: bool) -> bool {
         if total_len <= RTS_THRESHOLD_BYTES {
-            return false;
+            return is_retry && self.prefers_rts();
         }
         if self.protected.samples < Self::LEARN_SAMPLES || self.direct.samples < Self::LEARN_SAMPLES
         {
@@ -521,7 +527,20 @@ impl TxAdapt {
         airtime_us: u16,
         subframes: u8,
     ) -> TxAccess {
-        let rts = self.policy.select(total_len);
+        self.begin_burst_with_retry(params, rate, total_len, airtime_us, subframes, false)
+    }
+
+    /// Starts a burst (initial or retry) and returns its access parameters.
+    pub fn begin_burst_with_retry(
+        &mut self,
+        params: EdcaParams,
+        rate: WifiPhyRate,
+        total_len: usize,
+        airtime_us: u16,
+        subframes: u8,
+        is_retry: bool,
+    ) -> TxAccess {
+        let rts = self.policy.select_for_burst(total_len, is_retry);
         self.burst = Some(Burst {
             rate,
             len: u32::try_from(total_len).unwrap_or(u32::MAX),
@@ -557,6 +576,8 @@ impl TxAdapt {
         let overhead_us = Self::ACCESS_US + if burst.rts { Self::RTS_CTS_US } else { 0 };
         let (useful_us, spent_us) = match outcome {
             BurstOutcome::Acked(acked) => {
+                // Receiving a BlockAck proves channel access succeeded; keep
+                // CWmin so retries do not push past hardware's 32 TU lifetime.
                 self.backoff.on_success();
                 self.cts_retries = 0;
                 let subframes = u32::from(burst.subframes);
@@ -920,5 +941,34 @@ mod tests {
             _ => BurstOutcome::Stalled(35),
         });
         assert_eq!(a.rate, learned);
+    }
+
+    #[test]
+    fn short_retry_uses_rts_when_policy_prefers_rts() {
+        let mut a = TxAdapt::new();
+        let channel = |i: u32, rts: bool| match (hit(i, 60), rts) {
+            (true, true) => BurstOutcome::CtsTimeout,
+            (true, false) => BurstOutcome::NoBlockAck,
+            (false, _) => BurstOutcome::Acked(8),
+        };
+        let _ = run(&mut a, 64, channel);
+        assert!(a.prefers_rts());
+        let first = a.begin_burst_with_retry(BE, MCS7, RTS_THRESHOLD_BYTES, 300, 2, false);
+        assert!(!first.rts);
+        a.finish_burst(BurstOutcome::NoBlockAck);
+        let retry = a.begin_burst_with_retry(BE, MCS7, RTS_THRESHOLD_BYTES, 300, 2, true);
+        assert!(retry.rts);
+        a.finish_burst(BurstOutcome::Acked(2));
+    }
+
+    #[test]
+    fn partial_ba_resets_backoff_because_channel_access_succeeded() {
+        let mut a = TxAdapt::new();
+        let _ = a.begin_burst(BE, MCS7, LONG, AIRTIME, 8);
+        a.finish_burst(BurstOutcome::NoBlockAck);
+        assert_eq!(a.cw(&BE), 31);
+        let _ = a.begin_burst(BE, MCS7, LONG, AIRTIME, 8);
+        a.finish_burst(BurstOutcome::Acked(2));
+        assert_eq!(a.cw(&BE), 15);
     }
 }

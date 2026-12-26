@@ -1945,7 +1945,11 @@ fn now_millis() -> u64 {
 
 #[cfg(target_arch = "xtensa")]
 fn smol_now() -> smoltcp::time::Instant {
-    smoltcp::time::Instant::from_millis(now_millis() as i64)
+    smoltcp::time::Instant::from_micros(
+        esp_hal::time::Instant::now()
+            .duration_since_epoch()
+            .as_micros() as i64,
+    )
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -2017,22 +2021,29 @@ fn send_arp_announce(
 }
 
 #[cfg(target_arch = "xtensa")]
-const PORT80_SOCKET_COUNT: usize = 4;
+const PORT80_SOCKET_COUNT: usize = 6;
 
 #[cfg(target_arch = "xtensa")]
-const PORT81_SOCKET_COUNT: usize = 2;
+const PORT81_SOCKET_COUNT: usize = 3;
 
 #[cfg(target_arch = "xtensa")]
 const TCP_MSS_BYTES: usize = 1426;
 
 #[cfg(target_arch = "xtensa")]
-const TCP_BATCH_SEGMENTS: usize = 24;
+const TCP_BATCH_SEGMENTS: usize = 64;
 
 #[cfg(target_arch = "xtensa")]
 const TCP_MAX_INFLIGHT_BYTES: usize = TCP_BATCH_SEGMENTS * TCP_MSS_BYTES;
 
+/// Maximum bytes copied from PSRAM into a TCP send buffer per enqueue call
+/// (8 * 1460 B LAN MSS = one full 8-subframe A-MPDU burst, ~2 ms PSRAM copy)
+/// so Core 0 keeps `wifi_rx_rescues` near zero under 5-socket saturation while
+/// avoiding partial-burst fragmentation (`ampdu_ok_le4`) on 1460-byte LAN segments.
 #[cfg(target_arch = "xtensa")]
-const P81_PIPELINE_LOW_WATER_BYTES: usize = 8 * TCP_MSS_BYTES;
+const TCP_ENQUEUE_CHUNK_BYTES: usize = 8 * 1460;
+
+#[cfg(target_arch = "xtensa")]
+const P81_PIPELINE_LOW_WATER_BYTES: usize = 24 * TCP_MSS_BYTES;
 
 #[cfg(target_arch = "xtensa")]
 fn enqueue_tcp_sliding_window(
@@ -2046,8 +2057,12 @@ fn enqueue_tcp_sliding_window(
         return;
     }
     let queued = sock.send_queue();
-    if queued < TCP_MAX_INFLIGHT_BYTES {
-        let max_send = TCP_MAX_INFLIGHT_BYTES - queued;
+    let avail = sock.send_capacity().saturating_sub(queued);
+    let max_send = TCP_MAX_INFLIGHT_BYTES
+        .saturating_sub(queued)
+        .min(avail)
+        .min(TCP_ENQUEUE_CHUNK_BYTES);
+    if max_send > 0 {
         let chunk_end = (*tx_off + max_send).min(limit);
         if chunk_end > *tx_off {
             let seg = &buf[*tx_off..chunk_end];
@@ -2070,12 +2085,20 @@ fn enqueue_hdr_and_payload_zero_copy(
 ) {
     let hdr_end = hdr.len();
     let total_len = hdr_end.saturating_add(payload.len());
-    while *tx_off < total_len && sock.can_send() {
-        let queued = sock.send_queue();
-        if queued >= TCP_MAX_INFLIGHT_BYTES {
+    let mut chunk_rem = TCP_ENQUEUE_CHUNK_BYTES;
+    for _ in 0..4u8 {
+        if *tx_off >= total_len || chunk_rem == 0 || !sock.can_send() {
             break;
         }
-        let budget = TCP_MAX_INFLIGHT_BYTES - queued;
+        let queued = sock.send_queue();
+        let avail = sock.send_capacity().saturating_sub(queued);
+        let budget = TCP_MAX_INFLIGHT_BYTES
+            .saturating_sub(queued)
+            .min(avail)
+            .min(chunk_rem);
+        if budget == 0 {
+            break;
+        }
         let seg = if *tx_off < hdr_end {
             let rem = &hdr[*tx_off..hdr_end];
             &rem[..rem.len().min(budget)]
@@ -2094,6 +2117,7 @@ fn enqueue_hdr_and_payload_zero_copy(
                     FW_STATS.inc_send_partial();
                 }
                 *tx_off += sent;
+                chunk_rem = chunk_rem.saturating_sub(sent);
             }
         }
     }
@@ -2122,82 +2146,30 @@ fn poll_net_burst(
     sockets: &mut smoltcp::iface::SocketSet<'_>,
 ) {
     let t0 = ccount();
+    let now0 = smol_now();
+    if poll_net_device(net_device, u64::try_from(now0.total_millis()).unwrap_or(0)).is_err() {
+        NET_POLL_ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut all_idle = false;
     for _ in 0..16u8 {
         let now = smol_now();
-        let _ = poll_net_device(net_device, u64::try_from(now.total_millis()).unwrap_or(0));
         let _ = iface.poll(now, net_device, sockets);
         if iface.poll_delay(now, sockets) != Some(smoltcp::time::Duration::ZERO) {
+            all_idle = true;
             break;
         }
-        // Avoid spinning all 16 polls when sockets have unsent data but the
-        // driver TX queue is full and no RX frames wait to drain.
-        if !net_device.can_accept_tx() && net_device.rx_queue_len() == 0 {
+        // Avoid over-stuffing WMM TX queue when an A-MPDU burst is already in
+        // flight and a full next burst (>= 8 frames) is staged, so Core 0
+        // returns promptly to drain Core 1 SPSC and hardware RX DMA.
+        if net_device.rx_queue_len() == 0
+            && (!net_device.can_accept_tx()
+                || (net_device.is_tx_in_flight() && net_device.wmm_tx_queue_len() >= 8))
+        {
             break;
         }
     }
-    FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(t0));
-}
-
-#[cfg(target_arch = "xtensa")]
-const CPU_CYCLES_PER_US: u32 = 240;
-
-#[cfg(target_arch = "xtensa")]
-const PUMP_TX_MAX_BUDGET_US: u32 = 2_000_000;
-
-#[cfg(target_arch = "xtensa")]
-const PUMP_TX_WDT_FEED_CYCLES: u32 = 500_000 * CPU_CYCLES_PER_US;
-
-#[cfg(target_arch = "xtensa")]
-fn pump_tx_hot(
-    iface: &mut smoltcp::iface::Interface,
-    net_device: &mut FwWifiDriver,
-    sockets: &mut smoltcp::iface::SocketSet<'_>,
-    budget_us: u32,
-) {
-    let t0 = ccount();
-    let mut last_wdt_cycles = t0;
-    let clamped_us = budget_us.min(PUMP_TX_MAX_BUDGET_US);
-    let budget_cycles = clamped_us.saturating_mul(CPU_CYCLES_PER_US);
-    let mut idle_polls = 0u32;
-    loop {
-        let now_u64 = now_millis();
-        let now = smoltcp::time::Instant::from_millis(now_u64 as i64);
-        if poll_net_device(net_device, now_u64).is_err() {
-            NET_POLL_ERRORS.fetch_add(1, Ordering::Relaxed);
-        }
-        let after_poll = ccount();
-        if after_poll.wrapping_sub(last_wdt_cycles) >= PUMP_TX_WDT_FEED_CYCLES {
-            feed_rtc_wdt();
-            last_wdt_cycles = after_poll;
-        }
-        if after_poll.wrapping_sub(t0) >= budget_cycles {
-            break;
-        }
-        if net_device.can_accept_tx() || net_device.rx_queue_len() > 0 {
-            let _ = iface.poll(now, net_device, sockets);
-            if net_device.can_accept_tx()
-                && net_device.rx_queue_len() == 0
-                && iface.poll_delay(now, sockets) != Some(smoltcp::time::Duration::ZERO)
-            {
-                idle_polls += 1;
-                if idle_polls >= 4 {
-                    break;
-                }
-            } else {
-                idle_polls = 0;
-            }
-        } else {
-            idle_polls = 0;
-            core::hint::spin_loop();
-        }
-        let now_cycles = ccount();
-        if now_cycles.wrapping_sub(last_wdt_cycles) >= PUMP_TX_WDT_FEED_CYCLES {
-            feed_rtc_wdt();
-            last_wdt_cycles = now_cycles;
-        }
-        if now_cycles.wrapping_sub(t0) >= budget_cycles {
-            break;
-        }
+    if all_idle {
+        net_device.flush_tx_burst();
     }
     FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(t0));
 }
@@ -2925,6 +2897,10 @@ const ROAM_HOME_GAP_MS: u64 = 50;
 /// Time between two reads of the hardware statistics counters of the MAC.
 #[cfg(target_arch = "xtensa")]
 const MAC_HW_STATS_INTERVAL_MS: u64 = 100;
+
+/// Highest 2.4 GHz channel scanned during incremental roaming (US/FCC 1..=11).
+#[cfg(target_arch = "xtensa")]
+const ROAM_MAX_CHANNEL: u8 = 11;
 
 /// Per-channel dwell duration for incremental roam scans, in ms.
 #[cfg(target_arch = "xtensa")]
@@ -4271,20 +4247,12 @@ fn poll_deferred_rollback_cancel(
 #[cfg(target_arch = "xtensa")]
 struct PsramBuffers {
     triple_fb: TripleFrameBuffer<'static>,
-    p80_rx0: &'static mut [u8],
-    p80_rx1: &'static mut [u8],
-    p80_rx2: &'static mut [u8],
-    p80_rx3: &'static mut [u8],
-    p80_tx0: &'static mut [u8],
-    p80_tx1: &'static mut [u8],
-    p80_tx2: &'static mut [u8],
-    p80_tx3: &'static mut [u8],
+    p80_rx_bufs: [&'static mut [u8]; PORT80_SOCKET_COUNT],
+    p80_tx_bufs: [&'static mut [u8]; PORT80_SOCKET_COUNT],
     p80_hdr_bufs: [&'static mut [u8]; PORT80_SOCKET_COUNT],
     p80_resp_bufs: [&'static mut [u8]; PORT80_SOCKET_COUNT],
-    tcp81_rx0: &'static mut [u8],
-    tcp81_tx0: &'static mut [u8],
-    tcp81_rx1: &'static mut [u8],
-    tcp81_tx1: &'static mut [u8],
+    tcp81_rx_bufs: [&'static mut [u8]; PORT81_SOCKET_COUNT],
+    tcp81_tx_bufs: [&'static mut [u8]; PORT81_SOCKET_COUNT],
     free_psram_bytes: u32,
 }
 
@@ -4596,8 +4564,11 @@ static FIRMWARE_RUNTIME: OnceOptionSlot<FirmwareRuntime<'static>> = OnceOptionSl
 static HW_I2S_CAM: OnceOptionSlot<Esp32I2sCamera> = OnceOptionSlot::new();
 
 #[cfg(target_arch = "xtensa")]
-static SOCKET_STORAGE: Core0TakeCell<[smoltcp::iface::SocketStorage<'static>; 7]> =
-    Core0TakeCell::new([smoltcp::iface::SocketStorage::EMPTY; 7]);
+static SOCKET_STORAGE: Core0TakeCell<
+    [smoltcp::iface::SocketStorage<'static>; 1 + PORT80_SOCKET_COUNT + PORT81_SOCKET_COUNT],
+> = Core0TakeCell::new(
+    [smoltcp::iface::SocketStorage::EMPTY; 1 + PORT80_SOCKET_COUNT + PORT81_SOCKET_COUNT],
+);
 
 #[cfg(target_arch = "xtensa")]
 static P80_STATES: Core0TakeCell<[Port80WorkerState; PORT80_SOCKET_COUNT]> =
@@ -4721,27 +4692,37 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     let (jpeg_slot_b, rem) = rem.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
     let (jpeg_slot_c, rem) = rem.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
 
-    let (p80_rx0, rem) = rem.split_at_mut(8 * 1024);
-    let (p80_rx1, rem) = rem.split_at_mut(8 * 1024);
-    let (p80_rx2, rem) = rem.split_at_mut(8 * 1024);
-    let (p80_rx3, rem) = rem.split_at_mut(8 * 1024);
+    let (p80_rx0, rem) = rem.split_at_mut(24 * 1024);
+    let (p80_rx1, rem) = rem.split_at_mut(24 * 1024);
+    let (p80_rx2, rem) = rem.split_at_mut(24 * 1024);
+    let (p80_rx3, rem) = rem.split_at_mut(24 * 1024);
+    let (p80_rx4, rem) = rem.split_at_mut(24 * 1024);
+    let (p80_rx5, rem) = rem.split_at_mut(24 * 1024);
     let (p80_tx0, rem) = rem.split_at_mut(64 * 1024);
     let (p80_tx1, rem) = rem.split_at_mut(64 * 1024);
     let (p80_tx2, rem) = rem.split_at_mut(64 * 1024);
     let (p80_tx3, rem) = rem.split_at_mut(64 * 1024);
+    let (p80_tx4, rem) = rem.split_at_mut(64 * 1024);
+    let (p80_tx5, rem) = rem.split_at_mut(64 * 1024);
     let (p80_hdr0, rem) = rem.split_at_mut(4 * 1024);
     let (p80_hdr1, rem) = rem.split_at_mut(4 * 1024);
     let (p80_hdr2, rem) = rem.split_at_mut(4 * 1024);
     let (p80_hdr3, rem) = rem.split_at_mut(4 * 1024);
-    let (p80_resp0, rem) = rem.split_at_mut(128 * 1024);
-    let (p80_resp1, rem) = rem.split_at_mut(128 * 1024);
-    let (p80_resp2, rem) = rem.split_at_mut(128 * 1024);
-    let (p80_resp3, rem) = rem.split_at_mut(128 * 1024);
+    let (p80_hdr4, rem) = rem.split_at_mut(4 * 1024);
+    let (p80_hdr5, rem) = rem.split_at_mut(4 * 1024);
+    let (p80_resp0, rem) = rem.split_at_mut(16 * 1024);
+    let (p80_resp1, rem) = rem.split_at_mut(16 * 1024);
+    let (p80_resp2, rem) = rem.split_at_mut(16 * 1024);
+    let (p80_resp3, rem) = rem.split_at_mut(16 * 1024);
+    let (p80_resp4, rem) = rem.split_at_mut(16 * 1024);
+    let (p80_resp5, rem) = rem.split_at_mut(16 * 1024);
 
     let (tcp81_rx0, rem) = rem.split_at_mut(4 * 1024);
     let (tcp81_tx0, rem) = rem.split_at_mut(128 * 1024);
     let (tcp81_rx1, rem) = rem.split_at_mut(4 * 1024);
     let (tcp81_tx1, rem) = rem.split_at_mut(128 * 1024);
+    let (tcp81_rx2, rem) = rem.split_at_mut(4 * 1024);
+    let (tcp81_tx2, rem) = rem.split_at_mut(128 * 1024);
     let wifi_driver_psram_bytes =
         core::mem::size_of::<FwWifiDriver>() + core::mem::align_of::<FwWifiDriver>();
     if rem.len() < wifi_driver_psram_bytes {
@@ -4765,20 +4746,14 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
 
     if !PSRAM_BUFFERS.put(PsramBuffers {
         triple_fb,
-        p80_rx0,
-        p80_rx1,
-        p80_rx2,
-        p80_rx3,
-        p80_tx0,
-        p80_tx1,
-        p80_tx2,
-        p80_tx3,
-        p80_hdr_bufs: [p80_hdr0, p80_hdr1, p80_hdr2, p80_hdr3],
-        p80_resp_bufs: [p80_resp0, p80_resp1, p80_resp2, p80_resp3],
-        tcp81_rx0,
-        tcp81_tx0,
-        tcp81_rx1,
-        tcp81_tx1,
+        p80_rx_bufs: [p80_rx0, p80_rx1, p80_rx2, p80_rx3, p80_rx4, p80_rx5],
+        p80_tx_bufs: [p80_tx0, p80_tx1, p80_tx2, p80_tx3, p80_tx4, p80_tx5],
+        p80_hdr_bufs: [p80_hdr0, p80_hdr1, p80_hdr2, p80_hdr3, p80_hdr4, p80_hdr5],
+        p80_resp_bufs: [
+            p80_resp0, p80_resp1, p80_resp2, p80_resp3, p80_resp4, p80_resp5,
+        ],
+        tcp81_rx_bufs: [tcp81_rx0, tcp81_rx1, tcp81_rx2],
+        tcp81_tx_bufs: [tcp81_tx0, tcp81_tx1, tcp81_tx2],
         free_psram_bytes,
     }) {
         quiesce_psram_and_software_reset();
@@ -5185,10 +5160,8 @@ fn run_provisioning_ap_loop(
     );
 
     let Some(PsramBuffers {
-        p80_rx0,
-        p80_rx1,
-        p80_tx0,
-        p80_tx1,
+        p80_rx_bufs,
+        p80_tx_bufs,
         p80_hdr_bufs,
         p80_resp_bufs,
         ..
@@ -5196,8 +5169,10 @@ fn run_provisioning_ap_loop(
     else {
         quiesce_psram_and_software_reset();
     };
-    let [req_buf0, req_buf1, l2_rx_buf, l2_tx_buf] = p80_hdr_bufs;
-    let [resp_buf0, resp_buf1, _, _] = p80_resp_bufs;
+    let [p80_rx0, p80_rx1, ..] = p80_rx_bufs;
+    let [p80_tx0, p80_tx1, ..] = p80_tx_bufs;
+    let [req_buf0, req_buf1, l2_rx_buf, l2_tx_buf, ..] = p80_hdr_bufs;
+    let [resp_buf0, resp_buf1, ..] = p80_resp_bufs;
     let req_bufs: [&mut [u8]; SETUP_TCP_COUNT] = [req_buf0, req_buf1];
     let resp_bufs: [&mut [u8]; SETUP_TCP_COUNT] = [resp_buf0, resp_buf1];
 
@@ -5266,6 +5241,7 @@ fn run_provisioning_ap_loop(
 
         let _ = poll_net_device(setup_net.driver, now_u64);
         let _ = iface.poll(now, &mut setup_net, &mut sockets);
+        setup_net.driver.flush_tx_burst();
         if setup_net.take_activity() {
             last_activity_ms = now_u64;
         }
@@ -5283,6 +5259,9 @@ fn run_provisioning_ap_loop(
             let st = &mut tcp_states[idx];
 
             if !sock.is_open() {
+                if matches!(sock.state(), TcpState::TimeWait) {
+                    sock.recycle_silent();
+                }
                 *st = SetupTcpWorkerState::default();
                 sock.set_ack_delay(None);
                 sock.set_timeout(None);
@@ -5301,7 +5280,11 @@ fn run_provisioning_ap_loop(
             if st.closing {
                 let done = matches!(sock.state(), TcpState::TimeWait | TcpState::Closed);
                 if !sock.is_active() || done || now_u64 >= st.close_deadline_ms {
-                    sock.abort();
+                    if done {
+                        sock.recycle_silent();
+                    } else {
+                        sock.abort();
+                    }
                     *st = SetupTcpWorkerState::default();
                 }
             } else if st.tx_len > 0 {
@@ -5494,6 +5477,7 @@ fn run_provisioning_ap_loop(
             if all_flushed || now_u64.saturating_sub(sched_ms) >= SETUP_REBOOT_FLUSH_CAP_MS {
                 let _ = poll_net_device(setup_net.driver, now_millis());
                 let _ = iface.poll(smol_now(), &mut setup_net, &mut sockets);
+                setup_net.driver.flush_tx_burst();
                 feed_rtc_wdt();
                 delay.delay_millis(150);
                 setup_net.driver.exit_ap_mode();
@@ -5672,7 +5656,10 @@ fn drain_core1_spsc_to_triple(
     const MAX_DRAIN_PASSES: usize = 16;
 
     let t0 = ccount();
-    for _ in 0..MAX_DRAIN_PASSES {
+    for pass in 0..MAX_DRAIN_PASSES {
+        if p81_active && pass >= 1 {
+            break;
+        }
         if !triple_fb.can_commit_write() {
             break;
         }
@@ -5855,25 +5842,21 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
 
     let Some(PsramBuffers {
         triple_fb: mut triple_fb_owned,
-        p80_rx0,
-        p80_rx1,
-        p80_rx2,
-        p80_rx3,
-        p80_tx0,
-        p80_tx1,
-        p80_tx2,
-        p80_tx3,
+        p80_rx_bufs,
+        p80_tx_bufs,
         p80_hdr_bufs: mut p80_hdr_bufs_owned,
         p80_resp_bufs: mut p80_resp_bufs_owned,
-        tcp81_rx0,
-        tcp81_tx0,
-        tcp81_rx1,
-        tcp81_tx1,
+        tcp81_rx_bufs,
+        tcp81_tx_bufs,
         free_psram_bytes,
     }) = PSRAM_BUFFERS.take()
     else {
         quiesce_psram_and_software_reset();
     };
+    let [p80_rx0, p80_rx1, p80_rx2, p80_rx3, p80_rx4, p80_rx5] = p80_rx_bufs;
+    let [p80_tx0, p80_tx1, p80_tx2, p80_tx3, p80_tx4, p80_tx5] = p80_tx_bufs;
+    let [tcp81_rx0, tcp81_rx1, tcp81_rx2] = tcp81_rx_bufs;
+    let [tcp81_tx0, tcp81_tx1, tcp81_tx2] = tcp81_tx_bufs;
     let triple_fb = &mut triple_fb_owned;
     let p80_hdr_bufs = &mut p80_hdr_bufs_owned;
     let p80_resp_bufs = &mut p80_resp_bufs_owned;
@@ -5962,6 +5945,14 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             TcpSocketBuffer::new(p80_rx3),
             TcpSocketBuffer::new(p80_tx3),
         )),
+        sockets.add(TcpSocket::new(
+            TcpSocketBuffer::new(p80_rx4),
+            TcpSocketBuffer::new(p80_tx4),
+        )),
+        sockets.add(TcpSocket::new(
+            TcpSocketBuffer::new(p80_rx5),
+            TcpSocketBuffer::new(p80_tx5),
+        )),
     ];
     for &h80 in &tcp80_handles {
         let s80 = sockets.get_mut::<TcpSocket>(h80);
@@ -5988,6 +5979,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         sockets.add(TcpSocket::new(
             TcpSocketBuffer::new(tcp81_rx1),
             TcpSocketBuffer::new(tcp81_tx1),
+        )),
+        sockets.add(TcpSocket::new(
+            TcpSocketBuffer::new(tcp81_rx2),
+            TcpSocketBuffer::new(tcp81_tx2),
         )),
     ];
     if !OTA_ONLY_MODE {
@@ -6042,6 +6037,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut last_applied_ctrl = klipper_cam_fw::CameraControlState::new_default();
     // Runtime roaming state (see `ROAM_*` in `klipper_cam_fw::ap_select`).
     let mut weak_link_timer = WeakLinkTimer::new();
+    let mut roam_rssi_ewma_x4: Option<i16> = None;
     let mut last_roam_check_ms: u64 = connect_ms;
     let mut last_roam_scan_ms: Option<u64> = None;
     // Spacing between roam scans; grows while scans find no better AP.
@@ -6112,7 +6108,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             );
         }
         let now_u64 = now_millis();
-        let now = smoltcp::time::Instant::from_millis(now_u64 as i64);
         let net_poll_t0 = ccount();
         let _ = poll_net_device(net_device, now_u64);
         FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(net_poll_t0));
@@ -6123,6 +6118,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 connect_ms = now_u64;
                 current_bssid = net_device.bssid();
                 weak_link_timer.reset();
+                roam_rssi_ewma_x4 = None;
                 roam_backoff.on_associated();
                 roam_scan.cancel();
                 addba_budget.reset();
@@ -6255,7 +6251,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     }
                 }
             }
-            if now_u64.saturating_sub(last_pwctrl_ms) >= 15_000 {
+            let pwctrl_elapsed = now_u64.saturating_sub(last_pwctrl_ms);
+            if pwctrl_elapsed >= 15_000
+                && (!net_device.is_tx_in_flight() || pwctrl_elapsed >= 20_000)
+            {
                 last_pwctrl_ms = now_u64;
                 phy_run_tx_pwctrl_bg();
             }
@@ -6303,7 +6302,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         roam_scan.last_ch_done_ms = now_millis();
                     }
                     Ok(false) => {
-                        roam_scan.next_ch = 15;
+                        roam_scan.next_ch = ROAM_MAX_CHANNEL.saturating_add(1);
                     }
                     Err(e) => {
                         println!(
@@ -6316,7 +6315,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         addba_budget.on_scan_end();
                     }
                 }
-                if roam_scan.active && roam_scan.next_ch > 14 {
+                if roam_scan.active && roam_scan.next_ch > ROAM_MAX_CHANNEL {
                     let r_cur = net_device.rssi();
                     cached_wifi_rssi = Some(i32::from(r_cur));
                     let decision = roam_scan.finish_decision(net_device.channel(), r_cur);
@@ -6368,6 +6367,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     );
                                     current_bssid = Some(info.bssid);
                                     cached_wifi_rssi = Some(i32::from(net_device.rssi()));
+                                    roam_rssi_ewma_x4 = None;
                                     connect_ms = now_millis();
                                     last_wifi_connected_ms = connect_ms;
                                     // The roam blocked the loop for seconds;
@@ -6418,11 +6418,18 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             {
                 last_roam_check_ms = now_u64;
                 let r = net_device.rssi();
+                let r_x4 = i16::from(r) * 4;
+                let smoothed_x4 = match roam_rssi_ewma_x4 {
+                    Some(prev) => (prev * 3 + r_x4) / 4,
+                    None => r_x4,
+                };
+                roam_rssi_ewma_x4 = Some(smoothed_x4);
+                let r_smooth = (smoothed_x4 / 4).clamp(-127, 0) as i8;
                 let tx_rate_x2 = net_device.sta_tx_rate_mbps_x2();
                 cached_wifi_rssi = Some(i32::from(r));
                 let health = weak_link_timer.update_link_health(
                     now_u64,
-                    r,
+                    r_smooth,
                     ROAM_TRIGGER_RSSI_DBM,
                     klipper_cam_fw::ROAM_RECOVERY_HYSTERESIS_DB,
                     TxRateSample {
@@ -6437,7 +6444,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         .is_none_or(|t| now_u64.saturating_sub(t) >= roam_backoff.interval_ms()),
                     stream_active: p81_stream_owner.is_some(),
                     ota_active: ota_active_owner.is_some(),
-                    rssi: r,
+                    rssi: r_smooth,
                 };
                 if let Some(bssid) = current_bssid {
                     if let Some(trigger) = roam_scan_trigger(&health, &gate) {
@@ -6463,6 +6470,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         } else {
             roam_scan.cancel();
             weak_link_timer.reset();
+            roam_rssi_ewma_x4 = None;
             if was_connected {
                 was_connected = false;
                 current_bssid = None;
@@ -6495,9 +6503,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             }
         }
 
-        let iface_poll_t0 = ccount();
-        let _ = iface.poll(now, &mut *net_device, &mut sockets);
-        FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(iface_poll_t0));
+        poll_net_burst(&mut iface, net_device, &mut sockets);
 
         // Apply configured IP mode: pure Static (DHCPv4 disabled) vs pure DHCP
         // (omits hardcoded 172.22.1.52/24, updates active_ip + ARP on lease).
@@ -6720,11 +6726,18 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         let p80_net0 = FW_STATS.c0_net_cycles();
         for idx in 0..PORT80_SOCKET_COUNT {
             let mut did_flash_op = false;
+            let mut did_tx_enqueue = false;
             {
                 let sock80 = sockets.get_mut::<TcpSocket>(tcp80_handles[idx]);
                 let st = &mut p80_states[idx];
 
                 if !sock80.is_open() {
+                    if st.is_snapshot && post_snapshot_refresh_at_ms.is_none() {
+                        post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
+                    }
+                    if matches!(sock80.state(), TcpState::TimeWait) {
+                        sock80.recycle_silent();
+                    }
                     if ota_active_owner == Some(idx) {
                         ota_active_owner = None;
                         ota_session = None;
@@ -6756,7 +6769,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         if was_snapshot && post_snapshot_refresh_at_ms.is_none() {
                             post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
                         }
-                        sock80.abort();
+                        if finished_cleanly {
+                            sock80.recycle_silent();
+                        } else {
+                            sock80.abort();
+                        }
                         if ota_active_owner == Some(idx) {
                             ota_active_owner = None;
                             ota_session = None;
@@ -6791,7 +6808,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         if was_snapshot && post_snapshot_refresh_at_ms.is_none() {
                             post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
                         }
-                        sock80.abort();
+                        if matches!(sock80.state(), TcpState::TimeWait | TcpState::Closed) {
+                            sock80.recycle_silent();
+                        } else {
+                            sock80.abort();
+                        }
                         if ota_active_owner == Some(idx) {
                             ota_active_owner = None;
                             ota_session = None;
@@ -6829,6 +6850,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                 st.close_deadline_ms =
                                     now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
                                 st.last_send_queue = sock80.send_queue();
+                                did_tx_enqueue = true;
                             }
                         }
                     } else if sock80.send_queue() == 0 {
@@ -6865,6 +6887,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                 &mut p80_snap_pins[idx],
                                 (now_u64, P80_TX_IDLE_TIMEOUT_MS),
                             );
+                            if st.tx_off > 0 {
+                                did_tx_enqueue = true;
+                            }
                             if st.is_snapshot && static_ip_arp_pending {
                                 if let Some(ip_octets) = current_ip_octets {
                                     runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
@@ -7673,7 +7698,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     }
                 }
             }
-            if did_flash_op {
+            if did_flash_op || did_tx_enqueue {
                 poll_net_burst(&mut iface, net_device, &mut sockets);
             }
         }
@@ -7754,6 +7779,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             if all_flushed || force_expired {
                 let _ = poll_net_device(net_device, now_millis());
                 let _ = iface.poll(smol_now(), &mut *net_device, &mut sockets);
+                net_device.flush_tx_burst();
                 delay.delay_millis(250);
                 if runtime.server.last_ota_target_slot().is_some() {
                     println!(concat!(
@@ -7801,7 +7827,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                     )
                     || tx_stalled;
                 if peer_disconnected {
-                    sock.abort();
+                    if matches!(sock.state(), TcpState::TimeWait | TcpState::Closed) {
+                        sock.recycle_silent();
+                    } else {
+                        sock.abort();
+                    }
                     p81_aborted_this_tick = Some(owner);
                     p81_states[owner] = Port81WorkerState::default();
                     p81_stream_owner = None;
@@ -7857,7 +7887,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
 
                     if enqueued_more {
                         feed_rtc_wdt();
-                        pump_tx_hot(&mut iface, net_device, &mut sockets, 6_000);
+                        poll_net_burst(&mut iface, net_device, &mut sockets);
                         feed_rtc_wdt();
                         drain_core1_spsc_to_triple(
                             &mut spsc_asm,
@@ -7957,6 +7987,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         let st = &mut p81_states[idx];
 
                         if !sock81.is_open() {
+                            if matches!(sock81.state(), TcpState::TimeWait) {
+                                sock81.recycle_silent();
+                            }
                             *st = Port81WorkerState::default();
                             sock81.set_ack_delay(None);
                             sock81.set_timeout(None);
@@ -7979,7 +8012,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     || finished_cleanly
                                     || now_u64 >= st.close_deadline_ms
                                 {
-                                    sock81.abort();
+                                    if finished_cleanly {
+                                        sock81.recycle_silent();
+                                    } else {
+                                        sock81.abort();
+                                    }
                                     *st = Port81WorkerState::default();
                                 }
                             } else {

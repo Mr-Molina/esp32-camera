@@ -535,6 +535,12 @@ pub struct Socket<'a> {
     /// The number of packets received directly after
     /// each other which have the same ACK number.
     local_rx_dup_acks: u8,
+    /// Highest sequence number transmitted during active SACK recovery.
+    high_water_seq: Option<TcpSeqNumber>,
+    /// Peer-acknowledged out-of-order SACK blocks `[start, end)` within `(local_seq_no, high_water_seq]`.
+    remote_sack_ranges: [Option<(TcpSeqNumber, TcpSeqNumber)>; 4],
+    /// Whether SACK-aware selective retransmission is active.
+    sack_recovery_active: bool,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -616,6 +622,9 @@ impl<'a> Socket<'a> {
             local_rx_last_ack: None,
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
+            high_water_seq: None,
+            remote_sack_ranges: [None; 4],
+            sack_recovery_active: false,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -926,6 +935,12 @@ impl<'a> Socket<'a> {
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
+        self.local_rx_last_ack = None;
+        self.local_rx_last_seq = None;
+        self.local_rx_dup_acks = 0;
+        self.high_water_seq = None;
+        self.remote_sack_ranges = [None; 4];
+        self.sack_recovery_active = false;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
 
@@ -1115,6 +1130,169 @@ impl<'a> Socket<'a> {
     /// the `CLOSED` state.
     pub fn abort(&mut self) {
         self.set_state(State::Closed);
+    }
+
+    /// Silently resets the socket to `CLOSED` without sending a wire `RST`.
+    ///
+    /// Intended for reclaiming `TIME-WAIT` or closed sockets immediately back
+    /// into `LISTEN` without emitting spurious resets to the remote peer.
+    pub fn recycle_silent(&mut self) {
+        self.reset();
+    }
+
+    #[inline]
+    fn effective_high_water(&self) -> TcpSeqNumber {
+        match self.high_water_seq {
+            Some(hi) if hi > self.remote_last_seq => hi,
+            _ => self.remote_last_seq,
+        }
+    }
+
+    #[inline]
+    fn clear_sack_state(&mut self) {
+        self.high_water_seq = None;
+        self.remote_sack_ranges = [None; 4];
+        self.sack_recovery_active = false;
+    }
+
+    fn prune_remote_sack_ranges(&mut self) {
+        let mut compacted = [None; 4];
+        let mut n = 0usize;
+        for slot in self.remote_sack_ranges {
+            if let Some((s, e)) = slot {
+                if e > self.local_seq_no {
+                    let ns = if s < self.local_seq_no {
+                        self.local_seq_no
+                    } else {
+                        s
+                    };
+                    if ns < e && n < 4 {
+                        compacted[n] = Some((ns, e));
+                        n += 1;
+                    }
+                }
+            }
+        }
+        self.remote_sack_ranges = compacted;
+        if let Some(hi) = self.high_water_seq {
+            if self.local_seq_no >= hi {
+                self.clear_sack_state();
+            }
+        }
+    }
+
+    fn record_remote_sack_ranges(&mut self, ranges: [Option<(u32, u32)>; 3]) {
+        let hi = self.effective_high_water();
+        if hi <= self.local_seq_no {
+            return;
+        }
+        for (l, r) in ranges.into_iter().flatten() {
+            let s = TcpSeqNumber(l as i32);
+            let e = TcpSeqNumber(r as i32);
+            if e <= s || e <= self.local_seq_no || s >= hi {
+                continue;
+            }
+            let ns = if s < self.local_seq_no {
+                self.local_seq_no
+            } else {
+                s
+            };
+            let ne = if e > hi { hi } else { e };
+            if ne > ns {
+                self.insert_sack_range(ns, ne);
+            }
+        }
+        self.sort_remote_sack_ranges();
+    }
+
+    fn insert_sack_range(&mut self, mut ns: TcpSeqNumber, mut ne: TcpSeqNumber) {
+        for slot in &mut self.remote_sack_ranges {
+            if let Some((es, ee)) = *slot {
+                if es <= ne && ns <= ee {
+                    if es < ns {
+                        ns = es;
+                    }
+                    if ee > ne {
+                        ne = ee;
+                    }
+                    *slot = None;
+                }
+            }
+        }
+        if let Some(empty) = self.remote_sack_ranges.iter_mut().find(|x| x.is_none()) {
+            *empty = Some((ns, ne));
+            return;
+        }
+        let mut max_idx = 0usize;
+        let mut max_s = ns;
+        let mut found_later = false;
+        for (i, slot) in self.remote_sack_ranges.iter().enumerate() {
+            if let Some((es, _)) = *slot {
+                if (!found_later && es > ns) || (found_later && es > max_s) {
+                    max_idx = i;
+                    max_s = es;
+                    found_later = true;
+                }
+            }
+        }
+        if found_later {
+            self.remote_sack_ranges[max_idx] = Some((ns, ne));
+        }
+    }
+
+    fn sort_remote_sack_ranges(&mut self) {
+        let mut sorted = [None; 4];
+        let mut n = 0usize;
+        for item in self.remote_sack_ranges.into_iter().flatten() {
+            sorted[n] = Some(item);
+            n += 1;
+        }
+        for i in 1..4usize {
+            if i >= n {
+                break;
+            }
+            let mut j = i;
+            for _ in 0..4usize {
+                if j == 0 {
+                    break;
+                }
+                if let (Some(a), Some(b)) = (sorted[j - 1], sorted[j]) {
+                    if b.0 < a.0 {
+                        sorted.swap(j - 1, j);
+                        j -= 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        self.remote_sack_ranges = sorted;
+    }
+
+    fn skip_sacked_seq(&self, mut seq: TcpSeqNumber, limit: TcpSeqNumber) -> TcpSeqNumber {
+        for _ in 0..4 {
+            let mut advanced = false;
+            for (s, e) in self.remote_sack_ranges.into_iter().flatten() {
+                if s <= seq && seq < e {
+                    seq = if e < limit { e } else { limit };
+                    advanced = true;
+                }
+            }
+            if !advanced || seq >= limit {
+                break;
+            }
+        }
+        seq
+    }
+
+    fn next_sack_start_after(&self, seq: TcpSeqNumber) -> Option<TcpSeqNumber> {
+        let mut best: Option<TcpSeqNumber> = None;
+        for (s, _) in self.remote_sack_ranges.into_iter().flatten() {
+            if s > seq && best.is_none_or(|b| s < b) {
+                best = Some(s);
+            }
+        }
+        best
     }
 
     /// Return whether the socket is passively listening for incoming connections.
@@ -1472,7 +1650,7 @@ impl<'a> Socket<'a> {
         // [...] an empty acknowledgment segment containing the current send-sequence number
         // and an acknowledgment indicating the next sequence number expected
         // to be received.
-        reply_repr.seq_number = self.remote_last_seq;
+        reply_repr.seq_number = self.effective_high_water();
         reply_repr.ack_number = Some(self.remote_seq_no + self.rx_buffer.len());
         self.remote_last_ack = reply_repr.ack_number;
 
@@ -1808,7 +1986,7 @@ impl<'a> Socket<'a> {
                     ack_of_fin = true;
                 }
 
-                ack_all = self.remote_last_seq <= ack_number;
+                ack_all = self.effective_high_water() <= ack_number;
             }
 
             self.rtte.on_ack(cx.now(), ack_number);
@@ -2062,7 +2240,7 @@ impl<'a> Socket<'a> {
                 Some(last_rx_ack)
                     if repr.payload.is_empty()
                         && last_rx_ack == ack_number
-                        && ack_number < self.remote_last_seq
+                        && ack_number < self.effective_high_water()
                         && !is_window_update =>
                 {
                     // Increment duplicate ACK count
@@ -2095,7 +2273,7 @@ impl<'a> Socket<'a> {
                 Some(last_rx_ack)
                     if repr.payload.is_empty()
                         && last_rx_ack == ack_number
-                        && ack_number < self.remote_last_seq
+                        && ack_number < self.effective_high_water()
                         && is_window_update =>
                 {
                     net_debug!(
@@ -2124,6 +2302,10 @@ impl<'a> Socket<'a> {
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
             }
+            self.prune_remote_sack_ranges();
+            if self.remote_has_sack {
+                self.record_remote_sack_ranges(repr.sack_ranges);
+            }
         }
 
         // update last remote tsval
@@ -2136,6 +2318,7 @@ impl<'a> Socket<'a> {
             Timer::Retransmit { .. } | Timer::FastRetransmit => {
                 if ack_all {
                     // RFC 6298: (5.2) ACK of all outstanding data turn off the retransmit timer.
+                    self.clear_sack_state();
                     self.timer.set_for_idle(cx.now(), self.keep_alive);
                 } else if ack_len > 0 {
                     // (5.3) ACK of new data in ESTABLISHED state restart the retransmit timer.
@@ -2148,6 +2331,23 @@ impl<'a> Socket<'a> {
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
             _ => {}
+        }
+
+        // Keep the SACK recovery cursor strictly ahead of newly-SACKed ranges
+        // without rewinding over holes already retransmitted in flight.
+        if self.sack_recovery_active {
+            if let Some(hi) = self.high_water_seq {
+                if self.local_seq_no >= hi {
+                    self.clear_sack_state();
+                } else {
+                    self.remote_last_seq = self.skip_sacked_seq(self.remote_last_seq, hi);
+                    if self.remote_last_seq >= hi {
+                        self.sack_recovery_active = false;
+                    }
+                }
+            } else {
+                self.sack_recovery_active = false;
+            }
         }
 
         // start/stop the Zero Window Probe timer.
@@ -2423,14 +2623,28 @@ impl<'a> Socket<'a> {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
-        } else if !self.seq_to_transmit(cx) && self.timer.should_retransmit(cx.now()) {
-            // If a retransmit timer expired, we should resend data starting at the last ACK.
+        } else if (matches!(self.timer, Timer::FastRetransmit) || !self.seq_to_transmit(cx))
+            && self.timer.should_retransmit(cx.now())
+        {
+            // If a retransmit timer expired (or 3 dup ACKs triggered FastRetransmit),
+            // rewind to the first unacknowledged byte. On FastRetransmit, preserve
+            // the peer's SACK scoreboard and skip already-SACKed segments; on RTO,
+            // clear SACK state per RFC 6675 §5.1.
+            let is_fast = matches!(self.timer, Timer::FastRetransmit);
             net_debug!("retransmitting");
 
-            // Rewind "last sequence number sent", as if we never
-            // had sent them. This will cause all data in the queue
-            // to be sent again.
-            self.remote_last_seq = self.local_seq_no;
+            if is_fast {
+                let hi = self.effective_high_water();
+                self.high_water_seq = Some(hi);
+                self.sack_recovery_active = true;
+                self.remote_last_seq = self.skip_sacked_seq(self.local_seq_no, hi);
+                if self.remote_last_seq >= hi {
+                    self.sack_recovery_active = false;
+                }
+            } else {
+                self.clear_sack_state();
+                self.remote_last_seq = self.local_seq_no;
+            }
 
             // Clear the `should_retransmit` state. If we can't retransmit right
             // now for whatever reason (like zero window), this avoids an
@@ -2545,6 +2759,22 @@ impl<'a> Socket<'a> {
             | State::Closing
             | State::CloseWait
             | State::LastAck => {
+                // Skip any already-SACKed byte range before building the segment.
+                if self.sack_recovery_active {
+                    if let Some(hi) = self.high_water_seq {
+                        let skipped = self.skip_sacked_seq(self.remote_last_seq, hi);
+                        if skipped > self.remote_last_seq {
+                            self.remote_last_seq = skipped;
+                        }
+                        if self.remote_last_seq >= hi {
+                            self.sack_recovery_active = false;
+                        }
+                        repr.seq_number = self.remote_last_seq;
+                    } else {
+                        self.sack_recovery_active = false;
+                    }
+                }
+
                 // Extract as much data as the remote side can receive in this packet
                 // from the transmit buffer.
 
@@ -2573,9 +2803,23 @@ impl<'a> Socket<'a> {
                 // 1. remote window
                 // 2. MSS the remote is willing to accept, probably determined by their MTU
                 // 3. MSS we can send, determined by our MTU.
-                let size = win_limit
+                let mut size = win_limit
                     .min(self.remote_mss)
                     .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN);
+
+                if self.sack_recovery_active {
+                    if let Some(hi) = self.high_water_seq {
+                        if self.remote_last_seq < hi {
+                            if let Some(next_sack) = self.next_sack_start_after(self.remote_last_seq)
+                            {
+                                let hole = next_sack - self.remote_last_seq;
+                                if hole < size {
+                                    size = hole;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let offset = self.remote_last_seq - self.local_seq_no;
                 repr.payload = self.tx_buffer.get_allocated(offset, size);
@@ -2681,6 +2925,16 @@ impl<'a> Socket<'a> {
 
         // We've sent a packet successfully, so we can update the internal state now.
         self.remote_last_seq = repr.seq_number + repr.segment_len();
+        if let Some(hi) = self.high_water_seq {
+            if self.remote_last_seq > hi {
+                self.high_water_seq = Some(self.remote_last_seq);
+            } else if self.sack_recovery_active {
+                self.remote_last_seq = self.skip_sacked_seq(self.remote_last_seq, hi);
+                if self.remote_last_seq >= hi {
+                    self.sack_recovery_active = false;
+                }
+            }
+        }
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
 
@@ -9072,5 +9326,213 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_fast_retransmit_fires_immediately_and_skips_sacked_blocks() {
+        let mut s = socket_established_with_buffer_sizes(1024, 64);
+        s.remote_mss = 4;
+        s.remote_win_len = 1024;
+        s.remote_has_sack = true;
+        s.set_nagle_enabled(false);
+
+        // Queue 16 bytes (4 segments of 4 bytes: seg0..seg3) and emit all 4.
+        s.send_slice(b"AAAABBBBCCCCDDDD").unwrap();
+        let base = LOCAL_SEQ + 1;
+        recv!(
+            s,
+            [
+                TcpRepr {
+                    seq_number: base,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"AAAA"[..],
+                    ..RECV_TEMPL
+                },
+                TcpRepr {
+                    seq_number: base + 4,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"BBBB"[..],
+                    ..RECV_TEMPL
+                },
+                TcpRepr {
+                    seq_number: base + 8,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"CCCC"[..],
+                    ..RECV_TEMPL
+                },
+                TcpRepr {
+                    seq_number: base + 12,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"DDDD"[..],
+                    ..RECV_TEMPL
+                }
+            ]
+        );
+
+        // Queue fresh seg4 ("EEEE") so `seq_to_transmit(cx)` is TRUE when 3 dup ACKs arrive!
+        s.send_slice(b"EEEE").unwrap();
+
+        // Peer lost seg0 ("AAAA"), received seg1..seg3, and sends 1 initial ACK + 3 dup ACKs
+        // with SACK [base+4, base+16).
+        let sack_l = (base + 4).0 as u32;
+        let sack_r = (base + 16).0 as u32;
+        for _ in 0..4 {
+            send!(
+                s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(base),
+                    sack_ranges: [Some((sack_l, sack_r)), None, None],
+                    ..SEND_TEMPL
+                }
+            );
+        }
+
+        // FastRetransmit MUST fire immediately (even though seg4 is still unsent!),
+        // retransmit ONLY seg0 ("AAAA"), skip SACKed seg1..seg3, and emit fresh seg4 ("EEEE")!
+        recv!(
+            s,
+            [
+                TcpRepr {
+                    seq_number: base,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"AAAA"[..],
+                    ..RECV_TEMPL
+                },
+                TcpRepr {
+                    seq_number: base + 16,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"EEEE"[..],
+                    ..RECV_TEMPL
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn test_recycle_silent_reclaims_time_wait_without_sending_rst() {
+        let mut s = socket_time_wait(false);
+        assert_eq!(s.state(), State::TimeWait);
+        assert!(s.tuple.is_some());
+
+        s.recycle_silent();
+        assert_eq!(s.state(), State::Closed);
+        assert!(s.tuple.is_none());
+        recv_nothing!(s);
+        assert!(s.listen(LOCAL_END.port).is_ok());
+        assert_eq!(s.state(), State::Listen);
+    }
+
+    #[test]
+    fn test_sack_recovery_partial_ack_preserves_timer_and_fin_wait_1_completes() {
+        let mut s = socket_established_with_buffer_sizes(1024, 64);
+        s.remote_mss = 4;
+        s.remote_win_len = 1024;
+        s.remote_has_sack = true;
+        s.set_nagle_enabled(false);
+
+        // Send 16 bytes and immediately close (HTTP/1.0 /snapshot -> FinWait1).
+        s.send_slice(b"AAAABBBBCCCCDDDD").unwrap();
+        s.close();
+        let base = LOCAL_SEQ + 1;
+        recv!(
+            s,
+            [
+                TcpRepr {
+                    seq_number: base,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"AAAA"[..],
+                    ..RECV_TEMPL
+                },
+                TcpRepr {
+                    seq_number: base + 4,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"BBBB"[..],
+                    ..RECV_TEMPL
+                },
+                TcpRepr {
+                    seq_number: base + 8,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"CCCC"[..],
+                    ..RECV_TEMPL
+                },
+                TcpRepr {
+                    seq_number: base + 12,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    control: TcpControl::Fin,
+                    payload: &b"DDDD"[..],
+                    ..RECV_TEMPL
+                }
+            ]
+        );
+        assert_eq!(s.state(), State::FinWait1);
+
+        // Peer lost seg0 ("AAAA") and seg2 ("CCCC"); SACKs seg1 and seg3.
+        let sack1 = ((base + 4).0 as u32, (base + 8).0 as u32);
+        let sack3 = ((base + 12).0 as u32, (base + 16).0 as u32);
+        for _ in 0..4 {
+            send!(
+                s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(base),
+                    sack_ranges: [Some(sack1), Some(sack3), None],
+                    ..SEND_TEMPL
+                }
+            );
+        }
+
+        // FastRetransmit emits only the two missing holes and FIN without looping.
+        recv!(
+            s,
+            [
+                TcpRepr {
+                    seq_number: base,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"AAAA"[..],
+                    ..RECV_TEMPL
+                },
+                TcpRepr {
+                    seq_number: base + 8,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"CCCC"[..],
+                    ..RECV_TEMPL
+                },
+                TcpRepr {
+                    seq_number: base + 16,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    control: TcpControl::Fin,
+                    ..RECV_TEMPL
+                }
+            ]
+        );
+        // Must not emit spurious empty ACKs or loop after FIN is retransmitted.
+        recv_nothing!(s);
+
+        // Partial ACK for seg0+seg1 must keep the retransmit timer armed (not false ack_all).
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base + 8),
+                sack_ranges: [Some(sack3), None, None],
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.timer.is_retransmit());
+        assert!(s.high_water_seq.is_some());
+
+        // Cumulative ACK covering data + FIN moves cleanly to FinWait2 and clears SACK state.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base + 17),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state(), State::FinWait2);
+        assert!(s.high_water_seq.is_none());
+        assert!(!s.timer.is_retransmit());
     }
 }
