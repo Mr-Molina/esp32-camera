@@ -2146,9 +2146,12 @@ impl StaMacCore {
                         return Ok(());
                     }
                 }
-                let ps_action = self
-                    .ps
-                    .poll_tick(now_ms, sink.read_tsf_us(), sink.is_tbtt_due());
+                let (now_tsf_us, tbtt_due) = if self.ps.mode() == PowerSaveMode::None {
+                    (0, false)
+                } else {
+                    (sink.read_tsf_us(), sink.is_tbtt_due())
+                };
+                let ps_action = self.ps.poll_tick(now_ms, now_tsf_us, tbtt_due);
                 self.execute_sleep_action(ps_action, now_ms, sink)?;
                 if now_ms.saturating_sub(self.last_tx_or_rx_ms) >= KEEPALIVE_INTERVAL_MS
                     && self.ps.is_rf_awake()
@@ -2272,6 +2275,19 @@ impl StaMacCore {
         sink: &mut dyn StaTxSink,
         mut on_eth_rx: F,
     ) -> Result<(), StaError> {
+        let is_data = raw_mpdu
+            .first()
+            .is_some_and(|&fc0| ((fc0 >> 2) & 0x03) == 2);
+        if !is_data && !self.rx_ba.has_buffered() {
+            let _ =
+                self.handle_rx_mpdu_into(raw_mpdu, rssi, hw_ccmp_decrypted, now_ms, sink, &mut [])?;
+            if self.rx_ba.has_buffered() {
+                // Non-Data BAR on an empty reorder buffer sets flush_until;
+                // advance win_start immediately without allocating eth_buf.
+                let _ = self.pop_ba_reordered_eth(&mut []);
+            }
+            return Ok(());
+        }
         let mut eth_buf = [0u8; 1600];
         if let Some(total_eth_len) = self.handle_rx_mpdu_into(
             raw_mpdu,
@@ -2283,10 +2299,18 @@ impl StaMacCore {
         )? {
             on_eth_rx(&eth_buf[..total_eth_len]);
         }
-        while let Some(len) = self.pop_ba_reordered_eth(&mut eth_buf) {
-            on_eth_rx(&eth_buf[..len]);
+        if self.rx_ba.has_buffered() {
+            while let Some(len) = self.pop_ba_reordered_eth(&mut eth_buf) {
+                on_eth_rx(&eth_buf[..len]);
+            }
         }
         Ok(())
+    }
+
+    /// Returns `true` when the RX BlockAck reorder buffer holds queued frames.
+    #[must_use]
+    pub const fn has_ba_reordered_frames(&self) -> bool {
+        self.rx_ba.has_buffered()
     }
 
     /// Pops the next in-order Ethernet frame released from the RX BlockAck reorder buffer.
@@ -4897,9 +4921,14 @@ impl StaMacCore {
                 eth_out[12..14].copy_from_slice(&ethertype);
                 eth_out[14..total_eth_len].copy_from_slice(body);
                 let qos_tid = ccmp.and_then(|c| c.qos_tid);
-                let ps_action =
-                    self.ps
-                        .on_rx_data(is_group, parsed.more_data, now_ms, sink.read_tsf_us());
+                let now_tsf_us = if self.ps.mode() == PowerSaveMode::None {
+                    0
+                } else {
+                    sink.read_tsf_us()
+                };
+                let ps_action = self
+                    .ps
+                    .on_rx_data(is_group, parsed.more_data, now_ms, now_tsf_us);
                 self.execute_sleep_action(ps_action, now_ms, sink)?;
                 if !is_group {
                     if let Some(tid) = qos_tid {

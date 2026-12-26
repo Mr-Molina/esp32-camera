@@ -362,14 +362,13 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
         &mut self,
         _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let head_is_pure_ack = if let Some(spill) = self.rx_spill {
-            if !spill.is_empty() {
-                spill.head_is_pure_tcp_ack()
-            } else {
-                self.rx_queue
-                    .peek_slice()
-                    .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
-            }
+        let spill_has_frame = self.rx_spill.is_some_and(|s| !s.is_empty());
+        if !spill_has_frame && self.rx_queue.len() == 0 {
+            return None;
+        }
+        let head_is_pure_ack = if spill_has_frame {
+            self.rx_spill
+                .is_some_and(ExternalRxSpillQueue::head_is_pure_tcp_ack)
         } else {
             self.rx_queue
                 .peek_slice()
@@ -486,6 +485,9 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
         &mut self,
         _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if self.rx_queue.len() == 0 && self.rx_spill.is_none_or(ExternalRxSpillQueue::is_empty) {
+            return None;
+        }
         let ready = self
             .tx
             .try_with_mut(|tx| {
@@ -2092,22 +2094,19 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         if tx.sta_active {
             let (mut sink, sta) = tx.sta_sink_and_core();
             let tick_res = sta.poll_tick(now_ms, &mut sink);
-            // BA reorder timeout flush notifies wakes and counters directly; bool summary is unused here.
-            let _ = Self::drain_sta_ba_reordered(
-                sta,
-                &mut self.sta_rx_queue,
-                &mut self.diag,
-                spill,
-                &mut self.sta_spill_staging,
-            );
+            if sta.has_ba_reordered_frames() {
+                // BA reorder timeout flush notifies wakes and counters directly;
+                // the boolean summary is unused here.
+                let _ = Self::drain_sta_ba_reordered(
+                    sta,
+                    &mut self.sta_rx_queue,
+                    &mut self.diag,
+                    spill,
+                    &mut self.sta_spill_staging,
+                );
+            }
             if !tx.sta.is_connected() && !tx.tx_pending_idle() {
                 tx.cancel_pending_tx();
-            }
-            if tx.sta.is_connected() != prev_sta_connected {
-                crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Sta);
-                let next_coex = desired_idle_coex_state(tx.ap_active, tx.sta.is_connected());
-                self.coex
-                    .set_state_for_chip::<C, B>(tx.lmac.bus_mut(), next_coex);
             }
             if let Err(err) = tick_res {
                 tx.last_sta_error = Some(err);
@@ -2123,7 +2122,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 .set_state_for_chip::<C, B>(tx.lmac.bus_mut(), next_coex);
         }
 
-        tx.drain_wmm_tx_queue();
+        if tx.needs_wmm_drain() {
+            tx.drain_wmm_tx_queue();
+        }
         if !rx_drained_empty && (processed > 0 || rx_held) {
             crate::irq::WIFI_IRQ_NOTIFY.record_isr(crate::regs::INT_RX_MASK);
         }
@@ -4213,6 +4214,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     }
 
     pub(crate) fn legacy_receive(&mut self) -> Option<(StaRxToken<'_>, StaTxToken<'_, C, B, D>)> {
+        if self.sta_rx_queue.len() == 0 && self.ap_rx_queue.len() == 0 {
+            return None;
+        }
         let ap_active = self.tx.get_ref().ap_active;
         let head_is_pure_ack = if ap_active && self.ap_rx_queue.len() > 0 {
             self.ap_rx_queue

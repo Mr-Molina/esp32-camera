@@ -713,3 +713,74 @@ fn bench_spsc_idle_poll_and_60kb_assembly() {
     println!("METRIC spsc_idle_poll_ns={idle_poll_ns:.2}");
     println!("METRIC spsc_60kb_asm_ns_per_frame={asm_ns_per_frame:.2}");
 }
+
+#[test]
+fn bench_http_status_and_control_json_single_pass() {
+    const ITERS: usize = 10_000;
+    const RESP_BUF_BYTES: usize = 4_096;
+    const REQ_STATUS: &[u8] =
+        b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    const REQ_CONTROL: &[u8] = b"GET /control?var=quality&val=12 HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+X-Requested-With: XMLHttpRequest\r\n\
+Connection: close\r\n\r\n";
+
+    let mut server = KlipperCamServer::new_default();
+    server.set_telemetry(1_234_567, 81_920, 1_283_064, -65);
+    let mut flash = NoOpFlashStorage;
+    let mut buf = [0u8; RESP_BUF_BYTES];
+
+    let parsed_status = parse_http_request(REQ_STATUS).expect("parse status req");
+    let parsed_control = parse_http_request(REQ_CONTROL).expect("parse control req");
+
+    // Pre-check validity and exact Content-Length match on both endpoints.
+    for parsed in [&parsed_status, &parsed_control] {
+        let resp = server
+            .handle_request_with_flash(ServerPort::Control, parsed, &mut buf, &mut flash)
+            .expect("precheck handle_request_with_flash");
+        let view = HttpResponseView::parse(resp).expect("HttpResponseView::parse");
+        assert_eq!(view.status_code, 200);
+        let expected_cl = format!("Content-Length: {}", view.body.len());
+        assert!(
+            view.headers_raw.contains(&expected_cl),
+            "missing exact {expected_cl} in headers"
+        );
+        assert!(view.body.starts_with(b"{"));
+        assert!(view.body.ends_with(b"}\n") || view.body.ends_with(b"}"));
+    }
+
+    let mut status_bytes = 0usize;
+    let t0 = Instant::now();
+    for _ in 0..ITERS {
+        let resp = server
+            .handle_request_with_flash(
+                ServerPort::Control,
+                black_box(&parsed_status),
+                &mut buf,
+                &mut flash,
+            )
+            .expect("timed status");
+        status_bytes += black_box(resp.len());
+    }
+    let status_ns = (t0.elapsed().as_secs_f64() * 1e9) / (ITERS as f64);
+
+    let mut control_bytes = 0usize;
+    let t1 = Instant::now();
+    for _ in 0..ITERS {
+        let resp = server
+            .handle_request_with_flash(
+                ServerPort::Control,
+                black_box(&parsed_control),
+                &mut buf,
+                &mut flash,
+            )
+            .expect("timed control");
+        control_bytes += black_box(resp.len());
+    }
+    let control_ns = (t1.elapsed().as_secs_f64() * 1e9) / (ITERS as f64);
+
+    assert!(status_bytes >= ITERS * 1_000);
+    assert!(control_bytes >= ITERS * 100);
+    println!("METRIC http_status_json_ns_per_req={status_ns:.2}");
+    println!("METRIC http_control_json_ns_per_req={control_ns:.2}");
+}

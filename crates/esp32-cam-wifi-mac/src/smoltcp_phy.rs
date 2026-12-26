@@ -465,11 +465,22 @@ impl WmmTxQueue {
         }
     }
 
-    fn push_slice_with_vif(&mut self, idx: usize, vif: crate::lmac_mmio::VifId, frame: &[u8]) {
+    fn push_slice_with_vif_tid(
+        &mut self,
+        idx: usize,
+        vif: crate::lmac_mmio::VifId,
+        tid: u8,
+        frame: &[u8],
+    ) {
         let len = frame.len().min(self.frames[idx].len());
         self.frames[idx][..len].copy_from_slice(&frame[..len]);
-        let tid = classify_eth_wmm_tid(&self.frames[idx][..len]);
         self.record_pushed_slot(idx, vif, len, tid);
+    }
+
+    #[cfg(test)]
+    fn push_slice_with_vif(&mut self, idx: usize, vif: crate::lmac_mmio::VifId, frame: &[u8]) {
+        let tid = classify_eth_wmm_tid(frame);
+        self.push_slice_with_vif_tid(idx, vif, tid, frame);
     }
 
     #[cfg(test)]
@@ -1826,10 +1837,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             return;
         }
         let has_ampdu_buf = self.ampdu_chain.is_some() || self.ampdu_slot.is_some();
+        let tid = classify_eth_wmm_tid(frame);
         let stage_for_ampdu = vif == crate::lmac_mmio::VifId::Sta
             && has_ampdu_buf
             && self.sta.can_tx_ampdu(0)
-            && crate::rate_ctrl::classify_eth_wmm_tid(frame) == 0;
+            && tid == 0;
         if !stage_for_ampdu
             && self.tx_pending_idle()
             && !self.tx_slot.as_tx_slot().is_in_flight()
@@ -1866,7 +1878,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             2
         };
         let push_and_maybe_drain = |this: &mut Self, idx: usize| {
-            this.wmm_tx_queue.push_slice_with_vif(idx, vif, frame);
+            this.wmm_tx_queue
+                .push_slice_with_vif_tid(idx, vif, tid, frame);
             if !stage_for_ampdu
                 || this.wmm_tx_queue.len() >= ampdu_target
                 || this.wmm_tx_queue.next_free_slot().is_none()
@@ -1982,19 +1995,23 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         // were valid, and 32 latches with status 5 were clearly damaged. A damaged
         // bitmap can show a lost frame as received, and then nobody sends it again.
         // The access point discards the copies that a repeated burst can cause.
-        let hw_ba = self.lmac.read_tx_blockack(crate::regs::HwTxSlot::AcVo);
-        let (ba_tid, ba_ssn, bm_lo, bm_hi) = hw_ba;
-        let ba_bitmap = u64::from(bm_lo) | (u64::from(bm_hi) << 32);
-        let old_win_start = self.sta.tx_ba().win_start();
-        let ba_changed = hw_ba != self.ampdu_prev_hw_ba;
-        let ba_acked = if matches!(status, TxPollStatus::Completed)
-            && ba_tid == 0
-            && (ba_changed || self.ampdu_burst_retries > 0)
-            && (ba_bitmap != 0 || ba_ssn != old_win_start)
-        {
-            self.sta.tx_ba_mut().process_block_ack(ba_ssn, ba_bitmap)
+        let (hw_ba, ba_acked) = if matches!(status, TxPollStatus::Completed) {
+            let hw_ba = self.lmac.read_tx_blockack(crate::regs::HwTxSlot::AcVo);
+            let (ba_tid, ba_ssn, bm_lo, bm_hi) = hw_ba;
+            let ba_bitmap = u64::from(bm_lo) | (u64::from(bm_hi) << 32);
+            let old_win_start = self.sta.tx_ba().win_start();
+            let ba_changed = hw_ba != self.ampdu_prev_hw_ba;
+            let acked = if ba_tid == 0
+                && (ba_changed || self.ampdu_burst_retries > 0)
+                && (ba_bitmap != 0 || ba_ssn != old_win_start)
+            {
+                self.sta.tx_ba_mut().process_block_ack(ba_ssn, ba_bitmap)
+            } else {
+                0
+            };
+            (hw_ba, acked)
         } else {
-            0
+            ((0, 0, 0, 0), 0)
         };
         if ba_acked > 0 {
             self.ampdu_prev_hw_ba = hw_ba;
@@ -2371,16 +2388,31 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         }
     }
 
+    #[inline]
+    pub(crate) fn needs_wmm_drain(&self) -> bool {
+        !self.wmm_tx_queue.is_empty()
+            || self.ampdu_in_flight.is_some()
+            || self.ampdu_retry_next.is_some()
+            || self.sta.tx_ba().pending_count() > 0
+            || self.ampdu_auto_disabled
+            || self.tx_slot.as_tx_slot().is_in_flight()
+            || self
+                .ampdu_slot
+                .as_ref()
+                .is_some_and(|slot| crate::ampdu_tx::AmpduTxSlot::is_in_flight(slot))
+            || self.ampdu_chain.as_ref().is_some_and(|p| p.is_in_flight())
+    }
+
     fn top_up_ampdu_window_from_wmm(
         &mut self,
         max_sub: usize,
         queue_crypto: crate::lmac_mmio::TxCrypto,
     ) -> usize {
+        if self.sta.data_tx_crypto() != queue_crypto {
+            return 0;
+        }
         let mut queued = 0usize;
         while self.sta.tx_ba().pending_count() < max_sub && queued < max_sub {
-            if self.sta.data_tx_crypto() != queue_crypto {
-                break;
-            }
             let Some((idx, vif, _, len)) = self.wmm_tx_queue.peek_highest_meta() else {
                 break;
             };

@@ -7,7 +7,9 @@ use core::pin::Pin;
 use std::sync::Mutex;
 use std::time::Instant as StdInstant;
 
+use esp32_cam_wifi_mac::ba_reorder::{BaInsertResult, RxBaSession, BA_STALL_TIMEOUT_MS};
 use esp32_cam_wifi_mac::dma_ring::RxPop;
+use esp32_cam_wifi_mac::frames_80211::{rx_80211_data_to_eth_ext, RxDataContext, RxDataOutcome};
 use esp32_cam_wifi_mac::irq::IsrRawRxQueue;
 use esp32_cam_wifi_mac::phy_bridge::host_mock_reset;
 use esp32_cam_wifi_mac::phy_bridge::host_mock_set_phy_enabled;
@@ -33,6 +35,7 @@ use esp32_cam_wifi_mac::WifiPhyRate;
 use esp32_cam_wifi_mac::WifiRxCtrl;
 use esp32_cam_wifi_mac::WifiRxRing;
 use esp32_cam_wifi_mac::WIFI_IRQ_NOTIFY;
+use esp32_cam_wpa2::crypto::ccm::ccmp_encrypt_mpdu_split;
 use smoltcp::phy::Device;
 use smoltcp::phy::TxToken;
 use smoltcp::time::Instant as SmolInstant;
@@ -1084,4 +1087,224 @@ fn bench_wmm_queued_1460b_drain() {
 
     let ns_per_frame = (elapsed.as_secs_f64() * 1e9) / f64::from(TOTAL_FRAMES);
     println!("METRIC wmm_queued_1460b_ns_per_frame={ns_per_frame:.2}");
+}
+
+#[test]
+fn bench_rx_ba_reorder_inorder_and_ooo() {
+    let mut ba = Box::new(RxBaSession::<8>::new());
+    ba.start(0, 0, 8);
+
+    let mut frame_a = [0u8; 1_460];
+    let mut frame_b = [0u8; 1_460];
+    for i in 0..1_460 {
+        frame_a[i] = (i as u8).wrapping_mul(19).wrapping_add(5);
+        frame_b[i] = (i as u8).wrapping_mul(43).wrapping_add(11);
+    }
+    let mut out = [0u8; 1_600];
+
+    // 1. In-order fast path (10,000 frames).
+    const INORDER_ITERS: usize = 10_000;
+    let mut seq = 0u16;
+    let t0 = StdInstant::now();
+    for i in 0..INORDER_ITERS {
+        let res = ba.insert_or_deliver(0, seq, black_box(&frame_a), i as u64);
+        assert_eq!(res, BaInsertResult::DeliverNow);
+        seq = (seq + 1) & 0x0FFF;
+    }
+    let inorder_ns = (t0.elapsed().as_secs_f64() * 1e9) / (INORDER_ITERS as f64);
+
+    // 2. Out-of-order 1-hole insert + release (2,000 cycles x 2 frames = 4,000 frames).
+    const OOO_CYCLES: usize = 2_000;
+    let mut now_ms = 20_000u64;
+    let t1 = StdInstant::now();
+    for _ in 0..OOO_CYCLES {
+        let s0 = seq;
+        let s1 = (seq + 1) & 0x0FFF;
+        assert_eq!(
+            ba.insert_or_deliver(0, s1, black_box(&frame_b), now_ms),
+            BaInsertResult::Buffered
+        );
+        assert_eq!(
+            ba.insert_or_deliver(0, s0, black_box(&frame_a), now_ms + 1),
+            BaInsertResult::DeliverNow
+        );
+        let popped_len = ba.pop_ready(&mut out).expect("pop reordered s1");
+        assert_eq!(popped_len, frame_b.len());
+        black_box((out[0], out[popped_len - 1]));
+        seq = (seq + 2) & 0x0FFF;
+        now_ms += 2;
+    }
+    let ooo_ns = (t1.elapsed().as_secs_f64() * 1e9) / (OOO_CYCLES as f64);
+    assert_eq!(&out[..frame_b.len()], &frame_b[..]);
+
+    // 3. Idle flush_aged ticks (50,000 ticks with empty reorder buffer).
+    const IDLE_TICKS: usize = 50_000;
+    let t2 = StdInstant::now();
+    for tick in 0..IDLE_TICKS {
+        ba.flush_aged(now_ms + (tick as u64), BA_STALL_TIMEOUT_MS);
+    }
+    let idle_flush_ns = (t2.elapsed().as_secs_f64() * 1e9) / (IDLE_TICKS as f64);
+
+    println!("METRIC rx_ba_inorder_1460b_ns={inorder_ns:.2}");
+    println!("METRIC rx_ba_ooo_1460b_ns={ooo_ns:.2}");
+    println!("METRIC rx_ba_idle_flush_ns={idle_flush_ns:.2}");
+}
+
+#[test]
+fn bench_tx_adapt_cpu_overhead() {
+    const BE: EdcaParams = EdcaParams::for_slot(HwTxSlot::AcBe);
+    const LONG_BYTES: usize = 11_264;
+    const SUBFRAMES: u8 = 8;
+    const HT_MASK: u8 = 0xFF;
+    const BURSTS: u32 = 50_000;
+
+    let mut adapt = TxAdapt::new();
+    adapt.begin_window(Some(AP_BSSID));
+
+    let t0 = StdInstant::now();
+    let mut rts_cnt = 0u32;
+    for i in 0..BURSTS {
+        let rate = adapt.select_rate(WifiPhyRate::Mcs7Lgi, HT_MASK);
+        let airtime_us = estimate_tx_duration_us(LONG_BYTES, rate);
+        let access = adapt.begin_burst(BE, rate, LONG_BYTES, airtime_us, SUBFRAMES);
+        if access.rts {
+            rts_cnt += 1;
+        }
+        // Mix mostly full-BA ACKs (90%) with occasional partial ACKs (10%).
+        let outcome = if i % 10 == 0 {
+            BurstOutcome::Acked(6)
+        } else {
+            BurstOutcome::Acked(8)
+        };
+        adapt.finish_burst(black_box(outcome));
+    }
+    let elapsed = t0.elapsed();
+    let stats = adapt.stats();
+    assert_eq!(stats.rts_ok + stats.direct_ok, BURSTS);
+    assert!(rts_cnt > 0);
+    black_box((stats, adapt.burst_mcs()));
+
+    let ns_per_burst = (elapsed.as_secs_f64() * 1e9) / f64::from(BURSTS);
+    println!("METRIC tx_adapt_full_ba_ns_per_burst={ns_per_burst:.2}");
+}
+
+#[test]
+fn bench_idle_sta_receive_and_sw_ccmp_rx() {
+    let _guard = HOST_MOCK_TEST_LOCK
+        .lock()
+        .expect("host mock lock not poisoned");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+
+    let mut slot = Box::new(MaybeUninit::<WifiController<Esp32Chip, MockWifiMmioBus>>::uninit());
+    let ctrl = WifiController::init_in_place(&mut slot, bus);
+    // JUSTIFICATION: Heap-allocated controller stays pinned at a fixed address for the test lifetime.
+    // SAFETY: `slot` is heap-allocated via `Box` and is never moved before drop.
+    let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init_pinned");
+
+    const IDLE_POLLS: usize = 100_000;
+    let mut none_count = 0usize;
+    {
+        let (mut sta_dev, _ap_dev) = ctrl.split_devices();
+        let now = SmolInstant::from_millis(1_000);
+        let t0 = StdInstant::now();
+        for _ in 0..IDLE_POLLS {
+            if black_box(sta_dev.receive(now)).is_none() {
+                none_count += 1;
+            }
+        }
+        let idle_ns = (t0.elapsed().as_secs_f64() * 1e9) / (IDLE_POLLS as f64);
+        assert_eq!(none_count, IDLE_POLLS);
+        println!("METRIC sta_idle_receive_ns_per_poll={idle_ns:.2}");
+    }
+
+    // Software CCMP RX decapsulation (1,514 B Ethernet-II + EAPOL verification).
+    let tk = [0x42u8; 16];
+    let mut eth_in = [0u8; 1_514];
+    eth_in[0..6].copy_from_slice(&STA_MAC);
+    eth_in[6..12].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]);
+    eth_in[12..14].copy_from_slice(&[0x08, 0x00]);
+    for (i, b) in eth_in[14..].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(23).wrapping_add(9);
+    }
+
+    let mut rx_hdr = [0u8; 26];
+    rx_hdr[0] = 0x88; // QoS Data
+    rx_hdr[1] = 0x42; // Protected=1, FromDS=1
+    rx_hdr[4..10].copy_from_slice(&STA_MAC);
+    rx_hdr[10..16].copy_from_slice(&AP_BSSID);
+    rx_hdr[16..22].copy_from_slice(&eth_in[6..12]);
+    rx_hdr[22..24].copy_from_slice(&(1u16 << 4).to_le_bytes());
+
+    let llc = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, eth_in[12], eth_in[13]];
+    let mut mpdu_buf = [0u8; 1_600];
+    let mpdu_len = ccmp_encrypt_mpdu_split(&tk, 0, 1, &rx_hdr, &llc, &eth_in[14..], &mut mpdu_buf)
+        .expect("encrypt rx data mpdu");
+
+    let ctx = RxDataContext {
+        ptk: Some(&tk),
+        gtk: None,
+        expected_bssid: &AP_BSSID,
+        sta_mac: &STA_MAC,
+        bss_protected: true,
+        hw_ccmp_decrypted: false,
+    };
+    let mut scratch = [0u8; 1_600];
+    let mut eth_out = [0u8; 1_600];
+
+    // Verify Ethernet-II exact output.
+    let outcome = rx_80211_data_to_eth_ext(&mpdu_buf[..mpdu_len], &mut scratch, &mut eth_out, &ctx)
+        .expect("rx_80211_data_to_eth_ext data");
+    match outcome {
+        RxDataOutcome::Ethernet { len, ccmp } => {
+            assert_eq!(len, eth_in.len());
+            assert_eq!(&eth_out[..len], &eth_in[..]);
+            assert_eq!(ccmp.expect("ccmp meta").pn, 1);
+        }
+        RxDataOutcome::Eapol { .. } => panic!("expected Ethernet outcome"),
+    }
+
+    // Verify encrypted EAPOL (0x888E) exact output including tight out_eth buffer.
+    let eapol_llc = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E];
+    let eapol_body = [0x02u8, 0x03, 0x00, 0x5F, 0xDE, 0xAD, 0xBE, 0xEF];
+    let mut eapol_mpdu = [0u8; 128];
+    let eapol_mpdu_len =
+        ccmp_encrypt_mpdu_split(&tk, 0, 2, &rx_hdr, &eapol_llc, &eapol_body, &mut eapol_mpdu)
+            .expect("encrypt eapol mpdu");
+    let mut tight_out = [0u8; 8];
+    let eapol_out = rx_80211_data_to_eth_ext(
+        &eapol_mpdu[..eapol_mpdu_len],
+        &mut scratch,
+        &mut tight_out,
+        &ctx,
+    )
+    .expect("rx_80211_data_to_eth_ext tight eapol");
+    match eapol_out {
+        RxDataOutcome::Eapol { len, .. } => {
+            assert_eq!(len, eapol_body.len());
+            assert_eq!(&tight_out[..len], &eapol_body[..]);
+        }
+        RxDataOutcome::Ethernet { .. } => panic!("expected Eapol outcome"),
+    }
+
+    const RX_ITERS: usize = 500;
+    let t1 = StdInstant::now();
+    for _ in 0..RX_ITERS {
+        let out = rx_80211_data_to_eth_ext(
+            black_box(&mpdu_buf[..mpdu_len]),
+            &mut scratch,
+            &mut eth_out,
+            black_box(&ctx),
+        )
+        .expect("timed rx_80211_data_to_eth_ext");
+        black_box((out, eth_out[0], eth_out[1513]));
+    }
+    let rx_ns = (t1.elapsed().as_secs_f64() * 1e9) / (RX_ITERS as f64);
+    println!("METRIC rx_80211_sw_ccmp_1514b_ns={rx_ns:.2}");
 }

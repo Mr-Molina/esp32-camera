@@ -2074,17 +2074,20 @@ pub(crate) fn rx_80211_data_decapsulate<'a>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rx_80211_data_decapsulate_inner<'a>(
-    raw_mpdu: &'a [u8],
-    scratch_plain: &'a mut [u8],
-    ptk: Option<CcmpDecryptKey<'_>>,
-    gtk: Option<(u8, CcmpDecryptKey<'_>)>,
+struct ParsedRxDataHeader {
+    is_protected: bool,
+    hdr_len: usize,
+    qos_tid: Option<u8>,
+    da: [u8; 6],
+    sa: [u8; 6],
+    is_group: bool,
+}
+
+fn parse_rx_data_header(
+    raw_mpdu: &[u8],
     expected_bssid: &[u8; 6],
     sta_mac: &[u8; 6],
-    bss_protected: bool,
-    hw_ccmp_decrypted: bool,
-) -> Result<RxDecapSlice<'a>, FrameError> {
+) -> Result<ParsedRxDataHeader, FrameError> {
     if raw_mpdu.len() < 24 {
         return Err(FrameError::MalformedHeader);
     }
@@ -2140,6 +2143,59 @@ fn rx_80211_data_decapsulate_inner<'a>(
     if !is_group && da != *sta_mac {
         return Err(FrameError::MalformedHeader);
     }
+
+    Ok(ParsedRxDataHeader {
+        is_protected,
+        hdr_len,
+        qos_tid,
+        da,
+        sa,
+        is_group,
+    })
+}
+
+fn validate_sw_ccmp_meta(
+    dec_len: usize,
+    pt_len: usize,
+    key_id: u8,
+    expected_key_id: u8,
+    pn: u64,
+    llc_prefix: &[u8],
+) -> Result<(), FrameError> {
+    if dec_len != pt_len {
+        return Err(FrameError::BufferTooSmall);
+    }
+    if key_id != expected_key_id {
+        return Err(FrameError::KeyIdMismatch);
+    }
+    if pn == 0 || pn > MAX_CCMP_PN {
+        return Err(FrameError::InvalidPacketNumber);
+    }
+    if llc_prefix != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
+        return Err(FrameError::InvalidPayload);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rx_80211_data_decapsulate_inner<'a>(
+    raw_mpdu: &'a [u8],
+    scratch_plain: &'a mut [u8],
+    ptk: Option<CcmpDecryptKey<'_>>,
+    gtk: Option<(u8, CcmpDecryptKey<'_>)>,
+    expected_bssid: &[u8; 6],
+    sta_mac: &[u8; 6],
+    bss_protected: bool,
+    hw_ccmp_decrypted: bool,
+) -> Result<RxDecapSlice<'a>, FrameError> {
+    let ParsedRxDataHeader {
+        is_protected,
+        hdr_len,
+        qos_tid,
+        da,
+        sa,
+        is_group,
+    } = parse_rx_data_header(raw_mpdu, expected_bssid, sta_mac)?;
 
     let (plain_payload, plain_in_scratch, plain_base_off, ccmp_meta): (
         &[u8],
@@ -2277,6 +2333,91 @@ fn rx_80211_data_decapsulate_inner<'a>(
     }
 }
 
+/// Zero-copy software-CCMP RX path that decrypts `[6B LLC | 2B EtherType | body]`
+/// directly into `out_eth[6..]`, landing EtherType at `[12..14]` and body at
+/// `[14..]` in place so Ethernet-II output avoids a second 1,500-byte copy.
+///
+/// Returns `None` when `out_eth` cannot fit `6 + pt_len` (for example a tight
+/// EAPOL-only output buffer), letting the caller fall back to `scratch_plain`.
+fn try_rx_80211_sw_ccmp_inplace(
+    raw_mpdu: &[u8],
+    out_eth: &mut [u8],
+    ctx: &RxDataContext<'_>,
+) -> Option<Result<RxDataOutcome, FrameError>> {
+    if ctx.hw_ccmp_decrypted || raw_mpdu.len() < 24 {
+        return None;
+    }
+    if (u16::from_le_bytes([raw_mpdu[0], raw_mpdu[1]]) & 0x4000) == 0 {
+        return None;
+    }
+    let hdr = match parse_rx_data_header(raw_mpdu, ctx.expected_bssid, ctx.sta_mac) {
+        Ok(h) => h,
+        Err(err) => return Some(Err(err)),
+    };
+    let (raw_key, expected_key_id) = if hdr.is_group {
+        let Some((kid, k)) = ctx.gtk else {
+            return Some(Err(FrameError::MissingKey));
+        };
+        (k, kid)
+    } else {
+        let Some(k) = ctx.ptk else {
+            return Some(Err(FrameError::MissingKey));
+        };
+        (k, 0u8)
+    };
+    let Some(min_ccmp_len) = hdr.hdr_len.checked_add(24) else {
+        return Some(Err(FrameError::MalformedHeader));
+    };
+    if raw_mpdu.len() < min_ccmp_len {
+        return Some(Err(FrameError::CryptoError));
+    }
+    let pt_len = raw_mpdu.len() - (hdr.hdr_len + 16);
+    let total_eth_len = 6usize.checked_add(pt_len)?;
+    if out_eth.len() < total_eth_len {
+        return None;
+    }
+    let (dec_len, key_id, pn) =
+        match ccmp_decrypt_mpdu(raw_key, raw_mpdu, &mut out_eth[6..total_eth_len]) {
+            Ok(v) => v,
+            Err(_) => return Some(Err(FrameError::CryptoError)),
+        };
+    if let Err(err) = validate_sw_ccmp_meta(
+        dec_len,
+        pt_len,
+        key_id,
+        expected_key_id,
+        pn,
+        &out_eth[6..12],
+    ) {
+        esp32_cam_wpa2::crypto::hash::zeroize_bytes(&mut out_eth[6..total_eth_len]);
+        return Some(Err(err));
+    }
+    let ccmp = Some(CcmpRxMeta {
+        pn,
+        key_id,
+        qos_tid: hdr.qos_tid,
+    });
+    let body_len = pt_len - 8;
+    if out_eth[12] == 0x88 && out_eth[13] == 0x8E {
+        if hdr.is_group || hdr.da != *ctx.sta_mac {
+            esp32_cam_wpa2::crypto::hash::zeroize_bytes(&mut out_eth[6..total_eth_len]);
+            return Some(Err(FrameError::MalformedHeader));
+        }
+        out_eth.copy_within(14..14 + body_len, 0);
+        esp32_cam_wpa2::crypto::hash::zeroize_bytes(&mut out_eth[body_len..total_eth_len]);
+        return Some(Ok(RxDataOutcome::Eapol {
+            len: body_len,
+            ccmp,
+        }));
+    }
+    out_eth[0..6].copy_from_slice(&hdr.da);
+    out_eth[6..12].copy_from_slice(&hdr.sa);
+    Some(Ok(RxDataOutcome::Ethernet {
+        len: total_eth_len,
+        ccmp,
+    }))
+}
+
 /// Decapsulates an 802.11 Data MPDU into an Ethernet-II frame or EAPOL packet,
 /// optionally accepting hardware-decrypted CCMP payloads (`ctx.hw_ccmp_decrypted`).
 pub fn rx_80211_data_to_eth_ext(
@@ -2285,6 +2426,9 @@ pub fn rx_80211_data_to_eth_ext(
     out_eth: &mut [u8],
     ctx: &RxDataContext<'_>,
 ) -> Result<RxDataOutcome, FrameError> {
+    if let Some(res) = try_rx_80211_sw_ccmp_inplace(raw_mpdu, out_eth, ctx) {
+        return res;
+    }
     match rx_80211_data_decapsulate(raw_mpdu, scratch_plain, ctx)? {
         RxDecapSlice::Eapol {
             from_scratch,
@@ -5155,5 +5299,58 @@ mod tests {
             parse_delba_body(&delba[..5]),
             Err(FrameError::MalformedHeader)
         );
+    }
+
+    #[test]
+    fn test_rx_sw_ccmp_inplace_wipes_out_eth_on_post_decrypt_errors() {
+        let tk = [0x33u8; 16];
+        let bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let sta_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let src_mac = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+
+        let mut hdr = [0u8; 26];
+        hdr[0] = 0x88;
+        hdr[1] = 0x42; // Protected=1, FromDS=1
+        hdr[4..10].copy_from_slice(&sta_mac);
+        hdr[10..16].copy_from_slice(&bssid);
+        hdr[16..22].copy_from_slice(&src_mac);
+        hdr[22..24].copy_from_slice(&(1u16 << 4).to_le_bytes());
+
+        // 1. Key ID mismatch on unicast (key_id=1 encrypted, unicast expects 0).
+        let good_llc = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+        let secret_body = [0x5Au8; 64];
+        let mut mpdu = [0u8; 256];
+        let len =
+            ccmp_encrypt_mpdu_split(&tk, 1, 1, &hdr, &good_llc, &secret_body, &mut mpdu).unwrap();
+        let ctx = RxDataContext {
+            ptk: Some(&tk),
+            gtk: None,
+            expected_bssid: &bssid,
+            sta_mac: &sta_mac,
+            bss_protected: true,
+            hw_ccmp_decrypted: false,
+        };
+        let mut scratch = [0u8; 256];
+        let mut out_eth = [0xFFu8; 256];
+        assert_eq!(
+            rx_80211_data_to_eth_ext(&mpdu[..len], &mut scratch, &mut out_eth, &ctx),
+            Err(FrameError::KeyIdMismatch)
+        );
+        assert!(out_eth[6..6 + 8 + secret_body.len()]
+            .iter()
+            .all(|&b| b == 0));
+
+        // 2. Invalid LLC/SNAP prefix after valid MIC decryption.
+        let bad_llc = [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x08, 0x00];
+        let len2 =
+            ccmp_encrypt_mpdu_split(&tk, 0, 2, &hdr, &bad_llc, &secret_body, &mut mpdu).unwrap();
+        out_eth.fill(0xEE);
+        assert_eq!(
+            rx_80211_data_to_eth_ext(&mpdu[..len2], &mut scratch, &mut out_eth, &ctx),
+            Err(FrameError::InvalidPayload)
+        );
+        assert!(out_eth[6..6 + 8 + secret_body.len()]
+            .iter()
+            .all(|&b| b == 0));
     }
 }

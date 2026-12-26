@@ -2366,6 +2366,7 @@ impl<'a> Socket<'a> {
             };
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
+            let prev_local_seq_no = self.local_seq_no;
             self.local_seq_no = ack_number;
             // During retransmission, if an earlier segment got lost but later was
             // successfully received, self.local_seq_no can move past self.remote_last_seq.
@@ -2375,9 +2376,10 @@ impl<'a> Socket<'a> {
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
             }
-            if self.remote_sack_ranges[0].is_some()
+            if (self.remote_sack_ranges[0].is_some()
                 || self.sack_recovery_point.is_some()
-                || self.high_water_seq.is_some()
+                || self.high_water_seq.is_some())
+                && ack_number != prev_local_seq_no
             {
                 self.prune_remote_sack_ranges();
             }
@@ -2456,17 +2458,23 @@ impl<'a> Socket<'a> {
 
         let assembler_was_empty = self.assembler.is_empty();
 
-        // Try adding payload octets to the assembler.
-        let Ok(contig_len) = self
-            .assembler
-            .add_then_remove_front(payload_offset, payload_len)
-        else {
-            net_debug!(
-                "assembler: too many holes to add {} octets at offset {}",
-                payload_len,
-                payload_offset
-            );
-            return None;
+        // Fast-path contiguous in-order RX when the out-of-order assembler is
+        // empty, bypassing range insertion and immediate front removal.
+        let contig_len = if payload_offset == 0 && assembler_was_empty {
+            payload_len
+        } else {
+            let Ok(len) = self
+                .assembler
+                .add_then_remove_front(payload_offset, payload_len)
+            else {
+                net_debug!(
+                    "assembler: too many holes to add {} octets at offset {}",
+                    payload_len,
+                    payload_offset
+                );
+                return None;
+            };
+            len
         };
 
         // Place payload octets into the buffer.
@@ -2543,19 +2551,6 @@ impl<'a> Socket<'a> {
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
-        let ip_header_len = match self.tuple.unwrap().local.addr {
-            #[cfg(feature = "proto-ipv4")]
-            IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
-            #[cfg(feature = "proto-ipv6")]
-            IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
-        };
-
-        // Max segment size we're able to send due to MTU limitations.
-        let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
-
-        // The effective max segment size, taking into account our and remote's limits.
-        let effective_mss = local_mss.min(self.remote_mss);
-
         // Have we sent data that hasn't been ACKed yet?
         let data_in_flight = self.remote_last_seq != self.local_seq_no;
 
@@ -2580,8 +2575,6 @@ impl<'a> Socket<'a> {
 
         // Can we send at least 1 octet?
         let mut can_send = max_send != 0;
-        // Can we send at least 1 full segment?
-        let can_send_full = max_send >= effective_mss;
 
         // Do we have to send a FIN?
         let want_fin = match self.state {
@@ -2596,8 +2589,18 @@ impl<'a> Socket<'a> {
         // * There's no data in flight
         // * We can send a full packet
         // * We have all the data we'll ever send (we're closing send)
-        if self.nagle && data_in_flight && !can_send_full && !want_fin {
-            can_send = false;
+        if self.nagle && data_in_flight && can_send && !want_fin {
+            let ip_header_len = match self.tuple.unwrap().local.addr {
+                #[cfg(feature = "proto-ipv4")]
+                IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
+                #[cfg(feature = "proto-ipv6")]
+                IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
+            };
+            let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
+            let effective_mss = local_mss.min(self.remote_mss);
+            if max_send < effective_mss {
+                can_send = false;
+            }
         }
 
         // Can we actually send the FIN? We can send it if:
@@ -10354,6 +10357,70 @@ mod test {
             let sack_ns_per_call = sack_elapsed.as_nanos() as f64 / SACK_QUERY_ITERS as f64;
             println!("METRIC tcp_inorder_ack_ns_per_ack={ack_ns_per_ack:.3}");
             println!("METRIC tcp_sack_hole_scan_ns_per_call={sack_ns_per_call:.3}");
+        }
+
+        #[test]
+        fn bench_tcp_inorder_rx_payload_ingress() {
+            use std::hint::black_box;
+            use std::time::Instant as StdInstant;
+
+            const RX_BATCHES: usize = 1_000;
+            const RX_BATCH_SEGS: usize = 20;
+            const RX_SEGS: usize = RX_BATCHES * RX_BATCH_SEGS; // 20,000
+
+            let (_tx, mut rx, mut now_ms) = make_established_loopback();
+            let remote_ip = IpRepr::new(
+                LOCAL_ADDR.into(),
+                REMOTE_ADDR.into(),
+                IpProtocol::Tcp,
+                0,
+                64,
+            );
+            let mut seg_payload = [0u8; MSS];
+            for (i, b) in seg_payload.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+            }
+            let mut drain_buf = vec![0u8; RX_BATCH_SEGS * MSS];
+            let mut seq = rx.socket.remote_seq_no;
+            let ack_no = rx.socket.local_seq_no;
+
+            let mut total_rx_ns: u128 = 0;
+            for _batch in 0..RX_BATCHES {
+                now_ms += 1;
+                rx.cx.set_now(Instant::from_millis(now_ms));
+
+                let t0 = StdInstant::now();
+                for _ in 0..RX_BATCH_SEGS {
+                    let seg_repr = TcpRepr {
+                        src_port: LOCAL_PORT,
+                        dst_port: REMOTE_PORT,
+                        control: TcpControl::None,
+                        seq_number: seq,
+                        ack_number: Some(ack_no),
+                        window_len: 65535,
+                        window_scale: None,
+                        max_seg_size: None,
+                        sack_permitted: false,
+                        sack_ranges: [None; 3],
+                        timestamp: None,
+                        payload: &seg_payload,
+                    };
+                    let reply = rx
+                        .socket
+                        .process(&mut rx.cx, &remote_ip, black_box(&seg_repr));
+                    black_box(reply);
+                    seq += MSS;
+                }
+                total_rx_ns += t0.elapsed().as_nanos();
+
+                let recvd = rx.socket.recv_slice(&mut drain_buf).expect("recv_slice");
+                assert_eq!(recvd, RX_BATCH_SEGS * MSS);
+                assert_eq!(&drain_buf[..MSS], &seg_payload[..]);
+                let _ = rx.socket.dispatch(&mut rx.cx, |_, _| -> Result<(), ()> { Ok(()) });
+            }
+
+            let rx_ns_per_seg = total_rx_ns as f64 / RX_SEGS as f64;
+            println!("METRIC tcp_inorder_rx_1460b_ns_per_seg={rx_ns_per_seg:.3}");
         }
     }
 }

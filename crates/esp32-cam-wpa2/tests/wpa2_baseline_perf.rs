@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use esp32_cam_wpa2::crypto::aes::Aes128Key;
 use esp32_cam_wpa2::crypto::ccm::{
-    aes_ccm_ad_with_key, aes_ccm_ae_split_with_key, ccmp_decrypt_mpdu, ccmp_encrypt_mpdu_split,
-    CcmError,
+    aes_ccm_ad_with_key, aes_ccm_ae_split_with_key, ccmp_decrypt_mpdu, ccmp_encrypt_frame,
+    ccmp_encrypt_mpdu_split, CcmError,
 };
 
 fn fill_pattern(buf: &mut [u8], seed: u8) {
@@ -328,4 +328,63 @@ fn bench_ccmp_1514b_encrypt_decrypt_with_key() {
     assert_eq!(&dec_buf[..8], &llc_snap);
     assert_eq!(&dec_buf[8..1508], &payload_1500);
     println!("METRIC ccmp_1514b_dec_raw_ns={dec_raw_ns:.2}");
+}
+
+#[test]
+fn bench_ccmp_encrypt_frame_in_place() {
+    let tk: [u8; 16] = [
+        0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce,
+        0xcf,
+    ];
+    let llc_snap: [u8; 8] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+    let mut template = [0u8; 1600];
+    // 26-byte 802.11 QoS Data header + 8-byte LLC/SNAP + 1500-byte payload.
+    template[0] = 0x88;
+    template[1] = 0x01;
+    template[4..10].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    template[10..16].copy_from_slice(&[0xd4, 0xd4, 0xda, 0x5b, 0xd4, 0xec]);
+    template[16..22].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe]);
+    template[26..34].copy_from_slice(&llc_snap);
+    fill_pattern(&mut template[34..1534], 0x33);
+
+    const HDR_LEN: usize = 26;
+    const PLAIN_TOTAL: usize = HDR_LEN + 1508;
+
+    // Verify correctness against `ccmp_decrypt_mpdu` across edge payload sizes.
+    let mut work = [0u8; 1600];
+    let mut dec = [0u8; 1600];
+    for &plen in &[0usize, 1, 8, 15, 16, 17, 32, 33, 1508] {
+        let len = HDR_LEN + plen;
+        work[..len].copy_from_slice(&template[..len]);
+        let pn = [0x00, 0x00, 0x00, 0x00, 0x01, 0x23];
+        let out_len =
+            ccmp_encrypt_frame(&tk, &mut work, len, HDR_LEN, &pn, 0).expect("in-place encrypt");
+        assert_eq!(out_len, len + 16);
+        let (dec_len, key_id, dec_pn) =
+            ccmp_decrypt_mpdu(&tk, &work[..out_len], &mut dec).expect("decrypt in-place frame");
+        assert_eq!(dec_len, plen);
+        assert_eq!(key_id, 0);
+        assert_eq!(dec_pn, 0x0123);
+        assert_eq!(&dec[..plen], &template[HDR_LEN..len]);
+    }
+
+    const ITERS: usize = 500;
+    let start = Instant::now();
+    for i in 0..ITERS {
+        work[..PLAIN_TOTAL].copy_from_slice(&template[..PLAIN_TOTAL]);
+        let ctr = (i as u16).wrapping_add(1);
+        let pn = [0, 0, 0, 0, (ctr >> 8) as u8, ctr as u8];
+        let out_len = ccmp_encrypt_frame(
+            black_box(&tk),
+            &mut work,
+            PLAIN_TOTAL,
+            HDR_LEN,
+            black_box(&pn),
+            0,
+        )
+        .expect("timed ccmp_encrypt_frame");
+        black_box(work[out_len - 1]);
+    }
+    let ns = (start.elapsed().as_secs_f64() * 1e9) / (ITERS as f64);
+    println!("METRIC ccmp_encrypt_frame_1514b_ns={ns:.2}");
 }

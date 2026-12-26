@@ -2157,9 +2157,13 @@ fn poll_net_burst(
     let mut all_idle = false;
     for _ in 0..16u8 {
         let now = smol_now();
-        // Progress is reflected by `poll_delay` and `net_device` queue state below.
-        let _ = iface.poll(now, net_device, sockets);
-        if iface.poll_delay(now, sockets) != Some(smoltcp::time::Duration::ZERO) {
+        let poll_res = iface.poll(now, net_device, sockets);
+        // Idle fast path assumes unicast socket egress and no attached rx_spill
+        // (poll_net_device passes None for rx_spill).
+        let idle_no_work = poll_res == smoltcp::iface::PollResult::None
+            && net_device.rx_queue_len() == 0
+            && net_device.can_accept_tx();
+        if idle_no_work || iface.poll_delay(now, sockets) != Some(smoltcp::time::Duration::ZERO) {
             all_idle = true;
             break;
         }

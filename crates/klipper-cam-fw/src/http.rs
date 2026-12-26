@@ -278,6 +278,20 @@ impl<'a> SliceWriter<'a> {
 
     #[inline]
     fn write_dec_u32(&mut self, mut v: u32, negative: bool) -> Result<(), HttpError> {
+        if !negative {
+            if v < 10 {
+                let dst = self.alloc_slice(1)?;
+                dst[0] = b'0' + (v as u8);
+                return Ok(());
+            }
+            if v < 100 {
+                let dst = self.alloc_slice(2)?;
+                let q = v / 10;
+                dst[0] = b'0' + (q as u8);
+                dst[1] = b'0' + ((v - q * 10) as u8);
+                return Ok(());
+            }
+        }
         let mut tmp = [0u8; 11];
         let mut idx = 11usize;
         loop {
@@ -297,6 +311,11 @@ impl<'a> SliceWriter<'a> {
 
     #[inline]
     fn write_dec_u64(&mut self, mut v: u64, negative: bool) -> Result<(), HttpError> {
+        if !negative && v < 10 {
+            let dst = self.alloc_slice(1)?;
+            dst[0] = b'0' + (v as u8);
+            return Ok(());
+        }
         let mut tmp = [0u8; 21];
         let mut idx = 21usize;
         loop {
@@ -1142,14 +1161,6 @@ impl Default for TelemetrySnapshot<'static> {
 }
 
 #[inline]
-const fn u32_decimal_len(v: u32) -> usize {
-    match v.checked_ilog10() {
-        Some(d) => d as usize + 1,
-        None => 1,
-    }
-}
-
-#[inline]
 const fn usize_decimal_len(v: usize) -> usize {
     match v.checked_ilog10() {
         Some(d) => d as usize + 1,
@@ -1206,24 +1217,6 @@ fn write_framed_header<'b>(
 }
 
 #[inline]
-const fn i32_decimal_len(v: i32) -> usize {
-    u32_decimal_len(v.unsigned_abs()) + (v < 0) as usize
-}
-
-#[inline]
-const fn u64_decimal_len(v: u64) -> usize {
-    match v.checked_ilog10() {
-        Some(d) => d as usize + 1,
-        None => 1,
-    }
-}
-
-#[inline]
-const fn i64_decimal_len(v: i64) -> usize {
-    u64_decimal_len(v.unsigned_abs()) + (v < 0) as usize
-}
-
-#[inline]
 fn sanitized_field_len(field: &str) -> usize {
     let mut len = field.len().min(64);
     while !field.is_char_boundary(len) {
@@ -1241,44 +1234,75 @@ trait JsonSink {
     fn put_sanitized_field(&mut self, field: &str) -> Result<(), HttpError>;
 }
 
-struct ByteCounter(usize);
+/// Finishes a single-pass JSON HTTP response whose header prefix ending with
+/// `"Content-Length: "` is already written in `out_buf[..hdr_prefix_len]`.
+///
+/// `write_body` must be pure and idempotent because an exact-fit buffer with
+/// `guessed_digits > actual_digits` retries once from `hdr_prefix_len + 5`.
+fn finish_json_http_response<F>(
+    out_buf: &mut [u8],
+    hdr_prefix_len: usize,
+    guessed_digits: usize,
+    mut write_body: F,
+) -> Result<&[u8], HttpError>
+where
+    F: FnMut(&mut SliceWriter<'_>) -> Result<(), HttpError>,
+{
+    ensure_http(hdr_prefix_len <= out_buf.len(), HttpError::BufferTooSmall)?;
+    ensure_http(
+        (1..=10).contains(&guessed_digits),
+        HttpError::BufferTooSmall,
+    )?;
 
-impl JsonSink for ByteCounter {
-    #[inline]
-    fn put_bytes(&mut self, data: &[u8]) -> Result<(), HttpError> {
-        self.0 += data.len();
-        Ok(())
+    let guessed_start = hdr_prefix_len
+        .checked_add(guessed_digits)
+        .and_then(|v| v.checked_add(4));
+    let (body_start, json_len) = match guessed_start {
+        Some(start) if start <= out_buf.len() => {
+            let mut bw = SliceWriter::new(&mut out_buf[start..]);
+            match write_body(&mut bw) {
+                Ok(()) => (start, bw.pos),
+                Err(HttpError::BufferTooSmall) if guessed_digits > 1 => {
+                    let start1 = hdr_prefix_len
+                        .checked_add(5)
+                        .ok_or(HttpError::BufferTooSmall)?;
+                    ensure_http(start1 <= out_buf.len(), HttpError::BufferTooSmall)?;
+                    let mut bw1 = SliceWriter::new(&mut out_buf[start1..]);
+                    write_body(&mut bw1)?;
+                    (start1, bw1.pos)
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        _ => {
+            let start1 = hdr_prefix_len
+                .checked_add(5)
+                .ok_or(HttpError::BufferTooSmall)?;
+            ensure_http(start1 <= out_buf.len(), HttpError::BufferTooSmall)?;
+            let mut bw1 = SliceWriter::new(&mut out_buf[start1..]);
+            write_body(&mut bw1)?;
+            (start1, bw1.pos)
+        }
+    };
+    let actual_digits = usize_decimal_len(json_len);
+    let target_start = hdr_prefix_len
+        .checked_add(actual_digits)
+        .and_then(|v| v.checked_add(4))
+        .ok_or(HttpError::BufferTooSmall)?;
+    let total_len = target_start
+        .checked_add(json_len)
+        .ok_or(HttpError::BufferTooSmall)?;
+    ensure_http(total_len <= out_buf.len(), HttpError::BufferTooSmall)?;
+    if target_start != body_start {
+        let body_end = body_start
+            .checked_add(json_len)
+            .ok_or(HttpError::BufferTooSmall)?;
+        out_buf.copy_within(body_start..body_end, target_start);
     }
-
-    #[inline]
-    fn put_u32(&mut self, v: u32) -> Result<(), HttpError> {
-        self.0 += u32_decimal_len(v);
-        Ok(())
-    }
-
-    #[inline]
-    fn put_u64(&mut self, v: u64) -> Result<(), HttpError> {
-        self.0 += u64_decimal_len(v);
-        Ok(())
-    }
-
-    #[inline]
-    fn put_i32(&mut self, v: i32) -> Result<(), HttpError> {
-        self.0 += i32_decimal_len(v);
-        Ok(())
-    }
-
-    #[inline]
-    fn put_i64(&mut self, v: i64) -> Result<(), HttpError> {
-        self.0 += i64_decimal_len(v);
-        Ok(())
-    }
-
-    #[inline]
-    fn put_sanitized_field(&mut self, field: &str) -> Result<(), HttpError> {
-        self.0 += sanitized_field_len(field);
-        Ok(())
-    }
+    let mut cl_writer = SliceWriter::new(&mut out_buf[hdr_prefix_len..target_start]);
+    cl_writer.write_usize(json_len)?;
+    cl_writer.write_bytes(b"\r\n\r\n")?;
+    Ok(&out_buf[..total_len])
 }
 
 impl JsonSink for SliceWriter<'_> {
@@ -3309,20 +3333,18 @@ impl<'a> KlipperCamServer<'a> {
             fw_stats: self.fw_stats,
         };
 
-        let mut counter = ByteCounter(0);
-        write_status_json_to(&telemetry, &mut counter)?;
-        let json_len = counter.0;
-
-        let mut writer = SliceWriter::new(out_buf);
-        writer.write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")?;
-        write_cors_header(&mut writer, self.cors_allow_origin)?;
-        writer.write_bytes(
-            b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
-        )?;
-        writer.write_usize(json_len)?;
-        writer.write_bytes(b"\r\n\r\n")?;
-        write_status_json_to(&telemetry, &mut writer)?;
-        Ok(writer.into_bytes())
+        let hdr_prefix_len = {
+            let mut writer = SliceWriter::new(out_buf);
+            writer.write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")?;
+            write_cors_header(&mut writer, self.cors_allow_origin)?;
+            writer.write_bytes(
+                b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
+            )?;
+            writer.pos
+        };
+        finish_json_http_response(out_buf, hdr_prefix_len, 4, |writer| {
+            write_status_json_to(&telemetry, writer)
+        })
     }
 
     /// Validates CSRF, `Host`, and `Origin` constraints on mutating `/control`
@@ -3487,24 +3509,21 @@ impl<'a> KlipperCamServer<'a> {
         out_buf: &'b mut [u8],
     ) -> Result<&'b [u8], HttpError> {
         ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
-        let mut counter = ByteCounter(0);
-        write_control_json_to(&self.control_state, &mut counter)?;
-        let json_len = counter.0;
-        ensure_http(json_len > 0, HttpError::BufferTooSmall)?;
-
-        let mut writer = SliceWriter::new(out_buf);
-        writer.write_bytes(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-            Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
-        )?;
-        if cors {
-            write_cors_header(&mut writer, self.cors_allow_origin)?;
-        }
-        writer.write_bytes(b"Connection: close\r\nContent-Length: ")?;
-        writer.write_usize(json_len)?;
-        writer.write_bytes(b"\r\n\r\n")?;
-        write_control_json_to(&self.control_state, &mut writer)?;
-        Ok(writer.into_bytes())
+        let hdr_prefix_len = {
+            let mut writer = SliceWriter::new(out_buf);
+            writer.write_bytes(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+            )?;
+            if cors {
+                write_cors_header(&mut writer, self.cors_allow_origin)?;
+            }
+            writer.write_bytes(b"Connection: close\r\nContent-Length: ")?;
+            writer.pos
+        };
+        finish_json_http_response(out_buf, hdr_prefix_len, 3, |writer| {
+            write_control_json_to(&self.control_state, writer)
+        })
     }
 
     /// Handles `POST /control/reset` on Port 80: restores default
@@ -9748,5 +9767,58 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         assert_eq!(extract_http_status_code(b"HTTP/1.1 2000 OK\r\n\r\n"), None);
         assert_eq!(extract_http_status_code(b"HTTP/1.1 200XYZ"), None);
         assert_eq!(extract_http_status_code(b"HTTP/1.1 2a0 OK"), None);
+    }
+
+    #[test]
+    fn test_finish_json_http_response_edge_digit_counts_and_exact_fit() {
+        let prefix = b"HTTP/1.1 200 OK\r\nContent-Length: ";
+        for &body_len in &[0usize, 1, 9, 10, 99, 100, 999, 1000] {
+            for &guessed in &[1usize, 3, 4] {
+                let expected_digits = usize_decimal_len(body_len);
+                let exact_total = prefix.len() + expected_digits + 4 + body_len;
+
+                // Generous buffer.
+                let mut big_buf = [0u8; 1_200];
+                let big = &mut big_buf[..exact_total + 32];
+                big[..prefix.len()].copy_from_slice(prefix);
+                let out = finish_json_http_response(big, prefix.len(), guessed, |w| {
+                    for i in 0..body_len {
+                        w.write_bytes(&[b'a' + (i % 26) as u8])?;
+                    }
+                    Ok(())
+                })
+                .expect("generous buffer must succeed");
+                assert_eq!(out.len(), exact_total);
+                let view = HttpResponseView::parse(out).expect("valid HTTP response");
+                assert_eq!(view.status_code, 200);
+                assert_eq!(view.body.len(), body_len);
+
+                // Exact-fit buffer must succeed even when guessed > expected_digits.
+                let mut exact_buf = [0u8; 1_200];
+                let exact = &mut exact_buf[..exact_total];
+                exact[..prefix.len()].copy_from_slice(prefix);
+                let out_exact = finish_json_http_response(exact, prefix.len(), guessed, |w| {
+                    for i in 0..body_len {
+                        w.write_bytes(&[b'a' + (i % 26) as u8])?;
+                    }
+                    Ok(())
+                })
+                .expect("exact-fit buffer must succeed");
+                assert_eq!(out_exact, out);
+
+                // 1-byte-short buffer must fail with BufferTooSmall.
+                let mut short_buf = [0u8; 1_200];
+                let short = &mut short_buf[..exact_total - 1];
+                let copy_len = prefix.len().min(short.len());
+                short[..copy_len].copy_from_slice(&prefix[..copy_len]);
+                let err = finish_json_http_response(short, prefix.len(), guessed, |w| {
+                    for i in 0..body_len {
+                        w.write_bytes(&[b'a' + (i % 26) as u8])?;
+                    }
+                    Ok(())
+                });
+                assert_eq!(err, Err(HttpError::BufferTooSmall));
+            }
+        }
     }
 }

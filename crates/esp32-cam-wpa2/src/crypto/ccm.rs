@@ -2,8 +2,11 @@
 //!
 //! Compliant with RFC 3610 and IEEE 802.11-2016 Clause 12.5.3.
 
-use super::aes::Aes128Key;
-use super::hash::{ct_eq, zeroize_bytes};
+use super::aes::{
+    bitslice_16_lo, unbitslice_16_hi, unbitslice_16_lo, unbitslice_16_lo_clean,
+    unbitslice_16_lo_xor, Aes128Key, Aes128Key2x,
+};
+use super::hash::{ct_eq, zeroize_bytes, zeroize_u32s};
 
 /// Maximum valid 48-bit CCMP Packet Number (`2^48 - 1`).
 const MAX_CCMP_PN: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -54,154 +57,270 @@ impl core::fmt::Display for CcmError {
     }
 }
 
+/// Combines pre-bitsliced counter base `a_base` (byte 14 = bit 26, byte 15 =
+/// bit 27 in lane 0) with big-endian 16-bit counter `ctr` and lane-1 `x_hi`.
 #[inline(always)]
-fn xor_block16(dst: &mut [u8; 16], src: &[u8; 16]) {
-    for (d, s) in dst
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(src.as_chunks::<4>().0)
-    {
-        let v = u32::from_ne_bytes(*d) ^ u32::from_ne_bytes(*s);
-        *d = v.to_ne_bytes();
+fn pack_ctr_and_hi(a_base: &[u32; 8], ctr: u16, x_hi: &[u32; 8]) -> [u32; 8] {
+    let lo = u32::from(ctr & 0xFF);
+    if ctr < 256 {
+        [
+            a_base[0] | ((lo & 0x01) << 27) | x_hi[0],
+            a_base[1] | ((lo & 0x02) << 26) | x_hi[1],
+            a_base[2] | ((lo & 0x04) << 25) | x_hi[2],
+            a_base[3] | ((lo & 0x08) << 24) | x_hi[3],
+            a_base[4] | ((lo & 0x10) << 23) | x_hi[4],
+            a_base[5] | ((lo & 0x20) << 22) | x_hi[5],
+            a_base[6] | ((lo & 0x40) << 21) | x_hi[6],
+            a_base[7] | ((lo & 0x80) << 20) | x_hi[7],
+        ]
+    } else {
+        let hi = u32::from(ctr >> 8);
+        [
+            a_base[0] | ((hi & 0x01) << 26) | ((lo & 0x01) << 27) | x_hi[0],
+            a_base[1] | ((hi & 0x02) << 25) | ((lo & 0x02) << 26) | x_hi[1],
+            a_base[2] | ((hi & 0x04) << 24) | ((lo & 0x04) << 25) | x_hi[2],
+            a_base[3] | ((hi & 0x08) << 23) | ((lo & 0x08) << 24) | x_hi[3],
+            a_base[4] | ((hi & 0x10) << 22) | ((lo & 0x10) << 23) | x_hi[4],
+            a_base[5] | ((hi & 0x20) << 21) | ((lo & 0x20) << 22) | x_hi[5],
+            a_base[6] | ((hi & 0x40) << 20) | ((lo & 0x40) << 21) | x_hi[6],
+            a_base[7] | ((hi & 0x80) << 19) | ((lo & 0x80) << 20) | x_hi[7],
+        ]
     }
 }
 
+/// Same as [`pack_ctr_and_hi`] while XORing lane-0 plaintext `p_lo` into
+/// lane-1 `x_hi` in a single pass.
 #[inline(always)]
-fn xor_block16_out(dst: &mut [u8; 16], a: &[u8; 16], b: &[u8; 16]) {
-    for ((d, x), y) in dst
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(a.as_chunks::<4>().0)
-        .zip(b.as_chunks::<4>().0)
-    {
-        let v = u32::from_ne_bytes(*x) ^ u32::from_ne_bytes(*y);
-        *d = v.to_ne_bytes();
-    }
+fn pack_ctr_and_xor_hi(a_base: &[u32; 8], ctr: u16, x_hi: &[u32; 8], p_lo: &[u32; 8]) -> [u32; 8] {
+    let x0 = x_hi[0] ^ (p_lo[0] << 4);
+    let x1 = x_hi[1] ^ (p_lo[1] << 4);
+    let x2 = x_hi[2] ^ (p_lo[2] << 4);
+    let x3 = x_hi[3] ^ (p_lo[3] << 4);
+    let x4 = x_hi[4] ^ (p_lo[4] << 4);
+    let x5 = x_hi[5] ^ (p_lo[5] << 4);
+    let x6 = x_hi[6] ^ (p_lo[6] << 4);
+    let x7 = x_hi[7] ^ (p_lo[7] << 4);
+    pack_ctr_and_hi(a_base, ctr, &[x0, x1, x2, x3, x4, x5, x6, x7])
 }
 
-/// Computes initial AES-CCM CBC-MAC state `X` over `B_0` and `aad`.
-fn ccm_init_cbc_mac(
-    aes: &Aes128Key,
-    nonce: &[u8; 13],
-    m_len_tag: usize,
-    plain_len: usize,
-    aad: &[u8],
-) -> [u8; 16] {
-    let mut x = [0u8; 16];
-    let mut x_next = [0u8; 16];
-    let mut b0 = [0u8; 16];
-
-    // B_0 formatting: Flags | Nonce (13) | Length (2)
-    b0[0] = if !aad.is_empty() { 0x40 } else { 0 };
-    b0[0] |= (((m_len_tag - 2) / 2) as u8) << 3;
-    b0[0] |= 1; // L - 1 = 2 - 1 = 1
-    b0[1..14].copy_from_slice(nonce);
-    b0[14..16].copy_from_slice(&(plain_len as u16).to_be_bytes());
-    aes.encrypt_block_raw(&b0, &mut x);
-
-    if !aad.is_empty() {
-        let mut aad_block = [0u8; 16];
-        aad_block[0..2].copy_from_slice(&(aad.len() as u16).to_be_bytes());
-        let to_copy = 14.min(aad.len());
-        aad_block[2..2 + to_copy].copy_from_slice(&aad[..to_copy]);
-        xor_block16(&mut x, &aad_block);
-        aes.encrypt_block_raw(&x, &mut x_next);
-        x = x_next;
-
-        let (full, rem) = aad[to_copy..].as_chunks::<16>();
-        for blk in full {
-            xor_block16(&mut x, blk);
-            aes.encrypt_block_raw(&x, &mut x_next);
-            x = x_next;
-        }
-        if !rem.is_empty() {
-            for (xb, &ab) in x[..rem.len()].iter_mut().zip(rem.iter()) {
-                *xb ^= ab;
-            }
-            aes.encrypt_block_raw(&x, &mut x_next);
-            x = x_next;
-        }
-        zeroize_bytes(&mut aad_block);
+#[inline(always)]
+fn xor_lo_into_hi(x_hi: &mut [u32; 8], blk: &[u8; 16]) {
+    let bp = bitslice_16_lo(blk);
+    for (xh, &bl) in x_hi.iter_mut().zip(bp.iter()) {
+        *xh ^= bl << 4;
     }
-
-    zeroize_bytes(&mut b0);
-    zeroize_bytes(&mut x_next);
-    x
 }
 
 struct CcmWork {
-    a: [u8; 16],
-    x: [u8; 16],
-    s: [u8; 16],
-    x_next: [u8; 16],
+    rk2: Aes128Key2x,
+    a_base: [u32; 8],
+    s0: [u8; 16],
+    x_hi: [u32; 8],
+    s_lo: [u32; 8],
     straddle: [u8; 16],
     counter: u16,
 }
 
 impl Drop for CcmWork {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.a);
-        zeroize_bytes(&mut self.x);
-        zeroize_bytes(&mut self.s);
-        zeroize_bytes(&mut self.x_next);
+        zeroize_bytes(&mut self.s0);
+        zeroize_u32s(&mut self.x_hi);
+        zeroize_u32s(&mut self.s_lo);
         zeroize_bytes(&mut self.straddle);
         self.counter = 0;
     }
 }
 
 impl CcmWork {
+    fn absorb_aad_block(
+        rk2: &Aes128Key2x,
+        a_base: &[u32; 8],
+        x_hi: &mut [u32; 8],
+        s_lo: &mut [u32; 8],
+        pair_s1: bool,
+    ) -> bool {
+        if pair_s1 {
+            let mut st = pack_ctr_and_hi(a_base, 1, x_hi);
+            rk2.encrypt_rounds(&mut st);
+            for k in 0..8 {
+                s_lo[k] = st[k] & 0x0F0F_0F0F;
+                x_hi[k] = st[k] & 0xF0F0_F0F0;
+            }
+            zeroize_u32s(&mut st);
+            true
+        } else {
+            rk2.encrypt_rounds(x_hi);
+            for xh in x_hi.iter_mut() {
+                *xh &= 0xF0F0_F0F0;
+            }
+            false
+        }
+    }
+
+    fn absorb_aad(
+        rk2: &Aes128Key2x,
+        a_base: &[u32; 8],
+        x_hi: &mut [u32; 8],
+        s_lo: &mut [u32; 8],
+        aad: &[u8],
+        prefetch_s1: bool,
+    ) -> bool {
+        if aad.is_empty() {
+            return false;
+        }
+        let mut aad_block = [0u8; 16];
+        aad_block[0..2].copy_from_slice(&(aad.len() as u16).to_be_bytes());
+        let to_copy = 14.min(aad.len());
+        aad_block[2..2 + to_copy].copy_from_slice(&aad[..to_copy]);
+        xor_lo_into_hi(x_hi, &aad_block);
+
+        let (full, rem) = aad[to_copy..].as_chunks::<16>();
+        let mut s1_ready = Self::absorb_aad_block(
+            rk2,
+            a_base,
+            x_hi,
+            s_lo,
+            prefetch_s1 && full.is_empty() && rem.is_empty(),
+        );
+        let full_len = full.len();
+        for (idx, blk) in full.iter().enumerate() {
+            xor_lo_into_hi(x_hi, blk);
+            let is_last = idx + 1 == full_len && rem.is_empty();
+            if Self::absorb_aad_block(rk2, a_base, x_hi, s_lo, prefetch_s1 && is_last) {
+                s1_ready = true;
+            }
+        }
+        if !rem.is_empty() {
+            aad_block.fill(0);
+            aad_block[..rem.len()].copy_from_slice(rem);
+            xor_lo_into_hi(x_hi, &aad_block);
+            if Self::absorb_aad_block(rk2, a_base, x_hi, s_lo, prefetch_s1) {
+                s1_ready = true;
+            }
+        }
+        s1_ready
+    }
+
+    /// Initializes bitplane-resident CCM state, computing `S_0 = E_K(A_0)`
+    /// paired with `B_0`, absorbing all AAD blocks in bitplanes, and (when
+    /// `prefetch_s1` is true) pairing `S_1 = E_K(A_1)` with the last AAD block.
     fn new(
         aes: &Aes128Key,
         nonce: &[u8; 13],
         m_len_tag: usize,
         plain_len: usize,
         aad: &[u8],
+        prefetch_s1: bool,
     ) -> Self {
-        let mut a = [0u8; 16];
-        a[0] = 1; // L - 1
-        a[1..14].copy_from_slice(nonce);
+        let rk2 = aes.expand_2x();
+        let mut a0 = [0u8; 16];
+        a0[0] = 1; // L - 1 = 2 - 1 = 1
+        a0[1..14].copy_from_slice(nonce);
+        let a_base = bitslice_16_lo(&a0);
+
+        let mut b0 = [0u8; 16];
+        b0[0] = if !aad.is_empty() { 0x40 } else { 0 };
+        b0[0] |= (((m_len_tag - 2) / 2) as u8) << 3;
+        b0[0] |= 1;
+        b0[1..14].copy_from_slice(nonce);
+        b0[14..16].copy_from_slice(&(plain_len as u16).to_be_bytes());
+        let b0_lo = bitslice_16_lo(&b0);
+
+        // Pair (A_0, B_0) in a single 2-lane AES-128 pass.
+        let mut state = [
+            a_base[0] | (b0_lo[0] << 4),
+            a_base[1] | (b0_lo[1] << 4),
+            a_base[2] | (b0_lo[2] << 4),
+            a_base[3] | (b0_lo[3] << 4),
+            a_base[4] | (b0_lo[4] << 4),
+            a_base[5] | (b0_lo[5] << 4),
+            a_base[6] | (b0_lo[6] << 4),
+            a_base[7] | (b0_lo[7] << 4),
+        ];
+        rk2.encrypt_rounds(&mut state);
+        let mut s0 = [0u8; 16];
+        unbitslice_16_lo(&state, &mut s0);
+        let mut x_hi = [0u32; 8];
+        for (xh, &st) in x_hi.iter_mut().zip(state.iter()) {
+            *xh = st & 0xF0F0_F0F0;
+        }
+        zeroize_u32s(&mut state);
+
+        let mut s_lo = [0u32; 8];
+        let s1_ready = Self::absorb_aad(&rk2, &a_base, &mut x_hi, &mut s_lo, aad, prefetch_s1);
+        if prefetch_s1 && !s1_ready {
+            let mut st = pack_ctr_and_hi(&a_base, 1, &[0u32; 8]);
+            rk2.encrypt_rounds(&mut st);
+            for (sl, &s) in s_lo.iter_mut().zip(st.iter()) {
+                *sl = s & 0x0F0F_0F0F;
+            }
+            zeroize_u32s(&mut st);
+        }
+
         Self {
-            a,
-            x: ccm_init_cbc_mac(aes, nonce, m_len_tag, plain_len, aad),
-            s: [0u8; 16],
-            x_next: [0u8; 16],
+            rk2,
+            a_base,
+            s0,
+            x_hi,
+            s_lo,
             straddle: [0u8; 16],
-            counter: 0,
+            counter: u16::from(prefetch_s1),
         }
     }
-}
 
-fn ccm_ae_full_blocks(
-    aes: &Aes128Key,
-    w: &mut CcmWork,
-    src: &[[u8; 16]],
-    dst: &mut [[u8; 16]],
-) -> Result<(), CcmError> {
-    for (p_blk, c_blk) in src.iter().zip(dst.iter_mut()) {
-        w.counter = w.counter.checked_add(1).ok_or(CcmError::CounterOverflow)?;
-        w.a[14..16].copy_from_slice(&w.counter.to_be_bytes());
-        xor_block16(&mut w.x, p_blk);
-        aes.encrypt_2_blocks_raw(&w.a, &w.x, &mut w.s, &mut w.x_next);
-        w.x = w.x_next;
-        xor_block16_out(c_blk, p_blk, &w.s);
+    #[inline(always)]
+    fn encrypt_full_block(&mut self, p_blk: &[u8; 16], c_blk: &mut [u8; 16]) {
+        self.counter = self.counter.wrapping_add(1);
+        let p_lo = bitslice_16_lo(p_blk);
+        let mut st = pack_ctr_and_xor_hi(&self.a_base, self.counter, &self.x_hi, &p_lo);
+        self.rk2.encrypt_rounds(&mut st);
+        for (xh, &s) in self.x_hi.iter_mut().zip(st.iter()) {
+            *xh = s & 0xF0F0_F0F0;
+        }
+        unbitslice_16_lo_xor(&st, p_blk, c_blk);
     }
-    Ok(())
+
+    fn encrypt_partial_block(&mut self, p_rem: &[u8], c_rem: &mut [u8]) {
+        let n = p_rem.len();
+        self.straddle[..n].copy_from_slice(p_rem);
+        self.straddle[n..].fill(0);
+        let p_lo = bitslice_16_lo(&self.straddle);
+        self.counter = self.counter.wrapping_add(1);
+        let mut st = pack_ctr_and_xor_hi(&self.a_base, self.counter, &self.x_hi, &p_lo);
+        self.rk2.encrypt_rounds(&mut st);
+        for (xh, &s) in self.x_hi.iter_mut().zip(st.iter()) {
+            *xh = s & 0xF0F0_F0F0;
+        }
+        let mut out_blk = [0u8; 16];
+        unbitslice_16_lo_xor(&st, &self.straddle, &mut out_blk);
+        c_rem.copy_from_slice(&out_blk[..n]);
+        zeroize_bytes(&mut out_blk);
+        zeroize_u32s(&mut st);
+    }
+
+    fn finish_tag(&self, tag_out: &mut [u8]) {
+        let mut x_bytes = [0u8; 16];
+        unbitslice_16_hi(&self.x_hi, &mut x_bytes);
+        for (dst, (&xb, &sb)) in tag_out.iter_mut().zip(x_bytes.iter().zip(self.s0.iter())) {
+            *dst = xb ^ sb;
+        }
+        zeroize_bytes(&mut x_bytes);
+    }
 }
 
-fn ccm_ae_stream(
-    aes: &Aes128Key,
-    w: &mut CcmWork,
-    plain_parts: [&[u8]; 2],
-    crypt_out: &mut [u8],
-) -> Result<(), CcmError> {
+fn ccm_ae_full_blocks(w: &mut CcmWork, src: &[[u8; 16]], dst: &mut [[u8; 16]]) {
+    for (p_blk, c_blk) in src.iter().zip(dst.iter_mut()) {
+        w.encrypt_full_block(p_blk, c_blk);
+    }
+}
+
+fn ccm_ae_stream(w: &mut CcmWork, plain_parts: [&[u8]; 2], crypt_out: &mut [u8]) {
     let mut out_off = 0usize;
     let (p0_full, rem0) = plain_parts[0].as_chunks::<16>();
     let p0_bytes = p0_full.len() * 16;
     if p0_bytes > 0 {
         let (dst0, _) = crypt_out[..p0_bytes].as_chunks_mut::<16>();
-        ccm_ae_full_blocks(aes, w, p0_full, dst0)?;
+        ccm_ae_full_blocks(w, p0_full, dst0);
         out_off = p0_bytes;
     }
 
@@ -214,17 +333,21 @@ fn ccm_ae_stream(
         w.straddle[n..].fill(0);
         p1 = &p1[take..];
 
-        w.counter = w.counter.checked_add(1).ok_or(CcmError::CounterOverflow)?;
-        w.a[14..16].copy_from_slice(&w.counter.to_be_bytes());
-        xor_block16(&mut w.x, &w.straddle);
-        aes.encrypt_2_blocks_raw(&w.a, &w.x, &mut w.s, &mut w.x_next);
-        w.x = w.x_next;
-        for ((d, &p), &ks) in crypt_out[out_off..out_off + n]
-            .iter_mut()
-            .zip(w.straddle[..n].iter())
-            .zip(w.s[..n].iter())
-        {
-            *d = p ^ ks;
+        let p_lo = bitslice_16_lo(&w.straddle);
+        w.counter = w.counter.wrapping_add(1);
+        let mut st = pack_ctr_and_xor_hi(&w.a_base, w.counter, &w.x_hi, &p_lo);
+        w.rk2.encrypt_rounds(&mut st);
+        let mut c_lo = [0u32; 8];
+        for k in 0..8 {
+            w.x_hi[k] = st[k] & 0xF0F0_F0F0;
+            c_lo[k] = (st[k] & 0x0F0F_0F0F) ^ p_lo[k];
+        }
+        if n == 16 {
+            let (dst_blk, _) = crypt_out[out_off..out_off + 16].as_chunks_mut::<16>();
+            unbitslice_16_lo_clean(&c_lo, &mut dst_blk[0]);
+        } else {
+            unbitslice_16_lo_clean(&c_lo, &mut w.straddle);
+            crypt_out[out_off..out_off + n].copy_from_slice(&w.straddle[..n]);
         }
         out_off += n;
     }
@@ -233,27 +356,13 @@ fn ccm_ae_stream(
     let p1_bytes = p1_full.len() * 16;
     if p1_bytes > 0 {
         let (dst1, _) = crypt_out[out_off..out_off + p1_bytes].as_chunks_mut::<16>();
-        ccm_ae_full_blocks(aes, w, p1_full, dst1)?;
+        ccm_ae_full_blocks(w, p1_full, dst1);
         out_off += p1_bytes;
     }
 
     if !rem1.is_empty() {
-        w.counter = w.counter.checked_add(1).ok_or(CcmError::CounterOverflow)?;
-        w.a[14..16].copy_from_slice(&w.counter.to_be_bytes());
-        for (xb, &p) in w.x[..rem1.len()].iter_mut().zip(rem1.iter()) {
-            *xb ^= p;
-        }
-        aes.encrypt_2_blocks_raw(&w.a, &w.x, &mut w.s, &mut w.x_next);
-        w.x = w.x_next;
-        for ((d, &p), &ks) in crypt_out[out_off..out_off + rem1.len()]
-            .iter_mut()
-            .zip(rem1.iter())
-            .zip(w.s[..rem1.len()].iter())
-        {
-            *d = p ^ ks;
-        }
+        w.encrypt_partial_block(rem1, &mut crypt_out[out_off..out_off + rem1.len()]);
     }
-    Ok(())
 }
 
 /// AES-CCM authenticated encryption (RFC 3610) with L=2 over split plaintext
@@ -263,7 +372,7 @@ fn ccm_ae_stream(
 ///
 /// Returns [`CcmError`] if `m_len_tag` is not an even value in `4..=16`,
 /// `plain_parts` total length exceeds `u16::MAX`, `aad.len() >= 0xFF00`,
-/// output slices are too small, or the CTR counter overflows.
+/// or output slices are too small.
 pub fn aes_ccm_ae_split_with_key(
     aes: &Aes128Key,
     nonce: &[u8; 13],
@@ -287,21 +396,9 @@ pub fn aes_ccm_ae_split_with_key(
         return Err(CcmError::BufferTooSmall);
     }
 
-    let mut w = CcmWork::new(aes, nonce, m_len_tag, plain_len, aad);
-    if let Err(err) = ccm_ae_stream(aes, &mut w, plain_parts, &mut crypt_out[..plain_len]) {
-        zeroize_bytes(&mut crypt_out[..plain_len]);
-        return Err(err);
-    }
-
-    // Encrypt authentication tag with S_0 = E_K(A_0).
-    w.a[14..16].copy_from_slice(&0u16.to_be_bytes());
-    aes.encrypt_block_raw(&w.a, &mut w.s);
-    for (dst, (&xb, &sb)) in tag_out[..m_len_tag]
-        .iter_mut()
-        .zip(w.x[..m_len_tag].iter().zip(w.s[..m_len_tag].iter()))
-    {
-        *dst = xb ^ sb;
-    }
+    let mut w = CcmWork::new(aes, nonce, m_len_tag, plain_len, aad, false);
+    ccm_ae_stream(&mut w, plain_parts, &mut crypt_out[..plain_len]);
+    w.finish_tag(&mut tag_out[..m_len_tag]);
     Ok(())
 }
 
@@ -325,8 +422,8 @@ fn aes_ccm_ae_split(
 /// # Errors
 ///
 /// Returns [`CcmError`] if `m_len_tag` is not an even value in `4..=16`,
-/// `plain.len() > u16::MAX`, `aad.len() >= 0xFF00`, output slices are too
-/// small, or the CTR counter overflows.
+/// `plain.len() > u16::MAX`, `aad.len() >= 0xFF00`, or output slices are too
+/// small.
 pub fn aes_ccm_ae(
     key: &[u8; 16],
     nonce: &[u8; 13],
@@ -340,66 +437,72 @@ pub fn aes_ccm_ae(
 }
 
 #[inline]
-fn xor_partial_ad(x: &mut [u8; 16], s: &[u8; 16], c_rem: &[u8], p_rem: &mut [u8]) {
-    for (((xb, dst), &cb), &sb) in x[..c_rem.len()]
-        .iter_mut()
-        .zip(p_rem.iter_mut())
-        .zip(c_rem.iter())
-        .zip(s[..c_rem.len()].iter())
-    {
-        let pt = cb ^ sb;
+fn ccm_ad_partial(w: &mut CcmWork, c_rem: &[u8], p_rem: &mut [u8]) {
+    let n = c_rem.len();
+    unbitslice_16_lo_clean(&w.s_lo, &mut w.straddle);
+    for (i, (dst, &cb)) in p_rem.iter_mut().zip(c_rem.iter()).enumerate() {
+        let pt = cb ^ w.straddle[i];
         *dst = pt;
-        *xb ^= pt;
+        w.straddle[i] = pt;
     }
+    w.straddle[n..].fill(0);
+    xor_lo_into_hi(&mut w.x_hi, &w.straddle);
 }
 
-fn ccm_ad_stream(
-    aes: &Aes128Key,
-    w: &mut CcmWork,
-    crypt: &[u8],
-    plain_out: &mut [u8],
-) -> Result<(), CcmError> {
+fn ccm_ad_stream(w: &mut CcmWork, crypt: &[u8], plain_out: &mut [u8]) {
     if crypt.is_empty() {
-        w.a[14..16].copy_from_slice(&0u16.to_be_bytes());
-        aes.encrypt_block_raw(&w.a, &mut w.s);
-        return Ok(());
+        return;
     }
 
     let (c_full, c_rem) = crypt.as_chunks::<16>();
     let (p_full, p_rem) = plain_out.as_chunks_mut::<16>();
-    w.counter = 1;
-    w.a[14..16].copy_from_slice(&w.counter.to_be_bytes());
-    aes.encrypt_block_raw(&w.a, &mut w.s);
+    let mut p_lo = [0u32; 8];
+    let mut st = [0u32; 8];
 
     if let (Some((c0, c_rest)), Some((p0, p_rest))) =
         (c_full.split_first(), p_full.split_first_mut())
     {
-        xor_block16_out(p0, c0, &w.s);
-        xor_block16(&mut w.x, p0);
-        for (c_blk, p_blk) in c_rest.iter().zip(p_rest.iter_mut()) {
-            w.counter = w.counter.checked_add(1).ok_or(CcmError::CounterOverflow)?;
-            w.a[14..16].copy_from_slice(&w.counter.to_be_bytes());
-            aes.encrypt_2_blocks_raw(&w.a, &w.x, &mut w.s, &mut w.x_next);
-            w.x = w.x_next;
-            xor_block16_out(p_blk, c_blk, &w.s);
-            xor_block16(&mut w.x, p_blk);
+        // `w.s_lo` already holds `S_1 = E_K(A_1)` prefetched during init.
+        let c0_lo = bitslice_16_lo(c0);
+        for k in 0..8 {
+            let p = c0_lo[k] ^ w.s_lo[k];
+            p_lo[k] = p;
+            w.x_hi[k] ^= p << 4;
         }
+        unbitslice_16_lo_clean(&p_lo, p0);
+
+        for (c_blk, p_blk) in c_rest.iter().zip(p_rest.iter_mut()) {
+            w.counter = w.counter.wrapping_add(1);
+            st = pack_ctr_and_hi(&w.a_base, w.counter, &w.x_hi);
+            w.rk2.encrypt_rounds(&mut st);
+            let c_lo = bitslice_16_lo(c_blk);
+            for k in 0..8 {
+                w.x_hi[k] = st[k] & 0xF0F0_F0F0;
+                let p = c_lo[k] ^ (st[k] & 0x0F0F_0F0F);
+                p_lo[k] = p;
+                w.x_hi[k] ^= p << 4;
+            }
+            unbitslice_16_lo_clean(&p_lo, p_blk);
+        }
+
         if !c_rem.is_empty() {
-            w.counter = w.counter.checked_add(1).ok_or(CcmError::CounterOverflow)?;
-            w.a[14..16].copy_from_slice(&w.counter.to_be_bytes());
-            aes.encrypt_2_blocks_raw(&w.a, &w.x, &mut w.s, &mut w.x_next);
-            w.x = w.x_next;
-            xor_partial_ad(&mut w.x, &w.s, c_rem, p_rem);
+            w.counter = w.counter.wrapping_add(1);
+            st = pack_ctr_and_hi(&w.a_base, w.counter, &w.x_hi);
+            w.rk2.encrypt_rounds(&mut st);
+            for ((xh, sl), &s) in w.x_hi.iter_mut().zip(w.s_lo.iter_mut()).zip(st.iter()) {
+                *xh = s & 0xF0F0_F0F0;
+                *sl = s & 0x0F0F_0F0F;
+            }
+            ccm_ad_partial(w, c_rem, p_rem);
         }
     } else {
-        xor_partial_ad(&mut w.x, &w.s, c_rem, p_rem);
+        ccm_ad_partial(w, c_rem, p_rem);
     }
 
-    // Pipeline S_0 = E_K(A_0) with final CBC-MAC block X_N = E_K(X_{N-1} ^ P_N).
-    w.a[14..16].copy_from_slice(&0u16.to_be_bytes());
-    aes.encrypt_2_blocks_raw(&w.a, &w.x, &mut w.s, &mut w.x_next);
-    w.x = w.x_next;
-    Ok(())
+    zeroize_u32s(&mut p_lo);
+    zeroize_u32s(&mut st);
+    // Final CBC-MAC block `X_N = E_K(X_{N-1} ^ P_N)`.
+    w.rk2.encrypt_rounds(&mut w.x_hi);
 }
 
 /// AES-CCM authenticated decryption (RFC 3610) with L=2, using a pre-expanded
@@ -407,9 +510,9 @@ fn ccm_ad_stream(
 ///
 /// # Errors
 ///
-/// Returns [`CcmError`] if parameters are invalid, buffers are undersized, the
-/// CTR counter overflows, or the authentication tag does not match (in which
-/// case `plain_out[..crypt.len()]` is volatile-zeroized).
+/// Returns [`CcmError`] if parameters are invalid, buffers are undersized, or
+/// the authentication tag does not match (in which case
+/// `plain_out[..crypt.len()]` is volatile-zeroized).
 pub fn aes_ccm_ad_with_key(
     aes: &Aes128Key,
     nonce: &[u8; 13],
@@ -429,19 +532,11 @@ pub fn aes_ccm_ad_with_key(
         return Err(CcmError::BufferTooSmall);
     }
 
-    let mut w = CcmWork::new(aes, nonce, m_len_tag, crypt.len(), aad);
-    if let Err(err) = ccm_ad_stream(aes, &mut w, crypt, &mut plain_out[..crypt.len()]) {
-        zeroize_bytes(&mut plain_out[..crypt.len()]);
-        return Err(err);
-    }
+    let mut w = CcmWork::new(aes, nonce, m_len_tag, crypt.len(), aad, !crypt.is_empty());
+    ccm_ad_stream(&mut w, crypt, &mut plain_out[..crypt.len()]);
 
     let mut expected_tag = [0u8; 16];
-    for (dst, (&xb, &sb)) in expected_tag[..m_len_tag]
-        .iter_mut()
-        .zip(w.x[..m_len_tag].iter().zip(w.s[..m_len_tag].iter()))
-    {
-        *dst = xb ^ sb;
-    }
+    w.finish_tag(&mut expected_tag[..m_len_tag]);
 
     let auth_ok = ct_eq(&expected_tag[..m_len_tag], &tag[..m_len_tag]);
     zeroize_bytes(&mut expected_tag);
@@ -458,9 +553,9 @@ pub fn aes_ccm_ad_with_key(
 ///
 /// # Errors
 ///
-/// Returns [`CcmError`] if parameters are invalid, buffers are undersized, the
-/// CTR counter overflows, or the authentication tag does not match (in which
-/// case `plain_out[..crypt.len()]` is volatile-zeroized).
+/// Returns [`CcmError`] if parameters are invalid, buffers are undersized, or
+/// the authentication tag does not match (in which case
+/// `plain_out[..crypt.len()]` is volatile-zeroized).
 pub fn aes_ccm_ad(
     key: &[u8; 16],
     nonce: &[u8; 13],
@@ -587,12 +682,12 @@ pub fn ccmp_decrypt_frame(
         return Err(CcmError::BufferTooSmall);
     }
 
-    let (mut aad, aad_len, mut nonce) = ccmp_aad_nonce(hdr, data)?;
+    let (aad, aad_len, mut nonce) = ccmp_aad_nonce(hdr, data)?;
     if espnow_pkt {
         nonce[0] = 0;
     }
 
-    let res = aes_ccm_ad(
+    aes_ccm_ad(
         tk,
         &nonce,
         8,
@@ -600,10 +695,7 @@ pub fn ccmp_decrypt_frame(
         &aad[..aad_len],
         &data[8 + mlen..16 + mlen],
         &mut out[..mlen],
-    );
-    zeroize_bytes(&mut aad);
-    zeroize_bytes(&mut nonce);
-    res?;
+    )?;
 
     Ok(mlen)
 }
@@ -654,7 +746,6 @@ pub fn ccmp_encrypt_frame(
     if plen > u16::MAX as usize {
         return Err(CcmError::InvalidInputLength);
     }
-    let num_blocks = u16::try_from(plen.div_ceil(16)).map_err(|_| CcmError::CounterOverflow)?;
 
     // Build CCMP IV on the stack and validate AAD/nonce before mutating `frame`.
     let iv = [
@@ -672,62 +763,55 @@ pub fn ccmp_encrypt_frame(
         return Err(CcmError::InvalidHeader);
     }
     let pn_u64 = ccmp_pn_from_iv(&iv);
-    let (mut aad, aad_len, mut nonce) =
-        build_aad_and_nonce_from_meta(&frame[..hdrlen], meta, pn_u64);
+    let (aad, aad_len, nonce) = build_aad_and_nonce_from_meta(&frame[..hdrlen], meta, pn_u64);
     if aad_len > MAX_CCM_AAD_LEN {
-        zeroize_bytes(&mut aad);
-        zeroize_bytes(&mut nonce);
         return Err(CcmError::InvalidInputLength);
     }
 
     let aes = Aes128Key::new(tk);
-    let mut x = ccm_init_cbc_mac(&aes, &nonce, 8, plen, &aad[..aad_len]);
-    let mut x_next = [0u8; 16];
+    let mut w = CcmWork::new(&aes, &nonce, 8, plen, &aad[..aad_len], false);
 
-    // CBC-MAC directly over unshifted plaintext `&frame[hdrlen..len]`.
-    for blk in frame[hdrlen..len].chunks(16) {
-        for (xb, &pb) in x[..blk.len()].iter_mut().zip(blk.iter()) {
-            *xb ^= pb;
+    // Pipeline 2-lane CTR + CBC-MAC forward in place with a 16-byte deferred
+    // write buffer so shifting ciphertext right by 8 bytes never clobbers unread
+    // plaintext.
+    let full_blocks = plen / 16;
+    let rem_len = plen - full_blocks * 16;
+    let mut pending_ct = [0u8; 16];
+    let mut p_blk = [0u8; 16];
+
+    for b in 0..full_blocks {
+        let src_off = hdrlen + b * 16;
+        p_blk.copy_from_slice(&frame[src_off..src_off + 16]);
+        if b > 0 {
+            let prev_dst = hdrlen + 8 + (b - 1) * 16;
+            frame[prev_dst..prev_dst + 16].copy_from_slice(&pending_ct);
         }
-        aes.encrypt_block_raw(&x, &mut x_next);
-        x = x_next;
+        w.encrypt_full_block(&p_blk, &mut pending_ct);
     }
-
-    // CTR encrypt in reverse block order directly from `frame[hdrlen..len]`
-    // into `frame[hdrlen + 8..len + 8]`, eliminating the `copy_within` shift pass.
-    let mut crypt = [0u8; 16];
-    let mut a = [0u8; 16];
-    a[0] = 1;
-    a[1..14].copy_from_slice(&nonce);
-    for block_idx in (0..num_blocks).rev() {
-        let counter = block_idx + 1;
-        a[14..16].copy_from_slice(&counter.to_be_bytes());
-        aes.encrypt_block_raw(&a, &mut crypt);
-        let off = usize::from(block_idx) * 16;
-        let chunk = (plen - off).min(16);
-        for i in (0..chunk).rev() {
-            frame[hdrlen + 8 + off + i] = frame[hdrlen + off + i] ^ crypt[i];
+    if rem_len > 0 {
+        let rem_src = hdrlen + full_blocks * 16;
+        let mut rem_plain = [0u8; 16];
+        rem_plain[..rem_len].copy_from_slice(&frame[rem_src..rem_src + rem_len]);
+        if full_blocks > 0 {
+            let prev_dst = hdrlen + 8 + (full_blocks - 1) * 16;
+            frame[prev_dst..prev_dst + 16].copy_from_slice(&pending_ct);
         }
+        let rem_dst = hdrlen + 8 + full_blocks * 16;
+        w.encrypt_partial_block(
+            &rem_plain[..rem_len],
+            &mut frame[rem_dst..rem_dst + rem_len],
+        );
+        zeroize_bytes(&mut rem_plain);
+    } else if full_blocks > 0 {
+        let last_dst = hdrlen + 8 + (full_blocks - 1) * 16;
+        frame[last_dst..last_dst + 16].copy_from_slice(&pending_ct);
     }
+    zeroize_bytes(&mut p_blk);
 
-    // All plaintext consumed; set Protected bit, write CCMP header, and append MIC.
+    // All plaintext consumed; set Protected bit, write CCMP header, append MIC.
     frame[1] |= 0x40;
     frame[hdrlen..hdrlen + 8].copy_from_slice(&iv);
-    a[14..16].copy_from_slice(&0u16.to_be_bytes());
-    aes.encrypt_block_raw(&a, &mut crypt);
-    for (dst, (&xb, &cb)) in frame[hdrlen + 8 + plen..hdrlen + 16 + plen]
-        .iter_mut()
-        .zip(x[..8].iter().zip(crypt[..8].iter()))
-    {
-        *dst = xb ^ cb;
-    }
-
-    zeroize_bytes(&mut crypt);
-    zeroize_bytes(&mut x);
-    zeroize_bytes(&mut x_next);
-    zeroize_bytes(&mut a);
-    zeroize_bytes(&mut aad);
-    zeroize_bytes(&mut nonce);
+    w.finish_tag(&mut frame[hdrlen + 8 + plen..hdrlen + 16 + plen]);
 
     Ok(out_len)
 }
@@ -870,10 +954,10 @@ fn build_aad_and_nonce_from_meta(
     } else {
         0
     };
-    let mut ta = [0u8; 6];
-    ta.copy_from_slice(&header[10..16]);
+    let ta = [
+        header[10], header[11], header[12], header[13], header[14], header[15],
+    ];
     let nonce = ccmp_build_nonce(&ta, pn, priority);
-    zeroize_bytes(&mut ta);
     (aad, aad_len, nonce)
 }
 
@@ -938,13 +1022,12 @@ fn ccmp_encrypt_mpdu_parts_with_key(
     out_mpdu[ccmp_hdr_start + 6] = (pn >> 32) as u8;
     out_mpdu[ccmp_hdr_start + 7] = (pn >> 40) as u8;
 
-    let (mut aad, aad_len, mut nonce) =
-        build_aad_and_nonce_from_meta(&out_mpdu[..hdr_len], meta, pn);
+    let (aad, aad_len, nonce) = build_aad_and_nonce_from_meta(&out_mpdu[..hdr_len], meta, pn);
 
     let payload_start = hdr_len + 8;
     let (crypt_out, tag_out) = out_mpdu[payload_start..total_len].split_at_mut(plain_len);
 
-    let res = aes_ccm_ae_split_with_key(
+    aes_ccm_ae_split_with_key(
         aes,
         &nonce,
         8,
@@ -953,11 +1036,7 @@ fn ccmp_encrypt_mpdu_parts_with_key(
         crypt_out,
         tag_out,
     )
-    .map_err(map_ccm_error);
-
-    zeroize_bytes(&mut nonce);
-    zeroize_bytes(&mut aad);
-    res?;
+    .map_err(map_ccm_error)?;
 
     Ok(total_len)
 }
@@ -1103,12 +1182,12 @@ pub fn ccmp_decrypt_mpdu_with_key(
         return Err(CcmpMpduError::BufferTooSmall);
     }
 
-    let (mut aad, aad_len, mut nonce) = build_aad_and_nonce_from_meta(&mpdu[..hdr_len], meta, pn);
+    let (aad, aad_len, nonce) = build_aad_and_nonce_from_meta(&mpdu[..hdr_len], meta, pn);
 
     let ciphertext = &mpdu[hdr_len + 8..hdr_len + 8 + pt_len];
     let mic = &mpdu[hdr_len + 8 + pt_len..hdr_len + 16 + pt_len];
 
-    let res = aes_ccm_ad_with_key(
+    aes_ccm_ad_with_key(
         aes,
         &nonce,
         8,
@@ -1117,11 +1196,7 @@ pub fn ccmp_decrypt_mpdu_with_key(
         mic,
         &mut out_plaintext[..pt_len],
     )
-    .map_err(map_ccm_error);
-
-    zeroize_bytes(&mut nonce);
-    zeroize_bytes(&mut aad);
-    res?;
+    .map_err(map_ccm_error)?;
 
     Ok((pt_len, key_id, pn))
 }

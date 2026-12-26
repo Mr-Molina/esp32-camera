@@ -142,6 +142,8 @@ pub struct Interface {
     fragments: FragmentsBuffer,
     fragmenter: Fragmenter,
     egress_rr_cursor: usize,
+    #[cfg(test)]
+    egress_pass_count: usize,
 }
 
 /// The device independent part of an Ethernet network interface.
@@ -284,6 +286,8 @@ impl Interface {
             },
             fragmenter: Fragmenter::new(),
             egress_rr_cursor: 0,
+            #[cfg(test)]
+            egress_pass_count: 0,
             inner: InterfaceInner {
                 now,
                 caps,
@@ -753,6 +757,8 @@ impl Interface {
         &mut self,
         device: &mut (impl Device + ?Sized),
         item: &mut super::socket_set::Item<'_>,
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        hw_cache: &mut Option<(IpAddress, HardwareAddress)>,
     ) -> SocketDispatchOutcome {
         enum EgressError {
             Exhausted,
@@ -775,9 +781,18 @@ impl Interface {
                 EgressError::Exhausted
             })?;
 
-            inner
-                .dispatch_ip(t, meta, response, &mut self.fragmenter)
-                .map_err(|_| EgressError::Dispatch)?;
+            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            let dispatch_res = inner.dispatch_ip_cached(
+                t,
+                meta,
+                response,
+                &mut self.fragmenter,
+                Some(hw_cache),
+            );
+            #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+            let dispatch_res = inner.dispatch_ip(t, meta, response, &mut self.fragmenter);
+
+            dispatch_res.map_err(|_| EgressError::Dispatch)?;
 
             emitted = true;
             Ok(())
@@ -878,6 +893,9 @@ impl Interface {
             return SingleBurstOutcome::Drained;
         }
 
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        let mut hw_cache: Option<(IpAddress, HardwareAddress)> = None;
+
         for _ in 0..SINGLE_SOCKET_BURST_MAX {
             #[cfg(feature = "_proto-fragmentation")]
             if !self.fragmenter.is_empty() {
@@ -885,7 +903,12 @@ impl Interface {
                 return SingleBurstOutcome::Continue;
             }
 
-            match self.dispatch_socket_item(device, item) {
+            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            let outcome = self.dispatch_socket_item(device, item, &mut hw_cache);
+            #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+            let outcome = self.dispatch_socket_item(device, item);
+
+            match outcome {
                 SocketDispatchOutcome::Emitted => {}
                 SocketDispatchOutcome::Exhausted => {
                     self.egress_rr_cursor = slot_idx;
@@ -907,15 +930,25 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
     ) -> EgressPassResult {
-        let _caps = device.capabilities();
+        #[cfg(test)]
+        {
+            self.egress_pass_count = self.egress_pass_count.saturating_add(1);
+        }
 
         let mut poll_result = PollResult::None;
         let mut exhausted = false;
         let mut active_count: usize = 0;
         let mut last_active_slot: Option<usize> = None;
         let mut next_cursor = self.egress_rr_cursor;
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        let mut hw_cache: Option<(IpAddress, HardwareAddress)> = None;
         for (slot_idx, item) in sockets.items_mut_from(self.egress_rr_cursor) {
-            match self.dispatch_socket_item(device, item) {
+            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            let outcome = self.dispatch_socket_item(device, item, &mut hw_cache);
+            #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+            let outcome = self.dispatch_socket_item(device, item);
+
+            match outcome {
                 SocketDispatchOutcome::Exhausted => {
                     exhausted = true;
                     next_cursor = slot_idx;
@@ -1317,22 +1350,52 @@ impl InterfaceInner {
 
     fn dispatch_ip<Tx: TxToken>(
         &mut self,
+        tx_token: Tx,
+        meta: PacketMeta,
+        packet: Packet,
+        frag: &mut Fragmenter,
+    ) -> Result<(), DispatchError> {
+        self.dispatch_ip_cached(
+            tx_token,
+            meta,
+            packet,
+            frag,
+            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            None,
+        )
+    }
+
+    fn dispatch_ip_cached<Tx: TxToken>(
+        &mut self,
         // NOTE(unused_mut): tx_token isn't always mutated, depending on
         // the feature set that is used.
         #[allow(unused_mut)] mut tx_token: Tx,
         meta: PacketMeta,
         packet: Packet,
         frag: &mut Fragmenter,
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))] hw_cache: Option<
+            &mut Option<(IpAddress, HardwareAddress)>,
+        >,
     ) -> Result<(), DispatchError> {
         let mut ip_repr = packet.ip_repr();
-        assert!(!ip_repr.dst_addr().is_unspecified());
+        let dst_ip = ip_repr.dst_addr();
+        assert!(!dst_ip.is_unspecified());
 
         // Dispatch IEEE802.15.4:
 
         #[cfg(feature = "medium-ieee802154")]
         if matches!(self.caps.medium, Medium::Ieee802154) {
-            let (addr, tx_token) =
-                self.lookup_hardware_addr(tx_token, &ip_repr.dst_addr(), frag)?;
+            let (addr, tx_token) = if let Some(Some((cached_ip, cached_hw))) = hw_cache.as_deref()
+                && *cached_ip == dst_ip
+            {
+                (*cached_hw, tx_token)
+            } else {
+                let (addr, tx_token) = self.lookup_hardware_addr(tx_token, &dst_ip, frag)?;
+                if let Some(slot) = hw_cache {
+                    *slot = Some((dst_ip, addr));
+                }
+                (addr, tx_token)
+            };
             let addr = addr.ieee802154_or_panic();
 
             self.dispatch_ieee802154(addr, tx_token, meta, packet, frag);
@@ -1340,8 +1403,6 @@ impl InterfaceInner {
         }
 
         // Dispatch IP/Ethernet:
-
-        let caps = self.caps.clone();
 
         #[cfg(feature = "proto-ipv4-fragmentation")]
         let ipv4_id = self.next_ipv4_frag_ident();
@@ -1359,10 +1420,22 @@ impl InterfaceInner {
         #[cfg(feature = "medium-ethernet")]
         let (dst_hardware_addr, mut tx_token) = match self.caps.medium {
             Medium::Ethernet => {
-                match self.lookup_hardware_addr(tx_token, &ip_repr.dst_addr(), frag)? {
-                    (HardwareAddress::Ethernet(addr), tx_token) => (addr, tx_token),
-                    #[allow(unreachable_patterns)]
-                    (_, _) => unreachable!(),
+                if let Some(Some((cached_ip, HardwareAddress::Ethernet(addr)))) =
+                    hw_cache.as_deref()
+                    && *cached_ip == dst_ip
+                {
+                    (*addr, tx_token)
+                } else {
+                    match self.lookup_hardware_addr(tx_token, &dst_ip, frag)? {
+                        (HardwareAddress::Ethernet(addr), tx_token) => {
+                            if let Some(slot) = hw_cache {
+                                *slot = Some((dst_ip, HardwareAddress::Ethernet(addr)));
+                            }
+                            (addr, tx_token)
+                        }
+                        #[allow(unreachable_patterns)]
+                        (_, _) => unreachable!(),
+                    }
                 }
             }
             #[allow(unreachable_patterns)]
@@ -1391,7 +1464,7 @@ impl InterfaceInner {
             repr.emit(&mut *tx_buffer, &self.caps.checksum);
 
             let payload = &mut tx_buffer[repr.header_len()..];
-            packet.emit_payload(repr, payload, &caps)
+            packet.emit_payload(repr, payload, &self.caps)
         };
 
         let total_ip_len = ip_repr.buffer_len();
@@ -1414,7 +1487,7 @@ impl InterfaceInner {
                         let first_frag_ip_len = first_frag_data_len + ip_header_len;
                         let mut tx_len = first_frag_ip_len;
                         #[cfg(feature = "medium-ethernet")]
-                        if matches!(caps.medium, Medium::Ethernet) {
+                        if matches!(self.caps.medium, Medium::Ethernet) {
                             tx_len += EthernetFrame::<&[u8]>::header_len();
                         }
 
@@ -1454,7 +1527,7 @@ impl InterfaceInner {
                         ipv4_packet.set_dont_frag(false);
                         ipv4_packet.set_frag_offset(0);
 
-                        if caps.checksum.ipv4.tx() {
+                        if self.caps.checksum.ipv4.tx() {
                             ipv4_packet.fill_checksum();
                         }
 
@@ -2049,12 +2122,12 @@ mod egress_baseline_bench {
             device.inner.tx_budget = GENEROUS_TX_BUDGET;
             now += Duration::from_millis(1);
 
-            let caps_before = device.caps_calls.get();
+            let passes_before = iface.egress_pass_count;
             let t0 = StdInstant::now();
             let poll_res = iface.poll(now, &mut device, &mut sockets);
             total_burst_ns += t0.elapsed().as_nanos();
             std::hint::black_box(poll_res);
-            total_egress_passes += device.caps_calls.get() - caps_before;
+            total_egress_passes += iface.egress_pass_count - passes_before;
 
             assert_eq!(device.inner.tx_frames.len(), BURST_SEGS);
             let mut burst_bytes = 0usize;

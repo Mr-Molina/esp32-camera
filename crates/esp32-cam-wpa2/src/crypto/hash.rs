@@ -11,28 +11,12 @@ use core::sync::atomic::{compiler_fence, Ordering};
 // writes are required to guarantee secret scrubbing cannot be elided by LLVM.
 #[allow(unsafe_code)]
 #[inline]
-pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+pub fn zeroize_bytes(buf: &mut [u8]) {
     for byte in buf.iter_mut() {
         // JUSTIFICATION: Volatile write prevents DSE on secret key material.
         // SAFETY: `byte` is a valid, aligned, uniquely borrowed `&mut u8`.
         unsafe {
             core::ptr::write_volatile(byte, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
-/// Volatiles-zeros a `u16` slice to prevent dead-store elimination of secrets.
-// Rationale: `lib.rs` sets `#[deny(unsafe_code)]` on `crypto`, and volatile
-// writes are required to guarantee secret scrubbing cannot be elided by LLVM.
-#[allow(unsafe_code)]
-#[inline]
-pub(crate) fn zeroize_u16s(buf: &mut [u16]) {
-    for word in buf.iter_mut() {
-        // JUSTIFICATION: Volatile write prevents DSE on secret key planes.
-        // SAFETY: `word` is a valid, aligned, uniquely borrowed `&mut u16`.
-        unsafe {
-            core::ptr::write_volatile(word, 0);
         }
     }
     compiler_fence(Ordering::SeqCst);

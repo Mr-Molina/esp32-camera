@@ -88,10 +88,27 @@ pub struct BaBufferedFrame {
     pub data: [u8; BA_MAX_ETH_FRAME],
 }
 
+impl BaBufferedFrame {
+    const ZEROED: Self = Self {
+        seq: 0,
+        len: 0,
+        rx_ms: 0,
+        data: [0u8; BA_MAX_ETH_FRAME],
+    };
+
+    #[inline]
+    fn write_in_place(&mut self, seq: u16, rx_ms: u64, eth_frame: &[u8]) {
+        self.seq = seq;
+        self.len = eth_frame.len() as u16;
+        self.rx_ms = rx_ms;
+        self.data[..eth_frame.len()].copy_from_slice(eth_frame);
+    }
+}
+
 /// Outcome of inserting an in-order or out-of-order frame into [`RxBaSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BaInsertResult {
-    /// Frame is `win_start` (or session is inactive): caller should deliver immediately.
+    /// Frame is `win_start` (or session is inactive): deliver immediately.
     DeliverNow,
     /// Frame was buffered in the reorder window; caller must not deliver yet.
     Buffered,
@@ -106,8 +123,10 @@ pub struct RxBaSession<const WIN: usize = 8> {
     win_start: u16,
     win_size: u8,
     flush_until: Option<u16>,
-    pending_beyond: [Option<BaBufferedFrame>; WIN],
-    slots: [Option<BaBufferedFrame>; WIN],
+    slots_mask: u64,
+    pending_beyond_mask: u64,
+    pending_beyond: [BaBufferedFrame; WIN],
+    slots: [BaBufferedFrame; WIN],
 }
 
 impl<const WIN: usize> Default for RxBaSession<WIN> {
@@ -120,6 +139,12 @@ impl<const WIN: usize> RxBaSession<WIN> {
     const ASSERT_VALID_WIN: () =
         assert!(WIN >= 1 && WIN <= 64, "RxBaSession WIN must be in 1..=64");
 
+    const FULL_MASK: u64 = if WIN >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << WIN) - 1
+    };
+
     /// Creates an inactive [`RxBaSession`].
     #[must_use]
     pub const fn new() -> Self {
@@ -130,8 +155,10 @@ impl<const WIN: usize> RxBaSession<WIN> {
             win_start: 0,
             win_size: WIN as u8,
             flush_until: None,
-            pending_beyond: [const { None }; WIN],
-            slots: [const { None }; WIN],
+            slots_mask: 0,
+            pending_beyond_mask: 0,
+            pending_beyond: [BaBufferedFrame::ZEROED; WIN],
+            slots: [BaBufferedFrame::ZEROED; WIN],
         }
     }
 
@@ -139,6 +166,13 @@ impl<const WIN: usize> RxBaSession<WIN> {
     #[must_use]
     pub const fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Returns `true` if any out-of-order frames are buffered or a BAR/window
+    /// flush is pending in this session.
+    #[must_use]
+    pub const fn has_buffered(&self) -> bool {
+        self.slots_mask != 0 || self.pending_beyond_mask != 0 || self.flush_until.is_some()
     }
 
     /// Returns the negotiated TID.
@@ -173,7 +207,6 @@ impl<const WIN: usize> RxBaSession<WIN> {
         };
         self.win_size = clamped as u8;
         self.flush_until = None;
-        self.pending_beyond = [const { None }; WIN];
     }
 
     /// Tears down the RX BlockAck session (e.g. on `DELBA` or disconnect),
@@ -195,12 +228,43 @@ impl<const WIN: usize> RxBaSession<WIN> {
         self.win_start = 0;
         self.win_size = WIN as u8;
         self.flush_until = None;
-        self.pending_beyond = [const { None }; WIN];
     }
 
+    #[inline]
     fn clear_slots(&mut self) {
-        self.slots.fill(None);
-        self.pending_beyond.fill(None);
+        self.slots_mask = 0;
+        self.pending_beyond_mask = 0;
+    }
+
+    #[inline]
+    fn has_slot(&self, idx: usize) -> bool {
+        (self.slots_mask & (1u64 << idx)) != 0
+    }
+
+    #[inline]
+    fn has_pending_seq(&self, seq: u16) -> bool {
+        let mut rem = self.pending_beyond_mask;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if self.pending_beyond[idx].seq == seq {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn has_pending_for_slot(&self, slot_idx: usize) -> bool {
+        let mut rem = self.pending_beyond_mask;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if usize::from(self.pending_beyond[idx].seq) % WIN == slot_idx {
+                return true;
+            }
+        }
+        false
     }
 
     fn advance_flush_until(&mut self, target: u16) {
@@ -226,51 +290,59 @@ impl<const WIN: usize> RxBaSession<WIN> {
             let rem = target.wrapping_sub(self.win_start) & 0x0FFF;
             if rem == 0 || rem >= 2048 {
                 self.flush_until = None;
-                self.promote_pending_beyond();
+                if self.pending_beyond_mask != 0 {
+                    self.promote_pending_beyond();
+                }
             }
         }
     }
 
     fn promote_pending_beyond(&mut self) {
+        if self.pending_beyond_mask == 0 {
+            return;
+        }
         let win = u16::from(self.win_size.max(1));
-        for i in 0..WIN {
-            let Some(pending) = self.pending_beyond[i] else {
-                continue;
-            };
-            let diff = pending.seq.wrapping_sub(self.win_start) & 0x0FFF;
+        let mut rem = self.pending_beyond_mask;
+        while rem != 0 {
+            let i = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let p_seq = self.pending_beyond[i].seq;
+            let diff = p_seq.wrapping_sub(self.win_start) & 0x0FFF;
             if diff >= 2048 {
-                self.pending_beyond[i] = None;
+                self.pending_beyond_mask &= !(1u64 << i);
                 continue;
             }
             if diff < win {
-                let idx = usize::from(pending.seq) % WIN;
-                if self.slots[idx].is_none() {
-                    self.slots[idx] = self.pending_beyond[i].take();
-                } else if self.slots[idx]
-                    .as_ref()
-                    .is_some_and(|f| f.seq == pending.seq)
-                {
-                    self.pending_beyond[i] = None;
+                let idx = usize::from(p_seq) % WIN;
+                if !self.has_slot(idx) {
+                    let len = usize::from(self.pending_beyond[i].len).min(BA_MAX_ETH_FRAME);
+                    self.slots[idx].seq = p_seq;
+                    self.slots[idx].len = len as u16;
+                    self.slots[idx].rx_ms = self.pending_beyond[i].rx_ms;
+                    self.slots[idx].data[..len]
+                        .copy_from_slice(&self.pending_beyond[i].data[..len]);
+                    self.slots_mask |= 1u64 << idx;
+                    self.pending_beyond_mask &= !(1u64 << i);
+                } else if self.slots[idx].seq == p_seq {
+                    self.pending_beyond_mask &= !(1u64 << i);
                 }
             }
         }
     }
 
     fn schedule_flush_all(&mut self) {
+        if !self.has_buffered() {
+            return;
+        }
         let mut furthest: Option<u16> = None;
-        for slot in self
-            .slots
-            .iter()
-            .flatten()
-            .chain(self.pending_beyond.iter().flatten())
-        {
-            let diff = slot.seq.wrapping_sub(self.win_start) & 0x0FFF;
+        let mut update = |seq: u16, win_start: u16| {
+            let diff = seq.wrapping_sub(win_start) & 0x0FFF;
             if diff < 2048 {
-                let end = (slot.seq.wrapping_add(1)) & 0x0FFF;
+                let end = seq.wrapping_add(1) & 0x0FFF;
                 let replace = match furthest {
                     None => true,
                     Some(prev) => {
-                        let prev_diff = prev.wrapping_sub(self.win_start) & 0x0FFF;
+                        let prev_diff = prev.wrapping_sub(win_start) & 0x0FFF;
                         diff >= prev_diff
                     }
                 };
@@ -278,6 +350,19 @@ impl<const WIN: usize> RxBaSession<WIN> {
                     furthest = Some(end);
                 }
             }
+        };
+        let win_start = self.win_start;
+        let mut rem = self.slots_mask;
+        while rem != 0 {
+            let i = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            update(self.slots[i].seq, win_start);
+        }
+        let mut p_rem = self.pending_beyond_mask;
+        while p_rem != 0 {
+            let i = p_rem.trailing_zeros() as usize;
+            p_rem &= p_rem - 1;
+            update(self.pending_beyond[i].seq, win_start);
         }
         if let Some(end) = furthest {
             self.advance_flush_until(end);
@@ -306,23 +391,19 @@ impl<const WIN: usize> RxBaSession<WIN> {
 
         if diff == 0 {
             let idx = usize::from(self.win_start) % WIN;
-            if self.slots[idx]
-                .as_ref()
-                .is_some_and(|f| f.seq == self.win_start)
-            {
-                self.slots[idx] = None;
+            if self.has_slot(idx) && self.slots[idx].seq == self.win_start {
+                self.slots_mask &= !(1u64 << idx);
             }
             self.win_start = (self.win_start + 1) & 0x0FFF;
-            if self
-                .pending_beyond
-                .iter()
-                .flatten()
-                .any(|p| usize::from(p.seq) % WIN == idx)
-                && self.slots[idx].is_none()
+            if self.pending_beyond_mask != 0
+                && !self.has_slot(idx)
+                && self.has_pending_for_slot(idx)
             {
                 self.promote_pending_beyond();
             }
-            self.reconcile_flush_until();
+            if self.flush_until.is_some() {
+                self.reconcile_flush_until();
+            }
             return BaInsertResult::DeliverNow;
         }
 
@@ -338,20 +419,14 @@ impl<const WIN: usize> RxBaSession<WIN> {
                 return BaInsertResult::DeliverNow;
             }
             let idx = usize::from(seq) % WIN;
-            if self.slots[idx].is_some() {
+            if self.has_slot(idx) {
                 return BaInsertResult::DropDuplicate;
             }
-            if self.pending_beyond.iter().flatten().any(|p| p.seq == seq) {
+            if self.pending_beyond_mask != 0 && self.has_pending_seq(seq) {
                 return BaInsertResult::DropDuplicate;
             }
-            let mut data = [0u8; BA_MAX_ETH_FRAME];
-            data[..eth_frame.len()].copy_from_slice(eth_frame);
-            self.slots[idx] = Some(BaBufferedFrame {
-                seq,
-                len: eth_frame.len() as u16,
-                rx_ms: now_ms,
-                data,
-            });
+            self.slots[idx].write_in_place(seq, now_ms, eth_frame);
+            self.slots_mask |= 1u64 << idx;
             return BaInsertResult::Buffered;
         }
 
@@ -361,34 +436,30 @@ impl<const WIN: usize> RxBaSession<WIN> {
         let new_start_diff = new_start.wrapping_sub(self.win_start) & 0x0FFF;
         self.advance_flush_until(new_start);
         if eth_frame.len() <= BA_MAX_ETH_FRAME {
-            if self.pending_beyond.iter().flatten().any(|p| p.seq == seq) {
+            if self.pending_beyond_mask != 0 && self.has_pending_seq(seq) {
                 return BaInsertResult::DropDuplicate;
             }
             let idx = usize::from(seq) % WIN;
-            if self.slots[idx].as_ref().is_some_and(|f| f.seq == seq) {
+            if self.has_slot(idx) && self.slots[idx].seq == seq {
                 return BaInsertResult::DropDuplicate;
             }
-            let mut data = [0u8; BA_MAX_ETH_FRAME];
-            data[..eth_frame.len()].copy_from_slice(eth_frame);
-            let frame = BaBufferedFrame {
-                seq,
-                len: eth_frame.len() as u16,
-                rx_ms: now_ms,
-                data,
-            };
             // Do not overwrite an un-flushed buffered frame awaiting delivery at `idx`.
-            let collides_with_pending_flush = self.slots[idx].as_ref().is_some_and(|existing| {
-                let existing_diff = existing.seq.wrapping_sub(self.win_start) & 0x0FFF;
+            let collides_with_pending_flush = self.has_slot(idx) && {
+                let existing_diff = self.slots[idx].seq.wrapping_sub(self.win_start) & 0x0FFF;
                 existing_diff < new_start_diff
-            });
+            };
             if collides_with_pending_flush {
-                if let Some(free_slot) = self.pending_beyond.iter_mut().find(|s| s.is_none()) {
-                    *free_slot = Some(frame);
+                let free = (!self.pending_beyond_mask) & Self::FULL_MASK;
+                if free != 0 {
+                    let free_idx = free.trailing_zeros() as usize;
+                    self.pending_beyond[free_idx].write_in_place(seq, now_ms, eth_frame);
+                    self.pending_beyond_mask |= 1u64 << free_idx;
                 } else {
                     return BaInsertResult::DeliverNow;
                 }
             } else {
-                self.slots[idx] = Some(frame);
+                self.slots[idx].write_in_place(seq, now_ms, eth_frame);
+                self.slots_mask |= 1u64 << idx;
             }
             BaInsertResult::Buffered
         } else {
@@ -410,74 +481,79 @@ impl<const WIN: usize> RxBaSession<WIN> {
     /// flushing past the aged gap(s) in exact sequence order.
     pub fn flush_aged(&mut self, now_ms: u64, max_age_ms: u64) {
         let () = Self::ASSERT_VALID_WIN;
-        if !self.active {
+        if !self.active || self.slots_mask == 0 {
             return;
         }
-        let win = usize::from(self.win_size.max(1));
-        let mut furthest_aged: Option<u16> = None;
-        for offset in 0..win {
-            let seq = (self.win_start + offset as u16) & 0x0FFF;
-            let idx = usize::from(seq) % WIN;
-            if let Some(frame) = &self.slots[idx] {
-                if frame.seq == seq && now_ms.saturating_sub(frame.rx_ms) >= max_age_ms {
-                    furthest_aged = Some((seq + 1) & 0x0FFF);
-                }
+        let win = u16::from(self.win_size.max(1));
+        let mut furthest_diff: Option<u16> = None;
+        let mut furthest_end: u16 = 0;
+        let mut rem = self.slots_mask;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let frame = &self.slots[idx];
+            let diff = frame.seq.wrapping_sub(self.win_start) & 0x0FFF;
+            if diff < win
+                && usize::from(frame.seq) % WIN == idx
+                && now_ms.saturating_sub(frame.rx_ms) >= max_age_ms
+                && furthest_diff.is_none_or(|prev| diff >= prev)
+            {
+                furthest_diff = Some(diff);
+                furthest_end = (frame.seq + 1) & 0x0FFF;
             }
         }
-        if let Some(end) = furthest_aged {
-            self.advance_flush_until(end);
+        if furthest_diff.is_some() {
+            self.advance_flush_until(furthest_end);
         }
     }
 
     /// Pops the next ready Ethernet frame in exact sequence order into `eth_out`.
     pub fn pop_ready(&mut self, eth_out: &mut [u8]) -> Option<usize> {
         let () = Self::ASSERT_VALID_WIN;
+        if self.slots_mask == 0 && self.flush_until.is_none() {
+            return None;
+        }
         while let Some(target) = self.flush_until {
             let rem = target.wrapping_sub(self.win_start) & 0x0FFF;
             if rem == 0 || rem >= 2048 {
                 self.flush_until = None;
-                self.promote_pending_beyond();
+                if self.pending_beyond_mask != 0 {
+                    self.promote_pending_beyond();
+                }
                 break;
             }
             let idx = usize::from(self.win_start) % WIN;
-            let slot_matches = self.slots[idx]
-                .as_ref()
-                .is_some_and(|f| f.seq == self.win_start);
-            if slot_matches {
-                if let Some(frame) = &self.slots[idx] {
-                    let len = usize::from(frame.len);
-                    if eth_out.len() < len {
-                        return None;
-                    }
-                    eth_out[..len].copy_from_slice(&frame.data[..len]);
-                    self.slots[idx] = None;
-                    self.win_start = (self.win_start + 1) & 0x0FFF;
-                    if self
-                        .pending_beyond
-                        .iter()
-                        .flatten()
-                        .any(|p| usize::from(p.seq) % WIN == idx)
-                    {
+            if self.has_slot(idx) && self.slots[idx].seq == self.win_start {
+                let len = usize::from(self.slots[idx].len);
+                if eth_out.len() < len {
+                    return None;
+                }
+                eth_out[..len].copy_from_slice(&self.slots[idx].data[..len]);
+                self.slots_mask &= !(1u64 << idx);
+                self.win_start = (self.win_start + 1) & 0x0FFF;
+                if self.win_start == target {
+                    self.flush_until = None;
+                    if self.pending_beyond_mask != 0 {
                         self.promote_pending_beyond();
                     }
-                    return Some(len);
+                } else if self.pending_beyond_mask != 0 && self.has_pending_for_slot(idx) {
+                    self.promote_pending_beyond();
                 }
+                return Some(len);
             }
             self.win_start = (self.win_start + 1) & 0x0FFF;
         }
 
         let idx = usize::from(self.win_start) % WIN;
-        if let Some(frame) = &self.slots[idx] {
-            if frame.seq == self.win_start {
-                let len = usize::from(frame.len);
-                if eth_out.len() >= len {
-                    eth_out[..len].copy_from_slice(&frame.data[..len]);
-                    self.slots[idx] = None;
-                    self.win_start = (self.win_start + 1) & 0x0FFF;
-                    return Some(len);
-                }
-                return None;
+        if self.has_slot(idx) && self.slots[idx].seq == self.win_start {
+            let len = usize::from(self.slots[idx].len);
+            if eth_out.len() >= len {
+                eth_out[..len].copy_from_slice(&self.slots[idx].data[..len]);
+                self.slots_mask &= !(1u64 << idx);
+                self.win_start = (self.win_start + 1) & 0x0FFF;
+                return Some(len);
             }
+            return None;
         }
         None
     }
@@ -516,7 +592,8 @@ mod tests {
         );
         assert_eq!(ba.pop_ready(&mut out), None);
 
-        // 3. Retransmitted Seq 101 (PN 11) -> passes CcmpReplayWindow64; duplicate PN 11 fails!
+        // 3. Retransmitted Seq 101 (PN 11) passes CcmpReplayWindow64;
+        //    duplicate PN 11 fails.
         assert!(replay.check_and_accept(11));
         assert!(!replay.check_and_accept(11));
         let f101 = [0x65u8; 32];
@@ -640,7 +717,8 @@ mod tests {
         let mut ba: RxBaSession<8> = RxBaSession::new();
         ba.start(0, 100, 8);
 
-        // Seq 110 arrives beyond window (diff = 10 >= 8). new_start = 103, flush_until = Some(103).
+        // Seq 110 arrives beyond window (diff = 10 >= 8);
+        // new_start = 103, flush_until = Some(103).
         // Slot 110 % 8 == 6 is empty, so 110 is buffered at slot 6.
         let f110 = [0xDDu8; 32];
         assert_eq!(
@@ -719,5 +797,69 @@ mod tests {
         assert_eq!(ba.pop_ready(&mut out), Some(32));
         assert_eq!(out[0], 0xB1);
         assert_eq!(ba.win_start(), 112);
+    }
+
+    #[test]
+    fn test_rx_ba_session_win64_full_mask_and_has_buffered() {
+        let mut ba = RxBaSession::<64>::new();
+        assert!(!ba.has_buffered());
+        ba.start(0, 0, 64);
+        assert!(!ba.has_buffered());
+
+        // Buffer slot 63 (highest bit of u64 FULL_MASK).
+        assert_eq!(
+            ba.insert_or_deliver(0, 63, &[0x63u8; 40], 10),
+            BaInsertResult::Buffered
+        );
+        assert!(ba.has_buffered());
+
+        // Age flush across win_size = 64 releases slot 63 cleanly.
+        ba.flush_aged(10 + BA_STALL_TIMEOUT_MS, BA_STALL_TIMEOUT_MS);
+        let mut out = [0u8; 64];
+        assert_eq!(ba.pop_ready(&mut out), Some(40));
+        assert_eq!(out[0], 0x63);
+        assert!(!ba.has_buffered());
+        assert_eq!(ba.win_start(), 64);
+    }
+
+    #[test]
+    fn test_ba_on_bar_on_empty_buffer_advances_win_start_and_drops_stale() {
+        let mut ba: RxBaSession<8> = RxBaSession::new();
+        ba.start(0, 100, 8);
+        assert!(!ba.has_buffered());
+
+        // BAR on an empty reorder buffer flags has_buffered() until pop_ready()
+        // advances win_start (even with a zero-length output slice).
+        ba.on_bar(0, 105);
+        assert!(ba.has_buffered());
+        assert_eq!(ba.pop_ready(&mut []), None);
+        assert_eq!(ba.win_start(), 105);
+        assert!(!ba.has_buffered());
+
+        // Stale frame behind BAR SSN is dropped instead of delivered.
+        assert_eq!(
+            ba.insert_or_deliver(0, 100, &[0x11u8; 32], 10),
+            BaInsertResult::DropDuplicate
+        );
+        // Stale backwards BAR does not regress win_start.
+        ba.on_bar(0, 102);
+        assert_eq!(ba.pop_ready(&mut []), None);
+        assert_eq!(ba.win_start(), 105);
+        assert!(!ba.has_buffered());
+
+        // BAR with a buffered frame flushes the frame and advances to 110.
+        assert_eq!(
+            ba.insert_or_deliver(0, 107, &[0x22u8; 32], 11),
+            BaInsertResult::Buffered
+        );
+        ba.on_bar(0, 110);
+        assert!(ba.has_buffered());
+        let mut out = [0u8; 64];
+        assert_eq!(ba.pop_ready(&mut out), Some(32));
+        assert_eq!(out[0], 0x22);
+        assert!(ba.has_buffered());
+        assert_eq!(ba.pop_ready(&mut out), None);
+        assert!(!ba.has_buffered());
+        assert_eq!(ba.win_start(), 110);
     }
 }

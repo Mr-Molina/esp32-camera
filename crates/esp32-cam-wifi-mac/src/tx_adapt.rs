@@ -136,6 +136,7 @@ pub struct RtsPolicy {
     protected: ArmScore,
     direct: ArmScore,
     turn: u8,
+    prefers_direct: bool,
     probe_credit_us: u32,
 }
 
@@ -155,16 +156,15 @@ impl RtsPolicy {
             protected: ArmScore::new(),
             direct: ArmScore::new(),
             turn: 0,
+            prefers_direct: false,
             probe_credit_us: 0,
         }
     }
 
     /// Returns `true` when protected bursts deliver at least as much per airtime.
     #[must_use]
-    pub fn prefers_rts(&self) -> bool {
-        // useful_p / spent_p >= useful_d / spent_d, without a division.
-        u64::from(self.protected.useful_us) * u64::from(self.direct.spent_us)
-            >= u64::from(self.direct.useful_us) * u64::from(self.protected.spent_us)
+    pub const fn prefers_rts(&self) -> bool {
+        !self.prefers_direct
     }
 
     /// Selects protection for the next burst of `total_len` bytes.
@@ -183,14 +183,17 @@ impl RtsPolicy {
             return self.protected.samples <= self.direct.samples;
         }
         let prefers_rts = self.prefers_rts();
+        self.turn = self.turn.saturating_add(1);
+        if self.turn < Self::PROBE_INTERVAL {
+            return prefers_rts;
+        }
         let other = if prefers_rts {
             &self.direct
         } else {
             &self.protected
         };
         let probe_cost_us = other.spent_us / u32::from(other.samples.max(1));
-        self.turn = self.turn.saturating_add(1);
-        if self.turn < Self::PROBE_INTERVAL || self.probe_credit_us < probe_cost_us {
+        if self.probe_credit_us < probe_cost_us {
             return prefers_rts;
         }
         self.turn = 0;
@@ -207,6 +210,8 @@ impl RtsPolicy {
         } else {
             self.direct.record(useful_us, spent_us);
         }
+        self.prefers_direct = u64::from(self.protected.useful_us) * u64::from(self.direct.spent_us)
+            < u64::from(self.direct.useful_us) * u64::from(self.protected.spent_us);
     }
 }
 
@@ -583,38 +588,39 @@ impl TxAdapt {
             return;
         };
         let overhead_us = Self::ACCESS_US + if burst.rts { Self::RTS_CTS_US } else { 0 };
-        let (useful_us, spent_us) = match outcome {
-            BurstOutcome::Acked(acked) => {
+        let subframes = u32::from(burst.subframes);
+        let (useful_us, spent_us, delivered_opt) = match outcome {
+            BurstOutcome::Acked(acked_raw) => {
                 // Receiving a BlockAck proves channel access succeeded; keep
                 // CWmin so retries do not push past hardware's 32 TU lifetime.
                 self.backoff.on_success();
                 self.cts_retries = 0;
-                let subframes = u32::from(burst.subframes);
-                let acked = u32::try_from(acked).unwrap_or(u32::MAX).min(subframes);
-                (
-                    burst.airtime_us * acked / subframes,
-                    overhead_us + burst.airtime_us,
-                )
+                let spent = overhead_us + burst.airtime_us;
+                let acked = u32::try_from(acked_raw).unwrap_or(u32::MAX);
+                if acked >= subframes {
+                    (burst.airtime_us, spent, Some(burst.len))
+                } else {
+                    let useful = if burst.long {
+                        burst.airtime_us * acked / subframes
+                    } else {
+                        0
+                    };
+                    let delivered = burst.len.saturating_mul(acked) / subframes;
+                    (useful, spent, Some(delivered))
+                }
             }
             BurstOutcome::CtsTimeout => {
                 self.backoff.on_failure();
-                (0, overhead_us)
+                (0, overhead_us, None)
             }
             BurstOutcome::NoBlockAck => {
                 self.backoff.on_failure();
-                (0, overhead_us + burst.airtime_us)
+                (0, overhead_us + burst.airtime_us, Some(0))
             }
-            BurstOutcome::Stalled(ms) => (0, ms.saturating_mul(1000).max(overhead_us)),
+            BurstOutcome::Stalled(ms) => (0, ms.saturating_mul(1000).max(overhead_us), None),
         };
         // A burst without a CTS and a stalled burst say nothing about the rate.
-        let acked = match outcome {
-            BurstOutcome::Acked(acked) => Some(u32::try_from(acked).unwrap_or(u32::MAX)),
-            BurstOutcome::NoBlockAck => Some(0),
-            BurstOutcome::CtsTimeout | BurstOutcome::Stalled(_) => None,
-        };
-        if let Some(acked) = acked {
-            let subframes = u32::from(burst.subframes);
-            let delivered = burst.len.saturating_mul(acked.min(subframes)) / subframes;
+        if let Some(delivered) = delivered_opt {
             self.rate
                 .record(burst.rate, delivered, spent_us, self.ht_mask);
         }

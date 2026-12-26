@@ -298,8 +298,37 @@ cargo test --release --target x86_64-unknown-linux-gnu -p klipper-cam-fw --test 
 
 ---
 
-## 7. Next-Session Handoff Notes
+## 7. Wave 9 Post-`d162b97` Wi-Fi Stack Optimization Baseline (`2026-12-26`)
 
-1. **Live Silicon Certification (`172.22.1.55`)**: On explicit user approval, flash Wave 8 over physical serial (`/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`, passive `DTR=0, RTS=0`, `HUPCL` off) and run the solo, loaded, 3-socket saturation (`25 KB` and `59 KB`), 25-cycle reconnect, and `300 s` loaded soak suites to record live silicon numbers against Section 2 and Section 3.
-2. **CI Watch**: Verify GitHub `Rust CI` and `Pre-Commit` pass on the Wave 8 baseline commit on `master` and on synced sibling `esp32-wifi-mac-rs` `main`.
+Wave 9 targets remaining CPU, memory-copy, and footprint overhead across all four layers with zero new `unsafe` code, zero key RAM growth, and `-29,360 B` smaller Xtensa flash size (`1,186,768 B`, `67.07%` of `1,769,472 B`; static DRAM `262,136 B`, `-8 B`).
+
+### 7.1 `GLB-046` Best-of-5 Highlights (`35` Improved, `0` Regressed / `83` Metrics)
+
+| Layer & Metric | Baseline (`d162b97`) | Wave 9 New Baseline | Delta | Speedup |
+|---|---:|---:|---:|---:|
+| `esp32-cam-wpa2`: `ccmp_encrypt_frame_1514b_ns` | `65,172.39 ns` | **`27,935.52 ns`** | **`-57.14%`** | **`2.33x`** |
+| `esp32-cam-wpa2`: `ccmp_1514b_dec_with_key_ns` | `33,365.59 ns` | **`27,203.16 ns`** | **`-18.47%`** | **`1.23x`** |
+| `esp32-cam-wpa2`: `ccmp_1514b_enc_with_key_ns` | `32,191.72 ns` | **`27,458.68 ns`** | **`-14.70%`** | **`1.17x`** |
+| `esp32-cam-wpa2`: `aes128_encrypt_block_ns` / `key_expand` | `315.42` / `306.75 ns` | **`273.12` / `271.02 ns`** | **`-13.4%` / `-11.7%`** | **`1.15x` / `1.13x`** |
+| `esp32-cam-wifi-mac`: `sta_idle_receive_ns_per_poll` | `4.79 ns` | **`1.11 ns`** | **`-76.83%`** | **`4.32x`** |
+| `esp32-cam-wifi-mac`: `rx_ba_idle_flush_ns` / `ooo` / `inorder` | `6.15` / `67.54` / `6.27 ns` | **`1.79` / `37.94` / `3.80 ns`** | **`-70.9%` / `-43.8%` / `-39.4%`** | **`3.44x` / `1.78x` / `1.65x`** |
+| `esp32-cam-wifi-mac`: `tx_adapt_full_ba_ns_per_burst` | `30.94 ns` | **`24.51 ns`** | **`-20.78%`** | **`1.26x`** |
+| `esp32-cam-wifi-mac`: `frame_bench_*_ccmp_1514B` (TX / RX) | `33,545` / `32,964 ns` | **`27,712` / `27,446 ns`** | **`-17.4%` / `-16.7%`** | **`1.21x` / `1.20x`** |
+| `esp32-cam-wifi-mac`: `wmm_queued_1460b_ns_per_frame` | `5,112.05 ns` | **`4,736.21 ns`** | **`-7.35%`** | **`1.08x`** |
+| `smoltcp-seam`: `tcp_inorder_rx_1460b_ns_per_seg` | `53.82 ns` | **`49.67 ns`** | **`-7.70%`** | **`1.08x`** |
+| `smoltcp-seam`: `iface_single_burst` / `iface_egress` | `2,458.13` / `5,470 ns` | **`2,277.10` / `5,146 ns`** | **`-7.36%` / `-5.92%`** | **`1.08x` / `1.06x`** |
+| `klipper-cam-fw`: `http_status_json` / `http_control_json` | `947.91` / `208.73 ns` | **`568.28` / `177.02 ns`** | **`-40.05%` / `-15.19%`** | **`1.67x` / `1.18x`** |
+| Xtensa `fw.bin` (`<= 1,769,472 B`) & static RAM | `1,216,128 B` / `262,144 B` | **`1,186,768 B` / `262,136 B`** | **`-29,360 B` / `-8 B`** | Within budget |
+
+### 7.2 Wave 9 Verification & Challenger Audit
+
+- **Host, Style, Miri, Xtensa & Invariants**: All host gates (`fmt`, `clippy -D warnings`, workspace tests, `cargo deny`, `verify-pure-rust --allow-phase1`, `smoltcp-seam` targeted + `medium-ip` feature check), strict `google_rust_audit.py --strict` (`0` errors / `0` warnings across all 5 leaf files), Miri (`0` UB / `0` leaks), Xtensa `clippy` + `--features provisioning-ap --release --locked` build (`1,186,768 B`), `cargo xtask build-bootloader` (`27,504 B`), and `cargo xtask verify-invariants` (`8/8 PASS`) passed.
+- **Two Read-Only Challenger Audits**: Returned `0` HIGH, `4` MEDIUM (`ba_reorder` `flush_until` / empty-buffer `BAR` drain, `main.rs` `idle_no_work` short-circuit, `smoltcp_phy` `needs_wmm_drain` in-flight slot flags, `ccm.rs` partial-block keystream + stream bitplane zeroization), and `7` LOW items; all remediated and re-verified under the final gates and `GLB-046` benchmark run.
+
+---
+
+## 8. Next-Session Handoff Notes
+
+1. **Live OTA Deployment (`172.22.1.55`)**: Run the local `.env.local` release build and `cargo xtask ota-deploy` (`ota_0` -> `ota_1`, `--expected-dims 640x480`) to certify Wave 9 on live silicon.
+2. **CI Watch**: Verify GitHub `Rust CI` and `Pre-Commit` pass on the Wave 9 baseline commit on `master` and on synced sibling `esp32-wifi-mac-rs` `main`.
 3. **Local Unstaged File**: Keep `.claude/settings.json` unstaged unless the user decides to restore the two flash/OTA deny rules.
