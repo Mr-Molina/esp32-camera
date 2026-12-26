@@ -319,14 +319,21 @@ const fn wmm_ac_rank(ac: WmmAc) -> u8 {
     }
 }
 
-/// 4-entry Ethernet TX staging queue ordered by WMM Access Category
+const WMM_TX_FULL_MASK: u32 = if WMM_TX_QUEUE_CAP == 32 {
+    u32::MAX
+} else {
+    (1u32 << WMM_TX_QUEUE_CAP) - 1
+};
+const _: () = assert!(WMM_TX_QUEUE_CAP > 0 && WMM_TX_QUEUE_CAP <= 32);
+
+/// Ethernet TX staging queue ordered by WMM Access Category
 /// (`Vo > Vi > Be > Bk`) with FIFO tie-breaking per category.
 pub struct WmmTxQueue {
     frames: [[u8; TX_ETH_STAGING_MAX]; WMM_TX_QUEUE_CAP],
     lens: [u16; WMM_TX_QUEUE_CAP],
     acs: [WmmAc; WMM_TX_QUEUE_CAP],
     vifs: [crate::lmac_mmio::VifId; WMM_TX_QUEUE_CAP],
-    occupied: [bool; WMM_TX_QUEUE_CAP],
+    occupied_mask: u32,
     seq: [u32; WMM_TX_QUEUE_CAP],
     next_seq: u32,
 }
@@ -340,12 +347,12 @@ impl WmmTxQueue {
                 lens: _,
                 acs: _,
                 vifs: _,
-                occupied: _,
+                occupied_mask: _,
                 seq: _,
                 next_seq: _,
             } = s;
         };
-        // JUSTIFICATION: Initializing `WmmTxQueue` (~6 KiB) directly inside
+        // JUSTIFICATION: Initializing `WmmTxQueue` directly inside
         // `DriverTxState`'s `MaybeUninit` slot avoids large stack temporaries.
         // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, is non-null,
         // properly aligned, and every field is initialized before `assume_init_mut()`.
@@ -356,7 +363,7 @@ impl WmmTxQueue {
             core::ptr::addr_of_mut!((*ptr).acs).write([WmmAc::Be; WMM_TX_QUEUE_CAP]);
             core::ptr::addr_of_mut!((*ptr).vifs)
                 .write([crate::lmac_mmio::VifId::Sta; WMM_TX_QUEUE_CAP]);
-            core::ptr::addr_of_mut!((*ptr).occupied).write([false; WMM_TX_QUEUE_CAP]);
+            core::ptr::addr_of_mut!((*ptr).occupied_mask).write(0);
             core::ptr::addr_of_mut!((*ptr).seq).write([0; WMM_TX_QUEUE_CAP]);
             core::ptr::addr_of_mut!((*ptr).next_seq).write(0);
             slot.assume_init_mut()
@@ -369,28 +376,28 @@ impl WmmTxQueue {
             lens: [0; WMM_TX_QUEUE_CAP],
             acs: [WmmAc::Be; WMM_TX_QUEUE_CAP],
             vifs: [crate::lmac_mmio::VifId::Sta; WMM_TX_QUEUE_CAP],
-            occupied: [false; WMM_TX_QUEUE_CAP],
+            occupied_mask: 0,
             seq: [0; WMM_TX_QUEUE_CAP],
             next_seq: 0,
         }
     }
 
-    /// Returns `true` when all 4 staging slots are occupied.
+    /// Returns `true` when all staging slots are occupied.
     #[inline]
     pub fn is_full(&self) -> bool {
-        self.occupied.iter().all(|&o| o)
+        (self.occupied_mask & WMM_TX_FULL_MASK) == WMM_TX_FULL_MASK
     }
 
     /// Returns `true` when no staging slots are occupied.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.occupied.iter().all(|&o| !o)
+        (self.occupied_mask & WMM_TX_FULL_MASK) == 0
     }
 
     /// Returns the number of currently queued frames.
     #[inline]
     pub fn len(&self) -> usize {
-        self.occupied.iter().filter(|&&o| o).count()
+        (self.occupied_mask & WMM_TX_FULL_MASK).count_ones() as usize
     }
 
     fn push_slice_with_vif(&mut self, idx: usize, vif: crate::lmac_mmio::VifId, frame: &[u8]) {
@@ -399,7 +406,7 @@ impl WmmTxQueue {
         self.acs[idx] = classify_eth_wmm_ac(&self.frames[idx][..len]);
         self.vifs[idx] = vif;
         self.lens[idx] = len as u16;
-        self.occupied[idx] = true;
+        self.occupied_mask |= 1u32 << idx;
         self.seq[idx] = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
     }
@@ -421,14 +428,20 @@ impl WmmTxQueue {
         self.acs[idx] = classify_eth_wmm_ac(&self.frames[idx][..len]);
         self.vifs[idx] = vif;
         self.lens[idx] = len as u16;
-        self.occupied[idx] = true;
+        self.occupied_mask |= 1u32 << idx;
         self.seq[idx] = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         result
     }
 
+    #[inline]
     fn next_free_slot(&self) -> Option<usize> {
-        self.occupied.iter().position(|&o| !o)
+        let free = (!self.occupied_mask) & WMM_TX_FULL_MASK;
+        if free == 0 {
+            None
+        } else {
+            Some(free.trailing_zeros() as usize)
+        }
     }
 
     #[cfg(test)]
@@ -437,11 +450,14 @@ impl WmmTxQueue {
     }
 
     fn best_highest_idx(&self) -> Option<usize> {
+        let mut rem = self.occupied_mask & WMM_TX_FULL_MASK;
         let mut best: Option<usize> = None;
-        for i in 0..WMM_TX_QUEUE_CAP {
-            if !self.occupied[i] {
-                continue;
+        for _ in 0..WMM_TX_QUEUE_CAP {
+            if rem == 0 {
+                break;
             }
+            let i = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
             best = match best {
                 None => Some(i),
                 Some(b) => {
@@ -460,15 +476,10 @@ impl WmmTxQueue {
         best
     }
 
-    fn peek_highest_meta(&self) -> Option<(usize, crate::lmac_mmio::VifId, usize)> {
+    fn peek_highest_meta(&self) -> Option<(usize, crate::lmac_mmio::VifId, WmmAc, usize)> {
         let idx = self.best_highest_idx()?;
         let len = usize::from(self.lens[idx]).min(self.frames[idx].len());
-        Some((idx, self.vifs[idx], len))
-    }
-
-    fn peek_highest_ac(&self) -> Option<WmmAc> {
-        let idx = self.best_highest_idx()?;
-        Some(self.acs[idx])
+        Some((idx, self.vifs[idx], self.acs[idx], len))
     }
 
     #[inline]
@@ -479,8 +490,8 @@ impl WmmTxQueue {
 
     #[inline]
     fn mark_slot_free(&mut self, idx: usize) {
-        self.occupied[idx] = false;
         self.lens[idx] = 0;
+        self.occupied_mask &= !(1u32 << idx);
     }
 
     fn pop_highest_with_vif(&mut self, out: &mut [u8]) -> Option<(crate::lmac_mmio::VifId, usize)> {
@@ -2269,12 +2280,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             let preempt = self
                 .wmm_tx_queue
                 .peek_highest_meta()
-                .is_some_and(|(_, vif, _)| {
-                    vif == crate::lmac_mmio::VifId::Ap
-                        || self
-                            .wmm_tx_queue
-                            .peek_highest_ac()
-                            .is_some_and(|ac| matches!(ac, WmmAc::Vo | WmmAc::Vi))
+                .is_some_and(|(_, vif, ac, _)| {
+                    vif == crate::lmac_mmio::VifId::Ap || matches!(ac, WmmAc::Vo | WmmAc::Vi)
                 });
             if preempt {
                 return false;
@@ -2303,7 +2310,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             if self.sta.data_tx_crypto() != queue_crypto {
                 break;
             }
-            let Some((idx, vif, len)) = self.wmm_tx_queue.peek_highest_meta() else {
+            let Some((idx, vif, _, len)) = self.wmm_tx_queue.peek_highest_meta() else {
                 break;
             };
             if vif != crate::lmac_mmio::VifId::Sta
@@ -2356,7 +2363,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         {
             return false;
         }
-        let Some((idx1, vif1, len1)) = self.wmm_tx_queue.peek_highest_meta() else {
+        let Some((idx1, vif1, _, len1)) = self.wmm_tx_queue.peek_highest_meta() else {
             return false;
         };
         if vif1 != crate::lmac_mmio::VifId::Sta
@@ -2443,12 +2450,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 && self
                     .wmm_tx_queue
                     .peek_highest_meta()
-                    .is_some_and(|(_, vif, _)| {
-                        vif == crate::lmac_mmio::VifId::Ap
-                            || self
-                                .wmm_tx_queue
-                                .peek_highest_ac()
-                                .is_some_and(|ac| matches!(ac, WmmAc::Vo | WmmAc::Vi))
+                    .is_some_and(|(_, vif, ac, _)| {
+                        vif == crate::lmac_mmio::VifId::Ap || matches!(ac, WmmAc::Vo | WmmAc::Vi)
                     });
             if !preempt_frame {
                 if self.try_step_ampdu_retry() {

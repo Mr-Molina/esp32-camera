@@ -429,6 +429,15 @@ impl<'a> TripleFrameBuffer<'a> {
         self.slots[self.write_idx]
     }
 
+    /// Returns `true` if the current write staging slot is not pinned by any
+    /// active reader, allowing incoming chunks to assemble into `write_idx`
+    /// even while a snapshot reader holds `ready_idx` pinned.
+    #[inline]
+    #[must_use]
+    pub const fn can_write_slot(&self) -> bool {
+        self.pin_counts[self.write_idx] == 0
+    }
+
     /// Returns `true` if neither the ready slot nor the write slot is pinned
     /// by an active reader, allowing [`Self::commit_write_slot`] to proceed.
     #[inline]

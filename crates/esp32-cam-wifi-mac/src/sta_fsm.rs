@@ -619,7 +619,7 @@ const STA_FRAG_SLOTS: usize = 4;
 const MAX_FAILED_BSSIDS: usize = 8;
 const FAILED_BSSID_PENALTY: i32 = 200;
 const SCAN_CHANNEL_DWELL_MS: u64 = 110;
-const SCAN_SECOND_PROBE_MS: u64 = 55;
+const SCAN_SECOND_PROBE_MS: u64 = 25;
 /// More visits of each close candidate's channel after the first sweep.
 ///
 /// One RSSI sample moves by about +-6 dB on silicon, so a single sweep picks
@@ -629,7 +629,7 @@ const SCAN_REFINE_PASSES: usize = 2;
 const SCAN_REFINE_MARGIN_DB: i32 = 10;
 /// Most channels that the repeat visits cover.
 const SCAN_REFINE_MAX_CHANNELS: usize = 4;
-const MGMT_RETRY_INTERVAL_MS: u64 = 250;
+const MGMT_RETRY_INTERVAL_MS: u64 = 80;
 const AUTH_TIMEOUT_MS: u64 = 2000;
 const ASSOC_TIMEOUT_MS: u64 = 2000;
 

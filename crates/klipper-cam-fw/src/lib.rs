@@ -36,14 +36,17 @@ pub mod prov_store;
 #[allow(unsafe_code)]
 pub mod prov_uart;
 pub mod runtime;
+pub mod spsc_drain;
 pub mod spsc_ring;
 #[allow(unsafe_code)]
 pub mod telemetry;
 
-pub use addba_budget::{AddbaBudget, ADDBA_RETRY_MAX_MS, ADDBA_RETRY_MIN_MS};
+pub use addba_budget::{
+    AddbaBudget, ADDBA_RETRY_MAX_MS, ADDBA_RETRY_MIN_MS, ADDBA_UNSENT_RETRY_MS,
+};
 pub use ap_select::{
-    roam_decision, roam_scan_trigger, roam_tracker, ApCandidate, ApTracker, LinkHealth,
-    RoamBackoff, RoamDecision, RoamGate, RoamTrigger, TxRateSample, WeakLinkTimer,
+    roam_decision, roam_scan_trigger, roam_tracker, smooth_rssi_ewma_x16, ApCandidate, ApTracker,
+    LinkHealth, RoamBackoff, RoamDecision, RoamGate, RoamTrigger, TxRateSample, WeakLinkTimer,
     MAX_AP_CANDIDATES, MISSED_PASS_PENALTY_DB, ROAM_CHECK_INTERVAL_MS, ROAM_DEGRADED_HYSTERESIS_DB,
     ROAM_HYSTERESIS_DB, ROAM_MAX_SCAN_INTERVAL_MS, ROAM_MIN_RATE_SAMPLE_FRAMES,
     ROAM_MIN_SCAN_INTERVAL_MS, ROAM_RECOVERY_HYSTERESIS_DB, ROAM_RECOVERY_TX_RATE_MBPS_X2,
@@ -125,6 +128,10 @@ pub use prov_store::{
 pub use prov_uart::{UartProvAction, UartProvSession, UartReply};
 pub use runtime::{
     FirmwareRuntime, SensorHalAdapter, TakePictureRunner, WifiLifecycleState, WifiStaState,
+};
+pub use spsc_drain::{
+    drain_pass_budget, ChunkIngestOutcome, SpscDrainError, SpscFrameAssembler,
+    SPSC_IDLE_MAX_PASSES, SPSC_STREAM_HEAVY_PASSES, SPSC_STREAM_LIGHT_PASSES,
 };
 pub use spsc_ring::{
     Core1JpegSpsc, JpegSpscSlot, JPEG_SPSC_CHUNK_BYTES, SPSC_FLAG_ABORT, SPSC_FLAG_EOF,

@@ -1668,6 +1668,16 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     /// [`Self::release_head`] always clears it.
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn is_chain_head(&self) -> bool {
+        // `release_head` clears `RX_FIRST_MPDU_WORD` to 0 on every recycled slot;
+        // check it first so an empty ring pays 1 volatile read instead of N.
+        // Ordering note: ESP32 internal DRAM is uncached and Xtensa LX6 executes
+        // volatile `l32i` in order, while hardware DMA populates `buffers[head]`
+        // before setting downstream `EOF_BIT`; we still re-validate after the
+        // `dma_acquire_barrier()` below.
+        let pre_word = self.read_buf_word(self.head, RX_FIRST_MPDU_WORD);
+        if ((pre_word & 0xFFF) as usize) < RX_MIN_SIG_LEN {
+            return false;
+        }
         if !self.has_downstream_eof_behind_empty_head() {
             return false;
         }

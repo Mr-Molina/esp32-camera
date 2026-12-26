@@ -16,12 +16,27 @@ pub const ADDBA_RETRY_MIN_MS: u64 = 500;
 /// lives this long restores the short spacing.
 pub const ADDBA_RETRY_MAX_MS: u64 = 60_000;
 
+/// Short retry spacing when an ADDBA Request could not be queued
+/// (`sent == false`) due to transient TX backpressure, in milliseconds.
+pub const ADDBA_UNSENT_RETRY_MS: u64 = 50;
+
+/// Maximum consecutive fast unsent retries before falling back to
+/// [`ADDBA_RETRY_MIN_MS`] so non-HT APs do not poll at 20 Hz.
+const MAX_FAST_UNSENT_RETRIES: u8 = 3;
+
 /// Tracks ADDBA Requests and refusals for one association.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddbaBudget {
     attempts: u8,
     refused: bool,
+    unsent_streak: u8,
     last_try_ms: u64,
+}
+
+impl Default for AddbaBudget {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AddbaBudget {
@@ -31,6 +46,7 @@ impl AddbaBudget {
         Self {
             attempts: 0,
             refused: false,
+            unsent_streak: 0,
             last_try_ms: 0,
         }
     }
@@ -57,8 +73,15 @@ impl AddbaBudget {
             && now_ms.saturating_sub(self.last_try_ms) >= self.retry_ms()
     }
 
-    /// Spacing after the last request: 500 ms, then doubled for each request.
+    /// Spacing after the last request: 500 ms, then doubled for each request,
+    /// or [`ADDBA_UNSENT_RETRY_MS`] for transient unsent tries.
     const fn retry_ms(&self) -> u64 {
+        if self.unsent_streak > 0 {
+            if self.unsent_streak <= MAX_FAST_UNSENT_RETRIES {
+                return ADDBA_UNSENT_RETRY_MS;
+            }
+            return ADDBA_RETRY_MIN_MS;
+        }
         // 500 ms << 7 is above the cap already.
         let doublings = match self.attempts {
             0 => 0,
@@ -82,11 +105,15 @@ impl AddbaBudget {
     }
 
     /// Records a try at `now_ms`. Only a request that went out (`sent`) makes
-    /// the spacing longer.
+    /// the spacing longer; transient unsent tries use
+    /// [`ADDBA_UNSENT_RETRY_MS`].
     pub fn record_try(&mut self, now_ms: u64, sent: bool) {
         self.last_try_ms = now_ms;
         if sent {
+            self.unsent_streak = 0;
             self.attempts = self.attempts.saturating_add(1);
+        } else {
+            self.unsent_streak = self.unsent_streak.saturating_add(1);
         }
     }
 
@@ -201,5 +228,27 @@ mod tests {
         budget.observe_status(Some(37));
         budget.on_scan_end();
         assert!(!budget.may_negotiate(600_000, false, false));
+    }
+
+    #[test]
+    fn unsent_retries_stay_fast_then_cap_at_min_interval() {
+        let mut budget = AddbaBudget::new();
+        let mut now = ADDBA_RETRY_MIN_MS;
+        for step in [500u64, 1_000, 2_000, 4_000] {
+            assert!(budget.may_negotiate(now, false, false));
+            budget.record_try(now, true);
+            now += step;
+        }
+        // First 3 unsent tries retry after 50 ms instead of 4000 ms.
+        for _ in 0..MAX_FAST_UNSENT_RETRIES {
+            budget.record_try(now, false);
+            assert!(!budget.may_negotiate(now + ADDBA_UNSENT_RETRY_MS - 1, false, false));
+            assert!(budget.may_negotiate(now + ADDBA_UNSENT_RETRY_MS, false, false));
+            now += ADDBA_UNSENT_RETRY_MS;
+        }
+        // Persistent unsent errors fall back to ADDBA_RETRY_MIN_MS (2 Hz).
+        budget.record_try(now, false);
+        assert!(!budget.may_negotiate(now + ADDBA_UNSENT_RETRY_MS, false, false));
+        assert!(budget.may_negotiate(now + ADDBA_RETRY_MIN_MS, false, false));
     }
 }

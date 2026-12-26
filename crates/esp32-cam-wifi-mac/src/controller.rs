@@ -1708,11 +1708,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             // `reload_rx_dma` / `reload_rx_dma_ring` acquire the non-reentrant
             // `with_mmio_rmw_lock` internally around `rx_ctrl` / `rx_base_dscr` writes.
             if isr_owns_rx {
-                if !tx.lmac.reload_rx_dma() {
+                let reloaded = tx.lmac.reload_rx_dma();
+                if !reloaded {
                     crate::irq::WIFI_IRQ_NOTIFY.record_rx_reload_timeout();
                 }
-                // Only the ISR can read the ring and restart a halted DMA.
-                crate::irq::WIFI_IRQ_NOTIFY.request_rx_service();
+                // Request an ISR RX rescue pass only when reload timed out or
+                // hardware RX DMA actually halted at a null tail descriptor.
+                if !reloaded || tx.lmac.rx_dma_halted() {
+                    crate::irq::WIFI_IRQ_NOTIFY.request_rx_service();
+                }
             } else {
                 tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
             }

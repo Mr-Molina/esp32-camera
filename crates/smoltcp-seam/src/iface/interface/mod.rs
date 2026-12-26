@@ -490,11 +490,16 @@ impl Interface {
             }
         }
 
-        // Process egress.
+        // Process egress. Stop immediately when the device reports TX
+        // exhaustion so we never run a redundant full-table pass.
         loop {
-            match self.poll_egress(timestamp, device, sockets) {
+            let (egress_res, exhausted) = self.poll_egress_inner(timestamp, device, sockets);
+            match egress_res {
                 PollResult::None => break,
                 PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
+            }
+            if exhausted {
+                break;
             }
         }
 
@@ -513,6 +518,15 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
     ) -> PollResult {
+        self.poll_egress_inner(timestamp, device, sockets).0
+    }
+
+    fn poll_egress_inner(
+        &mut self,
+        timestamp: Instant,
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet<'_>,
+    ) -> (PollResult, bool) {
         self.inner.now = timestamp;
 
         match self.inner.caps.medium {
@@ -705,7 +719,7 @@ impl Interface {
         &mut self,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
-    ) -> PollResult {
+    ) -> (PollResult, bool) {
         let _caps = device.capabilities();
 
         enum EgressError {
@@ -714,6 +728,7 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
+        let mut exhausted = false;
         let mut next_cursor = self.egress_rr_cursor;
         for (slot_idx, item) in sockets.items_mut_from(self.egress_rr_cursor) {
             if !item
@@ -805,6 +820,7 @@ impl Interface {
 
             match result {
                 Err(EgressError::Exhausted) => {
+                    exhausted = true;
                     next_cursor = slot_idx;
                     break; // Device buffer full; resume from this socket next poll.
                 }
@@ -823,7 +839,7 @@ impl Interface {
             next_cursor = slot_idx.wrapping_add(1);
         }
         self.egress_rr_cursor = next_cursor;
-        result
+        (result, exhausted)
     }
 }
 
@@ -1422,4 +1438,342 @@ enum DispatchError {
     /// the neighbor for it yet. Discovery has been initiated, dispatch
     /// should be retried later.
     NeighborPending,
+}
+
+#[cfg(all(
+    test,
+    feature = "std",
+    feature = "medium-ethernet",
+    feature = "proto-ipv4",
+    feature = "socket-tcp"
+))]
+mod egress_baseline_bench {
+    use super::*;
+    use crate::socket::tcp;
+    use std::collections::VecDeque;
+    use std::time::Instant as StdInstant;
+    use std::vec;
+    use std::vec::Vec;
+
+    struct BudgetDevice {
+        tx_budget: usize,
+        tx_granted: u64,
+        tx_exhausted: u64,
+        rx_queue: VecDeque<Vec<u8>>,
+        tx_frames: Vec<Vec<u8>>,
+    }
+
+    struct BudgetRxToken(Vec<u8>);
+
+    impl RxToken for BudgetRxToken {
+        fn consume<R, F>(self, f: F) -> R
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            f(&self.0)
+        }
+    }
+
+    struct BudgetTxToken<'a> {
+        frames: &'a mut Vec<Vec<u8>>,
+    }
+
+    impl TxToken for BudgetTxToken<'_> {
+        fn consume<R, F>(self, len: usize, f: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            let mut buf = vec![0u8; len];
+            let res = f(&mut buf);
+            self.frames.push(buf);
+            res
+        }
+    }
+
+    impl Device for BudgetDevice {
+        type RxToken<'a> = BudgetRxToken;
+        type TxToken<'a> = BudgetTxToken<'a>;
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut caps = DeviceCapabilities::default();
+            caps.medium = Medium::Ethernet;
+            caps.max_transmission_unit = 1514;
+            caps
+        }
+
+        fn receive(
+            &mut self,
+            _timestamp: Instant,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            self.rx_queue.pop_front().map(|buf| {
+                (
+                    BudgetRxToken(buf),
+                    BudgetTxToken {
+                        frames: &mut self.tx_frames,
+                    },
+                )
+            })
+        }
+
+        fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+            if self.tx_budget == 0 {
+                self.tx_exhausted += 1;
+                return None;
+            }
+            self.tx_budget -= 1;
+            self.tx_granted += 1;
+            Some(BudgetTxToken {
+                frames: &mut self.tx_frames,
+            })
+        }
+    }
+
+    fn build_tcp_frame(
+        src_mac: EthernetAddress,
+        dst_mac: EthernetAddress,
+        src_ip: Ipv4Address,
+        dst_ip: Ipv4Address,
+        tcp_repr: &TcpRepr<'_>,
+    ) -> Vec<u8> {
+        let tcp_len = tcp_repr.buffer_len();
+        let ip_repr = Ipv4Repr {
+            src_addr: src_ip,
+            dst_addr: dst_ip,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp_len,
+            hop_limit: 64,
+        };
+        let total_len = EthernetFrame::<&[u8]>::buffer_len(ip_repr.buffer_len() + tcp_len);
+        let mut buf = vec![0u8; total_len];
+        let mut eth = EthernetFrame::new_unchecked(&mut buf);
+        eth.set_src_addr(src_mac);
+        eth.set_dst_addr(dst_mac);
+        eth.set_ethertype(EthernetProtocol::Ipv4);
+
+        let checksum_caps = ChecksumCapabilities::default();
+        let mut ipv4 = Ipv4Packet::new_unchecked(eth.payload_mut());
+        ip_repr.emit(&mut ipv4, &checksum_caps);
+        let mut tcp = TcpPacket::new_unchecked(ipv4.payload_mut());
+        tcp_repr.emit(
+            &mut tcp,
+            &IpAddress::Ipv4(src_ip),
+            &IpAddress::Ipv4(dst_ip),
+            &checksum_caps,
+        );
+        buf
+    }
+
+    fn parse_tx_tcp(frame: &[u8]) -> Option<(u16, TcpSeqNumber, usize)> {
+        let eth = EthernetFrame::new_checked(frame).ok()?;
+        if eth.ethertype() != EthernetProtocol::Ipv4 {
+            return None;
+        }
+        let ipv4 = Ipv4Packet::new_checked(eth.payload()).ok()?;
+        if ipv4.next_header() != IpProtocol::Tcp {
+            return None;
+        }
+        let tcp = TcpPacket::new_checked(ipv4.payload()).ok()?;
+        Some((tcp.src_port(), tcp.seq_number(), tcp.payload().len()))
+    }
+
+    #[test]
+    fn bench_iface_poll_egress_exhaustion_and_fairness() {
+        const ROUNDS: u64 = 500;
+        const BUDGET_PER_ROUND: usize = 20;
+        const BULK_COUNT: usize = 3;
+        const IDLE_COUNT: usize = 7;
+        const BULK_BASE_PORT: u16 = 8080;
+        const PEER_BASE_PORT: u16 = 40000;
+        const BUF_FILL: [u8; 65536] = [0xAB; 65536];
+
+        let local_mac = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let peer_mac = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        let local_ip = Ipv4Address::new(192, 168, 1, 1);
+        let peer_ip = Ipv4Address::new(192, 168, 1, 2);
+
+        let mut device = BudgetDevice {
+            tx_budget: 64,
+            tx_granted: 0,
+            tx_exhausted: 0,
+            rx_queue: VecDeque::new(),
+            tx_frames: Vec::new(),
+        };
+
+        let mut now = Instant::ZERO;
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ethernet(local_mac)),
+            &mut device,
+            now,
+        );
+        iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(IpAddress::Ipv4(local_ip), 24))
+                .unwrap();
+        });
+        iface.inner.neighbor_cache.fill_with_expiration(
+            IpAddress::Ipv4(peer_ip),
+            HardwareAddress::Ethernet(peer_mac),
+            Instant::from_secs(3600),
+        );
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut bulk_handles = Vec::with_capacity(BULK_COUNT);
+        for _ in 0..BULK_COUNT {
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 4096]),
+                tcp::SocketBuffer::new(vec![0u8; 65536]),
+            );
+            sock.set_nagle_enabled(false);
+            sock.set_ack_delay(None);
+            bulk_handles.push(sockets.add(sock));
+        }
+
+        for idle_idx in 0..IDLE_COUNT {
+            let sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 4096]),
+                tcp::SocketBuffer::new(vec![0u8; 4096]),
+            );
+            let h = sockets.add(sock);
+            sockets
+                .get_mut::<tcp::Socket>(h)
+                .listen(8090 + idle_idx as u16)
+                .unwrap();
+        }
+
+        // Complete 3-way handshake for the 3 bulk senders and queue 64 KiB each.
+        let mut peer_ack_seq = [TcpSeqNumber(0); BULK_COUNT];
+        for (idx, &handle) in bulk_handles.iter().enumerate() {
+            let local_port = BULK_BASE_PORT + idx as u16;
+            let peer_port = PEER_BASE_PORT + idx as u16;
+            sockets
+                .get_mut::<tcp::Socket>(handle)
+                .listen(local_port)
+                .unwrap();
+
+            let syn = TcpRepr {
+                src_port: peer_port,
+                dst_port: local_port,
+                control: TcpControl::Syn,
+                seq_number: TcpSeqNumber(1000),
+                ack_number: None,
+                window_len: 65535,
+                window_scale: Some(2),
+                max_seg_size: Some(1460),
+                sack_permitted: true,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            };
+            device.rx_queue.push_back(build_tcp_frame(
+                peer_mac, local_mac, peer_ip, local_ip, &syn,
+            ));
+            let _ = iface.poll(now, &mut device, &mut sockets);
+
+            assert_eq!(device.tx_frames.len(), 1, "expected SYN-ACK");
+            let (src_port, server_isn, _) =
+                parse_tx_tcp(&device.tx_frames.pop().unwrap()).expect("expected TCP SYN-ACK");
+            assert_eq!(src_port, local_port);
+
+            let ack = TcpRepr {
+                src_port: peer_port,
+                dst_port: local_port,
+                control: TcpControl::None,
+                seq_number: TcpSeqNumber(1001),
+                ack_number: Some(server_isn + 1),
+                window_len: 65535,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            };
+            device.rx_queue.push_back(build_tcp_frame(
+                peer_mac, local_mac, peer_ip, local_ip, &ack,
+            ));
+            let _ = iface.poll(now, &mut device, &mut sockets);
+
+            let sock = sockets.get_mut::<tcp::Socket>(handle);
+            assert_eq!(sock.state(), tcp::State::Established);
+            peer_ack_seq[idx] = server_isn + 1;
+        }
+
+        // Queue 64 KiB into each established bulk sender after all handshakes complete.
+        for &handle in &bulk_handles {
+            let sock = sockets.get_mut::<tcp::Socket>(handle);
+            assert_eq!(sock.send_slice(&BUF_FILL).unwrap(), BUF_FILL.len());
+        }
+
+        // Reset counters before the timed 500-round measurement.
+        device.tx_granted = 0;
+        device.tx_exhausted = 0;
+        device.tx_frames.clear();
+        iface.egress_rr_cursor = 0;
+
+        let mut per_socket_tx = [0u64; BULK_COUNT];
+        let mut total_poll_ns: u128 = 0;
+
+        for _round in 0..ROUNDS {
+            device.tx_budget = BUDGET_PER_ROUND;
+            now += Duration::from_millis(1);
+
+            let t0 = StdInstant::now();
+            let _ = iface.poll(now, &mut device, &mut sockets);
+            total_poll_ns += t0.elapsed().as_nanos();
+
+            let mut advanced = [false; BULK_COUNT];
+            for frame in device.tx_frames.drain(..) {
+                let (src_port, seq, payload_len) =
+                    parse_tx_tcp(&frame).expect("expected TCP/IPv4/Ethernet frame");
+                assert!(payload_len > 0, "expected TCP data segment");
+                let idx = usize::from(src_port - BULK_BASE_PORT);
+                per_socket_tx[idx] += 1;
+                let end_seq = seq + payload_len;
+                if end_seq > peer_ack_seq[idx] {
+                    peer_ack_seq[idx] = end_seq;
+                    advanced[idx] = true;
+                }
+            }
+
+            for (idx, &handle) in bulk_handles.iter().enumerate() {
+                if advanced[idx] {
+                    let ack = TcpRepr {
+                        src_port: PEER_BASE_PORT + idx as u16,
+                        dst_port: BULK_BASE_PORT + idx as u16,
+                        control: TcpControl::None,
+                        seq_number: TcpSeqNumber(1001),
+                        ack_number: Some(peer_ack_seq[idx]),
+                        window_len: 65535,
+                        window_scale: None,
+                        max_seg_size: None,
+                        sack_permitted: false,
+                        sack_ranges: [None, None, None],
+                        timestamp: None,
+                        payload: &[],
+                    };
+                    device.rx_queue.push_back(build_tcp_frame(
+                        peer_mac, local_mac, peer_ip, local_ip, &ack,
+                    ));
+                }
+                let sock = sockets.get_mut::<tcp::Socket>(handle);
+                let free = sock.send_capacity() - sock.send_queue();
+                if free > 0 {
+                    let _ = sock.send_slice(&BUF_FILL[..free]);
+                }
+            }
+        }
+
+        assert_eq!(device.tx_granted, ROUNDS * BUDGET_PER_ROUND as u64);
+        assert_eq!(per_socket_tx.iter().sum::<u64>(), device.tx_granted);
+        let min_tx = *per_socket_tx.iter().min().unwrap();
+        let max_tx = *per_socket_tx.iter().max().unwrap();
+        assert!(max_tx > 0);
+        let fairness_pct = (min_tx * 100) / max_tx;
+        let ns_per_poll = total_poll_ns / u128::from(ROUNDS);
+
+        println!("METRIC iface_egress_tx_ok={}", device.tx_granted);
+        println!("METRIC iface_egress_tx_exhausted={}", device.tx_exhausted);
+        println!("METRIC iface_egress_ns_per_poll={ns_per_poll}");
+        println!("METRIC iface_egress_fairness_min_over_max_pct={fairness_pct}");
+    }
 }

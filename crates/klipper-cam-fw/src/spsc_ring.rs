@@ -375,6 +375,14 @@ impl<const SLOTS: usize> Core1JpegSpsc<SLOTS> {
         self.tail.load(Ordering::Acquire) == self.head.load(Ordering::Acquire)
     }
 
+    /// Returns the number of chunks currently queued for Core 0 consumption.
+    #[must_use]
+    pub fn pending_chunks(&self) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        head.wrapping_sub(tail) & (SLOTS - 1)
+    }
+
     /// Returns the maximum chunk capacity of this ring (`SLOTS - 1`).
     #[must_use]
     pub const fn capacity(&self) -> usize {

@@ -661,6 +661,48 @@ impl Default for RoamBackoff {
     }
 }
 
+/// Fixed-point 1/16 dBm 4-sample EWMA RSSI filter with symmetric rounding.
+///
+/// Avoids integer truncation toward zero (`x / 4`), which sticks permanently on
+/// 1 dB downward steps for negative dBm values (for example `-75 -> -76 dBm`).
+/// Returns `(next_state_x16, rounded_dbm)`.
+#[must_use]
+pub const fn smooth_rssi_ewma_x16(prev_x16: Option<i16>, sample_dbm: i8) -> (i16, i8) {
+    let clamped_sample = if sample_dbm > 0 {
+        0
+    } else if sample_dbm < -127 {
+        -127
+    } else {
+        sample_dbm
+    };
+    let sample_x16 = (clamped_sample as i16) * 16;
+    let next_x16 = match prev_x16 {
+        Some(prev) => {
+            let sum = (prev as i32) * 3 + (sample_x16 as i32);
+            let rounded = if sum >= 0 {
+                (sum + 2) / 4
+            } else {
+                (sum - 2) / 4
+            };
+            rounded as i16
+        }
+        None => sample_x16,
+    };
+    let dbm_i32 = if next_x16 >= 0 {
+        (next_x16 as i32 + 8) / 16
+    } else {
+        (next_x16 as i32 - 8) / 16
+    };
+    let clamped = if dbm_i32 < -127 {
+        -127
+    } else if dbm_i32 > 0 {
+        0
+    } else {
+        dbm_i32
+    };
+    (next_x16, clamped as i8)
+}
+
 /// Outcome of [`roam_decision`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoamDecision {

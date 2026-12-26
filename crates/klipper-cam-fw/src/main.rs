@@ -124,6 +124,10 @@ use esp32_cam_wifi_mac::ApConfig;
 #[cfg(target_arch = "xtensa")]
 use esp32_cam_wifi_mac::DriverError;
 #[cfg(target_arch = "xtensa")]
+use klipper_cam_fw::ap_select::smooth_rssi_ewma_x16;
+#[cfg(target_arch = "xtensa")]
+use klipper_cam_fw::spsc_drain::{drain_pass_budget, SpscFrameAssembler};
+#[cfg(target_arch = "xtensa")]
 type FwWifiDriver = esp32_cam_wifi_mac::Esp32StaWifiDriver<
     esp32_cam_wifi_mac::hal::Esp32Chip,
     esp32_cam_wifi_mac::lmac_mmio::HardwareWifiMmioBus<esp32_cam_wifi_mac::hal::Esp32Chip>,
@@ -2153,22 +2157,38 @@ fn poll_net_burst(
     let mut all_idle = false;
     for _ in 0..16u8 {
         let now = smol_now();
+        // Progress is reflected by `poll_delay` and `net_device` queue state below.
         let _ = iface.poll(now, net_device, sockets);
         if iface.poll_delay(now, sockets) != Some(smoltcp::time::Duration::ZERO) {
             all_idle = true;
             break;
         }
         // Avoid over-stuffing WMM TX queue when an A-MPDU burst is already in
-        // flight and a full next burst (>= 8 frames) is staged, so Core 0
-        // returns promptly to drain Core 1 SPSC and hardware RX DMA.
+        // flight and a full next burst (>= 8 frames) is staged: poll the net
+        // device once to reap any completed TX/ACK before yielding back to
+        // Core 1 SPSC and hardware RX DMA.
         if net_device.rx_queue_len() == 0
             && (!net_device.can_accept_tx()
                 || (net_device.is_tx_in_flight() && net_device.wmm_tx_queue_len() >= 8))
         {
-            break;
+            let now_mid = smol_now();
+            if poll_net_device(
+                net_device,
+                u64::try_from(now_mid.total_millis()).unwrap_or(0),
+            )
+            .is_err()
+            {
+                NET_POLL_ERRORS.fetch_add(1, Ordering::Relaxed);
+            }
+            if net_device.rx_queue_len() == 0
+                && (!net_device.can_accept_tx()
+                    || (net_device.is_tx_in_flight() && net_device.wmm_tx_queue_len() >= 8))
+            {
+                break;
+            }
         }
     }
-    if all_idle {
+    if all_idle || (!net_device.is_tx_in_flight() && net_device.wmm_tx_queue_len() > 0) {
         net_device.flush_tx_burst();
     }
     FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(t0));
@@ -5581,24 +5601,11 @@ fn run_provisioning_ap_loop(
 }
 
 #[cfg(target_arch = "xtensa")]
-struct Core0SpscAssembler {
-    write_len: usize,
-    in_frame: bool,
-}
-
-#[cfg(target_arch = "xtensa")]
-impl Core0SpscAssembler {
-    const fn new() -> Self {
-        Self {
-            write_len: 0,
-            in_frame: false,
-        }
-    }
-}
+type Core0SpscAssembler = SpscFrameAssembler;
 
 #[cfg(target_arch = "xtensa")]
 fn commit_spsc_frame_to_triple(
-    triple_fb: &mut TripleFrameBuffer<'static>,
+    triple_fb: &mut TripleFrameBuffer<'_>,
     camera: &mut CameraDriver<'static>,
     current_fs: FrameSize,
     p81_active: bool,
@@ -5653,14 +5660,30 @@ fn drain_core1_spsc_to_triple(
     p81_active: bool,
 ) {
     const DRAIN_BATCH_CHUNKS: usize = CORE1_SPSC_SLOTS / 2;
-    const MAX_DRAIN_PASSES: usize = 16;
+    const MAX_DRAIN_PASSES: usize = klipper_cam_fw::SPSC_IDLE_MAX_PASSES;
 
     let t0 = ccount();
+    let ring_cap = CORE1_SPSC.capacity();
+    let pass_limit = drain_pass_budget(
+        p81_active,
+        CORE1_SPSC.pending_chunks().min(ring_cap),
+        ring_cap,
+        asm.is_in_frame(),
+    )
+    .unwrap_or(1)
+    .min(MAX_DRAIN_PASSES);
+
     for pass in 0..MAX_DRAIN_PASSES {
-        if p81_active && pass >= 1 {
+        if pass >= pass_limit {
             break;
         }
-        if !triple_fb.can_commit_write() {
+        let pending_now = CORE1_SPSC.pending_chunks().min(ring_cap);
+        let can_drain = asm
+            .prepare_pass(triple_fb, pending_now, ring_cap, |fb, written_len| {
+                commit_spsc_frame_to_triple(fb, camera, current_fs, p81_active, written_len);
+            })
+            .unwrap_or(false);
+        if !can_drain {
             break;
         }
         // JUSTIFICATION: Core 0 is the sole SPSC consumer on `CORE1_SPSC`.
@@ -5673,41 +5696,10 @@ fn drain_core1_spsc_to_triple(
         // 6. Unwind safety: Bounded slice copy into `write_slot_mut()`.
         let popped = unsafe {
             CORE1_SPSC.pop_batch_with(DRAIN_BATCH_CHUNKS, |chunk, flags| {
-                if (flags & SPSC_FLAG_ABORT) != 0 {
-                    asm.write_len = 0;
-                    asm.in_frame = false;
-                }
-                if (flags & SPSC_FLAG_SOF) != 0 {
-                    asm.write_len = 0;
-                    asm.in_frame = true;
-                }
-                if asm.in_frame && !chunk.is_empty() {
-                    if triple_fb.can_commit_write() {
-                        let dst = triple_fb.write_slot_mut();
-                        if asm.write_len + chunk.len() <= dst.len() {
-                            dst[asm.write_len..asm.write_len + chunk.len()].copy_from_slice(chunk);
-                            asm.write_len += chunk.len();
-                        } else {
-                            asm.in_frame = false;
-                            asm.write_len = 0;
-                        }
-                    } else {
-                        asm.in_frame = false;
-                        asm.write_len = 0;
-                    }
-                }
-                if (flags & SPSC_FLAG_EOF) != 0 && asm.in_frame {
-                    asm.in_frame = false;
-                    let written_len = asm.write_len;
-                    asm.write_len = 0;
-                    commit_spsc_frame_to_triple(
-                        triple_fb,
-                        camera,
-                        current_fs,
-                        p81_active,
-                        written_len,
-                    );
-                }
+                // Invalid chunk flags or bounds discard only the current frame inside `ingest_chunk`.
+                let _ = asm.ingest_chunk(triple_fb, chunk, flags, |fb, written_len| {
+                    commit_spsc_frame_to_triple(fb, camera, current_fs, p81_active, written_len);
+                });
             })
         };
         if popped == 0 {
@@ -6037,7 +6029,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut last_applied_ctrl = klipper_cam_fw::CameraControlState::new_default();
     // Runtime roaming state (see `ROAM_*` in `klipper_cam_fw::ap_select`).
     let mut weak_link_timer = WeakLinkTimer::new();
-    let mut roam_rssi_ewma_x4: Option<i16> = None;
+    let mut roam_rssi_ewma_x16: Option<i16> = None;
     let mut last_roam_check_ms: u64 = connect_ms;
     let mut last_roam_scan_ms: Option<u64> = None;
     // Spacing between roam scans; grows while scans find no better AP.
@@ -6118,7 +6110,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 connect_ms = now_u64;
                 current_bssid = net_device.bssid();
                 weak_link_timer.reset();
-                roam_rssi_ewma_x4 = None;
+                roam_rssi_ewma_x16 = None;
                 roam_backoff.on_associated();
                 roam_scan.cancel();
                 addba_budget.reset();
@@ -6367,7 +6359,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     );
                                     current_bssid = Some(info.bssid);
                                     cached_wifi_rssi = Some(i32::from(net_device.rssi()));
-                                    roam_rssi_ewma_x4 = None;
+                                    roam_rssi_ewma_x16 = None;
                                     connect_ms = now_millis();
                                     last_wifi_connected_ms = connect_ms;
                                     // The roam blocked the loop for seconds;
@@ -6418,13 +6410,8 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             {
                 last_roam_check_ms = now_u64;
                 let r = net_device.rssi();
-                let r_x4 = i16::from(r) * 4;
-                let smoothed_x4 = match roam_rssi_ewma_x4 {
-                    Some(prev) => (prev * 3 + r_x4) / 4,
-                    None => r_x4,
-                };
-                roam_rssi_ewma_x4 = Some(smoothed_x4);
-                let r_smooth = (smoothed_x4 / 4).clamp(-127, 0) as i8;
+                let (next_x16, r_smooth) = smooth_rssi_ewma_x16(roam_rssi_ewma_x16, r);
+                roam_rssi_ewma_x16 = Some(next_x16);
                 let tx_rate_x2 = net_device.sta_tx_rate_mbps_x2();
                 cached_wifi_rssi = Some(i32::from(r));
                 let health = weak_link_timer.update_link_health(
@@ -6470,7 +6457,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
         } else {
             roam_scan.cancel();
             weak_link_timer.reset();
-            roam_rssi_ewma_x4 = None;
+            roam_rssi_ewma_x16 = None;
             if was_connected {
                 was_connected = false;
                 current_bssid = None;
@@ -7457,6 +7444,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                             let mut req_complete = false;
                             let mut flash_needs_pause = false;
                             let mut is_snapshot_req = false;
+                            let mut is_status_req = false;
                             let peer_closed_rx = matches!(sock80.state(), TcpState::CloseWait);
                             {
                                 let req_slice = &p80_hdr_bufs[idx][..st.req_len];
@@ -7480,6 +7468,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                                     })))
                                         {
                                             is_snapshot_req = true;
+                                        } else if parsed.method == HttpMethod::Get
+                                            && parsed.path == "/status"
+                                        {
+                                            is_status_req = true;
                                         }
                                     }
                                 } else if st.req_len >= p80_hdr_bufs[idx].len() || peer_closed_rx {
@@ -7488,45 +7480,49 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                             }
 
                             if req_complete {
-                                let free_dram = esp_alloc::HEAP
-                                    .free_caps(esp_alloc::MemoryCapability::Internal.into())
-                                    as u32;
-                                let core1_stack_hwm =
-                                    if !core1_stack_base.is_null() && core1_stack_len > 0 {
-                                        // JUSTIFICATION: Volatile byte-level scan of Core 1's
-                                        // downward-growing stack canary without forming `&[u8]`
-                                        // references that would alias `&mut Stack<8192>`.
-                                        // SAFETY:
-                                        // 1. Preconditions: base and len came from APP_CORE_STACK.
-                                        // 2. Alignment: `u8` has alignment 1.
-                                        // 3. Provenance & Lifetime: `'static` `.bss` stack memory.
-                                        // 4. Aliasing: Raw volatile byte reads form zero refs.
-                                        // 5. Volatile Semantics: `read_volatile` reads SRAM.
-                                        // 6. Panic Safety: Bounded scan cannot panic or unwind.
-                                        unsafe {
-                                            measure_stack_hwm_volatile(
-                                                core1_stack_base,
-                                                core1_stack_len,
-                                            )
-                                        }
-                                    } else {
-                                        0
-                                    };
-                                runtime.server.set_extended_telemetry(
-                                    now_u64 as i64,
-                                    free_dram,
-                                    free_psram_bytes,
-                                    cached_wifi_rssi,
-                                );
-                                runtime.server.set_diagnostics(
-                                    reset_reason_label(BOOT_RESET_REASON.load(Ordering::Relaxed)),
-                                    boot_app_sha256_str(),
-                                    free_dram,
-                                    core1_stack_hwm,
-                                    FW_STATS.snapshot(),
-                                );
-
                                 let req_slice = &p80_hdr_bufs[idx][..st.req_len];
+                                if is_status_req {
+                                    let free_dram = esp_alloc::HEAP
+                                        .free_caps(esp_alloc::MemoryCapability::Internal.into())
+                                        as u32;
+                                    let core1_stack_hwm =
+                                        if !core1_stack_base.is_null() && core1_stack_len > 0 {
+                                            // JUSTIFICATION: Volatile byte-level scan of Core 1's
+                                            // downward-growing stack canary without forming `&[u8]`
+                                            // references that would alias `&mut Stack<8192>`.
+                                            // SAFETY:
+                                            // 1. Preconditions: base and len came from APP_CORE_STACK.
+                                            // 2. Alignment: `u8` has alignment 1.
+                                            // 3. Provenance & Lifetime: `'static` `.bss` stack memory.
+                                            // 4. Aliasing: Raw volatile byte reads form zero refs.
+                                            // 5. Volatile Semantics: `read_volatile` reads SRAM.
+                                            // 6. Panic Safety: Bounded scan cannot panic or unwind.
+                                            unsafe {
+                                                measure_stack_hwm_volatile(
+                                                    core1_stack_base,
+                                                    core1_stack_len,
+                                                )
+                                            }
+                                        } else {
+                                            0
+                                        };
+                                    runtime.server.set_extended_telemetry(
+                                        now_u64 as i64,
+                                        free_dram,
+                                        free_psram_bytes,
+                                        cached_wifi_rssi,
+                                    );
+                                    runtime.server.set_diagnostics(
+                                        reset_reason_label(
+                                            BOOT_RESET_REASON.load(Ordering::Relaxed),
+                                        ),
+                                        boot_app_sha256_str(),
+                                        free_dram,
+                                        core1_stack_hwm,
+                                        FW_STATS.snapshot(),
+                                    );
+                                }
+
                                 if is_snapshot_req {
                                     // M-018 / PERF-019: In TimelapseStill, wait non-blockingly for
                                     // a fresh post-request frame before pinning zero-copy slot.

@@ -299,8 +299,17 @@ impl BurstRatePolicy {
         if self.turn >= Self::PROBE_INTERVAL {
             self.turn = 0;
             self.probe_up = !self.probe_up;
-            let probe = Self::neighbor(cur, self.probe_up, mask)
-                .or_else(|| Self::neighbor(cur, !self.probe_up, mask));
+            let probe = if self.probe_up {
+                // At the top rate (e.g. MCS7), once the lower neighbor already
+                // has >= 16 samples, skip the impossible upward probe so steady
+                // down-probes drop from 1/12 to 1/24 without small-sample noise.
+                let down = Self::neighbor(cur, false, mask);
+                let down_matured = down.is_some_and(|m| self.arms[usize::from(m)].samples >= 16);
+                Self::neighbor(cur, true, mask)
+                    .or_else(|| (!down_matured).then_some(down).flatten())
+            } else {
+                Self::neighbor(cur, false, mask).or_else(|| Self::neighbor(cur, true, mask))
+            };
             if let Some(rate) = probe.and_then(|m| HT_MCS_RATES.get(usize::from(m))) {
                 return *rate;
             }
