@@ -1,17 +1,17 @@
 {
-  "label": "wave10_33c5292_immutable_silicon_floor",
+  "label": "wave11_811220d_immutable_silicon_floor",
   "immutable_floor": true,
   "locked_by": "user_mandate",
-  "locked_date": "2026-12-26",
-  "policy": "No future change may degrade below this locked Wave 10 floor on any Pareto dimension. Never edit, lower, or relax tolerances in this file without explicit user approval and a PARETO_BETTER_VERIFIED (exit 0) paired A -> B -> A run.",
+  "locked_date": "2026-12-27",
+  "policy": "No future change may degrade below this locked Wave 11 (811220d) monotone-ratcheted floor on any Pareto dimension. Never edit, lower, or relax tolerances in this file without explicit user approval and a PARETO_BETTER_VERIFIED (exit 0) paired A -> B -> A run.",
   "metadata": {
     "repository": "esp32-camera",
     "branch": "master",
-    "commit": "33c5292c76a3f81cb537f20bf87f613997af2672",
-    "commit_short": "33c5292",
-    "binary_name": "fw_probe5_zeroshift.bin",
-    "bin_sha256": "108b2c8e566c531a59494507f1050eac7b5555d476369bef1e46c5931693bce4",
-    "app_sha256": "290de6ce216fc69120518e57973dbbce031ac896771cc740d072615163e3b2b9",
+    "commit": "811220d270ef9484915dcb465526bbe79342d568",
+    "commit_short": "811220d",
+    "binary_name": "fw_wave11_v81_fullstack_zero.bin",
+    "bin_sha256": "206d84a9b48f1ecc440cb65a87d3d8660e4b093c146d81cdcdab28812bf9e09b",
+    "app_sha256": "dbaf5ef08f773dee102d9771c2c7f97334ad9f097abd6d3f29e35aeabe0747a6",
     "hardware_target": "ESP32-WROVER-DEV",
     "device_ip": "172.22.1.55",
     "device_mac": "d4:d4:da:5a:e7:3c",
@@ -19,37 +19,73 @@
     "partition_offset": "0x20000",
     "role": "balanced_hd",
     "framesize": "1280x720",
-    "measurement_timestamp": "2026-12-26 16:01:34 EST",
+    "measurement_timestamp": "2026-12-27 15:04:49 EST",
     "historical_wave9_comparison_verdict": "CONFOUNDED_INCONCLUSIVE / MIXED_TRADEOFF (unpaired, -5 dB RSSI drift, 26.6% JPEG size drift); Wave 10 locked as new immutable floor by explicit user mandate.",
     "elf_hot_symbols": {
-      "StaMacCore::handle_tx_done_action": {
-        "address": "0x40155930",
-        "size_bytes": 13945
-      },
       "StaMacCore::poll_tick": {
         "address": "0x4015da28",
-        "size_bytes": 7908
+        "size_bytes": 7908,
+        "mod32": 8
       },
-      "sbox_2x_no_aff_cold": {
-        "address": "0x401cb2e8",
-        "size_bytes": 520
+      "StaMacCore::handle_tx_done_action": {
+        "address": "0x40155930",
+        "size_bytes": 13945,
+        "mod32": 16
       },
       "Aes128Key2x::encrypt_rounds": {
         "address": "0x4019a0e8",
-        "size_bytes": 3066
+        "size_bytes": 3066,
+        "mod32": 8
+      },
+      "esp_hal_start_app_core": {
+        "address": "0x401a33f4",
+        "size_bytes": 453,
+        "mod32": 20
+      },
+      "bb_init": {
+        "address": "0x401c09e4",
+        "size_bytes": 184,
+        "mod32": 4
+      },
+      "ram_rfcal_pwrctrl": {
+        "address": "0x401c3300",
+        "size_bytes": 542,
+        "mod32": 0
+      },
+      "register_chipv7_phy": {
+        "address": "0x401c174c",
+        "size_bytes": 655,
+        "mod32": 12
       }
+    },
+    "supersedes_commit": "33c5292c76a3f81cb537f20bf87f613997af2672",
+    "paired_aba_verdict": "PARETO_BETTER_VERIFIED (7 interleaved pairs / 14 legs, Channel 6 02:ec:da:b7:c8:b4, 20 improved, 41 parity, 0 regressed, 0 confounds, exit 0)",
+    "floor_update_policy": "Strict monotone ratchet over Wave 10 (33c5292): 28 metrics strictly tightened, 33 preserved at prior locked floor, 0 lowered, 0 tolerances widened.",
+    "wave11_3_6h_soak_snapshot": {
+      "timestamp": "2026-12-27 18:39:45 EST",
+      "uptime_hours": 3.6,
+      "phase1_solo_goodput_mbps": 3.45,
+      "phase1_solo_fps": 15.0,
+      "phase2_loaded_combined_mbps": 3.432,
+      "phase3_sat_aggregate_mbps": 3.104,
+      "phase3_sat_http_ok": 163,
+      "phase4_reconnect_ok": 25,
+      "phase5_status_p50_ms": 35.29,
+      "phase5_status_p95_ms": 40.85,
+      "phase5_status_max_ms": 48.58,
+      "max_loop_latency_ms": 85.51,
+      "hw_errors_total": 0,
+      "heap_drift_bytes": 0
     }
   },
   "domain": "target_runtime",
   "stat_method": "median",
-  "paired_aba": false,
+  "paired_aba": true,
   "environment": {
+    "bssid": "02:ec:da:b7:c8:b4",
     "channel": 6,
-    "rssi_dbm": -62.0,
-    "payload_bytes": 29226.9,
-    "ambient_ofdm_per_s": 124.3,
-    "ambient_cck_per_s": 124.0,
-    "ambient_abort_per_s": 612.2
+    "rssi_dbm": -61.0,
+    "payload_bytes": 27822.4
   },
   "dimensions": {
     "throughput": {
@@ -59,7 +95,7 @@
         "tolerance_pct": 1.0
       },
       "phase1_solo_fps": {
-        "value": 14.93,
+        "value": 14.98,
         "direction": "higher_is_better",
         "tolerance_pct": 1.0
       },
@@ -74,24 +110,24 @@
         "tolerance_pct": 1.0
       },
       "phase3_sat_aggregate_mbps": {
-        "value": 2.993,
+        "value": 3.041,
         "direction": "higher_is_better",
         "tolerance_pct": 1.5
       },
       "phase3_sat_http_ok": {
-        "value": 158,
+        "value": 165,
         "direction": "higher_is_better",
         "tolerance_pct": 2.0
       }
     },
     "latency_distribution": {
       "phase0_idle_ping_avg_ms": {
-        "value": 11.321,
+        "value": 9.607,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
       "phase0_idle_ping_max_ms": {
-        "value": 32.533,
+        "value": 20.658,
         "direction": "lower_is_better",
         "tolerance_pct": 10.0
       },
@@ -101,27 +137,27 @@
         "tolerance_pct": 2.0
       },
       "phase1_gap_p95_ms": {
-        "value": 83.0,
+        "value": 80.0,
         "direction": "lower_is_better",
         "tolerance_pct": 3.0
       },
       "phase1_gap_max_ms": {
-        "value": 102.8,
+        "value": 98.3,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
       "phase2_gap_p95_ms": {
-        "value": 106.1,
+        "value": 100.4,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
       "phase2_gap_max_ms": {
-        "value": 130.0,
+        "value": 127.0,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
       "phase2_ping_avg_ms": {
-        "value": 22.776,
+        "value": 21.851,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
@@ -131,7 +167,7 @@
         "tolerance_pct": 10.0
       },
       "phase3_gap_max_ms": {
-        "value": 198.2,
+        "value": 170.4,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
@@ -146,27 +182,27 @@
         "tolerance_pct": 5.0
       },
       "phase4_reconnect_max_ms": {
-        "value": 137.6,
+        "value": 123.9,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
       "phase5_status_p50_ms": {
-        "value": 39.95,
+        "value": 34.97,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
       "phase5_status_p95_ms": {
-        "value": 65.38,
+        "value": 45.55,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
       "phase5_status_max_ms": {
-        "value": 97.39,
+        "value": 55.53,
         "direction": "lower_is_better",
         "tolerance_pct": 5.0
       },
       "max_loop_latency_ms": {
-        "value": 110.99,
+        "value": 85.03,
         "direction": "lower_is_better",
         "tolerance_pct": 2.0
       }
@@ -193,37 +229,37 @@
         "hard_floor": true
       },
       "phase1_sub_ack_pct": {
-        "value": 76.21,
+        "value": 78.41,
         "direction": "higher_is_better",
         "tolerance_abs": 1.5,
         "hard_floor": false
       },
       "phase1_burst_ok_pct": {
-        "value": 77.65,
+        "value": 79.53,
         "direction": "higher_is_better",
         "tolerance_abs": 1.5,
         "hard_floor": false
       },
       "phase1_rts_ba_ok_pct": {
-        "value": 82.8,
+        "value": 86.64,
         "direction": "higher_is_better",
         "tolerance_abs": 1.5,
         "hard_floor": false
       },
       "phase2_sub_ack_pct": {
-        "value": 75.61,
+        "value": 78.88,
         "direction": "higher_is_better",
         "tolerance_abs": 1.5,
         "hard_floor": false
       },
       "phase3_sub_ack_pct": {
-        "value": 73.91,
+        "value": 77.7,
         "direction": "higher_is_better",
         "tolerance_abs": 1.5,
         "hard_floor": false
       },
       "cumulative_ampdu_partial_ba_pct": {
-        "value": 8.11,
+        "value": 8.05,
         "direction": "lower_is_better",
         "tolerance_abs": 1.0,
         "hard_floor": true
@@ -234,7 +270,7 @@
         "hard_floor": true
       },
       "phase2_ampdu_hw_ba_miss": {
-        "value": 1,
+        "value": 0,
         "direction": "lower_is_better",
         "tolerance_abs": 0,
         "hard_floor": false
@@ -266,7 +302,7 @@
         "hard_floor": true
       },
       "phase3_ring_full_events": {
-        "value": 2,
+        "value": 0,
         "direction": "lower_is_better",
         "tolerance_abs": 0,
         "hard_floor": false
@@ -301,7 +337,7 @@
     },
     "footprint_layout": {
       "packaged_bin_bytes": {
-        "value": 1186640,
+        "value": 1178032,
         "direction": "lower_is_better",
         "tolerance_abs": 0,
         "hard_floor": true
@@ -313,19 +349,19 @@
         "hard_floor": true
       },
       "iram_bytes": {
-        "value": 51056,
+        "value": 50856,
         "direction": "lower_is_better",
         "tolerance_abs": 0,
         "hard_floor": true
       },
       "flash_text_bytes": {
-        "value": 1042229,
+        "value": 1033920,
         "direction": "lower_is_better",
         "tolerance_abs": 0,
         "hard_floor": false
       },
       "flash_drom_bytes": {
-        "value": 81812,
+        "value": 81716,
         "direction": "lower_is_better",
         "tolerance_abs": 0,
         "hard_floor": false

@@ -447,9 +447,42 @@ Every candidate optimization wave must pass all eight facets in order against th
 
 ---
 
-## 9. Next-Session Handoff Notes
+## 9. Wave 11 Certified Live Silicon Baseline (`811220d`, `2026-12-27`)
 
-1. **Locked Immutable Performance Floor (`33c5292`, Project Invariant `P-2`)**: Wave 10 (`33c5292`, `fw_probe5_zeroshift.bin`, `app_sha256` `290de6ce216f`, `1,186,640 B`) runs live on `172.22.1.55` `ota_0` and is locked as the immutable performance floor in `docs/benchmarks/wifi_performance_floor_silicon.json` and `docs/benchmarks/wifi_performance_floor_host_glb046.json`. Every future optimization candidate must measure paired `A -> B -> A` against `33c5292` and pass `verify_pareto_claim.py --baseline docs/benchmarks/wifi_performance_floor_silicon.json --candidate <cand_hw.json> --require-paired-aba --assert-no-degradation` (`exit 0`, `PARETO_BETTER_VERIFIED`).
+Wave 11 (`811220d270ef9484915dcb465526bbe79342d568` / `fw_wave11_v81_fullstack_zero.bin`, full `.bin` SHA-256 `206d84a9b48f1ecc440cb65a87d3d8660e4b093c146d81cdcdab28812bf9e09b`, live `app_sha256` `dbaf5ef08f773dee102d9771c2c7f97334ad9f097abd6d3f29e35aeabe0747a6`) passed live 7-pair (`14`-leg) interleaved Channel 6 (`02:ec:da:b7:c8:b4`) silicon certification against Wave 10 (`33c5292`) as **`PARETO_BETTER_VERIFIED` (`exit 0`)** via unmodified `verify_pareto_claim.py --require-paired-aba --assert-no-degradation`.
+
+### 9.1 Scope & SPI0 Cache-Line Layout Lock
+- `crates/klipper-cam-fw/src/telemetry.rs` + `src/lib.rs`: 4-byte aligned `u32` word-wide volatile stack canary scan and `StackHwmCache` (`STACK_HWM_CACHE_MS = 1_000`, `0 B` `.bss`) with Miri tests (`9/9`, `0` UB).
+- `crates/klipper-cam-fw/src/http.rs`: 2-digit unsigned `SliceWriter::write_dec_u32` fast path, `write_dec_u64` fast delegation for `v <= u32::MAX`, and `#[cold] #[inline(never)] fn write_dec_u64_large`.
+- `crates/klipper-cam-fw/src/main.rs`: Cold-section placement (`.cold.text`) for boot breadcrumbs and `capture_live_hd_jpeg_with_diag`, `0 B` aligned delta on `capture_boot_dma_and_init_runtime`, untouched `run_provisioning_ap_loop`, single-shot TCP `FIN` piggyback (`close_p80_after_enqueue`) on non-snapshot Port 80 replies, and RFC 9293 active `FinWait1 | Closing | LastAck` drain.
+- `crates/klipper-cam-fw/build.rs` + `tests/wp09_build_policy.rs`: `. = . + 52;` alignment, explicit GNU `ld` `EXCLUDE_FILE` placement for bundled `libphy` objects, and four unconditional SPI0 cache-line `ASSERT` guards (`bb_init` `0x401c09e4` `m32=4`, `register_chipv7_phy` `0x401c174c` `m32=12`, `ram_rfcal_pwrctrl` `0x401c3300` `m32=0`, `esp_hal_start_app_core` `0x401a33f4` `m32=20`). All `10` upstream networking/MAC/CCMP/esp-hal symbols (`0x400e1d90..0x401a33f4`) stayed at `+0 B` exact vs `33c5292` (`LmacHal::reload_rx_dma_ring`, `poll_net_burst`, `poll_net_device`, `StaMacCore::handle_tx_done_action` `0x40155930`, `StaMacCore::poll_tick` `0x4015da28`, `Aes128Key2x::encrypt_rounds` `0x4019a0e8`).
+
+### 9.2 Gate 8A Paired 7x Silicon Certification (`A1..B7`, Ch 6, `-61.0 dBm`, `20` Improved / `41` Parity / `0` Regressed / `0` Confounds)
+
+| Dimension | Metric | `Med(A)` (`33c5292`) | `Med(B)` (`811220d`) | Delta | Live `3.6 h` Soak (`18:39 EST`) |
+|---|---|---:|---:|---:|---:|
+| Throughput | `phase1_solo_goodput_mbps` | `3.237 Mbps` | **`3.351 Mbps`** | `+3.52%` | `3.450 Mbps` (`15.0 FPS`) |
+| Throughput | `phase2_loaded_combined_mbps` | `3.321 Mbps` | **`3.361 Mbps`** | `+1.20%` | `3.432 Mbps` |
+| Throughput | `phase3_sat_aggregate_mbps` | `2.923 Mbps` | **`3.041 Mbps`** | `+4.04%` | `3.104 Mbps` |
+| Throughput | `phase3_sat_http_ok` | `160` | **`165`** | `+3.12%` | `163` |
+| Latency | `phase5_status_p50_ms` / `p95` | `39.67` / `50.19 ms` | **`34.97` / `45.55 ms`** | `-11.85%` / `-9.24%` | `35.29` / `40.85 ms` (`max 48.58`) |
+| Latency | `phase1_gap_max_ms` | `107.7 ms` | **`98.3 ms`** | `-8.73%` | `127.3 ms` (`p50 65.6`, `p95 82.1`) |
+| Latency | `phase2_gap_max_ms` / `ping_max` | `133.7` / `67.05 ms` | **`127.0` / `57.07 ms`** | `-5.01%` / `-14.88%` | `128.1` / `68.58 ms` |
+| Latency | `phase3_gap_max_ms` | `179.0 ms` | **`170.4 ms`** | `-4.80%` | `171.1 ms` |
+| Latency | `max_loop_latency_ms` | `89.77 ms` | **`85.03 ms`** | `-5.28%` | `85.51 ms` |
+| Reliability | `hw_errors_total` (worst leg) | `1` (`A4` timeout) | **`0`** (`0/7` legs) | `-100.0%` | `0` (`0/10` counters) |
+| Reliability | `phase2_wifi_rx_rescues` / `phase3` | `2` / `39` | **`0` / `38`** | `-100%` / `-2.6%` | `0` / `13` (`ring_full = 0`) |
+| Reliability | `cumulative_ampdu_partial_ba_pct` | `7.73%` | **`8.05%`** (`<= 8.11%`) | parity | `9.49%` |
+| Footprint | `packaged_bin_bytes` | `1,186,640 B` | **`1,178,032 B`** | `-8,608 B` | `1,178,032 B` (`66.58%`) |
+| Footprint | `flash_text` / `flash_drom` / `iram` | `1,042,229` / `81,812` / `51,056 B` | **`1,033,920` / `81,716` / `50,856 B`** | `-8,309` / `-96` / `-200 B` | `free_dram 81,920`, `free_psram 1,283,272` |
+
+- **Monotone Floor Lock-In (`2026-12-27`, User Mandate)**: `docs/benchmarks/wifi_performance_floor_silicon.json` ratcheted `28` silicon thresholds tighter with `0` lowered numbers and `0` relaxed tolerances. `docs/benchmarks/wifi_performance_floor_host_glb046.json` ratcheted `packaged_bin_bytes` to `1,178,032 B` while keeping all `83` host thresholds intact (`46/46` deterministic host metrics matched with `0` diffs at `loadavg 0.88`; `4` of `5` benchmarked crates had zero code edits).
+
+---
+
+## 10. Next-Session Handoff Notes
+
+1. **Locked Immutable Performance Floor (`811220d`, Project Invariant `P-2`)**: Wave 11 (`811220d`, `fw_wave11_v81_fullstack_zero.bin`, `app_sha256` `dbaf5ef08f77`, `1,178,032 B`) runs live on `172.22.1.55` `ota_0` and is locked as the immutable performance floor in `docs/benchmarks/wifi_performance_floor_silicon.json` and `docs/benchmarks/wifi_performance_floor_host_glb046.json`. Every future optimization candidate must measure paired `A -> B -> A` against `811220d` and pass `verify_pareto_claim.py --baseline docs/benchmarks/wifi_performance_floor_silicon.json --candidate <cand_hw.json> --require-paired-aba --assert-no-degradation` (`exit 0`, `PARETO_BETTER_VERIFIED`).
 2. **Floor Immutability Rule**: Never edit, lower, or relax tolerances in `docs/benchmarks/wifi_performance_floor_silicon.json` or `docs/benchmarks/wifi_performance_floor_host_glb046.json` without explicit user approval and a verified `PARETO_BETTER_VERIFIED` paired `A -> B -> A` run.
-3. **CI Watch & Sibling Parity**: Verify GitHub `Rust CI` and `Pre-Commit` on `master`, and keep `esp32-wifi-mac-rs` (`7a4739e` on `main`) synced with `esp32-cam-wpa2` (`aes.rs`, `ccm.rs`) when ready.
-4. **Planned Rebrand Sprint & Local Unstaged File**: Keep `klipper-cam-fw` unchanged until the user starts the dedicated rebrand sprint, and keep `.claude/settings.json` unstaged untouched.
+3. **CI Watch & Sibling Parity**: Verify GitHub `Rust CI` and `Pre-Commit` after pushing `master`, and keep `esp32-wifi-mac-rs` (`7a4739e` on `main`) synced when Wi-Fi MAC/WPA2 crates change.
+4. **Planned Rebrand Sprint & Local Unstaged File**: Keep `.claude/settings.json` unstaged untouched until needed.
