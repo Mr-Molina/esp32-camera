@@ -75,6 +75,7 @@ SECTIONS
     _data_start = ABSOLUTE(.);
     . = ALIGN(4);
     INCLUDE "esp_hal_rwdata.x"
+    . = 0x0ff8;
     *(.sdata .sdata.* .sdata2 .sdata2.*);
     *(.data .data.*);
     *(.data1)
@@ -154,10 +155,12 @@ SECTIONS
   .text : ALIGN(4)
   {
     INCLUDE "esp_hal_text_radio.x"
+    . = . + 52;
     *(.literal)
     *(.text.__post_init)
     *(.text.__pre_init)
     *(.literal.* .text .text.*)
+    *(.cold.text.literal .cold.text .cold.text.literal.* .cold.text.*)
   } > ROTEXT
 
   .rtc_fast.text :
@@ -395,6 +398,49 @@ pub fn check_release_secrets_with_mode(
     Ok(())
 }
 
+/// Renders the Xtensa ESP32 linker script with SPI0 cache-line `ASSERT` guards
+/// on `libphy.a` calibration routines (`bb_init`, `register_chipv7_phy`,
+/// `ram_rfcal_pwrctrl`) and the WPA2-CCMP AES / `esp_hal_start_app_core` block.
+pub fn render_esp32_linkall_x(allow_provisioning_ap: bool) -> String {
+    let mut script = String::from(ESP32_LINKALL_X);
+    if allow_provisioning_ap {
+        script.push_str(concat!(
+            "\nASSERT(\n",
+            "  !DEFINED(bb_init)\n",
+            "    || ((ABSOLUTE(bb_init) & 31) == 4)\n",
+            "    || ((ABSOLUTE(bb_init) & 31) == 12),\n",
+            "  \"ESP32 SPI0 cache-line guard: bb_init mod 32 must be 4 or 12\"\n",
+            ")\n",
+        ));
+        script.push_str(concat!(
+            "ASSERT(\n",
+            "  !DEFINED(register_chipv7_phy)\n",
+            "    || ((ABSOLUTE(register_chipv7_phy) & 31) == 12)\n",
+            "    || ((ABSOLUTE(register_chipv7_phy) & 31) == 20),\n",
+            "  \"ESP32 SPI0 cache-line guard: register_chipv7_phy mod 32 must be 12 or 20\"\n",
+            ")\n",
+        ));
+        script.push_str(concat!(
+            "ASSERT(\n",
+            "  !DEFINED(ram_rfcal_pwrctrl)\n",
+            "    || ((ABSOLUTE(ram_rfcal_pwrctrl) & 31) == 0)\n",
+            "    || ((ABSOLUTE(ram_rfcal_pwrctrl) & 31) == 12),\n",
+            "  \"ESP32 SPI0 cache-line guard: ram_rfcal_pwrctrl mod 32 must be 0 or 12\"\n",
+            ")\n",
+        ));
+        script.push_str(concat!(
+            "ASSERT(\n",
+            "  !DEFINED(esp_hal_start_app_core)\n",
+            "    || ((ABSOLUTE(esp_hal_start_app_core) & 31) == 20)\n",
+            "    || ((ABSOLUTE(esp_hal_start_app_core) & 31) == 24),\n",
+            "  \"ESP32 SPI0 cache-line guard: esp_hal_start_app_core mod 32 ",
+            "must be 20 or 24 (CCMP AES + esp_phy::enable_phy mod 32 in {24, 28})\"\n",
+            ")\n",
+        ));
+    }
+    script
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     for name in WATCHED_ENV_VARS {
@@ -419,8 +465,8 @@ fn main() {
 
     if target_arch == "xtensa" {
         let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
-        fs::write(out_dir.join("linkall.x"), ESP32_LINKALL_X)
-            .expect("failed to write ESP32 linkall.x");
+        let script = render_esp32_linkall_x(allow_provisioning_ap);
+        fs::write(out_dir.join("linkall.x"), script).expect("failed to write ESP32 linkall.x");
         println!("cargo:rustc-link-search={}", out_dir.display());
     }
 }

@@ -855,6 +855,68 @@ pub const ESP_HAL_STACK_GUARD_OFFSET: usize = 60;
 /// Byte length of the `esp-hal 1.3.0` stack guard word (`[60..64]`).
 pub const ESP_HAL_STACK_GUARD_LEN: usize = 4;
 
+/// Minimum refresh interval (milliseconds) between full Core 1 stack canary
+/// scans inside `GET /status` (`PERF-059`).
+pub const STACK_HWM_CACHE_MS: u64 = 1_000;
+
+/// Monotonic 1-second cache for the Core 1 stack high-water mark so rapid
+/// `/status` polls avoid re-scanning 8 KB of SRAM on every request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackHwmCache {
+    last_scan_ms: u64,
+    cached_hwm: u32,
+    valid: bool,
+}
+
+impl StackHwmCache {
+    /// Creates an empty stack high-water mark cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last_scan_ms: 0,
+            cached_hwm: 0,
+            valid: false,
+        }
+    }
+
+    /// Returns the cached stack high-water mark when `now_ms` is within
+    /// [`STACK_HWM_CACHE_MS`] of the previous scan, or runs a fresh volatile
+    /// scan otherwise.
+    ///
+    /// # Safety
+    /// Caller must ensure `base` is valid for reads of `len` bytes when
+    /// non-null and `len > 0`.
+    // JUSTIFICATION: Caches volatile stack-canary inspection over raw stack
+    // pointers without creating references to live stack frames.
+    // SAFETY: Caller upholds `base` validity for reads of `len` bytes when
+    // non-null and `len > 0`.
+    #[inline(never)]
+    pub unsafe fn sample(&mut self, base: *const u8, len: usize, now_ms: u64) -> u32 {
+        if self.valid && now_ms.saturating_sub(self.last_scan_ms) < STACK_HWM_CACHE_MS {
+            return self.cached_hwm;
+        }
+        // JUSTIFICATION: Delegates stack canary inspection to the volatile scanner.
+        // SAFETY:
+        // 1. Preconditions: Caller upholds `base` validity for reads of `len` bytes.
+        // 2. Alignment: Checked inside `measure_stack_hwm_volatile`.
+        // 3. Provenance & Lifetime: Forwarded unchanged from caller.
+        // 4. Aliasing: Volatile reads form zero Rust references.
+        // 5. Volatile Semantics: Handled inside `measure_stack_hwm_volatile`.
+        // 6. Panic Safety: Non-panicking pointer arithmetic and reads.
+        let hwm = unsafe { measure_stack_hwm_volatile(base, len) };
+        self.cached_hwm = hwm;
+        self.last_scan_ms = now_ms;
+        self.valid = true;
+        hwm
+    }
+}
+
+impl Default for StackHwmCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Measures stack high water mark (used bytes) from bottom up to first
 /// modified byte using volatile reads, skipping the 4-byte `esp-hal 1.3.0`
 /// stack guard word at `[60..64]` so true stack depth at offset `>= 64` is
@@ -868,7 +930,7 @@ pub const ESP_HAL_STACK_GUARD_LEN: usize = 4;
 // stack frames.
 // SAFETY:
 // 1. Preconditions: `base` is valid for reads of `len` bytes when non-null.
-// 2. Alignment: `u8` has alignment 1; valid for any non-null byte address.
+// 2. Alignment: `u32` reads require 4-byte alignment; byte fallback uses 1.
 // 3. Provenance & Lifetime: Points to allocated task stack memory.
 // 4. Aliasing: Raw pointer read does not create `&[u8]` references.
 // 5. Volatile Semantics: `read_volatile` prevents dead-code optimization.
@@ -876,14 +938,34 @@ pub const ESP_HAL_STACK_GUARD_LEN: usize = 4;
 //    volatile reads.
 pub unsafe fn measure_stack_hwm_volatile(base: *const u8, len: usize) -> u32 {
     const GUARD_END: usize = ESP_HAL_STACK_GUARD_OFFSET + ESP_HAL_STACK_GUARD_LEN;
+    const SENTINEL_WORD: u32 = 0xA5A5_A5A5;
     if base.is_null() || len == 0 {
         return 0;
     }
     let mut unused = 0usize;
+    let aligned_base = base.align_offset(core::mem::align_of::<u32>()) == 0;
     while unused < len {
         if len >= GUARD_END && unused == ESP_HAL_STACK_GUARD_OFFSET {
             unused = GUARD_END;
             continue;
+        }
+        let guard_overlap = len >= GUARD_END
+            && unused < GUARD_END
+            && unused.saturating_add(4) > ESP_HAL_STACK_GUARD_OFFSET;
+        if aligned_base && (unused & 3) == 0 && unused.saturating_add(4) <= len && !guard_overlap {
+            // JUSTIFICATION: Word-wide volatile read of 4 aligned 0xA5 stack canary bytes.
+            // SAFETY:
+            // 1. Preconditions: `base` is valid for `len` bytes and `unused + 4 <= len`.
+            // 2. Alignment: `base.align_offset(4) == 0` and `(unused & 3) == 0`.
+            // 3. Provenance & Lifetime: `base.add(unused)` stays in stack.
+            // 4. Aliasing: No references are constructed; raw volatile read only.
+            // 5. Volatile Semantics: `read_volatile` fetches live SRAM state.
+            // 6. Panic Safety: Non-panicking pointer arithmetic and word read.
+            let word = unsafe { core::ptr::read_volatile(base.add(unused).cast::<u32>()) };
+            if word == SENTINEL_WORD {
+                unused += 4;
+                continue;
+            }
         }
         // JUSTIFICATION: Raw volatile read of stack canary sentinel byte.
         // SAFETY:
@@ -1249,5 +1331,42 @@ mod tests {
             hex_str,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn test_stack_hwm_cache_and_word_scan_exactness() {
+        #[repr(C, align(4))]
+        struct AlignedStack([u8; 256]);
+        let mut aligned = AlignedStack([0xA5u8; 256]);
+        aligned.0[60..64].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        aligned.0[195..256].fill(0x33);
+
+        let mut cache = StackHwmCache::new();
+        // JUSTIFICATION: Test verifies aligned u32 word scan and 1s cache TTL.
+        // SAFETY:
+        // 1. Preconditions: `aligned.0` is valid for 256 bytes.
+        // 2. Alignment: `AlignedStack` is 4-byte aligned.
+        // 3. Provenance & Lifetime: Local buffer outlives all calls.
+        // 4. Aliasing: Raw volatile reads form zero references.
+        // 5. Volatile Semantics: `read_volatile` inspects live bytes.
+        // 6. Panic Safety: Bounded scan cannot panic.
+        let first = unsafe { cache.sample(aligned.0.as_ptr(), 256, 1_000) };
+        assert_eq!(first, 61);
+
+        aligned.0[150..195].fill(0x44);
+        // JUSTIFICATION: Test verifies TTL cache avoids redundant scans within 1000 ms.
+        // SAFETY: Same valid stack buffer as above.
+        let cached = unsafe { cache.sample(aligned.0.as_ptr(), 256, 1_999) };
+        assert_eq!(cached, 61);
+
+        // JUSTIFICATION: Test verifies TTL refresh observes updated stack depth.
+        // SAFETY: Same valid stack buffer as above.
+        let refreshed = unsafe { cache.sample(aligned.0.as_ptr(), 256, 2_000) };
+        assert_eq!(refreshed, 106);
+
+        // JUSTIFICATION: Test verifies unaligned base pointer safety under Miri.
+        // SAFETY: `aligned.0[1..]` is valid for 255 bytes with alignment 1.
+        let unaligned = unsafe { measure_stack_hwm_volatile(aligned.0.as_ptr().add(1), 255) };
+        assert_eq!(unaligned, 196);
     }
 }

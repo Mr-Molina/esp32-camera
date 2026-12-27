@@ -139,5 +139,5 @@ pub use spsc_ring::{
 };
 pub use telemetry::{
     ccount, format_sha256_hex, measure_stack_hwm, measure_stack_hwm_volatile, paint_stack_sentinel,
-    reset_reason_label, FwStats, FwStatsSnapshot,
+    reset_reason_label, FwStats, FwStatsSnapshot, StackHwmCache, STACK_HWM_CACHE_MS,
 };

@@ -294,13 +294,26 @@ impl<'a> SliceWriter<'a> {
         }
         let mut tmp = [0u8; 11];
         let mut idx = 11usize;
-        loop {
-            idx -= 1;
-            tmp[idx] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 {
+        for _ in 0..5 {
+            if v < 100 {
                 break;
             }
+            let q = v / 100;
+            let rem = v - q * 100;
+            let q10 = rem / 10;
+            idx -= 2;
+            tmp[idx] = b'0' + (q10 as u8);
+            tmp[idx + 1] = b'0' + ((rem - q10 * 10) as u8);
+            v = q;
+        }
+        if v >= 10 {
+            let q10 = v / 10;
+            idx -= 2;
+            tmp[idx] = b'0' + (q10 as u8);
+            tmp[idx + 1] = b'0' + ((v - q10 * 10) as u8);
+        } else {
+            idx -= 1;
+            tmp[idx] = b'0' + (v as u8);
         }
         if negative {
             idx -= 1;
@@ -310,15 +323,22 @@ impl<'a> SliceWriter<'a> {
     }
 
     #[inline]
-    fn write_dec_u64(&mut self, mut v: u64, negative: bool) -> Result<(), HttpError> {
-        if !negative && v < 10 {
-            let dst = self.alloc_slice(1)?;
-            dst[0] = b'0' + (v as u8);
-            return Ok(());
+    fn write_dec_u64(&mut self, v: u64, negative: bool) -> Result<(), HttpError> {
+        if v <= u32::MAX as u64 {
+            return self.write_dec_u32(v as u32, negative);
+        }
+        self.write_dec_u64_large(v, negative)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_dec_u64_large(&mut self, mut v: u64, negative: bool) -> Result<(), HttpError> {
+        if self.buf.len() < 10 {
+            return Err(HttpError::BufferTooSmall);
         }
         let mut tmp = [0u8; 21];
         let mut idx = 21usize;
-        loop {
+        for _ in 0..20 {
             idx -= 1;
             tmp[idx] = b'0' + (v % 10) as u8;
             v /= 10;
@@ -9819,6 +9839,54 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 });
                 assert_eq!(err, Err(HttpError::BufferTooSmall));
             }
+        }
+    }
+
+    #[test]
+    fn slice_writer_write_u64_and_i64_boundaries() {
+        let u64_cases: &[(u64, &[u8])] = &[
+            (0, b"0"),
+            (9, b"9"),
+            (10, b"10"),
+            (99, b"99"),
+            (100, b"100"),
+            (999, b"999"),
+            (1_000, b"1000"),
+            (9_999, b"9999"),
+            (10_000, b"10000"),
+            (18_626, b"18626"),
+            (99_999, b"99999"),
+            (100_000, b"100000"),
+            (999_999_999, b"999999999"),
+            (1_000_000_000, b"1000000000"),
+            (1_000_000_001, b"1000000001"),
+            (u32::MAX as u64, b"4294967295"),
+            (u32::MAX as u64 + 1, b"4294967296"),
+            (1_000_000_000_000, b"1000000000000"),
+            (999_999_999_999_999_999, b"999999999999999999"),
+            (1_000_000_000_000_000_000, b"1000000000000000000"),
+            (u64::MAX, b"18446744073709551615"),
+        ];
+        for &(val, expected) in u64_cases {
+            let mut buf = [0u8; 32];
+            let mut w = SliceWriter::new(&mut buf);
+            w.write_u64(val).expect("u64 write must fit");
+            assert_eq!(w.as_bytes(), expected);
+        }
+
+        let i64_cases: &[(i64, &[u8])] = &[
+            (0, b"0"),
+            (-1, b"-1"),
+            (-4_294_967_295, b"-4294967295"),
+            (-4_294_967_296, b"-4294967296"),
+            (i64::MAX, b"9223372036854775807"),
+            (i64::MIN, b"-9223372036854775808"),
+        ];
+        for &(val, expected) in i64_cases {
+            let mut buf = [0u8; 32];
+            let mut w = SliceWriter::new(&mut buf);
+            w.write_i64(val).expect("i64 write must fit");
+            assert_eq!(w.as_bytes(), expected);
         }
     }
 }

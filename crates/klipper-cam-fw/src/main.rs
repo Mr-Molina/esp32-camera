@@ -153,8 +153,7 @@ use klipper_cam_fw::http::{
 };
 #[cfg(target_arch = "xtensa")]
 use klipper_cam_fw::telemetry::{
-    ccount, format_sha256_hex, measure_stack_hwm_volatile, paint_stack_sentinel,
-    reset_reason_label, FwStats,
+    ccount, format_sha256_hex, paint_stack_sentinel, reset_reason_label, FwStats, StackHwmCache,
 };
 // DEVIATION R8-8: Xtensa-only runtime imports use target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
@@ -1885,7 +1884,8 @@ struct BreadcrumbPrevSummary {
 }
 
 #[cfg(target_arch = "xtensa")]
-#[esp_hal::ram]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn record_boot_breadcrumb_rtc_init(reset_reason: u32) -> BreadcrumbPrevSummary {
     // JUSTIFICATION: Hardware RTC store register read for boot breadcrumb.
     // SAFETY: RTC_CNTL_STORE6_REG is a valid MMIO register address.
@@ -1929,7 +1929,8 @@ fn record_boot_breadcrumb_rtc_init(reset_reason: u32) -> BreadcrumbPrevSummary {
 }
 
 #[cfg(target_arch = "xtensa")]
-#[esp_hal::ram]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn record_boot_breadcrumb_post_wifi(stage: u32, ch: u8, aid: u16) {
     let val =
         (0xA5u32 << 24) | ((aid as u32 & 0xFF) << 16) | ((ch as u32 & 0xFF) << 8) | (stage & 0xFF);
@@ -3338,14 +3339,24 @@ type Port81SocketState = Port81WorkerState;
 
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn capture_live_hd_jpeg_with_diag(
     i2s_cam: &mut Esp32I2sCamera,
     triple_fb: &mut TripleFrameBuffer<'_>,
     camera: &mut CameraDriver<'static>,
     current_fs: FrameSize,
-    poll_net: &mut dyn FnMut(),
+    mut poll_ctx: Option<&mut (
+        &mut smoltcp::iface::Interface,
+        &mut FwWifiDriver,
+        &mut smoltcp::iface::SocketSet<'_>,
+    )>,
 ) -> Result<usize, (u32, usize, u8, u8, u8, u32)> {
     const GPIO_IN_REG: *const u32 = 0x3FF4_403C as *const u32;
+    let mut poll_net = || {
+        if let Some((iface, net_device, sockets)) = poll_ctx.as_deref_mut() {
+            poll_net_burst(iface, net_device, sockets);
+        }
+    };
 
     feed_rtc_wdt();
     let Some(mut dma_lease) = I2S_DMA_STORAGE.try_borrow() else {
@@ -4853,56 +4864,58 @@ fn capture_boot_dma_and_init_runtime(ov2640_hw_ok: bool, bc_prev: BreadcrumbPrev
     let mut boot_dma_ok = false;
     let mut camera = CameraDriver::new_hd_default();
 
-    let Some(active_len_after) = PSRAM_BUFFERS.with_mut(|psram_bufs| {
-        if ov2640_hw_ok {
-            let _ = HW_I2S_CAM.with_mut(|hw_i2s_cam| {
-                for attempt in 1..=3u8 {
-                    feed_rtc_wdt();
-                    match capture_live_hd_jpeg_with_diag(
-                        hw_i2s_cam,
-                        &mut psram_bufs.triple_fb,
-                        &mut camera,
-                        FrameSize::Hd,
-                        &mut || {},
-                    ) {
-                        Ok(captured_len) => {
-                            boot_dma_ok = true;
-                            println!(
-                                concat!(
-                                    "[KLIPPER-CAM-RS] [HW-3] Live OV2640 I2S0 DMA 1280x720 ",
-                                    "JPEG Capture: PASS ({} bytes, attempt {}, inv=false)"
-                                ),
-                                captured_len, attempt
-                            );
-                            break;
-                        }
-                        Err((eof_cnt, fb_len, b0, b1, b2, int_raw)) => {
-                            println!(
-                                concat!(
-                                    "[KLIPPER-CAM-RS] [HW-3] Attempt {} (inv=false): ",
-                                    "eof_cnt={} fb_len={} ",
-                                    "head=[0x{:02X},0x{:02X},0x{:02X}] int_raw=0x{:08X}"
-                                ),
-                                attempt, eof_cnt, fb_len, b0, b1, b2, int_raw
-                            );
-                            delay.delay_millis(25);
+    if PSRAM_BUFFERS
+        .with_mut(|psram_bufs| {
+            if ov2640_hw_ok {
+                let _ = HW_I2S_CAM.with_mut(|hw_i2s_cam| {
+                    for attempt in 1..=3u8 {
+                        feed_rtc_wdt();
+                        match capture_live_hd_jpeg_with_diag(
+                            hw_i2s_cam,
+                            &mut psram_bufs.triple_fb,
+                            &mut camera,
+                            FrameSize::Hd,
+                            None,
+                        ) {
+                            Ok(captured_len) => {
+                                boot_dma_ok = true;
+                                println!(
+                                    concat!(
+                                        "[KLIPPER-CAM-RS] [HW-3] Live OV2640 I2S0 DMA 1280x720 ",
+                                        "JPEG Capture: PASS ({} bytes, attempt {}, inv=false)"
+                                    ),
+                                    captured_len, attempt
+                                );
+                                break;
+                            }
+                            Err((eof_cnt, fb_len, b0, b1, b2, int_raw)) => {
+                                println!(
+                                    concat!(
+                                        "[KLIPPER-CAM-RS] [HW-3] Attempt {} (inv=false): ",
+                                        "eof_cnt={} fb_len={} ",
+                                        "head=[0x{:02X},0x{:02X},0x{:02X}] int_raw=0x{:08X}"
+                                    ),
+                                    attempt, eof_cnt, fb_len, b0, b1, b2, int_raw
+                                );
+                                delay.delay_millis(25);
+                            }
                         }
                     }
-                }
-            });
-        }
-        psram_bufs.triple_fb.active_len()
-    }) else {
+                });
+            }
+            if !boot_dma_ok {
+                println!(
+                    concat!(
+                        "[KLIPPER-CAM-RS] [HW-3] Live OV2640 I2S0 DMA Capture fallback: ",
+                        "using synthetic 1280x720 JFIF ({} bytes)"
+                    ),
+                    psram_bufs.triple_fb.active_len()
+                );
+            }
+        })
+        .is_none()
+    {
         quiesce_psram_and_software_reset();
-    };
-    if !boot_dma_ok {
-        println!(
-            concat!(
-                "[KLIPPER-CAM-RS] [HW-3] Live OV2640 I2S0 DMA Capture fallback: ",
-                "using synthetic 1280x720 JFIF ({} bytes)"
-            ),
-            active_len_after
-        );
     }
     println!("============================================================");
 
@@ -5761,6 +5774,25 @@ fn sync_wifi_fw_stats(net_device: &mut FwWifiDriver) {
 
 // DEVIATION R8-8: Xtensa-only zero-copy Port 80 snapshot sender uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn tcp_socket_close(s: &mut smoltcp::socket::tcp::Socket<'_>) {
+    s.close();
+}
+
+#[cfg(target_arch = "xtensa")]
+fn close_p80_after_enqueue(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port80WorkerState,
+    allow_close: bool,
+) {
+    if allow_close && st.tx_off >= st.tx_len {
+        tcp_socket_close(sock80);
+        st.closing = true;
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
 fn start_p80_zero_copy_snapshot(
     runtime: &mut FirmwareRuntime<'static>,
     triple_fb: &mut TripleFrameBuffer<'static>,
@@ -6098,6 +6130,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let mut last_ampdu_log_ms: u64 = 0;
     let mut core1_stack_base: *const u8 = core::ptr::null();
     let mut core1_stack_len: usize = 0;
+    let mut core1_hwm_cache = StackHwmCache::new();
 
     if !OTA_ONLY_MODE && ov2640_dma_ok {
         let mut cpu_ctrl = CpuControl::new(cpu_ctrl_peri);
@@ -6693,9 +6726,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                         triple_fb,
                         &mut runtime.server.camera,
                         runtime.server.control_state.framesize,
-                        &mut || {
-                            poll_net_burst(&mut iface, net_device, &mut sockets);
-                        },
+                        Some(&mut (&mut iface, net_device, &mut sockets)),
                     )
                     .is_ok()
                     {
@@ -6749,8 +6780,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 }
 
                 if st.closing {
+                    let close_state = sock80.state();
                     let finished_cleanly =
-                        matches!(sock80.state(), TcpState::TimeWait | TcpState::Closed);
+                        matches!(close_state, TcpState::TimeWait | TcpState::Closed);
                     if !sock80.is_active() || finished_cleanly || now_u64 >= st.close_deadline_ms {
                         let was_snapshot = st.is_snapshot;
                         if was_snapshot && post_snapshot_refresh_at_ms.is_none() {
@@ -6769,6 +6801,11 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                             triple_fb.unpin_slot(tok);
                         }
                         *st = Port80WorkerState::default();
+                    } else if matches!(
+                        close_state,
+                        TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
+                    ) {
+                        did_tx_enqueue = true;
                     }
                 } else if st.tx_len > 0 {
                     let cur_q = sock80.send_queue();
@@ -6849,7 +6886,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                             st.snap_hdr_len = 0;
                             post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(2));
                         }
-                        sock80.close();
+                        tcp_socket_close(sock80);
                         st.closing = true;
                         st.close_deadline_ms = now_u64.saturating_add(2_000);
                     }
@@ -7043,7 +7080,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                             {
                                                 ota_reply_len = Some((r.len(), 200));
                                             } else {
-                                                sock80.close();
+                                                tcp_socket_close(sock80);
                                                 st.closing = true;
                                                 st.close_deadline_ms =
                                                     now_u64.saturating_add(2_000);
@@ -7492,9 +7529,10 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                             // 5. Volatile Semantics: `read_volatile` reads SRAM.
                                             // 6. Panic Safety: Bounded scan cannot panic or unwind.
                                             unsafe {
-                                                measure_stack_hwm_volatile(
+                                                core1_hwm_cache.sample(
                                                     core1_stack_base,
                                                     core1_stack_len,
+                                                    now_u64,
                                                 )
                                             }
                                         } else {
@@ -7669,10 +7707,17 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                                 st.tx_len,
                                             );
                                             st.last_send_queue = sock80.send_queue();
+                                            did_tx_enqueue = true;
+                                            close_p80_after_enqueue(
+                                                sock80,
+                                                st,
+                                                !runtime.server.has_pending_control_update()
+                                                    && !runtime.server.is_reboot_scheduled(),
+                                            );
                                         }
                                         Err(_) => {
                                             st.req_len = 0;
-                                            sock80.close();
+                                            tcp_socket_close(sock80);
                                             st.closing = true;
                                             st.close_deadline_ms = now_u64.saturating_add(2_000);
                                         }
@@ -7944,9 +7989,7 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                                     triple_fb,
                                     &mut runtime.server.camera,
                                     runtime.server.control_state.framesize,
-                                    &mut || {
-                                        poll_net_burst(&mut iface, net_device, &mut sockets);
-                                    },
+                                    Some(&mut (&mut iface, net_device, &mut sockets)),
                                 );
                             }
                         }

@@ -396,3 +396,24 @@ fn ota_only_status_reports_camera_state_and_accepts_ota_update() {
     assert_eq!(ota_view.status_code, 200);
     assert!(server.is_reboot_scheduled());
 }
+
+#[test]
+fn esp32_linkall_guards_ccmp_and_libphy_cache_phase() {
+    let script = build_script::render_esp32_linkall_x(true);
+    for sym in [
+        "bb_init",
+        "register_chipv7_phy",
+        "ram_rfcal_pwrctrl",
+        "esp_hal_start_app_core",
+    ] {
+        assert!(
+            script.contains(&format!("ABSOLUTE({sym}) & 31")),
+            "provisioning-ap script must guard {sym} mod 32 against SPI0 cache shifts"
+        );
+    }
+    let default_script = build_script::render_esp32_linkall_x(false);
+    assert!(
+        default_script.contains("*(.literal.* .text .text.*)"),
+        "default script must keep combined .literal.* and .text.* for L32R reach"
+    );
+}
