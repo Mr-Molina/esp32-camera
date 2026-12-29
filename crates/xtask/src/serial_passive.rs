@@ -362,6 +362,273 @@ pub fn ensure_passive(_opts: &SerialPassiveOptions) -> Result<(), String> {
     Err("Serial passivity control is only supported on Linux".to_string())
 }
 
+#[cfg(target_os = "linux")]
+const MAX_RAW_SERIAL_WRITE_ITERS: usize = 64;
+
+/// Raw 115200 8N1 serial handle for ESP32 ROM bootloader recovery.
+///
+/// Clears DTR/RTS and closes the descriptor automatically on drop.
+#[cfg(target_os = "linux")]
+pub struct RawSerial115200 {
+    fd: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl RawSerial115200 {
+    /// Opens `port` in non-blocking raw 115200 8N1 mode with HUPCL disabled.
+    ///
+    /// # Errors
+    /// Returns an error if the path is missing or `open`/`tcsetattr` fails.
+    pub fn open(port: &str) -> Result<Self, String> {
+        if port.is_empty() || !Path::new(port).exists() {
+            return Err(format!("Serial port {port} does not exist"));
+        }
+        let c_port =
+            std::ffi::CString::new(port).map_err(|e| format!("Invalid port string: {e}"))?;
+        // JUSTIFICATION: Open character device non-blocking without acquiring a
+        // controlling terminal so ROM sync cannot hang indefinitely.
+        // SAFETY: `c_port` is a valid NUL-terminated CString; `fd >= 0` is
+        // checked before wrapping in RAII `Self`.
+        let fd = unsafe {
+            libc::open(
+                c_port.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "Failed to open {port}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let serial = Self { fd };
+        serial.configure_raw_115200(port)?;
+        Ok(serial)
+    }
+
+    fn configure_raw_115200(&self, port: &str) -> Result<(), String> {
+        // JUSTIFICATION: Configure raw 115200 8N1 termios flags with HUPCL
+        // cleared for deterministic ESP32 ROM SLIP framing.
+        // SAFETY: `self.fd` is a valid open descriptor owned by `self`; `term`
+        // is initialized via `zeroed` before `tcgetattr`/`tcsetattr`.
+        let rc = unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(self.fd, &mut term) != 0 {
+                -1
+            } else {
+                term.c_iflag = 0;
+                term.c_oflag = 0;
+                #[allow(clippy::unnecessary_cast)]
+                let cflag = (libc::CS8 | libc::CREAD | libc::CLOCAL) as libc::tcflag_t;
+                term.c_cflag = cflag;
+                term.c_lflag = 0;
+                let _ = libc::cfsetispeed(&mut term, libc::B115200);
+                let _ = libc::cfsetospeed(&mut term, libc::B115200);
+                libc::tcsetattr(self.fd, libc::TCSANOW, &term)
+            }
+        };
+        if rc != 0 {
+            return Err(format!(
+                "Failed to configure 115200 8N1 on {port}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sets the DTR and RTS modem control lines via `TIOCMSET`.
+    ///
+    /// # Errors
+    /// Returns an error if the `ioctl` fails.
+    pub fn set_dtr_rts(&mut self, dtr: bool, rts: bool) -> Result<(), String> {
+        let mut bits: libc::c_int = 0;
+        if dtr {
+            bits |= libc::TIOCM_DTR;
+        }
+        if rts {
+            bits |= libc::TIOCM_RTS;
+        }
+        // JUSTIFICATION: Explicit modem line control drives the CH340
+        // auto-reset circuit into ESP32 ROM download mode and back to passive.
+        // SAFETY: `self.fd` is valid and `&bits` points to a live `c_int`.
+        let rc = unsafe { libc::ioctl(self.fd, libc::TIOCMSET, &bits) };
+        if rc != 0 {
+            return Err(format!(
+                "TIOCMSET failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Discards unread bytes in the kernel serial receive queue.
+    ///
+    /// # Errors
+    /// Returns an error if `tcflush` fails.
+    pub fn flush_rx(&mut self) -> Result<(), String> {
+        // JUSTIFICATION: Flush stale boot log bytes before sending ROM SYNC.
+        // SAFETY: `self.fd` is a valid open serial descriptor.
+        let rc = unsafe { libc::tcflush(self.fd, libc::TCIFLUSH) };
+        if rc != 0 {
+            return Err(format!(
+                "tcflush failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes all bytes in `data` with bounded poll retries.
+    ///
+    /// # Errors
+    /// Returns an error on OS write failure or if the port remains blocked.
+    pub fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut offset = 0usize;
+        for _ in 0..MAX_RAW_SERIAL_WRITE_ITERS {
+            if offset >= data.len() {
+                return Ok(());
+            }
+            let remaining = &data[offset..];
+            // JUSTIFICATION: Non-blocking write of SLIP-encoded ROM command.
+            // SAFETY: `self.fd` is valid; `remaining` slice pointer and length
+            // stay valid for the duration of `libc::write`.
+            let written = unsafe {
+                libc::write(
+                    self.fd,
+                    remaining.as_ptr().cast::<libc::c_void>(),
+                    remaining.len(),
+                )
+            };
+            if written > 0 {
+                let step = usize::try_from(written).unwrap_or(0);
+                offset = offset.saturating_add(step);
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            let code = err.raw_os_error().unwrap_or(0);
+            if code == libc::EINTR || code == libc::EAGAIN || code == libc::EWOULDBLOCK {
+                let mut pfd = libc::pollfd {
+                    fd: self.fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // JUSTIFICATION: Wait briefly for UART TX buffer space.
+                // SAFETY: `&mut pfd` points to one valid `pollfd` entry.
+                let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
+                continue;
+            }
+            return Err(format!("Serial write failed: {err}"));
+        }
+        Err("Timed out writing serial ROM command".to_string())
+    }
+
+    /// Reads up to `buf.len()` bytes, waiting at most `timeout`.
+    ///
+    /// Returns `Ok(0)` when no bytes arrive before `timeout`.
+    ///
+    /// # Errors
+    /// Returns an error on fatal `poll` or `read` OS errors.
+    pub fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, String> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let timeout_ms = i32::try_from(timeout.as_millis())
+            .unwrap_or(i32::MAX)
+            .max(1);
+        let mut pfd = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // JUSTIFICATION: Bound serial RX wait via `poll` on non-blocking fd.
+        // SAFETY: `&mut pfd` points to one valid `pollfd` entry.
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready == 0 {
+            return Ok(0);
+        }
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                return Ok(0);
+            }
+            return Err(format!("Serial poll failed: {err}"));
+        }
+        // JUSTIFICATION: Read ready bytes from non-blocking serial descriptor.
+        // SAFETY: `self.fd` is valid; `buf` is a live mutable byte slice.
+        let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            let code = err.raw_os_error().unwrap_or(0);
+            if code == libc::EINTR || code == libc::EAGAIN || code == libc::EWOULDBLOCK {
+                return Ok(0);
+            }
+            return Err(format!("Serial read failed: {err}"));
+        }
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RawSerial115200 {
+    fn drop(&mut self) {
+        let passive_bits: libc::c_int = 0;
+        // JUSTIFICATION: Always deassert DTR/RTS and release fd on exit so the
+        // serial port stays electrically passive.
+        // SAFETY: `self.fd` is owned exclusively by `self` and closed once.
+        unsafe {
+            let _ = libc::ioctl(self.fd, libc::TIOCMSET, &passive_bits);
+            let _ = libc::close(self.fd);
+        }
+    }
+}
+
+/// Fallback raw serial handle for non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+pub struct RawSerial115200;
+
+#[cfg(not(target_os = "linux"))]
+impl RawSerial115200 {
+    /// Returns an unsupported-platform error on non-Linux hosts.
+    ///
+    /// # Errors
+    /// Always returns an error outside Linux.
+    pub fn open(_port: &str) -> Result<Self, String> {
+        Err("Raw ROM serial recovery is only supported on Linux".to_string())
+    }
+
+    /// Returns an unsupported-platform error on non-Linux hosts.
+    ///
+    /// # Errors
+    /// Always returns an error outside Linux.
+    pub fn set_dtr_rts(&mut self, _dtr: bool, _rts: bool) -> Result<(), String> {
+        Err("Raw ROM serial recovery is only supported on Linux".to_string())
+    }
+
+    /// Returns an unsupported-platform error on non-Linux hosts.
+    ///
+    /// # Errors
+    /// Always returns an error outside Linux.
+    pub fn flush_rx(&mut self) -> Result<(), String> {
+        Err("Raw ROM serial recovery is only supported on Linux".to_string())
+    }
+
+    /// Returns an unsupported-platform error on non-Linux hosts.
+    ///
+    /// # Errors
+    /// Always returns an error outside Linux.
+    pub fn write_all(&mut self, _data: &[u8]) -> Result<(), String> {
+        Err("Raw ROM serial recovery is only supported on Linux".to_string())
+    }
+
+    /// Returns an unsupported-platform error on non-Linux hosts.
+    ///
+    /// # Errors
+    /// Always returns an error outside Linux.
+    pub fn read_timeout(&mut self, _buf: &mut [u8], _timeout: Duration) -> Result<usize, String> {
+        Err("Raw ROM serial recovery is only supported on Linux".to_string())
+    }
+}
+
 fn print_help() {
     println!("Usage: xtask ensure-serial-passive [OPTIONS]");
     println!();

@@ -6,9 +6,13 @@
 #[cfg(not(target_arch = "xtensa"))]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(err) = xtask::run(&args) {
-        eprintln!("[FAIL] {err}");
-        std::process::exit(1);
+    match xtask::run_with_exit_code(&args) {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(err) => {
+            eprintln!("[FAIL] {err}");
+            std::process::exit(1);
+        }
     }
 }
 
