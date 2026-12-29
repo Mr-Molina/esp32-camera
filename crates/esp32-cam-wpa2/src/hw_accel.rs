@@ -5,6 +5,16 @@
 //! gates in `DPORT` and drives the memory-mapped AES-128 and SHA-1/SHA-256
 //! engines. On host targets (or when no accelerator hook is registered), callers
 //! automatically fall back to the pure-Rust implementations.
+//!
+//! # Classic ESP32 Data-Plane Note (Errata 3.10)
+//!
+//! The Classic ESP32 `0x3FF0_1000` AES accelerator has no DMA and processes one
+//! 16-byte block per `DPORT` MMIO round-trip. Simultaneous `DPORT` reads on
+//! Core 0 and `APB` reads on Core 1 (for example, I2S0 camera capture) are
+//! subject to ESP32 Errata 3.10 unless synchronized. For Core 0 Wi-Fi 802.11i
+//! CCMP data-plane frames, use the Wi-Fi LMAC inline hardware CCMP engine with
+//! the constant-time pure-Rust Fixsliced [`crate::crypto::aes::Aes128Key2x`]
+//! software fallback instead of per-block `DPORT` AES calls.
 
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
@@ -159,31 +169,31 @@ static AES_LOCK: HwSpinMutex<()> = HwSpinMutex::new(());
 #[cfg(target_arch = "xtensa")]
 static SHA_LOCK: HwSpinMutex<()> = HwSpinMutex::new(());
 
-/// ESP32 `DPORT` peripheral base address.
+/// ESP32 `DPORT` peripheral base address (`esp32` PAC / `soc/dport_reg.h`).
 pub const DPORT_BASE: usize = 0x3FF0_0000;
-/// `DPORT_PERI_CLK_EN_REG` address (AES = bit 0, SHA = bit 1).
-pub const DPORT_PERI_CLK_EN_REG: usize = DPORT_BASE + 0x0018;
-/// `DPORT_PERI_RST_EN_REG` address (AES = bit 0, SHA = bit 1).
-pub const DPORT_PERI_RST_EN_REG: usize = DPORT_BASE + 0x001C;
+/// `DPORT_PERI_CLK_EN_REG` (`0x3FF0_001C`; AES = bit 0, SHA = bit 1).
+pub const DPORT_PERI_CLK_EN_REG: usize = DPORT_BASE + 0x001C;
+/// `DPORT_PERI_RST_EN_REG` (`0x3FF0_0020`; AES = bit 0, SHA = bit 1).
+pub const DPORT_PERI_RST_EN_REG: usize = DPORT_BASE + 0x0020;
 /// `DPORT_PERI_EN_AES` clock/reset bit.
 pub const DPORT_PERI_EN_AES: u32 = 1 << 0;
 /// `DPORT_PERI_EN_SHA` clock/reset bit.
 pub const DPORT_PERI_EN_SHA: u32 = 1 << 1;
 
-/// ESP32 hardware AES engine base address (`0x3FF0_1000`).
+/// ESP32 hardware AES engine base address (`0x3FF0_1000`, `esp32` PAC / `soc/aes_reg.h`).
 pub const AES_BASE: usize = 0x3FF0_1000;
-/// `AES_MODE_REG` (`0` = AES-128 encrypt).
-pub const AES_MODE_REG: usize = AES_BASE;
-/// `AES_ENDIAN_REG`.
-pub const AES_ENDIAN_REG: usize = AES_BASE + 0x0004;
-/// `AES_START_REG` (write `1` to start).
-pub const AES_START_REG: usize = AES_BASE + 0x0008;
-/// `AES_IDLE_REG` (`1` when idle).
-pub const AES_IDLE_REG: usize = AES_BASE + 0x000C;
-/// `AES_KEY_0_REG` (4 words for AES-128).
+/// `AES_START_REG` (`0x3FF0_1000`; write `1` to start).
+pub const AES_START_REG: usize = AES_BASE;
+/// `AES_IDLE_REG` (`0x3FF0_1004`; `1` when idle).
+pub const AES_IDLE_REG: usize = AES_BASE + 0x0004;
+/// `AES_MODE_REG` (`0x3FF0_1008`; `0` = AES-128 encrypt, `4` = AES-128 decrypt).
+pub const AES_MODE_REG: usize = AES_BASE + 0x0008;
+/// `AES_KEY_0_REG` (`0x3FF0_1010..0x3FF0_102C`; 8 words, 4 words for AES-128).
 pub const AES_KEY_0_REG: usize = AES_BASE + 0x0010;
-/// `AES_TEXT_0_REG` (4 words input/output block).
-pub const AES_TEXT_0_REG: usize = AES_BASE + 0x0020;
+/// `AES_TEXT_0_REG` (`0x3FF0_1030..0x3FF0_103C`; 4 words input/output block).
+pub const AES_TEXT_0_REG: usize = AES_BASE + 0x0030;
+/// `AES_ENDIAN_REG` (`0x3FF0_1040`; reset value `0` = LE word/byte order).
+pub const AES_ENDIAN_REG: usize = AES_BASE + 0x0040;
 
 /// ESP32 hardware SHA engine base address (`0x3FF0_3000`).
 pub const SHA_BASE: usize = 0x3FF0_3000;
@@ -250,9 +260,11 @@ impl Esp32DportAccel {
         let Some(_dport_guard) = DPORT_LOCK.try_lock_bounded(HW_LOCK_SPIN_LIMIT) else {
             return false;
         };
-        // SAFETY: `DPORT_PERI_CLK_EN_REG` and `DPORT_PERI_RST_EN_REG` are
-        // fixed hardware MMIO registers on ESP32 (`0x3FF0_0018`, `0x3FF0_001C`),
-        // serialized by `DPORT_LOCK`.
+        // JUSTIFICATION: Hardware DPORT peripheral clock/reset gating requires
+        // direct volatile MMIO reads and writes on Classic ESP32.
+        // SAFETY: `DPORT_PERI_CLK_EN_REG` (`0x3FF0_001C`) and
+        // `DPORT_PERI_RST_EN_REG` (`0x3FF0_0020`) are PAC-verified ESP32 MMIO
+        // registers serialized by `DPORT_LOCK`.
         unsafe {
             let clk = core::ptr::read_volatile(DPORT_PERI_CLK_EN_REG as *const u32);
             core::ptr::write_volatile(DPORT_PERI_CLK_EN_REG as *mut u32, clk | mask);
@@ -267,7 +279,10 @@ impl Esp32DportAccel {
     fn wait_aes_idle() -> bool {
         let mut iter = 0u32;
         while iter < HW_BUSY_TIMEOUT {
-            // SAFETY: `AES_IDLE_REG` is a fixed read-only ESP32 MMIO status register.
+            // JUSTIFICATION: Polling hardware AES completion requires volatile
+            // MMIO access to `AES_IDLE_REG`.
+            // SAFETY: `AES_IDLE_REG` (`0x3FF0_1004`) is a PAC-verified read-only
+            // ESP32 MMIO status register accessed under `AES_LOCK`.
             if unsafe { core::ptr::read_volatile(AES_IDLE_REG as *const u32) } != 0 {
                 return true;
             }
@@ -280,11 +295,16 @@ impl Esp32DportAccel {
     #[cfg(target_arch = "xtensa")]
     #[inline]
     fn clear_aes_regs() {
-        // SAFETY: `AES_KEY_0_REG` and `AES_TEXT_0_REG` are fixed 4-word ESP32
+        // JUSTIFICATION: Scrubbing key and text registers prevents secret key
+        // material from persisting inside the ESP32 AES peripheral.
+        // SAFETY: `AES_KEY_0_REG` (`0x3FF0_1010..0x3FF0_102C`, 8 words) and
+        // `AES_TEXT_0_REG` (`0x3FF0_1030..0x3FF0_103C`, 4 words) are PAC-verified
         // MMIO registers cleared while holding `AES_LOCK`.
         unsafe {
-            for i in 0..4 {
+            for i in 0..8 {
                 core::ptr::write_volatile((AES_KEY_0_REG + i * 4) as *mut u32, 0);
+            }
+            for i in 0..4 {
                 core::ptr::write_volatile((AES_TEXT_0_REG + i * 4) as *mut u32, 0);
             }
         }
@@ -333,8 +353,11 @@ impl HwCryptoAccel for Esp32DportAccel {
         if !Self::enable_dport_peri(DPORT_PERI_EN_AES) {
             return false;
         }
-        // SAFETY: `AES_BASE` (`0x3FF0_1000`) is the ESP32 hardware AES MMIO
-        // block, serialized by `AES_LOCK`; `key`, `block`, and `out` are valid 16-byte slices.
+        // JUSTIFICATION: Driving the Classic ESP32 AES-128 block engine requires
+        // volatile MMIO writes/reads across `AES_BASE..=AES_ENDIAN_REG`.
+        // SAFETY: `AES_BASE` (`0x3FF0_1000..=0x3FF0_1040`) is the PAC-verified
+        // ESP32 hardware AES MMIO block serialized by `AES_LOCK`; `key`, `block`,
+        // and `out` are valid 16-byte arrays.
         unsafe {
             core::ptr::write_volatile(AES_MODE_REG as *mut u32, 0);
             core::ptr::write_volatile(AES_ENDIAN_REG as *mut u32, 0);
@@ -677,8 +700,29 @@ mod tests {
     #[test]
     fn test_dport_register_constants_and_host_fallback() {
         assert_eq!(DPORT_BASE, 0x3FF0_0000);
+        assert_eq!(DPORT_PERI_CLK_EN_REG, 0x3FF0_001C);
+        assert_eq!(DPORT_PERI_RST_EN_REG, 0x3FF0_0020);
+        assert_eq!(DPORT_PERI_EN_AES, 1 << 0);
+        assert_eq!(DPORT_PERI_EN_SHA, 1 << 1);
+
         assert_eq!(AES_BASE, 0x3FF0_1000);
+        assert_eq!(AES_START_REG, 0x3FF0_1000);
+        assert_eq!(AES_IDLE_REG, 0x3FF0_1004);
+        assert_eq!(AES_MODE_REG, 0x3FF0_1008);
+        assert_eq!(AES_KEY_0_REG, 0x3FF0_1010);
+        assert_eq!(AES_TEXT_0_REG, 0x3FF0_1030);
+        assert_eq!(AES_ENDIAN_REG, 0x3FF0_1040);
+
         assert_eq!(SHA_BASE, 0x3FF0_3000);
+        assert_eq!(SHA_TEXT_BASE, 0x3FF0_3000);
+        assert_eq!(SHA1_START_REG, 0x3FF0_3080);
+        assert_eq!(SHA1_CONTINUE_REG, 0x3FF0_3084);
+        assert_eq!(SHA1_LOAD_REG, 0x3FF0_3088);
+        assert_eq!(SHA1_BUSY_REG, 0x3FF0_308C);
+        assert_eq!(SHA256_START_REG, 0x3FF0_3090);
+        assert_eq!(SHA256_CONTINUE_REG, 0x3FF0_3094);
+        assert_eq!(SHA256_LOAD_REG, 0x3FF0_3098);
+        assert_eq!(SHA256_BUSY_REG, 0x3FF0_309C);
 
         let accel = Esp32DportAccel::new();
         let key = [0x2Bu8; 16];

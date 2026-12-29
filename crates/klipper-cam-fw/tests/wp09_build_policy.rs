@@ -399,21 +399,86 @@ fn ota_only_status_reports_camera_state_and_accepts_ota_update() {
 
 #[test]
 fn esp32_linkall_guards_ccmp_and_libphy_cache_phase() {
-    let script = build_script::render_esp32_linkall_x(true);
-    for sym in [
-        "bb_init",
-        "register_chipv7_phy",
-        "ram_rfcal_pwrctrl",
-        "esp_hal_start_app_core",
-    ] {
+    for allow_provisioning_ap in [false, true] {
+        let script = build_script::render_esp32_linkall_x(allow_provisioning_ap);
+        for sym in [
+            "bb_init",
+            "register_chipv7_phy",
+            "ram_rfcal_pwrctrl",
+            "esp_hal_start_app_core",
+        ] {
+            assert!(
+                script.contains(&format!("ABSOLUTE({sym}) & 31")),
+                "linker script must guard {sym} mod 32 against SPI0 cache shifts"
+            );
+        }
         assert!(
-            script.contains(&format!("ABSOLUTE({sym}) & 31")),
-            "provisioning-ap script must guard {sym} mod 32 against SPI0 cache shifts"
+            !script.contains(". = . + 52;"),
+            "fragile Wave 11 magic offset `. = . + 52;` must be eliminated"
+        );
+        assert!(
+            !script.contains(". = 0x0ff8;"),
+            "fragile hardcoded `. = 0x0ff8;` DRAM offset must be eliminated"
+        );
+        let excl_lit = concat!(
+            "EXCLUDE_FILE(\n        *libphy.a *libesp_wifi_sys_esp32*.rlib ",
+            "*phy.o *phy_chip_v7*.o *phy_fpga_v7*.o\n      ) .literal.*"
+        );
+        let excl_txt = concat!(
+            "EXCLUDE_FILE(\n        *libphy.a *libesp_wifi_sys_esp32*.rlib ",
+            "*phy.o *phy_chip_v7*.o *phy_fpga_v7*.o\n      ) .text.*"
+        );
+        assert!(
+            script.contains(excl_lit) && script.contains(excl_txt),
+            "general text zone must exclude libphy from .literal.* and .text.*"
+        );
+        let hot_pos = script
+            .find("*(.hot.text.literal .hot.text .hot.text.literal.* .hot.text.*)")
+            .expect("missing .hot.text zone");
+        let cold_pos = script
+            .find("*(.cold.text.literal .cold.text .cold.text.literal.* .cold.text.*)")
+            .expect("missing .cold.text zone");
+        let pre_pos = script
+            .find("_app_pre_start = ABSOLUTE(.);")
+            .expect("missing app prefix zone");
+        let mac_hot_pos = script
+            .find("*(.text.*StaMacCore21handle_tx_done_action*)")
+            .expect("missing StaMacCore hot anchor zone");
+        assert!(
+            script.contains("*(.text.*StaMacCore9poll_tick*)")
+                && script.contains(". = MAX(., 0x40155930 - 0x400D0020);")
+                && script.contains(". = MAX(., 0x4015da28 - 0x400D0020);")
+                && script.contains("_sta_tx_done_start == 0x40155930")
+                && script.contains("_sta_poll_tick_start == 0x4015da28"),
+            "StaMacCore hot anchor zone must pin exact Wave 11 floor addresses"
+        );
+        let app_pos = script
+            .find("_app_text_start = ABSOLUTE(.);")
+            .expect("missing general app text zone");
+        let phy_pos = script
+            .find("_phy_text_start = ABSOLUTE(.);")
+            .expect("missing contiguous tail libphy zone");
+        let reg_phy = concat!(
+            "*libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(\n",
+            "      .literal.register_chipv7_phy .text.register_chipv7_phy\n    )"
+        );
+        let phy_v7 = "*libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(.literal.* .text .text.*)";
+        let phy_cal = "*libesp_wifi_sys_esp32*.rlib:phy_chip_v7_cal.o(.literal.* .text .text.*)";
+        let phy_rest = "*libesp_wifi_sys_esp32*.rlib:(.literal.* .text .text.*)";
+        assert!(
+            script.contains(reg_phy)
+                && script.contains(phy_v7)
+                && script.contains(phy_cal)
+                && script.contains(phy_rest),
+            "libphy tail zone must keep libphy archive members intact"
+        );
+        assert!(
+            hot_pos < cold_pos
+                && cold_pos < pre_pos
+                && pre_pos < mac_hot_pos
+                && mac_hot_pos < app_pos
+                && app_pos < phy_pos,
+            "Flash zones must stay ordered: hot < cold < app_pre < wifi_mac_hot < app < libphy"
         );
     }
-    let default_script = build_script::render_esp32_linkall_x(false);
-    assert!(
-        default_script.contains("*(.literal.* .text .text.*)"),
-        "default script must keep combined .literal.* and .text.* for L32R reach"
-    );
 }

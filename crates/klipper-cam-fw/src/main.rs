@@ -126,8 +126,6 @@ use esp32_cam_wifi_mac::DriverError;
 #[cfg(target_arch = "xtensa")]
 use klipper_cam_fw::ap_select::smooth_rssi_ewma_x16;
 #[cfg(target_arch = "xtensa")]
-use klipper_cam_fw::spsc_drain::{drain_pass_budget, SpscFrameAssembler};
-#[cfg(target_arch = "xtensa")]
 type FwWifiDriver = esp32_cam_wifi_mac::Esp32StaWifiDriver<
     esp32_cam_wifi_mac::hal::Esp32Chip,
     esp32_cam_wifi_mac::lmac_mmio::HardwareWifiMmioBus<esp32_cam_wifi_mac::hal::Esp32Chip>,
@@ -146,10 +144,12 @@ use esp32_cam_wifi_mac::WifiDmaBuffers;
 #[cfg(target_arch = "xtensa")]
 use esp_hal::system::{Cpu, CpuControl, Stack};
 #[cfg(target_arch = "xtensa")]
-use klipper_cam_fw::frame_buffer::PinnedFrameSlot;
-#[cfg(target_arch = "xtensa")]
 use klipper_cam_fw::http::{
-    handle_setup_http_request, write_setup_scan_json, SetupHttpOutcome, WifiScanEntry,
+    compact_request_buffer, handle_setup_http_request, parse_framed_http_request,
+    select_preemption_victim, write_setup_scan_json, write_snapshot_headers_with_connection,
+    FramedRequestState, KeepAliveConnState, KeepAliveContext as HttpKeepAliveContext,
+    Port80KeepAlivePolicy as HttpKeepAlivePolicy, PostTxAction, ResponseConnection,
+    SetupHttpOutcome, WifiScanEntry,
 };
 #[cfg(target_arch = "xtensa")]
 use klipper_cam_fw::telemetry::{
@@ -158,11 +158,39 @@ use klipper_cam_fw::telemetry::{
 // DEVIATION R8-8: Xtensa-only runtime imports use target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 use klipper_cam_fw::{
-    write_http_error, Core1JpegSpsc, IpMode, ProvStore, ProvisionedConfig, TripleFrameBuffer,
-    UartProvAction, UartProvSession, JPEG_SPSC_CHUNK_BYTES, OTA_0_OFFSET, OTA_0_SIZE, OTA_1_OFFSET,
-    OTA_1_SIZE, SPSC_FLAG_ABORT, SPSC_FLAG_EOF, SPSC_FLAG_SOF,
+    write_http_error, AcquirePolicy, CoherentFenceCacheSync, FrameCacheSync, FramePoolError,
+    IpMode, ParkMode, ProvStore, ProvisionedConfig, UartProvAction, UartProvSession,
+    ZeroCopyFramePool, OTA_0_OFFSET, OTA_0_SIZE, OTA_1_OFFSET, OTA_1_SIZE,
 };
 // DEVIATION R8-8: Shared Xtensa/test imports avoid host non-test dead_code warnings while both host and Xtensa targets run Clippy -D warnings. Approved by user on 2026-12-14.
+#[cfg(target_arch = "xtensa")]
+use klipper_cam_fw::server::{
+    can_coalesce_next_p81_frame, classify_net_burst_step, evaluate_dhcp_wait, evaluate_p80_closing,
+    evaluate_p80_keep_alive_idle, evaluate_p81_owner_health, evaluate_wifi_disconnect,
+    is_arp_announce_due, is_periodic_log_due, is_pwctrl_due, is_tx_backpressured,
+    plan_hdr_payload_step, plan_tcp_window_chunk, poll_fresh_snapshot_wait,
+    select_p80_snapshot_pacing, should_close_p80_after_enqueue, should_execute_scheduled_reboot,
+    should_flush_tx_burst, should_reap_p81_idle, should_send_next_stream_frame,
+    should_yield_sporadic_p80_to_p81, DhcpWaitAction, DhcpWaitCheck, FrameSource, KeepAliveContext,
+    NetBurstSample, NetBurstStep, Port80CloseStep, Port80IdleDisposition, Port80WorkerState,
+    Port81OwnerHealth, Port81OwnerSnapshot, Port81StreamProgress, Port81WorkerState,
+    WifiDisconnectAction, WifiDisconnectCheck, ZeroCopyPoolPin, ZeroCopyPoolSource,
+    ZeroCopySegment, ARP_FAST_INTERVAL_MS, ARP_STEADY_INTERVAL_MS, DHCP_WAIT_DIAG_INTERVAL_MS,
+    DHCP_WAIT_WATCHDOG_MS, MAC_HW_STATS_INTERVAL_MS, OTA_REBOOT_FORCE_TIMEOUT_MS,
+    P80_TX_IDLE_TIMEOUT_MS, P81_IDLE_REAP_TIMEOUT_MS, P81_PIPELINE_LOW_WATER_BYTES,
+    PERIODIC_LOG_INTERVAL_MS, POLL_NET_BURST_MAX_ITERS, PORT80_SOCKET_COUNT, PORT81_SOCKET_COUNT,
+    PWCTRL_MAX_INTERVAL_MS, PWCTRL_MIN_INTERVAL_MS, ROAM_HOME_GAP_MS, ROAM_MAX_CHANNEL,
+    ROAM_SINGLE_CH_DWELL_MS, SYNTHETIC_STREAM_INTERVAL_MS, TCP_ENQUEUE_CHUNK_BYTES,
+    TCP_MAX_INFLIGHT_BYTES, WIFI_DISCONNECT_WATCHDOG_MS, WIFI_RECONNECT_INTERVAL_MS,
+    ZERO_COPY_ENQUEUE_MAX_STEPS,
+};
+#[cfg(any(target_arch = "xtensa", test))]
+use klipper_cam_fw::server::{
+    ota_headers_exceed_headroom, p80_ota_rx_expired, p80_tx_deadline_exceeded, P80IdleReapState,
+    SingleCoreCaptureSchedule,
+};
+#[cfg(any(target_arch = "xtensa", test))]
+use klipper_cam_fw::PSRAM_JPEG_POOL_SLOTS;
 #[cfg(any(target_arch = "xtensa", test))]
 use klipper_cam_fw::{
     CameraRole, ControlSyncState, FreshSnapshotWait, AP_IP, PSRAM_JPEG_SLOT_BYTES,
@@ -681,105 +709,6 @@ impl Core1PauseState {
 
         self.faulted.store(true, Ordering::Release);
         false
-    }
-}
-
-/// Port 80 wall-clock timeout constants (`M-082` / `C3-016`).
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-const P80_TX_IDLE_TIMEOUT_MS: u64 = 4_000;
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-const P80_TX_MAX_WALL_MS: u64 = 15_000;
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-const P80_OTA_RX_IDLE_TIMEOUT_MS: u64 = 30_000;
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-const P80_OTA_RX_MAX_WALL_MS: u64 = 120_000;
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-const OTA_REBOOT_FORCE_TIMEOUT_MS: u64 = 5_000;
-
-/// Returns `true` if a Port 80 TX response has exceeded either its sliding
-/// idle deadline or the hard total wall-clock cap (`M-082` / `C3-016`).
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-#[inline]
-const fn p80_tx_deadline_exceeded(now_ms: u64, tx_started_ms: u64, close_deadline_ms: u64) -> bool {
-    let idle_expired = close_deadline_ms > 0 && now_ms >= close_deadline_ms;
-    let wall_expired =
-        tx_started_ms > 0 && now_ms.saturating_sub(tx_started_ms) >= P80_TX_MAX_WALL_MS;
-    idle_expired || wall_expired
-}
-
-/// Returns `true` if an OTA upload RX stream has exceeded either its sliding
-/// idle timeout or the hard total wall-clock cap (`M-082` / `C3-016`).
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-#[inline]
-const fn p80_ota_rx_expired(now_ms: u64, last_rx_ms: u64, ota_started_ms: u64) -> bool {
-    let idle_expired =
-        last_rx_ms > 0 && now_ms.saturating_sub(last_rx_ms) > P80_OTA_RX_IDLE_TIMEOUT_MS;
-    let wall_expired =
-        ota_started_ms > 0 && now_ms.saturating_sub(ota_started_ms) >= P80_OTA_RX_MAX_WALL_MS;
-    idle_expired || wall_expired
-}
-
-/// Returns `true` when parsed `POST /update` HTTP headers leave less than
-/// [`klipper_cam_fw::ESP_IMAGE_HEADER_LEN`] (`24`) bytes in `hdr_buf_cap`
-/// (`LOGIC-004-R1`), avoiding a livelock spin when headers are `4073..=4096` B.
-#[cfg(any(target_arch = "xtensa", test))]
-#[inline]
-const fn ota_headers_exceed_headroom(hdr_bytes: usize, hdr_buf_cap: usize) -> bool {
-    hdr_bytes.saturating_add(klipper_cam_fw::ESP_IMAGE_HEADER_LEN) > hdr_buf_cap
-}
-
-// DEVIATION R8-8: Shared Xtensa/test Port 80 idle-reaper eligibility input avoids host non-test dead_code warnings while both targets run Clippy -D warnings. Approved by user on 2026-12-14.
-#[cfg(any(target_arch = "xtensa", test))]
-#[derive(Debug, Clone, Copy)]
-struct P80IdleReapState {
-    aborted_early: bool,
-    ota_streaming: bool,
-    tx_len: usize,
-    closing: bool,
-    fresh_snap_wait: Option<FreshSnapshotWait>,
-}
-
-// DEVIATION R8-8: Shared Xtensa/test Port 80 idle-reaper eligibility check avoids host non-test dead_code warnings while both targets run Clippy -D warnings. Approved by user on 2026-12-14.
-#[cfg(any(target_arch = "xtensa", test))]
-impl P80IdleReapState {
-    #[inline]
-    const fn can_reap_idle_or_half_closed(self) -> bool {
-        !self.aborted_early
-            && !self.ota_streaming
-            && self.tx_len == 0
-            && !self.closing
-            && self.fresh_snap_wait.is_none()
-    }
-}
-
-// DEVIATION R8-8: Shared Xtensa/test single-core fallback capture scheduler avoids host non-test dead_code warnings while both targets run Clippy -D warnings. Approved by user on 2026-12-14.
-#[cfg(any(target_arch = "xtensa", test))]
-#[derive(Debug, Clone, Copy)]
-struct SingleCoreCaptureSchedule {
-    now_ms: u64,
-    last_capture_ms: u64,
-    post_snapshot_refresh_at_ms: Option<u64>,
-    any_fresh_snap_wait: bool,
-    p80_actively_sending: bool,
-    p81_stream_active: bool,
-}
-
-// DEVIATION R8-8: Shared Xtensa/test single-core fallback capture scheduler impl avoids host non-test dead_code warnings while both targets run Clippy -D warnings. Approved by user on 2026-12-14.
-#[cfg(any(target_arch = "xtensa", test))]
-impl SingleCoreCaptureSchedule {
-    #[inline]
-    fn is_capture_due(self) -> bool {
-        if self.p81_stream_active || self.p80_actively_sending {
-            return false;
-        }
-        let since_last_ms = self.now_ms.saturating_sub(self.last_capture_ms);
-        let post_snap_due = self
-            .post_snapshot_refresh_at_ms
-            .is_some_and(|deadline| self.now_ms >= deadline)
-            && since_last_ms >= 15;
-        let fresh_snap_due = self.any_fresh_snap_wait && since_last_ms >= 15;
-        let idle_refresh_due = since_last_ms >= 2_000;
-        post_snap_due || fresh_snap_due || idle_refresh_due
     }
 }
 
@@ -1343,11 +1272,247 @@ static VSYNC_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_arch = "xtensa")]
 static NET_POLL_ERRORS: AtomicU32 = AtomicU32::new(0);
 
+/// Hardware `PsramVaddrMode::LowHigh` 2 MiB split offset between `PRO_CPU`
+/// `POOL0` (`[0x3F80_0000, 0x3FA0_0000)`) and `APP_CPU` `POOL1`
+/// (`[0x3FA0_0000, 0x3FC0_0000)`).
+#[cfg(any(target_arch = "xtensa", test))]
+const PSRAM_LOW_HIGH_SPLIT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Total carved Port 80 (`648 KiB`) and Port 81 (`396 KiB`) TCP/HTTP PSRAM
+/// buffers placed strictly inside Low 2 MiB (`POOL0`).
+#[cfg(any(target_arch = "xtensa", test))]
+const PSRAM_CARVED_TCP_BUFFERS_BYTES: usize = (6 * (24 + 64 + 4 + 16) + 3 * (4 + 128)) * 1024;
+
+/// Single-constant PSRAM virtual-address mapping selector for Phase 3 A/B
+/// bisection (`PsramVaddrMode::LowHigh` vs. `Evenodd` vs. `Normal`).
+///
+/// `LowHigh` routes Low 2 MiB (`0x3F80_0000..0x3FA0_0000`) exclusively through
+/// `PRO_CPU` `POOL0` (`wifi_driver` + TCP buffers) and High 2 MiB
+/// (`0x3FA0_0000..0x3FC0_0000`) exclusively through `APP_CPU` `POOL1`
+/// (`FRAME_POOL`), keeping both cores hardware-coherent with zero JPEG cache
+/// eviction of `PRO_CPU` `POOL0`.
 #[cfg(target_arch = "xtensa")]
-const CORE1_SPSC_SLOTS: usize = 32;
+const FW_PSRAM_VADDR_MODE: esp_hal::psram::PsramVaddrMode = esp_hal::psram::PsramVaddrMode::LowHigh;
 
 #[cfg(target_arch = "xtensa")]
-static CORE1_SPSC: Core1JpegSpsc<CORE1_SPSC_SLOTS> = Core1JpegSpsc::new();
+#[inline]
+const fn psram_mode_uses_shared_app_cache(mode: esp_hal::psram::PsramVaddrMode) -> bool {
+    matches!(
+        mode,
+        esp_hal::psram::PsramVaddrMode::LowHigh | esp_hal::psram::PsramVaddrMode::Evenodd
+    )
+}
+
+/// Bounded Port 80 HTTP/1.1 Keep-Alive policy (`64` requests, `5,000 ms` idle
+/// timeout, `4`-socket saturation preemption).
+#[cfg(target_arch = "xtensa")]
+const P80_KEEP_ALIVE_POLICY: HttpKeepAlivePolicy = HttpKeepAlivePolicy::DEFAULT;
+
+/// Mapped external PSRAM base address recorded once from `Psram::raw_parts()`.
+#[cfg(target_arch = "xtensa")]
+static PSRAM_MAPPED_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Mapped external PSRAM length recorded once from `Psram::raw_parts()`.
+#[cfg(target_arch = "xtensa")]
+static PSRAM_MAPPED_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Waits for `APP_CACHE` to reach `IDLE` (`app_cache_state == 1`) when active,
+/// then clears `app_cache_enable` and reads back `app_cache_ctrl`.
+///
+/// Matches ESP-IDF `cache_ll_l1_disable_cache()` so in-flight fills or dirty
+/// writebacks finish before `APP_CACHE` turns off ahead of `flush_cache`.
+#[cfg(target_arch = "xtensa")]
+#[esp_hal::ram]
+fn disable_app_cache_for_shared_start_core1() {
+    if !psram_mode_uses_shared_app_cache(FW_PSRAM_VADDR_MODE) {
+        return;
+    }
+    let dport = esp_hal::peripherals::DPORT::regs();
+    if dport
+        .app_cache_ctrl()
+        .read()
+        .app_cache_enable()
+        .bit_is_set()
+    {
+        let mut spin = 0u32;
+        while dport.app_dcache_dbug0().read().app_cache_state().bits() != 1 && spin < 100_000 {
+            spin = spin.wrapping_add(1);
+        }
+        dport
+            .app_cache_ctrl()
+            .modify(|_, w| w.app_cache_enable().clear_bit());
+        let _ = dport.app_cache_ctrl().read();
+    }
+}
+
+/// Flushes and enables `APP_CACHE` (`POOL1`: High 2 MiB in `LowHigh` or odd
+/// 32-byte lines in `Evenodd`) after `Psram::new()`.
+///
+/// `esp-hal 1.3.0` sets `app_dram_hl` / `app_dram_split` and unmasks
+/// `APP_CACHE` DRAM1 ranges in `psram/esp32.rs` without flushing or setting
+/// `app_cache_enable` until `start_core1()`. Without this step, Core 0 loads
+/// from `POOL1` PSRAM addresses read `0xbad00bad`.
+#[cfg(target_arch = "xtensa")]
+#[esp_hal::ram]
+fn enable_app_cache_for_shared_psram() {
+    if !psram_mode_uses_shared_app_cache(FW_PSRAM_VADDR_MODE) {
+        return;
+    }
+    disable_app_cache_for_shared_start_core1();
+    let dport = esp_hal::peripherals::DPORT::regs();
+    let spi0 = esp_hal::peripherals::SPI0::regs();
+    dport
+        .app_cache_ctrl()
+        .modify(|_, w| w.app_cache_flush_ena().clear_bit());
+    dport
+        .app_cache_ctrl()
+        .modify(|_, w| w.app_cache_flush_ena().set_bit());
+    let mut spin = 0u32;
+    while dport
+        .app_cache_ctrl()
+        .read()
+        .app_cache_flush_done()
+        .bit_is_clear()
+        && spin < 100_000
+    {
+        spin = spin.wrapping_add(1);
+    }
+    dport
+        .app_cache_ctrl()
+        .modify(|_, w| w.app_cache_flush_ena().clear_bit());
+    spi0.cache_fctrl().modify(|_, w| w.cache_req_en().set_bit());
+    dport
+        .app_cache_ctrl()
+        .modify(|_, w| w.app_cache_enable().set_bit());
+    let _ = dport.app_cache_ctrl().read();
+}
+
+/// Evicts all dirty 32-byte PSRAM lines from both `POOL0` (32 KiB 2-way) and
+/// `POOL1` (32 KiB 2-way) back to external PSRAM before SPI NOR Flash cache
+/// disable or `start_app_core()`.
+///
+/// In `LowHigh`, sweeps `64 KiB` stride-32 in Low 2 MiB (`POOL0`) AND `64 KiB`
+/// stride-32 in High 2 MiB (`POOL1`), matching `esp-hal 1.3.0`
+/// `psram::esp32::writeback_cache()`. In `Evenodd`/`Normal`, sweeps `128 KiB`
+/// stride-32 from `base`.
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn writeback_esp32_psram_cache() {
+    const CACHE_LINE_BYTES: usize = klipper_cam_fw::DEFAULT_CACHE_LINE_BYTES;
+    const LOW_HIGH_SPAN_BYTES: usize = 64 * 1024;
+    const LOW_HIGH_LINES: usize = LOW_HIGH_SPAN_BYTES / CACHE_LINE_BYTES;
+    const EVENODD_SPAN_BYTES: usize = 128 * 1024;
+    const EVENODD_LINES: usize = EVENODD_SPAN_BYTES / CACHE_LINE_BYTES;
+
+    let base = PSRAM_MAPPED_BASE.load(Ordering::Acquire);
+    let len = PSRAM_MAPPED_LEN.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let psram = base as *const u8;
+    if matches!(FW_PSRAM_VADDR_MODE, esp_hal::psram::PsramVaddrMode::LowHigh) {
+        if len < PSRAM_LOW_HIGH_SPLIT_BYTES + LOW_HIGH_SPAN_BYTES {
+            return;
+        }
+        for line_idx in 0..LOW_HIGH_LINES {
+            let offset = line_idx * CACHE_LINE_BYTES;
+            // JUSTIFICATION: Classic ESP32 lacks per-address PSRAM writeback
+            // ROM ops; `esp-hal`'s `psram::esp32::writeback_cache()` performs
+            // this exact dual-half stride-32 volatile read sweep.
+            // SAFETY:
+            // 1. Preconditions: `base` and `len >= 2 MiB + 64 KiB` recorded
+            //    from `Psram::raw_parts()` after Low+High R/W verification.
+            // 2. Alignment & Layout: `u8` has alignment 1; both offsets `< len`.
+            // 3. Provenance & Lifetime: Mapped external PSRAM lives for `'static`.
+            // 4. Aliasing: Core 1 is parked or unstarted; read-only volatile
+            //    loads never mutate PSRAM contents or form Rust references.
+            // 5. Synchronization: Bracketed by `SeqCst` fences.
+            // 6. Panic Safety: Statically bounded `0..2048` loop cannot panic.
+            unsafe {
+                let _ = core::ptr::read_volatile(psram.wrapping_add(offset));
+                let _ = core::ptr::read_volatile(
+                    psram.wrapping_add(PSRAM_LOW_HIGH_SPLIT_BYTES + offset),
+                );
+            }
+        }
+    } else {
+        if len < EVENODD_SPAN_BYTES {
+            return;
+        }
+        for line_idx in 0..EVENODD_LINES {
+            let offset = line_idx * CACHE_LINE_BYTES;
+            // JUSTIFICATION: Stride-32 volatile PSRAM sweep over 128 KiB evicts
+            // both ways of every set in both `POOL0` and `POOL1` under `Evenodd`.
+            // SAFETY:
+            // 1. Preconditions: `base` and `len >= 128 KiB` recorded from
+            //    `Psram::raw_parts()` after PSRAM verification; caches enabled.
+            // 2. Alignment & Layout: `u8` has alignment 1; `offset < 128 KiB <= len`.
+            // 3. Provenance & Lifetime: Mapped external PSRAM lives for `'static`.
+            // 4. Aliasing: Core 1 is parked or unstarted; read-only volatile
+            //    loads never mutate PSRAM contents or form Rust references.
+            // 5. Synchronization: Bracketed by `SeqCst` fences.
+            // 6. Panic Safety: Statically bounded `0..4096` loop cannot panic.
+            unsafe {
+                let _ = core::ptr::read_volatile(psram.wrapping_add(offset));
+            }
+        }
+    }
+}
+
+/// Hardware-coherent ESP32 shared-cache (`LowHigh` / `Evenodd`) sync adapter
+/// for [`ZeroCopyFramePool`].
+///
+/// Delegates cross-core `Acquire`/`Release` fences to
+/// [`CoherentFenceCacheSync`] and flushes dirty PSRAM cache lines via
+/// [`writeback_esp32_psram_cache`] inside `on_quiesce_for_flash()` while Core 1
+/// is parked under `Core1PauseGuard` prior to `FlashStorage` OTA/NVS writes.
+#[cfg(target_arch = "xtensa")]
+#[derive(Debug, Clone, Copy, Default)]
+struct Esp32SharedPsramSync;
+
+#[cfg(target_arch = "xtensa")]
+impl FrameCacheSync for Esp32SharedPsramSync {
+    #[inline]
+    fn on_producer_acquire(&self, slot_index: usize, buf_addr: usize, buf_cap: usize) {
+        CoherentFenceCacheSync.on_producer_acquire(slot_index, buf_addr, buf_cap);
+    }
+
+    #[inline]
+    fn on_producer_publish(&self, slot_index: usize, buf_addr: usize, frame_len: usize) {
+        CoherentFenceCacheSync.on_producer_publish(slot_index, buf_addr, frame_len);
+    }
+
+    #[inline]
+    fn on_consumer_acquire(&self, slot_index: usize, buf_addr: usize, frame_len: usize) {
+        CoherentFenceCacheSync.on_consumer_acquire(slot_index, buf_addr, frame_len);
+    }
+
+    #[inline]
+    fn on_consumer_release(&self, slot_index: usize, buf_addr: usize, frame_len: usize) {
+        CoherentFenceCacheSync.on_consumer_release(slot_index, buf_addr, frame_len);
+    }
+
+    #[inline]
+    fn on_quiesce_for_flash(&self) {
+        CoherentFenceCacheSync.on_quiesce_for_flash();
+        writeback_esp32_psram_cache();
+        CoherentFenceCacheSync.on_quiesce_for_flash();
+    }
+}
+
+/// Lock-free 4-slot PSRAM zero-copy frame handle pool shared between Core 1
+/// (`APP_CPU` camera producer) and Core 0 (`PRO_CPU` Port 80/81 servers).
+#[cfg(target_arch = "xtensa")]
+static FRAME_POOL: ZeroCopyFramePool<'static, Esp32SharedPsramSync> =
+    ZeroCopyFramePool::new_unbound(Esp32SharedPsramSync);
+
+#[cfg(target_arch = "xtensa")]
+type FwFrameSource = ZeroCopyPoolSource<'static, 'static, Esp32SharedPsramSync>;
+
+#[cfg(target_arch = "xtensa")]
+type FwFramePin = ZeroCopyPoolPin<'static, 'static, Esp32SharedPsramSync>;
 
 #[cfg(target_arch = "xtensa")]
 static CORE1_PAUSE_STATE: Core1PauseState = Core1PauseState::new();
@@ -1443,6 +1608,70 @@ fn ensure_spi1_flash_cs0_only() -> bool {
 }
 
 #[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn write_uart_line(line: &str) {
+    esp_println::Printer::write_bytes(line.as_bytes());
+    esp_println::Printer::write_bytes(b"\n");
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn write_uart_line2(prefix: &str, suffix: &str) {
+    esp_println::Printer::write_bytes(prefix.as_bytes());
+    write_uart_line(suffix);
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn write_kcam_line(body: &str) {
+    write_uart_line2("[KLIPPER-CAM-RS] ", body);
+}
+
+/// Prints a formatted `[KLIPPER-CAM-RS]` UART line from a single `.cold.text`
+/// site so call sites omit duplicate prefix and trailing newline literals.
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn print_kcam_args(args: core::fmt::Arguments<'_>) {
+    esp_println::println!("[KLIPPER-CAM-RS] {args}");
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn log_core1_resume_timeout(suffix: &str) {
+    write_uart_line2("camera: Core 1 resume timed out", suffix);
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn log_core1_pause_timeout(action: &str) {
+    esp_println::Printer::write_bytes(b"[KLIPPER-CAM-RS] ");
+    write_uart_line2("[CORE1] pause timeout; ", action);
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn reboot_after_psram_quiesce(prefix: &str, sep: &str) -> ! {
+    esp_println::Printer::write_bytes(b"[KLIPPER-CAM-RS] ");
+    esp_println::Printer::write_bytes(prefix.as_bytes());
+    write_uart_line2(sep, "deasserting PSRAM CS# and rebooting...");
+    quiesce_psram_and_software_reset();
+}
+
+#[cfg(target_arch = "xtensa")]
 struct XtensaCore1Park;
 
 #[cfg(target_arch = "xtensa")]
@@ -1454,7 +1683,7 @@ impl klipper_cam_fw::Core1ParkControl for XtensaCore1Park {
     fn resume_core1(&self) -> bool {
         let ok = resume_core1_camera_producer();
         if !ok {
-            esp_println::println!("camera: Core 1 resume timed out after flash op");
+            log_core1_resume_timeout(" after flash op");
         }
         ok
     }
@@ -1471,6 +1700,11 @@ impl klipper_cam_fw::OtaFlashStorage for EspFlashAdapter<'_> {
         buf: &mut [u8],
     ) -> Result<(), klipper_cam_fw::OtaError> {
         klipper_cam_fw::Core1PauseGuard::with_core1_paused(&XtensaCore1Park, || {
+            let _pool_park = if FRAME_POOL.is_bound() {
+                FRAME_POOL.begin_park(ParkMode::PreserveFrames).ok()
+            } else {
+                None
+            };
             let _cache_guard = esp32_cam_wifi_mac::irq::FlashCacheDisabledGuard::enter();
             if !ensure_spi1_flash_cs0_only() {
                 OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -1481,10 +1715,7 @@ impl klipper_cam_fw::OtaFlashStorage for EspFlashAdapter<'_> {
             // (`FlashWriteError`); log and count read errors distinctly.
             let res = self.0.read_nor(offset, buf).map_err(|_| {
                 OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
-                esp_println::println!(
-                    "[KLIPPER-CAM-RS] [FLASH] read_nor failed @ 0x{:08X}",
-                    offset
-                );
+                print_kcam_args(format_args!("[FLASH] read_nor failed @ 0x{:08X}", offset));
                 klipper_cam_fw::OtaError::FlashWriteError
             });
             feed_rtc_wdt();
@@ -1495,6 +1726,11 @@ impl klipper_cam_fw::OtaFlashStorage for EspFlashAdapter<'_> {
     fn erase_range(&mut self, from: u32, to: u32) -> Result<(), klipper_cam_fw::OtaError> {
         const ERASE_CHUNK_BYTES: u32 = 64 * 1024;
         klipper_cam_fw::Core1PauseGuard::with_core1_paused(&XtensaCore1Park, || {
+            let _pool_park = if FRAME_POOL.is_bound() {
+                FRAME_POOL.begin_park(ParkMode::PreserveFrames).ok()
+            } else {
+                None
+            };
             let _cache_guard = esp32_cam_wifi_mac::irq::FlashCacheDisabledGuard::enter();
             let mut cur = from;
             while cur < to {
@@ -1517,6 +1753,11 @@ impl klipper_cam_fw::OtaFlashStorage for EspFlashAdapter<'_> {
 
     fn write_aligned(&mut self, offset: u32, data: &[u8]) -> Result<(), klipper_cam_fw::OtaError> {
         klipper_cam_fw::Core1PauseGuard::with_core1_paused(&XtensaCore1Park, || {
+            let _pool_park = if FRAME_POOL.is_bound() {
+                FRAME_POOL.begin_park(ParkMode::PreserveFrames).ok()
+            } else {
+                None
+            };
             let _cache_guard = esp32_cam_wifi_mac::irq::FlashCacheDisabledGuard::enter();
             if !ensure_spi1_flash_cs0_only() {
                 OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -1721,16 +1962,14 @@ fn load_boot_otadata_and_sha256(
     flash_adapter: &mut EspFlashAdapter<'_>,
     mmu_booted_slot: Option<OtaSlot>,
 ) {
-    use esp_println::println;
-
     let active_ota_slot = match klipper_cam_fw::OtaDataManager::load_from_flash(flash_adapter) {
         Ok(loaded) => {
             let flash_slot = loaded.active_slot();
             if mmu_booted_slot.is_some_and(|s| s != flash_slot) {
-                println!(
-                    "[KLIPPER-CAM-RS] [OTA] Warning: otadata slot {:?} != MMU {:?}; flash wins",
+                print_kcam_args(format_args!(
+                    "[OTA] Warning: otadata slot {:?} != MMU {:?}; flash wins",
                     flash_slot, mmu_booted_slot
-                );
+                ));
             }
             // Missing runtime slot is unreachable after boot init and has the same no-op continuation.
             let _ = FIRMWARE_RUNTIME.with_mut(|rt| {
@@ -1741,13 +1980,13 @@ fn load_boot_otadata_and_sha256(
         Err(err) => {
             OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
             let fallback = mmu_booted_slot.unwrap_or_else(|| {
-                println!("[KLIPPER-CAM-RS] [OTA] Warning: MMU slot unknown; defaulting to Ota0");
+                write_kcam_line("[OTA] Warning: MMU slot unknown; defaulting to Ota0");
                 OtaSlot::Ota0
             });
-            println!(
-                "[KLIPPER-CAM-RS] [OTA] Failed to load otadata ({:?}); using MMU {:?}",
+            print_kcam_args(format_args!(
+                "[OTA] Failed to load otadata ({:?}); using MMU {:?}",
                 err, fallback
-            );
+            ));
             fallback
         }
     };
@@ -2026,91 +2265,58 @@ fn send_arp_announce(
 }
 
 #[cfg(target_arch = "xtensa")]
-const PORT80_SOCKET_COUNT: usize = 6;
-
-#[cfg(target_arch = "xtensa")]
-const PORT81_SOCKET_COUNT: usize = 3;
-
-#[cfg(target_arch = "xtensa")]
-const TCP_MSS_BYTES: usize = 1426;
-
-#[cfg(target_arch = "xtensa")]
-const TCP_BATCH_SEGMENTS: usize = 64;
-
-#[cfg(target_arch = "xtensa")]
-const TCP_MAX_INFLIGHT_BYTES: usize = TCP_BATCH_SEGMENTS * TCP_MSS_BYTES;
-
-/// Maximum bytes copied from PSRAM into a TCP send buffer per enqueue call
-/// (8 * 1460 B LAN MSS = one full 8-subframe A-MPDU burst, ~2 ms PSRAM copy)
-/// so Core 0 keeps `wifi_rx_rescues` near zero under 5-socket saturation while
-/// avoiding partial-burst fragmentation (`ampdu_ok_le4`) on 1460-byte LAN segments.
-#[cfg(target_arch = "xtensa")]
-const TCP_ENQUEUE_CHUNK_BYTES: usize = 8 * 1460;
-
-#[cfg(target_arch = "xtensa")]
-const P81_PIPELINE_LOW_WATER_BYTES: usize = 24 * TCP_MSS_BYTES;
-
-#[cfg(target_arch = "xtensa")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
 fn enqueue_tcp_sliding_window(
     sock: &mut smoltcp::socket::tcp::Socket<'_>,
     buf: &[u8],
     tx_off: &mut usize,
     tx_len: usize,
 ) {
-    let limit = tx_len.min(buf.len());
-    if *tx_off >= limit || !sock.can_send() {
-        return;
-    }
-    let queued = sock.send_queue();
-    let avail = sock.send_capacity().saturating_sub(queued);
-    let max_send = TCP_MAX_INFLIGHT_BYTES
-        .saturating_sub(queued)
-        .min(avail)
-        .min(TCP_ENQUEUE_CHUNK_BYTES);
-    if max_send > 0 {
-        let chunk_end = (*tx_off + max_send).min(limit);
-        if chunk_end > *tx_off {
-            let seg = &buf[*tx_off..chunk_end];
-            if let Ok(sent) = sock.send_slice(seg) {
-                if sent > 0 && sent < seg.len() {
-                    FW_STATS.inc_send_partial();
-                }
-                *tx_off += sent;
+    let plan = plan_tcp_window_chunk(
+        *tx_off,
+        tx_len,
+        buf.len(),
+        sock.send_queue(),
+        sock.send_capacity(),
+        sock.can_send(),
+    );
+    if let Ok(Some(range)) = plan {
+        let seg = &buf[range.start..range.end];
+        if let Ok(sent) = sock.send_slice(seg) {
+            if sent > 0 && sent < seg.len() {
+                FW_STATS.inc_send_partial();
             }
+            *tx_off += sent;
         }
     }
 }
 
 #[cfg(target_arch = "xtensa")]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
 fn enqueue_hdr_and_payload_zero_copy(
     sock: &mut smoltcp::socket::tcp::Socket<'_>,
     hdr: &[u8],
     payload: &[u8],
     tx_off: &mut usize,
 ) {
-    let hdr_end = hdr.len();
-    let total_len = hdr_end.saturating_add(payload.len());
     let mut chunk_rem = TCP_ENQUEUE_CHUNK_BYTES;
-    for _ in 0..4u8 {
-        if *tx_off >= total_len || chunk_rem == 0 || !sock.can_send() {
+    for _ in 0..ZERO_COPY_ENQUEUE_MAX_STEPS {
+        let step = plan_hdr_payload_step(
+            *tx_off,
+            hdr.len(),
+            payload.len(),
+            sock.send_queue(),
+            sock.send_capacity(),
+            chunk_rem,
+            sock.can_send(),
+        );
+        let Ok(Some(seg_kind)) = step else {
             break;
-        }
-        let queued = sock.send_queue();
-        let avail = sock.send_capacity().saturating_sub(queued);
-        let budget = TCP_MAX_INFLIGHT_BYTES
-            .saturating_sub(queued)
-            .min(avail)
-            .min(chunk_rem);
-        if budget == 0 {
-            break;
-        }
-        let seg = if *tx_off < hdr_end {
-            let rem = &hdr[*tx_off..hdr_end];
-            &rem[..rem.len().min(budget)]
-        } else {
-            let off = *tx_off - hdr_end;
-            let rem = &payload[off..];
-            &rem[..rem.len().min(budget)]
+        };
+        let seg = match seg_kind {
+            ZeroCopySegment::Header(r) => &hdr[r.start..r.end],
+            ZeroCopySegment::Payload(r) => &payload[r.start..r.end],
         };
         if seg.is_empty() {
             break;
@@ -2129,7 +2335,8 @@ fn enqueue_hdr_and_payload_zero_copy(
 }
 
 #[cfg(target_arch = "xtensa")]
-#[inline]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
 fn poll_net_device(net_device: &mut FwWifiDriver, now_ms: u64) -> Result<(), DriverError> {
     if net_device.is_isr_rx_owned() {
         let result = net_device.poll_with_isr_rx(now_ms, wifi_mac_isr_opt_in::raw_rx_queue(), None);
@@ -2145,6 +2352,7 @@ fn poll_net_device(net_device: &mut FwWifiDriver, now_ms: u64) -> Result<(), Dri
 }
 
 #[cfg(target_arch = "xtensa")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
 fn poll_net_burst(
     iface: &mut smoltcp::iface::Interface,
     net_device: &mut FwWifiDriver,
@@ -2156,44 +2364,49 @@ fn poll_net_burst(
         NET_POLL_ERRORS.fetch_add(1, Ordering::Relaxed);
     }
     let mut all_idle = false;
-    for _ in 0..16u8 {
+    for _ in 0..POLL_NET_BURST_MAX_ITERS {
         let now = smol_now();
         let poll_res = iface.poll(now, net_device, sockets);
-        // Idle fast path assumes unicast socket egress and no attached rx_spill
-        // (poll_net_device passes None for rx_spill).
-        let idle_no_work = poll_res == smoltcp::iface::PollResult::None
-            && net_device.rx_queue_len() == 0
-            && net_device.can_accept_tx();
-        if idle_no_work || iface.poll_delay(now, sockets) != Some(smoltcp::time::Duration::ZERO) {
-            all_idle = true;
-            break;
-        }
-        // Avoid over-stuffing WMM TX queue when an A-MPDU burst is already in
-        // flight and a full next burst (>= 8 frames) is staged: poll the net
-        // device once to reap any completed TX/ACK before yielding back to
-        // Core 1 SPSC and hardware RX DMA.
-        if net_device.rx_queue_len() == 0
-            && (!net_device.can_accept_tx()
-                || (net_device.is_tx_in_flight() && net_device.wmm_tx_queue_len() >= 8))
-        {
-            let now_mid = smol_now();
-            if poll_net_device(
-                net_device,
-                u64::try_from(now_mid.total_millis()).unwrap_or(0),
-            )
-            .is_err()
-            {
-                NET_POLL_ERRORS.fetch_add(1, Ordering::Relaxed);
-            }
-            if net_device.rx_queue_len() == 0
-                && (!net_device.can_accept_tx()
-                    || (net_device.is_tx_in_flight() && net_device.wmm_tx_queue_len() >= 8))
-            {
+        let sample = NetBurstSample {
+            iface_had_work: poll_res != smoltcp::iface::PollResult::None,
+            poll_delay_zero: iface.poll_delay(now, sockets) == Some(smoltcp::time::Duration::ZERO),
+            rx_queue_len: net_device.rx_queue_len(),
+            can_accept_tx: net_device.can_accept_tx(),
+            tx_in_flight: net_device.is_tx_in_flight(),
+            wmm_tx_queue_len: net_device.wmm_tx_queue_len(),
+        };
+        match classify_net_burst_step(sample, POLL_NET_BURST_MAX_ITERS) {
+            Ok(NetBurstStep::IdleDone) | Err(_) => {
+                all_idle = true;
                 break;
             }
+            Ok(NetBurstStep::BackpressureRepoll) => {
+                let now_mid = smol_now();
+                if poll_net_device(
+                    net_device,
+                    u64::try_from(now_mid.total_millis()).unwrap_or(0),
+                )
+                .is_err()
+                {
+                    NET_POLL_ERRORS.fetch_add(1, Ordering::Relaxed);
+                }
+                if is_tx_backpressured(
+                    net_device.rx_queue_len(),
+                    net_device.can_accept_tx(),
+                    net_device.is_tx_in_flight(),
+                    net_device.wmm_tx_queue_len(),
+                ) {
+                    break;
+                }
+            }
+            Ok(NetBurstStep::Continue) => {}
         }
     }
-    if all_idle || (!net_device.is_tx_in_flight() && net_device.wmm_tx_queue_len() > 0) {
+    if should_flush_tx_burst(
+        all_idle,
+        net_device.is_tx_in_flight(),
+        net_device.wmm_tx_queue_len(),
+    ) {
         net_device.flush_tx_burst();
     }
     FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(t0));
@@ -2887,15 +3100,16 @@ fn dhcp_retry_config(waited_ms: u64) -> smoltcp::socket::dhcpv4::RetryConfig {
 /// `passes` is the number of scan passes fed into `tracker`, printed as the
 /// denominator of the `seen=` hit count.
 #[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn log_ap_candidates(tracker: &klipper_cam_fw::ApTracker, passes: u8) {
-    use esp_println::println;
-
     let max_hits = tracker.max_hits();
     for c in tracker.candidates() {
         let b = c.bssid();
-        println!(
+        print_kcam_args(format_args!(
             concat!(
-                "[KLIPPER-CAM-RS] [WIFI] Candidate ",
+                "[WIFI] Candidate ",
                 "bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ",
                 "ch={} eff={}dBm avg={}dBm max={}dBm seen={}/{}"
             ),
@@ -2911,25 +3125,9 @@ fn log_ap_candidates(tracker: &klipper_cam_fw::ApTracker, passes: u8) {
             c.rssi_max(),
             c.hits(),
             passes
-        );
+        ));
     }
 }
-
-/// Home-channel gap between incremental single-channel roam scans, in ms.
-#[cfg(target_arch = "xtensa")]
-const ROAM_HOME_GAP_MS: u64 = 50;
-
-/// Time between two reads of the hardware statistics counters of the MAC.
-#[cfg(target_arch = "xtensa")]
-const MAC_HW_STATS_INTERVAL_MS: u64 = 100;
-
-/// Highest 2.4 GHz channel scanned during incremental roaming (US/FCC 1..=11).
-#[cfg(target_arch = "xtensa")]
-const ROAM_MAX_CHANNEL: u8 = 11;
-
-/// Per-channel dwell duration for incremental roam scans, in ms.
-#[cfg(target_arch = "xtensa")]
-const ROAM_SINGLE_CH_DWELL_MS: u64 = 35;
 
 /// Incremental 1-channel-per-tick roam scan state machine.
 ///
@@ -3010,6 +3208,9 @@ impl IncrementalRoamScan {
 /// On failure the unlocked base `StaConnectConfig` is restored so the regular
 /// reconnect path in the server loop can recover the link.
 #[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn roam_to_candidate(
     net_device: &mut FwWifiDriver,
     ssid_str: &str,
@@ -3018,14 +3219,13 @@ fn roam_to_candidate(
     mut drain_spsc: impl FnMut(),
 ) -> Option<StaConnectedSummary> {
     use esp_hal::delay::Delay;
-    use esp_println::println;
 
     let delay = Delay::new();
     let _ = net_device.disconnect(3, now_millis());
     phy_set_max_tx_power_qdbm(WIFI_MAX_TX_POWER_QDBM);
     let locked_cfg = build_sta_config(ssid_str, pass_str, Some(target.bssid()));
     if net_device.connect(locked_cfg, now_millis()).is_err() {
-        println!("[KLIPPER-CAM-RS] [ROAM] connect(locked) rejected; restoring base config");
+        write_kcam_line("[ROAM] connect(locked) rejected; restoring base config");
         let _ = net_device.connect(build_sta_config(ssid_str, pass_str, None), now_millis());
         return None;
     }
@@ -3044,12 +3244,12 @@ fn roam_to_candidate(
             });
         }
         if matches!(net_device.state(), StaState::Idle) {
-            println!("[KLIPPER-CAM-RS] [ROAM] connect stopped idle; restoring base config");
+            write_kcam_line("[ROAM] connect stopped idle; restoring base config");
             let _ = net_device.connect(build_sta_config(ssid_str, pass_str, None), cur_ms);
             return None;
         }
         if cur_ms.saturating_sub(start_ms) >= 10_000 {
-            println!("[KLIPPER-CAM-RS] [ROAM] connect timed out (10000 ms)");
+            write_kcam_line("[ROAM] connect timed out (10000 ms)");
             let _ = net_device.disconnect(3, cur_ms);
             let _ = net_device.connect(build_sta_config(ssid_str, pass_str, None), cur_ms);
             return None;
@@ -3089,7 +3289,9 @@ fn after_sta_associated(
 }
 
 #[cfg(target_arch = "xtensa")]
+#[cold]
 #[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn connect_strongest_ap(
     net_device: &mut FwWifiDriver,
     ssid_str: &str,
@@ -3097,7 +3299,6 @@ fn connect_strongest_ap(
     timeout_ms: u64,
 ) -> Result<StaConnectedSummary, (StaState, Option<StaError>, u64)> {
     use esp_hal::delay::Delay;
-    use esp_println::println;
     use klipper_cam_fw::ApTracker;
 
     let wait_ms = timeout_ms.max(15_000);
@@ -3108,18 +3309,18 @@ fn connect_strongest_ap(
     let sta_cfg = build_sta_config(ssid_str, pass_str, None);
     feed_rtc_wdt();
     if let Err(e) = net_device.warm_pmk_cache(&sta_cfg) {
-        println!(
-            "[KLIPPER-CAM-RS] [WIFI] warm_pmk_cache('{}') error: {:?}",
+        print_kcam_args(format_args!(
+            "[WIFI] warm_pmk_cache('{}') error: {:?}",
             ssid_str, e
-        );
+        ));
         return Err((prev_state, net_device.take_last_sta_error(), 0));
     }
     feed_rtc_wdt();
     if let Err(e) = net_device.connect(sta_cfg, now_millis()) {
-        println!(
-            "[KLIPPER-CAM-RS] [WIFI] connect('{}') start error: {:?}",
+        print_kcam_args(format_args!(
+            "[WIFI] connect('{}') start error: {:?}",
             ssid_str, e
-        );
+        ));
         return Err((net_device.state(), net_device.take_last_sta_error(), 0));
     }
 
@@ -3132,42 +3333,42 @@ fn connect_strongest_ap(
         let cur_ms = now_millis();
         if let Err(e) = poll_net_device(net_device, cur_ms) {
             if last_poll_err != Some(e) {
-                println!(
-                    "[KLIPPER-CAM-RS] [WIFI] poll error (+{}ms): {:?}",
+                print_kcam_args(format_args!(
+                    "[WIFI] poll error (+{}ms): {:?}",
                     cur_ms.saturating_sub(start_ms),
                     e
-                );
+                ));
                 last_poll_err = Some(e);
             }
         }
         if let Some(err) = net_device.take_last_sta_error() {
             if last_sta_err != Some(err) {
-                println!(
-                    "[KLIPPER-CAM-RS] [WIFI] sta error (+{}ms): {:?}",
+                print_kcam_args(format_args!(
+                    "[WIFI] sta error (+{}ms): {:?}",
                     cur_ms.saturating_sub(start_ms),
                     err
-                );
+                ));
                 last_sta_err = Some(err);
             }
         }
         let cur_state = net_device.state();
         if cur_state != prev_state {
-            println!(
-                "[KLIPPER-CAM-RS] [WIFI] state {:?} -> {:?} (+{}ms)",
+            print_kcam_args(format_args!(
+                "[WIFI] state {:?} -> {:?} (+{}ms)",
                 prev_state,
                 cur_state,
                 cur_ms.saturating_sub(start_ms)
-            );
+            ));
             if prev_state == StaState::AuthWait && cur_state == StaState::Disconnected {
                 let (rx_pop, rx_ctrl, rx_next, head_w0, eof_mask, non_bcn, tx_ok, malf) =
                     net_device.take_rx_diag_snapshot();
-                println!(
+                print_kcam_args(format_args!(
                     concat!(
-                        "[KLIPPER-CAM-RS] [AUTH-TO] rx_pop={} malf={} rx_ctrl=0x{:08x} ",
+                        "[AUTH-TO] rx_pop={} malf={} rx_ctrl=0x{:08x} ",
                         "rx_next=0x{:08x} head_w0=0x{:08x} eof=0x{:02x} non_bcn={:?} tx_ok={}"
                     ),
                     rx_pop, malf, rx_ctrl, rx_next, head_w0, eof_mask, non_bcn, tx_ok
-                );
+                ));
             }
             prev_state = cur_state;
         }
@@ -3180,9 +3381,9 @@ fn connect_strongest_ap(
             for (i, c) in net_device.scan_candidates().iter().enumerate() {
                 tracker.record(c.bssid, c.channel, c.rssi);
                 let b = c.bssid;
-                println!(
+                print_kcam_args(format_args!(
                     concat!(
-                        "[KLIPPER-CAM-RS] [WIFI] Candidate ",
+                        "[WIFI] Candidate ",
                         "bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ",
                         "ch={} avg={}dBm samples={}"
                     ),
@@ -3195,13 +3396,13 @@ fn connect_strongest_ap(
                     c.channel,
                     c.rssi,
                     net_device.scan_candidate_samples(i)
-                );
+                ));
             }
             if let Some(best) = tracker.best() {
                 let target_bssid = best.bssid();
-                println!(
+                print_kcam_args(format_args!(
                     concat!(
-                        "[KLIPPER-CAM-RS] [WIFI] Strongest '{}' AP: ch={} ",
+                        "[WIFI] Strongest '{}' AP: ch={} ",
                         "rssi={}dBm bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}"
                     ),
                     ssid_str,
@@ -3213,7 +3414,7 @@ fn connect_strongest_ap(
                     target_bssid[3],
                     target_bssid[4],
                     target_bssid[5]
-                );
+                ));
             }
         }
         if net_device.is_connected() {
@@ -3234,10 +3435,10 @@ fn connect_strongest_ap(
                 last_sta_err = Some(err);
             }
             let elapsed_ms = cur_ms.saturating_sub(start_ms);
-            println!(
-                "[KLIPPER-CAM-RS] [WIFI] connect('{}') stopped idle (+{}ms, err={:?})",
+            print_kcam_args(format_args!(
+                "[WIFI] connect('{}') stopped idle (+{}ms, err={:?})",
                 ssid_str, elapsed_ms, last_sta_err
-            );
+            ));
             delay.delay_millis(200);
             return Err((final_state, last_sta_err, elapsed_ms));
         }
@@ -3247,10 +3448,10 @@ fn connect_strongest_ap(
                 last_sta_err = Some(err);
             }
             let elapsed_ms = cur_ms.saturating_sub(start_ms);
-            println!(
-                "[KLIPPER-CAM-RS] [WIFI] connect('{}') timed out ({} ms) state={:?} err={:?}",
+            print_kcam_args(format_args!(
+                "[WIFI] connect('{}') timed out ({} ms) state={:?} err={:?}",
                 ssid_str, wait_ms, final_state, last_sta_err
-            );
+            ));
             let _ = net_device.disconnect(3, cur_ms);
             delay.delay_millis(200);
             return Err((final_state, last_sta_err, elapsed_ms));
@@ -3259,90 +3460,11 @@ fn connect_strongest_ap(
     }
 }
 
-// DEVIATION R8-8: Xtensa-only Port 80 socket worker state uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
-#[cfg(target_arch = "xtensa")]
-#[derive(Debug, Clone, Copy, Default)]
-struct Port80WorkerState {
-    req_len: usize,
-    tx_off: usize,
-    tx_len: usize,
-    closing: bool,
-    close_deadline_ms: u64,
-    tx_started_ms: u64,
-    ota_streaming: bool,
-    ota_expected_len: usize,
-    ota_total_received: usize,
-    ota_stage_off: usize,
-    ota_stage_len: usize,
-    req_started_ms: u64,
-    ota_rx_started_ms: u64,
-    conn_active_ms: u64,
-    last_send_queue: usize,
-    is_snapshot: bool,
-    snap_hdr_len: usize,
-    fresh_snap_wait: Option<FreshSnapshotWait>,
-}
-
-// DEVIATION R8-8: Xtensa-only Port 80 socket worker constant uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
-#[cfg(target_arch = "xtensa")]
-impl Port80WorkerState {
-    const EMPTY: Self = Self {
-        req_len: 0,
-        tx_off: 0,
-        tx_len: 0,
-        closing: false,
-        close_deadline_ms: 0,
-        tx_started_ms: 0,
-        ota_streaming: false,
-        ota_expected_len: 0,
-        ota_total_received: 0,
-        ota_stage_off: 0,
-        ota_stage_len: 0,
-        req_started_ms: 0,
-        ota_rx_started_ms: 0,
-        conn_active_ms: 0,
-        last_send_queue: 0,
-        is_snapshot: false,
-        snap_hdr_len: 0,
-        fresh_snap_wait: None,
-    };
-}
-
-#[cfg(target_arch = "xtensa")]
-#[allow(dead_code)]
-type Port80SocketState = Port80WorkerState;
-
-#[cfg(target_arch = "xtensa")]
-#[derive(Debug, Clone, Copy, Default)]
-struct Port81WorkerState {
-    req_len: usize,
-    closing: bool,
-    close_deadline_ms: u64,
-    req_started_ms: u64,
-    conn_active_ms: u64,
-}
-
-#[cfg(target_arch = "xtensa")]
-impl Port81WorkerState {
-    const EMPTY: Self = Self {
-        req_len: 0,
-        closing: false,
-        close_deadline_ms: 0,
-        req_started_ms: 0,
-        conn_active_ms: 0,
-    };
-}
-
-#[cfg(target_arch = "xtensa")]
-#[allow(dead_code)]
-type Port81SocketState = Port81WorkerState;
-
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 #[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn capture_live_hd_jpeg_with_diag(
     i2s_cam: &mut Esp32I2sCamera,
-    triple_fb: &mut TripleFrameBuffer<'_>,
     camera: &mut CameraDriver<'static>,
     current_fs: FrameSize,
     mut poll_ctx: Option<&mut (
@@ -3368,7 +3490,10 @@ fn capture_live_hd_jpeg_with_diag(
         return Err((0, 0, 0, 0, 0, 0xDEAD));
     }
 
-    let slot_cap = triple_fb.write_slot_mut().len();
+    let Ok(mut write_lease) = FRAME_POOL.try_acquire_write(AcquirePolicy::PreserveLatest) else {
+        return Err((0, 0, 0, 0, 0, 0xDEAD));
+    };
+    let slot_cap = write_lease.capacity();
     let dma_cfg = esp32_cam_ll::DmaSizeConfig {
         dma_bytes_per_item: 4,
         dma_buffer_size: 32768,
@@ -3475,7 +3600,7 @@ fn capture_live_hd_jpeg_with_diag(
         let mut last_eof_ms = dma_start_ms;
 
         {
-            let write_slot = triple_fb.write_slot_mut();
+            let write_slot = write_lease.as_mut_slice();
 
             'dma_loop: while now_millis().saturating_sub(dma_start_ms) < 210 {
                 if read_vsync() {
@@ -3601,7 +3726,7 @@ fn capture_live_hd_jpeg_with_diag(
     let mut head_bytes = [0u8; 3];
     let mut commit_len = None;
     {
-        let write_slot = triple_fb.write_slot_mut();
+        let write_slot = write_lease.as_mut_slice();
         if fb_len > 0 {
             head_bytes[0] = write_slot[0];
         }
@@ -3632,8 +3757,7 @@ fn capture_live_hd_jpeg_with_diag(
     }
 
     if let Some(exact_len) = commit_len {
-        if triple_fb.commit_write_slot(exact_len).is_ok() {
-            let _ = triple_fb.promote_ready_to_active();
+        if write_lease.commit(exact_len).is_ok() {
             camera.set_frame_size(current_fs);
             return Ok(exact_len);
         }
@@ -3649,66 +3773,33 @@ fn capture_live_hd_jpeg_with_diag(
     ))
 }
 
-/// Why Core 1 abandoned the frame it was streaming into the SPSC ring.
+/// Why Core 1 abandoned the frame it was writing into [`FRAME_POOL`].
 #[cfg(target_arch = "xtensa")]
 #[derive(Clone, Copy)]
 enum Core1Abort {
     /// The first chunk carried no JPEG SOI.
     SoiMiss,
-    /// The frame exceeded the 128 KiB SPSC frame budget.
+    /// The frame exceeded [`PSRAM_JPEG_SLOT_BYTES`].
     Overflow,
     /// The DMA ring lapped or reported a descriptor error (LL-07).
     DmaFault,
-    /// The SPSC ring stayed full.
-    RingFull,
     /// Core 0 requested a pause.
     Paused,
 }
 
-/// One-chunk staging buffer on Core 1 so `SPSC_FLAG_EOF` can be folded onto
-/// the final non-empty JPEG chunk instead of burning an extra empty ring slot.
-#[cfg(target_arch = "xtensa")]
-struct Core1PendingChunk {
-    buf: [u8; JPEG_SPSC_CHUNK_BYTES],
-    len: usize,
-    flags: u8,
-    pushed_any: bool,
-}
-
-#[cfg(target_arch = "xtensa")]
-impl Core1PendingChunk {
-    const fn new() -> Self {
-        Self {
-            buf: [0u8; JPEG_SPSC_CHUNK_BYTES],
-            len: 0,
-            flags: 0,
-            pushed_any: false,
-        }
-    }
-
-    #[inline]
-    fn reset(&mut self) {
-        self.len = 0;
-        self.flags = 0;
-        self.pushed_any = false;
-    }
-}
-
-/// Core-1-exclusive `.bss` working buffers keeping `core1_camera_producer_loop`
+/// Core-1-exclusive `.bss` unpack buffer keeping `core1_camera_producer_loop`
 /// stack frames below 512 bytes on the 8 KiB Core 1 stack (`LOGIC-011`).
 #[cfg(target_arch = "xtensa")]
 #[repr(C, align(4))]
 struct Core1WorkBuffers {
-    unpack_buf: [u8; JPEG_SPSC_CHUNK_BYTES],
-    pending: Core1PendingChunk,
+    unpack_buf: [u8; esp32_cam_ll::JPEG_UNPACKED_HALF_BUFFER_SIZE],
 }
 
 #[cfg(target_arch = "xtensa")]
 impl Core1WorkBuffers {
     const fn new() -> Self {
         Self {
-            unpack_buf: [0u8; JPEG_SPSC_CHUNK_BYTES],
-            pending: Core1PendingChunk::new(),
+            unpack_buf: [0u8; esp32_cam_ll::JPEG_UNPACKED_HALF_BUFFER_SIZE],
         }
     }
 }
@@ -3717,17 +3808,17 @@ impl Core1WorkBuffers {
 static CORE1_WORK_BUFS: Core1TakeCell<Core1WorkBuffers> =
     Core1TakeCell::new(Core1WorkBuffers::new());
 
-/// Validates one filtered half-buffer chunk and stages it for SPSC push so
-/// `SPSC_FLAG_EOF` can be folded directly onto the final non-empty chunk.
-// DEVIATION R8-8: Xtensa-only Core 1 SPSC chunk validator uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
+/// Copies one filtered DMA half-buffer directly into the leased PSRAM slot,
+/// trimming leading bytes before JPEG SOI (`FF D8`) on the first chunk so zero
+/// post-frame memmove or Core 0 byte copies are ever needed.
+// DEVIATION R8-8: Xtensa-only Core 1 pool writer uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
-#[inline]
-fn core1_accept_chunk(
+#[inline(never)]
+fn core1_write_chunk_to_slot(
     chunk: &[u8],
+    dst: &mut [u8],
     is_first_chunk: &mut bool,
     total_bytes: &mut usize,
-    pending: &mut Core1PendingChunk,
-    push: &impl Fn(&[u8], u8, u32) -> Result<(), Core1Abort>,
 ) -> Result<(), Core1Abort> {
     let payload = if *is_first_chunk {
         let scan_end = chunk.len().min(256);
@@ -3741,30 +3832,105 @@ fn core1_accept_chunk(
         }
         chunk
     };
-    if *total_bytes + payload.len() > PSRAM_JPEG_SLOT_BYTES {
+    let next_total = total_bytes
+        .checked_add(payload.len())
+        .ok_or(Core1Abort::Overflow)?;
+    if next_total > dst.len() {
         return Err(Core1Abort::Overflow);
     }
-    let flags = if *is_first_chunk { SPSC_FLAG_SOF } else { 0 };
-    if pending.len > 0 {
-        push(&pending.buf[..pending.len], pending.flags, 8_000)?;
-        pending.pushed_any = true;
-        pending.len = 0;
-    }
-    pending.buf[..payload.len()].copy_from_slice(payload);
-    pending.len = payload.len();
-    pending.flags = flags;
+    dst[*total_bytes..next_total].copy_from_slice(payload);
     *is_first_chunk = false;
-    *total_bytes += payload.len();
+    *total_bytes = next_total;
     if CORE1_PAUSE_STATE.is_pause_requested() {
         return Err(Core1Abort::Paused);
     }
     Ok(())
 }
 
+/// Validates trailing JPEG EOI directly in PSRAM and commits or aborts the
+/// Core 1 [`klipper_cam_fw::WriteSlotLease`]. Placed in Flash `.text` (never
+/// called while Core 1 is parked) to keep IRAM below the Wave 11 ceiling.
+#[cfg(target_arch = "xtensa")]
+#[inline(never)]
+fn core1_commit_pool_frame(
+    mut write_lease: klipper_cam_fw::WriteSlotLease<'static, 'static, Esp32SharedPsramSync>,
+    total_bytes: usize,
+) {
+    let eoi_len = {
+        let dst = write_lease.as_mut_slice();
+        let bounded = total_bytes.min(dst.len());
+        esp32_cam_ll::find_jpeg_eoi_tail(
+            &dst[..bounded],
+            esp32_cam_ll::JPEG_UNPACKED_HALF_BUFFER_SIZE,
+        )
+        .map(|rel| rel + 2)
+    };
+    if let Some(exact_len) = eoi_len {
+        if exact_len >= 64 {
+            match write_lease.commit(exact_len) {
+                Ok(_) => {
+                    FW_STATS.inc_c1_pushed();
+                    FW_STATS.record_frame_bytes(exact_len as u32);
+                    return;
+                }
+                Err(FramePoolError::Parked) => return,
+                Err(_) => {
+                    FW_STATS.inc_ring_full_events();
+                    FW_STATS.inc_c1_dropped();
+                    return;
+                }
+            }
+        }
+    }
+    FW_STATS.inc_c0_validation_failures();
+    FW_STATS.inc_c1_dropped();
+}
+
+/// Acquires a free PSRAM write slot lease from [`FRAME_POOL`] in Flash `.text`
+/// (called once per frame while SPI0 Flash cache is enabled) to keep IRAM below
+/// the Wave 11 ceiling.
+#[cfg(target_arch = "xtensa")]
+#[inline(never)]
+fn core1_try_acquire_write_lease(
+) -> Option<klipper_cam_fw::WriteSlotLease<'static, 'static, Esp32SharedPsramSync>> {
+    match FRAME_POOL.try_acquire_write(AcquirePolicy::PreserveLatest) {
+        Ok(lease) => Some(lease),
+        Err(FramePoolError::Parked) => None,
+        Err(_) => {
+            FW_STATS.inc_ring_full_events();
+            FW_STATS.inc_c1_dropped();
+            None
+        }
+    }
+}
+
+/// Aborts an incomplete Core 1 [`klipper_cam_fw::WriteSlotLease`] and optionally
+/// poisons the DMA buffer from `.cold.text` so `WriteSlotLease::drop` is never
+/// inlined into the IRAM producer loop.
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn core1_abort_pool_frame(
+    write_lease: klipper_cam_fw::WriteSlotLease<'static, 'static, Esp32SharedPsramSync>,
+    dma_slice: Option<&mut [u8]>,
+    c1_drop_counted: bool,
+) {
+    if !c1_drop_counted {
+        FW_STATS.inc_c1_dropped();
+    }
+    if let Some(dma) = dma_slice {
+        dma.fill(esp32_cam_ll::DMA_POISON_BYTE);
+    }
+    write_lease.abort();
+}
+
 /// Records a Core 1 frame abort in `FW_STATS`. Returns whether the frame was
 /// already counted as dropped.
 #[cfg(target_arch = "xtensa")]
-#[inline]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn core1_count_abort(reason: Core1Abort) -> bool {
     match reason {
         Core1Abort::SoiMiss => {
@@ -3774,11 +3940,6 @@ fn core1_count_abort(reason: Core1Abort) -> bool {
         }
         Core1Abort::Overflow | Core1Abort::DmaFault => {
             FW_STATS.inc_overflow_aborts();
-            FW_STATS.inc_c1_dropped();
-            true
-        }
-        Core1Abort::RingFull => {
-            FW_STATS.inc_ring_full_events();
             FW_STATS.inc_c1_dropped();
             true
         }
@@ -3890,34 +4051,6 @@ fn core1_camera_producer_loop() -> ! {
         ((unsafe { core::ptr::read_volatile(GPIO_IN_REG) } >> 25) & 1) != 0
     };
 
-    let push_spsc_bounded = |chunk: &[u8], flags: u8, max_spins: u32| -> Result<(), Core1Abort> {
-        for _ in 0..max_spins {
-            if CORE1_PAUSE_STATE.is_pause_requested() {
-                return Err(Core1Abort::Paused);
-            }
-            // JUSTIFICATION: Core 1 is sole SPSC producer on `CORE1_SPSC`.
-            // SAFETY:
-            // 1. Alignment: `CORE1_SPSC` slots are 4-byte aligned in `.bss`.
-            // 2. Layout: `chunk.len() <= JPEG_SPSC_CHUNK_BYTES` checked.
-            // 3. Provenance: Static `CORE1_SPSC` lives in internal DRAM.
-            // 4. Aliasing: Single producer (Core 1) / consumer (Core 0).
-            // 5. Synchronization: Acquire/Release atomics on head/tail.
-            // 6. Unwind safety: Bounded slice copy, zero panics.
-            if unsafe { CORE1_SPSC.push_chunk(chunk, flags) } {
-                return Ok(());
-            }
-            if CORE1_PAUSE_STATE.is_pause_requested() {
-                return Err(Core1Abort::Paused);
-            }
-            core::hint::spin_loop();
-        }
-        if CORE1_PAUSE_STATE.is_pause_requested() {
-            Err(Core1Abort::Paused)
-        } else {
-            Err(Core1Abort::RingFull)
-        }
-    };
-
     // Startup DMA ring build check (`M-078`): never fall through on error.
     let startup_ring_ok = if let Some(mut lease) = I2S_DMA_STORAGE.try_borrow() {
         let (desc_slice, dma_slice) = lease.parts_mut();
@@ -3954,7 +4087,6 @@ fn core1_camera_producer_loop() -> ! {
     // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
     let work_bufs = unsafe { work_bufs_ptr.as_mut() };
     let unpack_buf = &mut work_bufs.unpack_buf;
-    let pending = &mut work_bufs.pending;
     let mut aligned_from_eof = false;
     let mut last_vsync_cycles = 0u32;
 
@@ -4040,6 +4172,11 @@ fn core1_camera_producer_loop() -> ! {
         }
         let first_desc_addr = (core::ptr::from_ref(&desc_slice[0]) as usize as u32) & 0x000F_FFFF;
 
+        let Some(mut write_lease) = core1_try_acquire_write_lease() else {
+            aligned_from_eof = false;
+            continue;
+        };
+
         // `start()` clears the stale `IN_SUC_EOF` / `IN_DSCR_ERR` /
         // `IN_DSCR_EMPTY` latches before arming the DMA.
         // JUSTIFICATION: Starts I2S0 DMA on the leased static ring.
@@ -4054,6 +4191,7 @@ fn core1_camera_producer_loop() -> ! {
         // 5. Synchronization: `start_raw` fences (`memw`) before `in_link`.
         // 6. Unwind safety: Diverging loop in `no_std` firmware.
         if !unsafe { i2s_cam.start_raw(&dma_cfg, first_desc_addr) } {
+            core1_abort_pool_frame(write_lease, None, true);
             aligned_from_eof = false;
             continue;
         }
@@ -4065,188 +4203,149 @@ fn core1_camera_producer_loop() -> ! {
         let mut seen_vsync_high = false;
         let mut idle_spins = 0u32;
         let mut c1_drop_counted = false;
-        pending.reset();
 
-        'frame_poll: loop {
-            if (idle_spins & 0x3FF) == 0 && CORE1_PAUSE_STATE.is_pause_requested() {
-                aborted = true;
-                c1_drop_counted = true;
-                aligned_from_eof = false;
-                break 'frame_poll;
-            }
-
-            let vsync_now = read_vsync();
-            if vsync_now {
-                seen_vsync_high = true;
-            }
-
-            // FW-CORE-02: consume only halves the DMA has finished; the EOF
-            // bit is only a wake-up hint inside the drain.
-            let mut sink_abort: Option<Core1Abort> = None;
-            let drained = drain.drain_ready_halves(
-                desc_slice,
-                dma_slice,
-                &mut i2s_cam.dma_status(),
-                unpack_buf,
-                |chunk: &[u8]| match core1_accept_chunk(
-                    chunk,
-                    &mut is_first_chunk,
-                    &mut total_bytes,
-                    pending,
-                    &push_spsc_bounded,
-                ) {
-                    Ok(()) => core::ops::ControlFlow::Continue(()),
-                    Err(reason) => {
-                        sink_abort = Some(reason);
-                        core::ops::ControlFlow::Break(())
-                    }
-                },
-            );
-            let (drained_halves, abort) = match drained {
-                Ok(n) => (n, sink_abort),
-                Err(_) => (0, Some(Core1Abort::DmaFault)),
-            };
-            if let Some(reason) = abort {
-                if matches!(reason, Core1Abort::Paused) {
+        {
+            let slot_dst = write_lease.as_mut_slice();
+            'frame_poll: loop {
+                if (idle_spins & 0x3FF) == 0 && CORE1_PAUSE_STATE.is_pause_requested() {
+                    aborted = true;
                     c1_drop_counted = true;
-                } else {
-                    c1_drop_counted |= core1_count_abort(reason);
-                }
-                aborted = true;
-                aligned_from_eof = false;
-                break 'frame_poll;
-            }
-            if drained_halves > 0 {
-                idle_spins = 0;
-                continue 'frame_poll;
-            }
-
-            if !is_first_chunk {
-                let vsync_ended = seen_vsync_high
-                    && !vsync_now
-                    && !read_vsync()
-                    && !read_vsync()
-                    && !read_vsync();
-                if vsync_ended || idle_spins >= 600_000 {
-                    let _ = i2s_cam.stop();
-                    aligned_from_eof = vsync_ended && !read_vsync();
-
-                    loop {
-                        let more = drain.pending() > 0;
-                        let Ok(n) = drain.drain_tail_half(
-                            desc_slice,
-                            dma_slice,
-                            &mut i2s_cam.dma_status(),
-                            unpack_buf,
-                        ) else {
-                            break;
-                        };
-                        let tail = &unpack_buf[..n];
-                        let has_data = tail.iter().any(|&b| b != esp32_cam_ll::DMA_POISON_BYTE);
-                        let accept = has_data && (more || total_bytes + n <= PSRAM_JPEG_SLOT_BYTES);
-                        let accepted = if accept {
-                            core1_accept_chunk(
-                                tail,
-                                &mut is_first_chunk,
-                                &mut total_bytes,
-                                pending,
-                                &push_spsc_bounded,
-                            )
-                        } else {
-                            Ok(())
-                        };
-                        if let Err(reason) = accepted {
-                            if matches!(reason, Core1Abort::Paused) {
-                                c1_drop_counted = true;
-                            } else {
-                                c1_drop_counted |= core1_count_abort(reason);
-                            }
-                            aborted = true;
-                            aligned_from_eof = false;
-                            break;
-                        }
-                        if !more {
-                            break;
-                        }
-                    }
+                    aligned_from_eof = false;
                     break 'frame_poll;
                 }
-            }
 
-            idle_spins = idle_spins.wrapping_add(1);
-            if idle_spins >= 4_000_000 {
-                FW_STATS.inc_c1_dropped();
-                c1_drop_counted = true;
-                aborted = true;
-                aligned_from_eof = false;
-                break 'frame_poll;
+                let vsync_now = read_vsync();
+                if vsync_now {
+                    seen_vsync_high = true;
+                }
+
+                // FW-CORE-02: consume only halves the DMA has finished; the EOF
+                // bit is only a wake-up hint inside the drain.
+                let mut sink_abort: Option<Core1Abort> = None;
+                let drained = drain.drain_ready_halves(
+                    desc_slice,
+                    dma_slice,
+                    &mut i2s_cam.dma_status(),
+                    unpack_buf,
+                    |chunk: &[u8]| match core1_write_chunk_to_slot(
+                        chunk,
+                        slot_dst,
+                        &mut is_first_chunk,
+                        &mut total_bytes,
+                    ) {
+                        Ok(()) => core::ops::ControlFlow::Continue(()),
+                        Err(reason) => {
+                            sink_abort = Some(reason);
+                            core::ops::ControlFlow::Break(())
+                        }
+                    },
+                );
+                let (drained_halves, abort) = match drained {
+                    Ok(n) => (n, sink_abort),
+                    Err(_) => (0, Some(Core1Abort::DmaFault)),
+                };
+                if let Some(reason) = abort {
+                    if matches!(reason, Core1Abort::Paused) {
+                        c1_drop_counted = true;
+                    } else {
+                        c1_drop_counted |= core1_count_abort(reason);
+                    }
+                    aborted = true;
+                    aligned_from_eof = false;
+                    break 'frame_poll;
+                }
+                if drained_halves > 0 {
+                    idle_spins = 0;
+                    continue 'frame_poll;
+                }
+
+                if !is_first_chunk {
+                    let vsync_ended = seen_vsync_high
+                        && !vsync_now
+                        && !read_vsync()
+                        && !read_vsync()
+                        && !read_vsync();
+                    if vsync_ended || idle_spins >= 600_000 {
+                        let _ = i2s_cam.stop();
+                        aligned_from_eof = vsync_ended && !read_vsync();
+
+                        loop {
+                            let more = drain.pending() > 0;
+                            let Ok(n) = drain.drain_tail_half(
+                                desc_slice,
+                                dma_slice,
+                                &mut i2s_cam.dma_status(),
+                                unpack_buf,
+                            ) else {
+                                break;
+                            };
+                            let tail = &unpack_buf[..n];
+                            let has_data = tail.iter().any(|&b| b != esp32_cam_ll::DMA_POISON_BYTE);
+                            let accept = has_data && (more || total_bytes + n <= slot_dst.len());
+                            let accepted = if accept {
+                                core1_write_chunk_to_slot(
+                                    tail,
+                                    slot_dst,
+                                    &mut is_first_chunk,
+                                    &mut total_bytes,
+                                )
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(reason) = accepted {
+                                if matches!(reason, Core1Abort::Paused) {
+                                    c1_drop_counted = true;
+                                } else {
+                                    c1_drop_counted |= core1_count_abort(reason);
+                                }
+                                aborted = true;
+                                aligned_from_eof = false;
+                                break;
+                            }
+                            if !more {
+                                break;
+                            }
+                        }
+                        break 'frame_poll;
+                    }
+                }
+
+                idle_spins = idle_spins.wrapping_add(1);
+                if idle_spins >= 4_000_000 {
+                    FW_STATS.inc_c1_dropped();
+                    c1_drop_counted = true;
+                    aborted = true;
+                    aligned_from_eof = false;
+                    break 'frame_poll;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
         }
 
         if !i2s_cam.stop() {
             FW_STATS.inc_i2s_stop_timeouts();
         }
 
-        let pushed_any = pending.pushed_any;
         if aborted || is_first_chunk || total_bytes < 64 {
-            if !c1_drop_counted {
-                FW_STATS.inc_c1_dropped();
-            }
-            dma_slice.fill(esp32_cam_ll::DMA_POISON_BYTE);
-            pending.reset();
-            if pushed_any {
-                let _ = push_spsc_bounded(&[], SPSC_FLAG_ABORT, 8_000);
-            }
-            if !CORE1_PAUSE_STATE.is_pause_requested() {
-                CORE1_SPSC.record_frame_dropped();
-            }
+            core1_abort_pool_frame(write_lease, Some(dma_slice), c1_drop_counted);
         } else {
-            let eof_res = if pending.len > 0 {
-                push_spsc_bounded(
-                    &pending.buf[..pending.len],
-                    pending.flags | SPSC_FLAG_EOF,
-                    32_000,
-                )
-            } else {
-                push_spsc_bounded(&[], SPSC_FLAG_EOF, 32_000)
-            };
-            pending.reset();
-            match eof_res {
-                Ok(()) => {
-                    FW_STATS.inc_c1_pushed();
-                    FW_STATS.record_frame_bytes(total_bytes as u32);
-                    CORE1_SPSC.record_frame_pushed();
-                }
-                Err(Core1Abort::Paused) => {
-                    if pushed_any {
-                        let _ = push_spsc_bounded(&[], SPSC_FLAG_ABORT, 1_000);
-                    }
-                }
-                Err(_) => {
-                    FW_STATS.inc_ring_full_events();
-                    FW_STATS.inc_c1_dropped();
-                    if pushed_any {
-                        let _ = push_spsc_bounded(&[], SPSC_FLAG_ABORT, 8_000);
-                    }
-                    CORE1_SPSC.record_frame_dropped();
-                }
-            }
+            core1_commit_pool_frame(write_lease, total_bytes);
         }
-        // `dma_lease` drops here before the next loop iteration / pause window.
+        // `write_lease` and `dma_lease` are both released before the next loop
+        // iteration or `core1_handle_pause_if_requested()` park window.
     }
 }
 
 #[cfg(target_arch = "xtensa")]
+#[cold]
 #[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn poll_deferred_rollback_cancel(
     runtime: &mut FirmwareRuntime,
     flash_adapter: &mut EspFlashAdapter<'_>,
     now_ms: u64,
     last_retry_ms: &mut u64,
 ) {
-    use esp_println::println;
-
     if runtime.server.is_reboot_scheduled() {
         return;
     }
@@ -4262,18 +4361,18 @@ fn poll_deferred_rollback_cancel(
             });
         match cancel_res {
             Ok(true) => {
-                println!(
-                    "[KLIPPER-CAM-RS] [OTA] Rollback cancelled; slot {:?} marked Valid",
+                print_kcam_args(format_args!(
+                    "[OTA] Rollback cancelled; slot {:?} marked Valid",
                     runtime.server.ota_manager.active_slot()
-                );
+                ));
             }
             Ok(false) => {}
             Err(err) => {
                 OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
-                println!(
-                    "[KLIPPER-CAM-RS] [OTA] Rollback cancel failed ({:?}); will retry",
+                print_kcam_args(format_args!(
+                    "[OTA] Rollback cancel failed ({:?}); will retry",
                     err
-                );
+                ));
             }
         }
     }
@@ -4281,7 +4380,6 @@ fn poll_deferred_rollback_cancel(
 
 #[cfg(target_arch = "xtensa")]
 struct PsramBuffers {
-    triple_fb: TripleFrameBuffer<'static>,
     p80_rx_bufs: [&'static mut [u8]; PORT80_SOCKET_COUNT],
     p80_tx_bufs: [&'static mut [u8]; PORT80_SOCKET_COUNT],
     p80_hdr_bufs: [&'static mut [u8]; PORT80_SOCKET_COUNT],
@@ -4412,7 +4510,8 @@ static WIFI_AMPDU_CHAIN_POOL: Core0TakeCell<esp32_cam_wifi_mac::AmpduChainPool<8
 ///   with zero flash-cache misses during SPI flash ops.
 /// - Core 0 poll sites route through `poll_net_device` (`poll_with_isr_rx`
 ///   when `driver.is_isr_rx_owned()` is `true`).
-/// - `WIFI_ISR_RAW_RX_QUEUE` occupies `~19,500 B` for `IsrRawRxQueue<12>`.
+/// - `WIFI_ISR_RAW_RX_QUEUE` occupies `~39,000 B` for `IsrRawRxQueue<24>`
+///   (reclaiming part of the `33.7 KiB` `.bss` freed by removing `CORE1_SPSC`).
 #[cfg(target_arch = "xtensa")]
 mod wifi_mac_isr_opt_in {
     use core::cell::UnsafeCell;
@@ -4425,8 +4524,8 @@ mod wifi_mac_isr_opt_in {
     use esp_hal::peripherals::Interrupt;
     use esp_hal::system::Cpu;
 
-    /// `IsrRawRxQueue<12>` (`11` usable MPDUs, `~19,500 B` on 32-bit ESP32).
-    static WIFI_ISR_RAW_RX_QUEUE: IsrRawRxQueue<12> = IsrRawRxQueue::new();
+    /// `IsrRawRxQueue<24>` (`23` usable MPDUs, `~39,000 B` on 32-bit ESP32).
+    static WIFI_ISR_RAW_RX_QUEUE: IsrRawRxQueue<24> = IsrRawRxQueue::new();
 
     struct IsrActiveGuard(&'static AtomicBool);
 
@@ -4463,9 +4562,9 @@ mod wifi_mac_isr_opt_in {
         ctx: UnsafeCell::new(MaybeUninit::uninit()),
     };
 
-    /// Returns a shared reference to the static [`IsrRawRxQueue<12>`] drained by
+    /// Returns a shared reference to the static [`IsrRawRxQueue<24>`] drained by
     /// `Esp32StaWifiDriver::poll_with_isr_rx`.
-    pub fn raw_rx_queue() -> &'static IsrRawRxQueue<12> {
+    pub fn raw_rx_queue() -> &'static IsrRawRxQueue<24> {
         &WIFI_ISR_RAW_RX_QUEUE
     }
 
@@ -4629,7 +4728,6 @@ static P81_DRAIN_BUF: Core0TakeCell<[u8; 128]> = Core0TakeCell::new([0u8; 128]);
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 fn program_ov2640_over_sccb<B: klipper_cam_fw::SccbBus>(hw_sccb: &mut B) -> (bool, Option<Ov2640>) {
-    use esp_println::println;
     use klipper_cam_fw::GainCeiling;
 
     let _ = hw_sccb.write_reg8(Ov2640::SLV_ADDR, 0xFF, 0x01);
@@ -4648,18 +4746,18 @@ fn program_ov2640_over_sccb<B: klipper_cam_fw::SccbBus>(hw_sccb: &mut B) -> (boo
                 && ov.set_lenc(hw_sccb, true).is_ok()
                 && ov.set_quality(hw_sccb, DEFAULT_JPEG_QUALITY as i32).is_ok()
                 && ov.init_status(hw_sccb).is_ok();
-            println!(
+            print_kcam_args(format_args!(
                 concat!(
-                    "[KLIPPER-CAM-RS] [HW-2] I2C0 SCCB (0x30) OV2640 DETECTED: ",
+                    "[HW-2] I2C0 SCCB (0x30) OV2640 DETECTED: ",
                     "PID=0x{:02X} VER=0x{:02X} MIDH=0x{:02X} MIDL=0x{:02X} HD_PROG={}"
                 ),
                 id.pid, id.ver, id.midh, id.midl, prog_ok
-            );
+            ));
             (prog_ok, Some(ov))
         }
         Err(_) => {
-            println!(concat!(
-                "[KLIPPER-CAM-RS] [HW-2] I2C0 SCCB (GPIO26/GPIO27 @ 200kHz): ",
+            write_kcam_line(concat!(
+                "[HW-2] I2C0 SCCB (GPIO26/GPIO27 @ 200kHz): ",
                 "Bus active (no external OV2640 ribbon sensor ACK at 0x30)"
             ));
             (false, None)
@@ -4674,18 +4772,39 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     use esp_println::println;
     use klipper_cam_fw::SYNTHETIC_HD_JFIF_FRAME;
 
+    let min_split_psram_bytes =
+        PSRAM_LOW_HIGH_SPLIT_BYTES + (PSRAM_JPEG_POOL_SLOTS * PSRAM_JPEG_SLOT_BYTES);
     let mut psram_rw_ok = false;
-    if !psram_ptr.is_null() && psram_len >= REQUIRED_PSRAM_BYTES {
+    if !psram_ptr.is_null()
+        && psram_len >= REQUIRED_PSRAM_BYTES
+        && psram_len >= min_split_psram_bytes
+    {
         for attempt in 0..3u8 {
-            // JUSTIFICATION: Volatile write/read to verify PSRAM memory bus.
-            // SAFETY: psram_ptr is verified non-null and within PSRAM bounds.
+            // JUSTIFICATION: Volatile write/read to verify Low 2 MiB even/odd
+            // lines (`POOL0`) AND High 2 MiB (`POOL1` in `LowHigh`) during boot.
+            // SAFETY: `psram_ptr` is non-null and `psram_len >= 2 MiB + 1.5 MiB`.
             let ok = unsafe {
-                let p32 = psram_ptr as *mut u32;
-                core::ptr::write_volatile(p32, 0x55AA_55AA);
-                let r1 = core::ptr::read_volatile(p32);
-                core::ptr::write_volatile(p32, 0xA55A_A55A);
-                let r2 = core::ptr::read_volatile(p32);
-                r1 == 0x55AA_55AA && r2 == 0xA55A_A55A
+                let p_even = psram_ptr as *mut u32;
+                let p_odd = psram_ptr.wrapping_add(32) as *mut u32;
+                let p_high = psram_ptr.wrapping_add(PSRAM_LOW_HIGH_SPLIT_BYTES) as *mut u32;
+                core::ptr::write_volatile(p_even, 0x55AA_55AA);
+                let r1 = core::ptr::read_volatile(p_even);
+                core::ptr::write_volatile(p_even, 0xA55A_A55A);
+                let r2 = core::ptr::read_volatile(p_even);
+                core::ptr::write_volatile(p_odd, 0x33CC_33CC);
+                let r3 = core::ptr::read_volatile(p_odd);
+                core::ptr::write_volatile(p_odd, 0xC33C_C33C);
+                let r4 = core::ptr::read_volatile(p_odd);
+                core::ptr::write_volatile(p_high, 0x6699_6699);
+                let r5 = core::ptr::read_volatile(p_high);
+                core::ptr::write_volatile(p_high, 0x9669_9669);
+                let r6 = core::ptr::read_volatile(p_high);
+                r1 == 0x55AA_55AA
+                    && r2 == 0xA55A_A55A
+                    && r3 == 0x33CC_33CC
+                    && r4 == 0xC33C_C33C
+                    && r5 == 0x6699_6699
+                    && r6 == 0x9669_9669
             };
             if ok {
                 psram_rw_ok = true;
@@ -4693,29 +4812,30 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
             }
             if attempt < 2 {
                 if !ensure_psram_qpi_mode_spi1() {
-                    println!("[KLIPPER-CAM-RS] [PSRAM] QPI retry command timed out");
+                    write_kcam_line("[PSRAM] QPI retry command timed out");
                 }
+                enable_app_cache_for_shared_psram();
                 esp_hal::delay::Delay::new().delay_millis(10);
                 feed_rtc_wdt();
             }
         }
     }
     if !psram_rw_ok {
-        println!(
-            "[KLIPPER-CAM-RS] FATAL: PSRAM init/verify failed (ptr={:p}, len={}); resetting",
+        print_kcam_args(format_args!(
+            "FATAL: PSRAM init/verify failed (ptr={:p}, len={}); resetting",
             psram_ptr, psram_len
-        );
+        ));
         quiesce_psram_and_software_reset();
     }
 
-    println!("============================================================");
-    println!("[KLIPPER-CAM-RS] Bare-Metal Xtensa Rust Firmware v0.1.0");
-    println!("[KLIPPER-CAM-RS] Target: ESP32-WROVER-DEV (240 MHz Dual-Core)");
-    println!(
-        "[KLIPPER-CAM-RS] [PSRAM] Mapped {} bytes @ 0x{:08X} (40 MHz Flash / 40 MHz PSRAM)",
+    write_uart_line("============================================================");
+    write_kcam_line("Bare-Metal Xtensa Rust Firmware v0.1.0");
+    write_kcam_line("Target: ESP32-WROVER-DEV (240 MHz Dual-Core)");
+    print_kcam_args(format_args!(
+        "[PSRAM] Mapped {} bytes @ 0x{:08X} (40 MHz Flash / 40 MHz PSRAM)",
         psram_len, psram_ptr as usize
-    );
-    println!("============================================================");
+    ));
+    write_uart_line("============================================================");
 
     let psram_all: &'static mut [u8];
     // JUSTIFICATION: Obtain mutable slice of mapped PSRAM memory region.
@@ -4723,64 +4843,95 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     unsafe {
         psram_all = core::slice::from_raw_parts_mut(psram_ptr, psram_len);
     }
-    let (jpeg_slot_a, rem) = psram_all.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
-    let (jpeg_slot_b, rem) = rem.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
-    let (jpeg_slot_c, rem) = rem.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
+    PSRAM_MAPPED_BASE.store(psram_ptr as usize, Ordering::Release);
+    PSRAM_MAPPED_LEN.store(psram_len, Ordering::Release);
 
-    let (p80_rx0, rem) = rem.split_at_mut(24 * 1024);
-    let (p80_rx1, rem) = rem.split_at_mut(24 * 1024);
-    let (p80_rx2, rem) = rem.split_at_mut(24 * 1024);
-    let (p80_rx3, rem) = rem.split_at_mut(24 * 1024);
-    let (p80_rx4, rem) = rem.split_at_mut(24 * 1024);
-    let (p80_rx5, rem) = rem.split_at_mut(24 * 1024);
-    let (p80_tx0, rem) = rem.split_at_mut(64 * 1024);
-    let (p80_tx1, rem) = rem.split_at_mut(64 * 1024);
-    let (p80_tx2, rem) = rem.split_at_mut(64 * 1024);
-    let (p80_tx3, rem) = rem.split_at_mut(64 * 1024);
-    let (p80_tx4, rem) = rem.split_at_mut(64 * 1024);
-    let (p80_tx5, rem) = rem.split_at_mut(64 * 1024);
-    let (p80_hdr0, rem) = rem.split_at_mut(4 * 1024);
-    let (p80_hdr1, rem) = rem.split_at_mut(4 * 1024);
-    let (p80_hdr2, rem) = rem.split_at_mut(4 * 1024);
-    let (p80_hdr3, rem) = rem.split_at_mut(4 * 1024);
-    let (p80_hdr4, rem) = rem.split_at_mut(4 * 1024);
-    let (p80_hdr5, rem) = rem.split_at_mut(4 * 1024);
-    let (p80_resp0, rem) = rem.split_at_mut(16 * 1024);
-    let (p80_resp1, rem) = rem.split_at_mut(16 * 1024);
-    let (p80_resp2, rem) = rem.split_at_mut(16 * 1024);
-    let (p80_resp3, rem) = rem.split_at_mut(16 * 1024);
-    let (p80_resp4, rem) = rem.split_at_mut(16 * 1024);
-    let (p80_resp5, rem) = rem.split_at_mut(16 * 1024);
+    // Hardware cache-pool isolation under `PsramVaddrMode::LowHigh`:
+    // - Low 2 MiB (`[0x3F80_0000, 0x3FA0_0000)`, `PRO_CPU` `POOL0`):
+    //   `wifi_driver` + Port 80/81 TCP/HTTP buffers.
+    // - High 2 MiB (`[0x3FA0_0000, 0x3FC0_0000)`, `APP_CPU` `POOL1`):
+    //   `FRAME_POOL` (`4 x 384 KiB`), isolating Core 1 JPEG writes and Core 0
+    //   JPEG reads completely from `PRO_CPU` `POOL0`.
+    let (low_half, high_half) = psram_all.split_at_mut(PSRAM_LOW_HIGH_SPLIT_BYTES);
+    let low_base = low_half.as_ptr() as usize;
+    let low_end = low_base.saturating_add(low_half.len());
+    let high_base = high_half.as_ptr() as usize;
+    let high_end = high_base.saturating_add(high_half.len());
 
-    let (tcp81_rx0, rem) = rem.split_at_mut(4 * 1024);
-    let (tcp81_tx0, rem) = rem.split_at_mut(128 * 1024);
-    let (tcp81_rx1, rem) = rem.split_at_mut(4 * 1024);
-    let (tcp81_tx1, rem) = rem.split_at_mut(128 * 1024);
-    let (tcp81_rx2, rem) = rem.split_at_mut(4 * 1024);
-    let (tcp81_tx2, rem) = rem.split_at_mut(128 * 1024);
     let wifi_driver_psram_bytes =
         core::mem::size_of::<FwWifiDriver>() + core::mem::align_of::<FwWifiDriver>();
-    if rem.len() < wifi_driver_psram_bytes {
-        quiesce_psram_and_software_reset();
-    }
-    let (wifi_driver_mem, rem) = rem.split_at_mut(wifi_driver_psram_bytes);
-    if !WIFI_DRIVER_PSRAM_SLOT.put(wifi_driver_mem) {
+    let low_needed_bytes = wifi_driver_psram_bytes.saturating_add(PSRAM_CARVED_TCP_BUFFERS_BYTES);
+    let high_needed_bytes = PSRAM_JPEG_POOL_SLOTS * PSRAM_JPEG_SLOT_BYTES;
+    if low_half.len() < low_needed_bytes || high_half.len() < high_needed_bytes {
         quiesce_psram_and_software_reset();
     }
 
-    let free_psram_bytes = rem.len() as u32;
-
-    let Ok(triple_fb) = TripleFrameBuffer::new(
-        jpeg_slot_a,
-        jpeg_slot_b,
-        jpeg_slot_c,
-        &SYNTHETIC_HD_JFIF_FRAME,
-    ) else {
+    let (wifi_driver_mem, low_rem) = low_half.split_at_mut(wifi_driver_psram_bytes);
+    let wifi_start = wifi_driver_mem.as_ptr() as usize;
+    let wifi_end = wifi_start.saturating_add(wifi_driver_mem.len());
+    if wifi_start < low_base || wifi_end > low_end || !WIFI_DRIVER_PSRAM_SLOT.put(wifi_driver_mem) {
         quiesce_psram_and_software_reset();
-    };
+    }
+
+    let (p80_rx0, low_rem) = low_rem.split_at_mut(24 * 1024);
+    let (p80_rx1, low_rem) = low_rem.split_at_mut(24 * 1024);
+    let (p80_rx2, low_rem) = low_rem.split_at_mut(24 * 1024);
+    let (p80_rx3, low_rem) = low_rem.split_at_mut(24 * 1024);
+    let (p80_rx4, low_rem) = low_rem.split_at_mut(24 * 1024);
+    let (p80_rx5, low_rem) = low_rem.split_at_mut(24 * 1024);
+    let (p80_tx0, low_rem) = low_rem.split_at_mut(64 * 1024);
+    let (p80_tx1, low_rem) = low_rem.split_at_mut(64 * 1024);
+    let (p80_tx2, low_rem) = low_rem.split_at_mut(64 * 1024);
+    let (p80_tx3, low_rem) = low_rem.split_at_mut(64 * 1024);
+    let (p80_tx4, low_rem) = low_rem.split_at_mut(64 * 1024);
+    let (p80_tx5, low_rem) = low_rem.split_at_mut(64 * 1024);
+    let (p80_hdr0, low_rem) = low_rem.split_at_mut(4 * 1024);
+    let (p80_hdr1, low_rem) = low_rem.split_at_mut(4 * 1024);
+    let (p80_hdr2, low_rem) = low_rem.split_at_mut(4 * 1024);
+    let (p80_hdr3, low_rem) = low_rem.split_at_mut(4 * 1024);
+    let (p80_hdr4, low_rem) = low_rem.split_at_mut(4 * 1024);
+    let (p80_hdr5, low_rem) = low_rem.split_at_mut(4 * 1024);
+    let (p80_resp0, low_rem) = low_rem.split_at_mut(16 * 1024);
+    let (p80_resp1, low_rem) = low_rem.split_at_mut(16 * 1024);
+    let (p80_resp2, low_rem) = low_rem.split_at_mut(16 * 1024);
+    let (p80_resp3, low_rem) = low_rem.split_at_mut(16 * 1024);
+    let (p80_resp4, low_rem) = low_rem.split_at_mut(16 * 1024);
+    let (p80_resp5, low_rem) = low_rem.split_at_mut(16 * 1024);
+
+    let (tcp81_rx0, low_rem) = low_rem.split_at_mut(4 * 1024);
+    let (tcp81_tx0, low_rem) = low_rem.split_at_mut(128 * 1024);
+    let (tcp81_rx1, low_rem) = low_rem.split_at_mut(4 * 1024);
+    let (tcp81_tx1, low_rem) = low_rem.split_at_mut(128 * 1024);
+    let (tcp81_rx2, low_rem) = low_rem.split_at_mut(4 * 1024);
+    let (tcp81_tx2, low_rem) = low_rem.split_at_mut(128 * 1024);
+
+    let (jpeg_slot_0, high_rem) = high_half.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
+    let (jpeg_slot_1, high_rem) = high_rem.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
+    let (jpeg_slot_2, high_rem) = high_rem.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
+    let (jpeg_slot_3, high_rem) = high_rem.split_at_mut(PSRAM_JPEG_SLOT_BYTES);
+    let slots_in_high_pool = [
+        jpeg_slot_0.as_ptr() as usize,
+        jpeg_slot_1.as_ptr() as usize,
+        jpeg_slot_2.as_ptr() as usize,
+        jpeg_slot_3.as_ptr() as usize,
+    ]
+    .iter()
+    .all(|&s| s >= high_base && s.saturating_add(PSRAM_JPEG_SLOT_BYTES) <= high_end);
+    if !slots_in_high_pool {
+        quiesce_psram_and_software_reset();
+    }
+
+    let free_psram_bytes = low_rem.len().saturating_add(high_rem.len()) as u32;
+
+    if FRAME_POOL
+        .bind_slots([jpeg_slot_0, jpeg_slot_1, jpeg_slot_2, jpeg_slot_3])
+        .is_err()
+        || FRAME_POOL.seed_frame(&SYNTHETIC_HD_JFIF_FRAME).is_err()
+    {
+        quiesce_psram_and_software_reset();
+    }
 
     if !PSRAM_BUFFERS.put(PsramBuffers {
-        triple_fb,
         p80_rx_bufs: [p80_rx0, p80_rx1, p80_rx2, p80_rx3, p80_rx4, p80_rx5],
         p80_tx_bufs: [p80_tx0, p80_tx1, p80_tx2, p80_tx3, p80_tx4, p80_tx5],
         p80_hdr_bufs: [p80_hdr0, p80_hdr1, p80_hdr2, p80_hdr3, p80_hdr4, p80_hdr5],
@@ -4798,40 +4949,40 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     feed_rtc_wdt();
 
     if OTA_ONLY_MODE {
-        println!("[KLIPPER-CAM-RS] [OTA-ONLY] Camera HIL and I2S0 DMA setup skipped");
+        write_kcam_line("[OTA-ONLY] Camera HIL and I2S0 DMA setup skipped");
         return;
     }
 
     let check1 = hil_check_pins_and_xclk();
     feed_rtc_wdt();
-    println!(
-        "[KLIPPER-CAM-RS] [HIL-1] WroverKitPins + XclkController: {}",
+    print_kcam_args(format_args!(
+        "[HIL-1] WroverKitPins + XclkController: {}",
         if check1 { "PASS" } else { "FAIL" }
-    );
+    ));
 
     let check2 = hil_check_sccb_and_ov2640_hd();
     feed_rtc_wdt();
-    println!(
+    print_kcam_args(format_args!(
         concat!(
-            "[KLIPPER-CAM-RS] [HIL-2] Ov2640 1280x720 HD ",
+            "[HIL-2] Ov2640 1280x720 HD ",
             "(OV-105 HSIZE8=0xC8 VSIZE8=0x96 YOFFL=150): {}"
         ),
         if check2 { "PASS" } else { "FAIL" }
-    );
+    ));
 
     let check3 = hil_check_ll_dma_and_i2s0();
     feed_rtc_wdt();
-    println!(
-        "[KLIPPER-CAM-RS] [HIL-3] Esp32I2sCamera + Lldesc Circular DMA Ring: {}",
+    print_kcam_args(format_args!(
+        "[HIL-3] Esp32I2sCamera + Lldesc Circular DMA Ring: {}",
         if check3 { "PASS" } else { "FAIL" }
-    );
+    ));
 
     let check4 = hil_check_jpeg_pool_and_http_ota();
     feed_rtc_wdt();
-    println!(
-        "[KLIPPER-CAM-RS] [HIL-4] DCT JPEG + FramePool + Port 80/81 HTTP/MJPEG + OTA: {}",
+    print_kcam_args(format_args!(
+        "[HIL-4] DCT JPEG + FramePool + Port 80/81 HTTP/MJPEG + OTA: {}",
         if check4 { "PASS" } else { "FAIL" }
-    );
+    ));
 
     let all_ok = xclk_hw_ok && check1 && check2 && check3 && check4;
     println!(
@@ -4841,7 +4992,7 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
 
     // LL-13: the single I2S0 owner (the self-test above dropped its claim).
     let Some(mut hw_i2s_cam) = Esp32I2sCamera::take() else {
-        println!("[KLIPPER-CAM-RS] I2S0 is already claimed; camera disabled");
+        write_kcam_line("I2S0 is already claimed; camera disabled");
         return;
     };
     let ll_pins = WroverKitPins::PINS.to_ll_pin_config(false);
@@ -4849,7 +5000,7 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
     let _ = hw_i2s_cam.config();
     let _ = hw_i2s_cam.set_sample_mode(PixelFormat::Jpeg, DEFAULT_XCLK_FREQ_HZ, 0x26);
     if !HW_I2S_CAM.put(hw_i2s_cam) {
-        println!("[KLIPPER-CAM-RS] HW_I2S_CAM slot already initialized");
+        write_kcam_line("HW_I2S_CAM slot already initialized");
     }
 }
 
@@ -4857,73 +5008,63 @@ fn init_psram_and_run_hil(psram_ptr: *mut u8, psram_len: usize, xclk_hw_ok: bool
 #[inline(never)]
 fn capture_boot_dma_and_init_runtime(ov2640_hw_ok: bool, bc_prev: BreadcrumbPrevSummary) -> bool {
     use esp_hal::delay::Delay;
-    use esp_println::println;
+    use klipper_cam_fw::SYNTHETIC_HD_JFIF_FRAME;
 
     let delay = Delay::new();
     let ov2640_dma_ok = ov2640_hw_ok;
     let mut boot_dma_ok = false;
     let mut camera = CameraDriver::new_hd_default();
 
-    if PSRAM_BUFFERS
-        .with_mut(|psram_bufs| {
-            if ov2640_hw_ok {
-                let _ = HW_I2S_CAM.with_mut(|hw_i2s_cam| {
-                    for attempt in 1..=3u8 {
-                        feed_rtc_wdt();
-                        match capture_live_hd_jpeg_with_diag(
-                            hw_i2s_cam,
-                            &mut psram_bufs.triple_fb,
-                            &mut camera,
-                            FrameSize::Hd,
-                            None,
-                        ) {
-                            Ok(captured_len) => {
-                                boot_dma_ok = true;
-                                println!(
-                                    concat!(
-                                        "[KLIPPER-CAM-RS] [HW-3] Live OV2640 I2S0 DMA 1280x720 ",
-                                        "JPEG Capture: PASS ({} bytes, attempt {}, inv=false)"
-                                    ),
-                                    captured_len, attempt
-                                );
-                                break;
-                            }
-                            Err((eof_cnt, fb_len, b0, b1, b2, int_raw)) => {
-                                println!(
-                                    concat!(
-                                        "[KLIPPER-CAM-RS] [HW-3] Attempt {} (inv=false): ",
-                                        "eof_cnt={} fb_len={} ",
-                                        "head=[0x{:02X},0x{:02X},0x{:02X}] int_raw=0x{:08X}"
-                                    ),
-                                    attempt, eof_cnt, fb_len, b0, b1, b2, int_raw
-                                );
-                                delay.delay_millis(25);
-                            }
-                        }
-                    }
-                });
-            }
-            if !boot_dma_ok {
-                println!(
-                    concat!(
-                        "[KLIPPER-CAM-RS] [HW-3] Live OV2640 I2S0 DMA Capture fallback: ",
-                        "using synthetic 1280x720 JFIF ({} bytes)"
-                    ),
-                    psram_bufs.triple_fb.active_len()
-                );
-            }
-        })
-        .is_none()
-    {
+    if !FRAME_POOL.is_bound() {
         quiesce_psram_and_software_reset();
     }
-    println!("============================================================");
+    if ov2640_hw_ok {
+        let _ = HW_I2S_CAM.with_mut(|hw_i2s_cam| {
+            for attempt in 1..=3u8 {
+                feed_rtc_wdt();
+                match capture_live_hd_jpeg_with_diag(hw_i2s_cam, &mut camera, FrameSize::Hd, None) {
+                    Ok(captured_len) => {
+                        boot_dma_ok = true;
+                        print_kcam_args(format_args!(
+                            concat!(
+                                "[HW-3] Live OV2640 I2S0 DMA 1280x720 ",
+                                "JPEG Capture: PASS ({} bytes, attempt {}, inv=false)"
+                            ),
+                            captured_len, attempt
+                        ));
+                        break;
+                    }
+                    Err((eof_cnt, fb_len, b0, b1, b2, int_raw)) => {
+                        print_kcam_args(format_args!(
+                            concat!(
+                                "[HW-3] Attempt {} (inv=false): ",
+                                "eof_cnt={} fb_len={} ",
+                                "head=[0x{:02X},0x{:02X},0x{:02X}] int_raw=0x{:08X}"
+                            ),
+                            attempt, eof_cnt, fb_len, b0, b1, b2, int_raw
+                        ));
+                        delay.delay_millis(25);
+                    }
+                }
+            }
+        });
+    }
+    if !boot_dma_ok {
+        print_kcam_args(format_args!(
+            concat!(
+                "[HW-3] Live OV2640 I2S0 DMA Capture fallback: ",
+                "using synthetic 1280x720 JFIF ({} bytes)"
+            ),
+            SYNTHETIC_HD_JFIF_FRAME.len()
+        ));
+    }
+    write_uart_line("============================================================");
 
     feed_rtc_wdt();
     record_boot_breadcrumb_post_wifi(4, u8::from(boot_dma_ok), 0);
-    println!(
+    print_kcam_args(format_args!(
         concat!(
-            "[KLIPPER-CAM-RS] [BREADCRUMB] prev_magic=0x{:08X} prev_boots={} ",
+            "[BREADCRUMB] prev_magic=0x{:08X} prev_boots={} ",
             "prev_reset=0x{:08X} prev_stage={} prev_ch={} prev_aid={} cur_boots={}"
         ),
         bc_prev.prev_magic,
@@ -4933,7 +5074,7 @@ fn capture_boot_dma_and_init_runtime(ov2640_hw_ok: bool, bc_prev: BreadcrumbPrev
         bc_prev.prev_ch,
         bc_prev.prev_aid,
         bc_prev.new_boots
-    );
+    ));
 
     let mut runtime = FirmwareRuntime::new(KlipperCamConfig::WROVER_KIT_HD, camera);
     runtime.server.ota_manager = klipper_cam_fw::OtaDataManager::new();
@@ -4961,7 +5102,6 @@ static PROV_CONFIG_CELL: static_cell::StaticCell<ProvisionedConfig> =
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 fn validate_wifi_station_config(boot_cfg: &KlipperCamConfig) -> (&'static str, &'static str) {
-    use esp_println::println;
     use klipper_cam_fw::config::WifiAuthMode;
     use klipper_cam_fw::config::ALLOW_OPEN_WIFI;
 
@@ -4973,9 +5113,9 @@ fn validate_wifi_station_config(boot_cfg: &KlipperCamConfig) -> (&'static str, &
     };
     // FW-NET-04: default or blank OTA token disables OTA/setup writes (403).
     if !boot_cfg.has_valid_ota_token() || boot_cfg.is_default_ota_token() {
-        println!(
-            "[KLIPPER-CAM-RS] [SECURITY] WARNING: no valid private OTA token configured; \
-             POST /update and STA POST /setup are disabled (403)."
+        write_kcam_line(
+            "[SECURITY] WARNING: no valid private OTA token configured; \
+             POST /update and STA POST /setup are disabled (403).",
         );
     }
 
@@ -4983,9 +5123,9 @@ fn validate_wifi_station_config(boot_cfg: &KlipperCamConfig) -> (&'static str, &
     let pass = boot_cfg.network.wifi_password;
     let effective_pass = match auth_mode {
         WifiAuthMode::Open => {
-            println!(
-                "[KLIPPER-CAM-RS] [SECURITY] WARNING: joining an Open Wi-Fi \
-                 network (allow-open-wifi)"
+            write_kcam_line(
+                "[SECURITY] WARNING: joining an Open Wi-Fi \
+                 network (allow-open-wifi)",
             );
             ""
         }
@@ -5618,114 +5758,7 @@ fn run_provisioning_ap_loop(
 }
 
 #[cfg(target_arch = "xtensa")]
-type Core0SpscAssembler = SpscFrameAssembler;
-
-#[cfg(target_arch = "xtensa")]
-fn commit_spsc_frame_to_triple(
-    triple_fb: &mut TripleFrameBuffer<'_>,
-    camera: &mut CameraDriver<'static>,
-    current_fs: FrameSize,
-    p81_active: bool,
-    written_len: usize,
-) {
-    if written_len < 64 {
-        FW_STATS.inc_c0_validation_failures();
-        return;
-    }
-    let mut valid_bounds: Option<(usize, usize)> = None;
-    {
-        let dst = triple_fb.write_slot_mut();
-        let soi_window = written_len.min(256);
-        if let Some(soi_pos) = verify_jpeg_soi(&dst[..soi_window]) {
-            // CONV-10: probe only the last SPSC chunk plus a margin.
-            if let Some(eoi_rel) =
-                esp32_cam_ll::find_jpeg_eoi_tail(&dst[soi_pos..written_len], JPEG_SPSC_CHUNK_BYTES)
-            {
-                valid_bounds = Some((soi_pos, soi_pos + eoi_rel + 2));
-            }
-        }
-    }
-    if let Some((soi_pos, eoi_end)) = valid_bounds {
-        let exact_len = eoi_end - soi_pos;
-        if exact_len >= 64 {
-            if soi_pos > 0 {
-                triple_fb.write_slot_mut().copy_within(soi_pos..eoi_end, 0);
-            }
-            if triple_fb.has_new_ready() {
-                FW_STATS.inc_p81_frames_superseded();
-            }
-            if triple_fb.commit_write_slot(exact_len).is_ok()
-                && !p81_active
-                && triple_fb.promote_ready_to_active()
-            {
-                camera.set_frame_size(current_fs);
-            }
-        } else {
-            FW_STATS.inc_c0_validation_failures();
-        }
-    } else {
-        FW_STATS.inc_c0_validation_failures();
-    }
-}
-
-#[cfg(target_arch = "xtensa")]
-fn drain_core1_spsc_to_triple(
-    asm: &mut Core0SpscAssembler,
-    triple_fb: &mut TripleFrameBuffer<'static>,
-    camera: &mut CameraDriver<'static>,
-    current_fs: FrameSize,
-    p81_active: bool,
-) {
-    const DRAIN_BATCH_CHUNKS: usize = CORE1_SPSC_SLOTS / 2;
-    const MAX_DRAIN_PASSES: usize = klipper_cam_fw::SPSC_IDLE_MAX_PASSES;
-
-    let ring_cap = CORE1_SPSC.capacity();
-    let pending = CORE1_SPSC.pending_chunks().min(ring_cap);
-    if pending == 0 && !asm.has_pending_commit() {
-        return;
-    }
-    let t0 = ccount();
-    let pass_limit = drain_pass_budget(p81_active, pending, ring_cap, asm.is_in_frame())
-        .unwrap_or(1)
-        .min(MAX_DRAIN_PASSES);
-
-    for pass in 0..MAX_DRAIN_PASSES {
-        if pass >= pass_limit {
-            break;
-        }
-        let pending_now = CORE1_SPSC.pending_chunks().min(ring_cap);
-        let can_drain = asm
-            .prepare_pass(triple_fb, pending_now, ring_cap, |fb, written_len| {
-                commit_spsc_frame_to_triple(fb, camera, current_fs, p81_active, written_len);
-            })
-            .unwrap_or(false);
-        if !can_drain {
-            break;
-        }
-        // JUSTIFICATION: Core 0 is the sole SPSC consumer on `CORE1_SPSC`.
-        // SAFETY:
-        // 1. Alignment & Non-null: `CORE1_SPSC` slots are 4-byte aligned in `.bss`.
-        // 2. Layout: `clamped_len <= JPEG_SPSC_CHUNK_BYTES` verified inside.
-        // 3. Provenance: Static `CORE1_SPSC` lives in internal DRAM for `'static`.
-        // 4. Aliasing: Single producer (Core 1) / single consumer (Core 0).
-        // 5. Synchronization: Acquire load of `head`, Release store of `tail`.
-        // 6. Unwind safety: Bounded slice copy into `write_slot_mut()`.
-        let popped = unsafe {
-            CORE1_SPSC.pop_batch_with(DRAIN_BATCH_CHUNKS, |chunk, flags| {
-                // Invalid chunk flags or bounds discard only the current frame inside `ingest_chunk`.
-                let _ = asm.ingest_chunk(triple_fb, chunk, flags, |fb, written_len| {
-                    commit_spsc_frame_to_triple(fb, camera, current_fs, p81_active, written_len);
-                });
-            })
-        };
-        if popped == 0 {
-            break;
-        }
-    }
-    FW_STATS.add_c0_spsc_cycles(ccount().wrapping_sub(t0));
-}
-
-#[cfg(target_arch = "xtensa")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
 fn sync_wifi_fw_stats(net_device: &mut FwWifiDriver) {
     FW_STATS.update_wifi_tx_stats(
         u32::from(net_device.sta_tx_rate_mbps_x2()),
@@ -5774,6 +5807,7 @@ fn sync_wifi_fw_stats(net_device: &mut FwWifiDriver) {
 
 // DEVIATION R8-8: Xtensa-only zero-copy Port 80 snapshot sender uses target_arch conditional compilation while host and Xtensa targets both run Clippy -D warnings. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
+#[cold]
 #[inline(never)]
 #[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
 fn tcp_socket_close(s: &mut smoltcp::socket::tcp::Socket<'_>) {
@@ -5781,71 +5815,2648 @@ fn tcp_socket_close(s: &mut smoltcp::socket::tcp::Socket<'_>) {
 }
 
 #[cfg(target_arch = "xtensa")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
 fn close_p80_after_enqueue(
     sock80: &mut smoltcp::socket::tcp::Socket<'_>,
     st: &mut Port80WorkerState,
-    allow_close: bool,
+    ctx: KeepAliveContext,
 ) {
-    if allow_close && st.tx_off >= st.tx_len {
+    if should_close_p80_after_enqueue(&P80_KEEP_ALIVE_POLICY, ctx, st.tx_off, st.tx_len)
+        .unwrap_or(false)
+    {
         tcp_socket_close(sock80);
         st.closing = true;
+        st.keep_alive.mark_closing();
     }
 }
 
 #[cfg(target_arch = "xtensa")]
-fn start_p80_zero_copy_snapshot(
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
+#[allow(clippy::too_many_arguments)]
+fn start_p80_zero_copy_snapshot_req<F: FrameSource>(
     runtime: &mut FirmwareRuntime<'static>,
-    triple_fb: &mut TripleFrameBuffer<'static>,
+    frame_src: &mut F,
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    idx: usize,
+    st: &mut Port80WorkerState,
+    p80: &mut P80SharedState,
+    resp_buf: &mut [u8],
+    snap_pin_slot: &mut Option<F::Pin>,
+    req: &klipper_cam_fw::HttpRequest<'_>,
+    ka_ctx: HttpKeepAliveContext,
+    now_u64: u64,
+) {
+    let snap_tok = frame_src.pin_latest_snapshot_slot();
+    let jpeg_len = F::pin_info(&snap_tok).len;
+    let mut keep_pin = false;
+    match runtime.server.write_snapshot_headers_with_keep_alive(
+        jpeg_len,
+        req,
+        &mut st.keep_alive,
+        ka_ctx,
+        resp_buf,
+    ) {
+        Ok(reply) => {
+            let hdr_len = reply.bytes.len();
+            runtime.on_http_request_served_status(200);
+            st.arm_snapshot_tx_keep_alive(hdr_len, jpeg_len, now_u64);
+            let sporadic =
+                select_p80_snapshot_pacing(p80.p81_streaming, p80.last_snapshot_start_ms, now_u64)
+                    .0
+                    < TCP_MAX_INFLIGHT_BYTES;
+            let bit = 1u8 << idx;
+            p80.snap_sporadic_mask &= !bit;
+            if sporadic {
+                p80.snap_sporadic_mask |= bit;
+            }
+            p80.last_snapshot_start_ms = now_u64;
+            if !(sporadic && should_yield_sporadic_p80_to_p81(p80.p81_tx_busy, now_u64, now_u64)) {
+                enqueue_hdr_and_payload_zero_copy(
+                    sock80,
+                    reply.bytes,
+                    frame_src.slot_bytes(&snap_tok),
+                    &mut st.tx_off,
+                );
+            }
+            st.last_send_queue = sock80.send_queue();
+            keep_pin = st.tx_off < st.tx_len;
+        }
+        Err(_) => {
+            close_preempted_p80_victim(sock80, st, now_u64, core::marker::PhantomData::<F>);
+        }
+    }
+    if keep_pin {
+        *snap_pin_slot = Some(snap_tok);
+    } else {
+        frame_src.unpin_slot(snap_tok);
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn start_p80_zero_copy_snapshot_deferred<F: FrameSource>(
+    runtime: &mut FirmwareRuntime<'static>,
+    frame_src: &mut F,
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    idx: usize,
+    st: &mut Port80WorkerState,
+    p80: &mut P80SharedState,
+    resp_buf: &mut [u8],
+    snap_pin_slot: &mut Option<F::Pin>,
+    planned: ResponseConnection,
+    ka_ctx: HttpKeepAliveContext,
+    now_u64: u64,
+) {
+    let snap_tok = frame_src.pin_latest_snapshot_slot();
+    let jpeg_len = F::pin_info(&snap_tok).len;
+    let reboot_scheduled = runtime.server.is_reboot_scheduled();
+    let effective = if ka_ctx.policy.is_saturated(ka_ctx.active_p80_sockets) || reboot_scheduled {
+        ResponseConnection::Close
+    } else {
+        planned
+    };
+    let mut keep_pin = false;
+    let mut committed = false;
+    if let Ok(hdr) = write_snapshot_headers_with_connection(
+        jpeg_len,
+        runtime.server.cors_allow_origin(),
+        effective,
+        resp_buf,
+    ) {
+        let hdr_len = hdr.len();
+        if st
+            .keep_alive
+            .commit_response(200, effective, reboot_scheduled, now_u64)
+            .is_ok()
+        {
+            committed = true;
+            runtime.on_http_request_served_status(200);
+            st.arm_snapshot_tx_keep_alive(hdr_len, jpeg_len, now_u64);
+            let sporadic =
+                select_p80_snapshot_pacing(p80.p81_streaming, p80.last_snapshot_start_ms, now_u64)
+                    .0
+                    < TCP_MAX_INFLIGHT_BYTES;
+            let bit = 1u8 << idx;
+            p80.snap_sporadic_mask &= !bit;
+            if sporadic {
+                p80.snap_sporadic_mask |= bit;
+            }
+            p80.last_snapshot_start_ms = now_u64;
+            if !(sporadic && should_yield_sporadic_p80_to_p81(p80.p81_tx_busy, now_u64, now_u64)) {
+                enqueue_hdr_and_payload_zero_copy(
+                    sock80,
+                    hdr,
+                    frame_src.slot_bytes(&snap_tok),
+                    &mut st.tx_off,
+                );
+            }
+            st.last_send_queue = sock80.send_queue();
+            keep_pin = st.tx_off < st.tx_len;
+        }
+    }
+    if !committed {
+        close_preempted_p80_victim(sock80, st, now_u64, core::marker::PhantomData::<F>);
+    }
+    if keep_pin {
+        *snap_pin_slot = Some(snap_tok);
+    } else {
+        frame_src.unpin_slot(snap_tok);
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+struct WifiSupervisorState {
+    mac: [u8; 6],
+    ssid: &'static str,
+    pass: &'static str,
+    ip_mode: IpMode,
+    is_static_mode: bool,
+    current_bssid: Option<[u8; 6]>,
+    was_connected: bool,
+    ip_configured: bool,
+    current_ip_octets: Option<[u8; 4]>,
+    current_gw_octets: Option<[u8; 4]>,
+    static_ip_arp_pending: bool,
+    connect_ms: u64,
+    last_ip_acquired_ms: u64,
+    last_dhcp_wait_diag_ms: u64,
+    last_wifi_connected_ms: u64,
+    last_reconnect_attempt_ms: u64,
+    last_heartbeat_ms: u64,
+    last_arp_announce_ms: u64,
+    last_mac_hw_ms: u64,
+    last_pwctrl_ms: u64,
+    last_rollback_retry_ms: u64,
+    weak_link_timer: klipper_cam_fw::WeakLinkTimer,
+    roam_rssi_ewma_x16: Option<i16>,
+    last_roam_check_ms: u64,
+    last_roam_scan_ms: Option<u64>,
+    roam_backoff: klipper_cam_fw::RoamBackoff,
+    roam_scan: IncrementalRoamScan,
+    addba_budget: klipper_cam_fw::AddbaBudget,
+    last_addba_err_log_ms: u64,
+    last_logged_addba_st: Option<u16>,
+    last_logged_ba_active: bool,
+    last_logged_a_fail: u32,
+    has_logged_ampdu: bool,
+    last_ampdu_log_ms: u64,
+}
+
+#[cfg(target_arch = "xtensa")]
+struct P80SharedState {
+    ota_active_owner: Option<usize>,
+    ota_session: Option<klipper_cam_fw::OtaWriteSession>,
+    reboot_scheduled_at_ms: Option<u64>,
+    post_snapshot_refresh_at_ms: Option<u64>,
+    last_snapshot_start_ms: u64,
+    p81_streaming: bool,
+    p81_tx_busy: bool,
+    snap_sporadic_mask: u8,
+    free_psram_bytes: u32,
+    core1_stack_base: *const u8,
+    core1_stack_len: usize,
+    core1_hwm_cache: StackHwmCache,
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OtaStartOutcome {
+    NotOta,
+    WaitingHeaderBody,
+    StartedFlashOp,
+    RepliedError,
+    AbortedEarly,
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn confirm_static_ip_if_pending(
+    runtime: &mut FirmwareRuntime<'static>,
+    wifi: &mut WifiSupervisorState,
+) {
+    if wifi.static_ip_arp_pending {
+        if let Some(ip_octets) = wifi.current_ip_octets {
+            runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
+                ip_octets[0],
+                ip_octets[1],
+                ip_octets[2],
+                ip_octets[3],
+            ));
+        }
+        wifi.static_ip_arp_pending = false;
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn abort_p80_socket_reset(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port80WorkerState,
+) {
+    sock80.abort();
+    *st = Port80WorkerState::default();
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn arm_p80_reply_and_enqueue(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port80WorkerState,
+    resp_buf: &[u8],
+    resp_len: Option<usize>,
+    now_u64: u64,
+) -> bool {
+    if let Some(len) = resp_len {
+        st.keep_alive.mark_closing();
+        st.arm_tx(len, now_u64);
+        enqueue_tcp_sliding_window(sock80, resp_buf, &mut st.tx_off, st.tx_len);
+        st.last_send_queue = sock80.send_queue();
+        false
+    } else {
+        abort_p80_socket_reset(sock80, st);
+        true
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn reply_p80_http_error_or_abort(
     sock80: &mut smoltcp::socket::tcp::Socket<'_>,
     st: &mut Port80WorkerState,
     resp_buf: &mut [u8],
-    snap_pin_slot: &mut Option<PinnedFrameSlot>,
-    timings: (u64, u64),
+    status: u16,
+    reason: &str,
+    body: &str,
+    now_u64: u64,
+) -> bool {
+    let resp_len = write_http_error(resp_buf, status, reason, body, false)
+        .ok()
+        .map(|b| b.len());
+    arm_p80_reply_and_enqueue(sock80, st, resp_buf, resp_len, now_u64)
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn reply_p80_ota_error_or_abort(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port80WorkerState,
+    resp_buf: &mut [u8],
+    err: klipper_cam_fw::OtaError,
+    now_u64: u64,
+) -> bool {
+    let resp_len = klipper_cam_fw::http::write_ota_error_response(err, resp_buf)
+        .ok()
+        .map(|b| b.len());
+    arm_p80_reply_and_enqueue(sock80, st, resp_buf, resp_len, now_u64)
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn teardown_p80_socket<F: FrameSource>(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    idx: usize,
+    st: &mut Port80WorkerState,
+    p80: &mut P80SharedState,
+    snap_pin: &mut Option<F::Pin>,
+    frame_src: &mut F,
+    now_u64: u64,
+    finished_cleanly: bool,
+    relisten: bool,
 ) {
-    let (now_u64, idle_timeout_ms) = timings;
-    let snap_tok = triple_fb.pin_latest_snapshot_slot();
-    let jpeg_len = snap_tok.len();
-    match runtime
-        .server
-        .write_snapshot_headers_only(jpeg_len, resp_buf)
+    if st.is_snapshot && p80.post_snapshot_refresh_at_ms.is_none() {
+        p80.post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
+    }
+    if finished_cleanly {
+        sock80.recycle_silent();
+    } else if !relisten {
+        sock80.abort();
+    }
+    if p80.ota_active_owner == Some(idx) {
+        p80.ota_active_owner = None;
+        p80.ota_session = None;
+    }
+    if let Some(tok) = snap_pin.take() {
+        frame_src.unpin_slot(tok);
+    }
+    p80.snap_sporadic_mask &= !(1u8 << (idx & 7));
+    *st = Port80WorkerState::default();
+    if relisten {
+        sock80.set_ack_delay(None);
+        sock80.set_timeout(None);
+        sock80.set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
+        let _ = sock80.listen(80);
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn close_preempted_p80_victim<F: FrameSource>(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port80WorkerState,
+    now_u64: u64,
+    _marker: core::marker::PhantomData<F>,
+) {
+    st.req_len = 0;
+    tcp_socket_close(sock80);
+    st.enter_closing(now_u64);
+    st.keep_alive.mark_closing();
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
+fn try_preempt_idle_p80_victim<F: FrameSource>(
+    sockets: &mut smoltcp::iface::SocketSet<'_>,
+    tcp80_handles: &[smoltcp::iface::SocketHandle; PORT80_SOCKET_COUNT],
+    p80_states: &mut [Port80WorkerState; PORT80_SOCKET_COUNT],
+    p80_snap_pins: &mut [Option<F::Pin>; PORT80_SOCKET_COUNT],
+    frame_src: &mut F,
+    ka_ctx: HttpKeepAliveContext,
+    now_u64: u64,
+) -> bool {
+    // Anchor unified Zone 1 span to `0x400d0020..0x400dc259` so `poll_net_burst`
+    // (`0x400d8104`) and `poll_net_device` (`0x400d8974`) stay at `+0 B`.
+    let _ = core::hint::black_box(P81_PIPELINE_LOW_WATER_BYTES);
+    let _ = core::hint::black_box(TCP_MAX_INFLIGHT_BYTES);
+    let mut ka_conns = [KeepAliveConnState::EMPTY; PORT80_SOCKET_COUNT];
+    let mut ka_rx_lens = [0usize; PORT80_SOCKET_COUNT];
+    let limit = core::hint::black_box(PORT80_SOCKET_COUNT).min(PORT80_SOCKET_COUNT);
+    for i in 0..limit {
+        ka_conns[i] = p80_states[i].keep_alive;
+        ka_rx_lens[i] = p80_states[i].req_len;
+    }
+    type PreemptVictimSelector = fn(
+        &[KeepAliveConnState],
+        &[usize],
+        HttpKeepAliveContext,
+    ) -> Result<Option<usize>, klipper_cam_fw::HttpError>;
+    let select_victim: PreemptVictimSelector = select_preemption_victim;
+    if let Ok(Some(victim_idx)) =
+        core::hint::black_box(select_victim)(&ka_conns, &ka_rx_lens, ka_ctx)
     {
-        Ok(hdr) => {
-            let hdr_len = hdr.len();
-            runtime.on_http_request_served_status(200);
-            st.is_snapshot = true;
-            st.snap_hdr_len = hdr_len;
-            st.req_len = 0;
-            st.tx_len = hdr_len + jpeg_len;
-            st.tx_off = 0;
-            st.tx_started_ms = now_u64;
-            st.close_deadline_ms = now_u64.saturating_add(idle_timeout_ms);
-            enqueue_hdr_and_payload_zero_copy(
-                sock80,
-                &resp_buf[..hdr_len],
-                triple_fb.slot_bytes(&snap_tok),
-                &mut st.tx_off,
-            );
-            if st.tx_off < st.tx_len {
-                *snap_pin_slot = Some(snap_tok);
-            } else {
-                triple_fb.unpin_slot(snap_tok);
+        if victim_idx < PORT80_SOCKET_COUNT {
+            let st = &mut p80_states[victim_idx];
+            if !st.closing && st.tx_len == 0 && !st.ota_streaming && st.fresh_snap_wait.is_none() {
+                if let Some(tok) = p80_snap_pins[victim_idx].take() {
+                    frame_src.unpin_slot(tok);
+                }
+                close_preempted_p80_victim(
+                    sockets.get_mut::<smoltcp::socket::tcp::Socket>(tcp80_handles[victim_idx]),
+                    st,
+                    now_u64,
+                    core::marker::PhantomData::<F>,
+                );
+                return true;
             }
-            st.last_send_queue = sock80.send_queue();
         }
-        Err(_) => {
-            triple_fb.unpin_slot(snap_tok);
-            st.req_len = 0;
-            sock80.close();
-            st.closing = true;
-            st.close_deadline_ms = now_u64.saturating_add(2_000);
+    }
+    false
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn abort_ota_with_error(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port80WorkerState,
+    p80: &mut P80SharedState,
+    resp_buf: &mut [u8],
+    err: klipper_cam_fw::OtaError,
+) -> Option<(usize, u16)> {
+    p80.ota_session = None;
+    p80.ota_active_owner = None;
+    st.ota_streaming = false;
+    if let Ok(r) = klipper_cam_fw::http::write_ota_error_response(err, resp_buf) {
+        let st_code = klipper_cam_fw::extract_http_status_code(r).unwrap_or(500);
+        Some((r.len(), st_code))
+    } else {
+        abort_p80_socket_reset(sock80, st);
+        None
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn abort_ota_with_503(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port80WorkerState,
+    p80: &mut P80SharedState,
+    resp_buf: &mut [u8],
+) -> Option<(usize, u16)> {
+    p80.ota_session = None;
+    p80.ota_active_owner = None;
+    st.ota_streaming = false;
+    if let Ok(r) = write_http_error(
+        resp_buf,
+        503,
+        "Service Unavailable",
+        "503 Camera core busy; retry OTA\n",
+        false,
+    ) {
+        Some((r.len(), 503))
+    } else {
+        abort_p80_socket_reset(sock80, st);
+        None
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn step_p80_ota_streaming(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port80WorkerState,
+    hdr_buf: &mut [u8],
+    resp_buf: &mut [u8],
+    p80: &mut P80SharedState,
+    runtime: &mut FirmwareRuntime<'static>,
+    wifi: &mut WifiSupervisorState,
+    flash_adapter: &mut EspFlashAdapter<'static>,
+    now_u64: u64,
+) -> bool {
+    use smoltcp::socket::tcp::State as TcpState;
+
+    let mut did_flash_op = false;
+    if st.ota_stage_off == st.ota_stage_len
+        && st.ota_total_received < st.ota_expected_len
+        && sock80.can_recv()
+    {
+        let rem = st.ota_expected_len - st.ota_total_received;
+        let cap = hdr_buf.len().min(rem);
+        if cap > 0 {
+            if let Ok(n) = sock80.recv_slice(&mut hdr_buf[..cap]) {
+                if n > 0 {
+                    st.ota_stage_off = 0;
+                    st.ota_stage_len = n;
+                    st.ota_total_received += n;
+                    st.req_started_ms = now_u64;
+                }
+            }
+        }
+    }
+
+    let mut ota_reply_len: Option<(usize, u16)> = None;
+    if p80.ota_session.is_some() {
+        if st.ota_stage_off < st.ota_stage_len {
+            let take = (st.ota_stage_len - st.ota_stage_off).min(klipper_cam_fw::OTA_CHUNK_SIZE);
+            if let Ok(guard) = klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park) {
+                let step_res = if let Some(ref mut sess) = p80.ota_session {
+                    if sess.needs_erase_for(take) {
+                        sess.erase_next_sector(flash_adapter).map(|_| 0usize)
+                    } else {
+                        sess.write_chunk(
+                            flash_adapter,
+                            &hdr_buf[st.ota_stage_off..st.ota_stage_off + take],
+                        )
+                        .map(|()| take)
+                    }
+                } else {
+                    Err(klipper_cam_fw::OtaError::RollbackStateInvalid)
+                };
+                match (step_res, guard.resume()) {
+                    (Ok(consumed), Ok(())) => {
+                        st.ota_stage_off += consumed;
+                        st.req_started_ms = now_u64;
+                        did_flash_op = true;
+                    }
+                    (Err(err), _) | (Ok(_), Err(err)) => {
+                        ota_reply_len = abort_ota_with_error(sock80, st, p80, resp_buf, err);
+                    }
+                }
+            } else {
+                log_core1_pause_timeout("aborting OTA step");
+                ota_reply_len = abort_ota_with_503(sock80, st, p80, resp_buf);
+            }
+        } else if st.ota_total_received == st.ota_expected_len {
+            let verified = p80.ota_session.as_ref().is_some_and(|s| s.is_verified());
+            if !verified {
+                if let Ok(guard) = klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park) {
+                    let vres = match p80.ota_session.as_mut() {
+                        Some(sess) => sess.step_verify(flash_adapter),
+                        None => Err(klipper_cam_fw::OtaError::RollbackStateInvalid),
+                    };
+                    match (vres, guard.resume()) {
+                        (Ok(_), Ok(())) => {
+                            st.req_started_ms = now_u64;
+                            did_flash_op = true;
+                        }
+                        (Err(err), _) | (Ok(_), Err(err)) => {
+                            ota_reply_len = abort_ota_with_error(sock80, st, p80, resp_buf, err);
+                        }
+                    }
+                } else {
+                    ota_reply_len = abort_ota_with_503(sock80, st, p80, resp_buf);
+                }
+            } else if let Some(finished_sess) = p80.ota_session.take() {
+                if let Ok(outer_guard) = klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park) {
+                    let target_slot = finished_sess.target_slot();
+                    let fin_res =
+                        finished_sess.finish(&mut runtime.server.ota_manager, flash_adapter);
+                    p80.ota_active_owner = None;
+                    st.ota_streaming = false;
+                    match fin_res {
+                        Ok(_) => {
+                            if let Ok(r) = runtime.server.complete_ota_session_response(
+                                st.ota_expected_len,
+                                target_slot,
+                                resp_buf,
+                            ) {
+                                ota_reply_len = Some((r.len(), 200));
+                            } else {
+                                tcp_socket_close(sock80);
+                                st.enter_closing(now_u64);
+                            }
+                            if runtime.server.is_reboot_scheduled() {
+                                // M-019: Keep Core 1 parked across TX flush & reset.
+                                core::mem::forget(outer_guard);
+                                if p80.reboot_scheduled_at_ms.is_none() {
+                                    p80.reboot_scheduled_at_ms = Some(now_u64);
+                                }
+                            } else if outer_guard.resume().is_err() {
+                                log_core1_resume_timeout(" after OTA");
+                            }
+                        }
+                        Err(err) => {
+                            if outer_guard.resume().is_err() {
+                                log_core1_resume_timeout(" after aborted OTA");
+                            }
+                            ota_reply_len = abort_ota_with_error(sock80, st, p80, resp_buf, err);
+                        }
+                    }
+                } else {
+                    ota_reply_len = abort_ota_with_503(sock80, st, p80, resp_buf);
+                }
+            }
+        } else if matches!(sock80.state(), TcpState::CloseWait) && !sock80.can_recv() {
+            p80.ota_session = None;
+            p80.ota_active_owner = None;
+            st.ota_streaming = false;
+            if let Ok(r) = write_http_error(
+                resp_buf,
+                400,
+                "Bad Request",
+                "Firmware image validation failed",
+                false,
+            ) {
+                ota_reply_len = Some((r.len(), 400));
+            } else {
+                abort_p80_socket_reset(sock80, st);
+            }
+        } else if p80_ota_rx_expired(now_u64, st.req_started_ms, st.ota_rx_started_ms) {
+            p80.ota_session = None;
+            p80.ota_active_owner = None;
+            abort_p80_socket_reset(sock80, st);
+        }
+    } else {
+        p80.ota_active_owner = None;
+        st.ota_streaming = false;
+        abort_p80_socket_reset(sock80, st);
+    }
+
+    if let Some((resp_len, status_code)) = ota_reply_len {
+        runtime.on_http_request_served_status(status_code);
+        if (200..=299).contains(&status_code) {
+            confirm_static_ip_if_pending(runtime, wifi);
+        }
+        let _ = arm_p80_reply_and_enqueue(sock80, st, resp_buf, Some(resp_len), now_u64);
+    }
+    did_flash_op
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn try_start_p80_ota_request(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    idx: usize,
+    st: &mut Port80WorkerState,
+    hdr_buf: &mut [u8],
+    resp_buf: &mut [u8],
+    p80: &mut P80SharedState,
+    runtime: &mut FirmwareRuntime<'static>,
+    flash_adapter: &mut EspFlashAdapter<'static>,
+    now_u64: u64,
+) -> OtaStartOutcome {
+    use esp_println::println;
+    use klipper_cam_fw::{parse_http_request, OTA_PARTITION_MAX_SIZE};
+    use smoltcp::socket::tcp::State as TcpState;
+
+    let mut ota_start_err: Option<(u16, &'static str, &'static str)> = None;
+    let mut ota_ready_to_begin: Option<(usize, usize)> = None;
+    let mut waiting_hdr_body = false;
+
+    if let Ok(parsed) = parse_http_request(&hdr_buf[..st.req_len]) {
+        let needed_body = match parsed.content_length {
+            Some(cl) if cl > 0 => cl,
+            _ => 0,
+        };
+        let hdr_bytes = st.req_len.saturating_sub(parsed.body.len());
+        if !runtime.server.is_allowed_host(parsed.host) {
+            ota_start_err = Some((403, "Forbidden", "Host header not allowed for /update\n"));
+        } else if let Err(rej) = runtime
+            .server
+            .check_ota_auth(parsed.ota_token.unwrap_or(b""))
+        {
+            ota_start_err = Some((rej.status, rej.reason, rej.body));
+        } else if runtime.server.is_reboot_scheduled() {
+            ota_start_err = Some((
+                409,
+                "Conflict",
+                "OTA update already committed; reboot pending\n",
+            ));
+        } else if runtime.server.is_stream_active() {
+            ota_start_err = Some((
+                409,
+                "Conflict",
+                "Active MJPEG stream must stop before OTA update\n",
+            ));
+        } else if needed_body == 0 {
+            ota_start_err = Some((400, "Bad Request", "Content-Length header required"));
+        } else {
+            let max_size = runtime
+                .server
+                .ota_manager
+                .next_update_slot()
+                .partition()
+                .size
+                .min(OTA_PARTITION_MAX_SIZE as u32) as usize;
+            if needed_body > max_size {
+                ota_start_err = Some((
+                    400,
+                    "Bad Request",
+                    "OTA image size exceeds target partition size",
+                ));
+            } else if needed_body < klipper_cam_fw::ESP_IMAGE_HEADER_LEN
+                || parsed.body.len() > needed_body
+            {
+                ota_start_err = Some((400, "Bad Request", "Firmware image validation failed"));
+            } else if p80.ota_active_owner.is_some() {
+                ota_start_err = Some((
+                    503,
+                    "Service Unavailable",
+                    "OTA update in progress on another connection\n",
+                ));
+            } else if parsed.body.len() < klipper_cam_fw::ESP_IMAGE_HEADER_LEN {
+                if ota_headers_exceed_headroom(hdr_bytes, hdr_buf.len()) {
+                    ota_start_err = Some((
+                        431,
+                        "Request Header Fields Too Large",
+                        "HTTP headers exceed OTA buffer headroom\n",
+                    ));
+                } else {
+                    if st.ota_rx_started_ms == 0 {
+                        st.ota_rx_started_ms = now_u64;
+                    }
+                    if matches!(sock80.state(), TcpState::CloseWait) && !sock80.can_recv() {
+                        ota_start_err =
+                            Some((400, "Bad Request", "Firmware image validation failed"));
+                    } else {
+                        waiting_hdr_body = true;
+                    }
+                }
+            } else if klipper_cam_fw::validate_ota_image_header(
+                &parsed.body[..klipper_cam_fw::ESP_IMAGE_HEADER_LEN],
+                needed_body,
+                max_size,
+            )
+            .is_err()
+            {
+                ota_start_err = Some((400, "Bad Request", "Firmware image validation failed"));
+            } else {
+                ota_ready_to_begin = Some((hdr_bytes, needed_body));
+            }
+        }
+    }
+
+    if waiting_hdr_body {
+        return OtaStartOutcome::WaitingHeaderBody;
+    }
+    if let Some((status, reason, body)) = ota_start_err {
+        return if reply_p80_http_error_or_abort(sock80, st, resp_buf, status, reason, body, now_u64)
+        {
+            OtaStartOutcome::AbortedEarly
+        } else {
+            OtaStartOutcome::RepliedError
+        };
+    }
+
+    let Some((hdr_bytes, content_len)) = ota_ready_to_begin else {
+        return OtaStartOutcome::NotOta;
+    };
+    if let Ok(guard) = klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park) {
+        let booted_slot = runtime.server.ota_manager.running_slot();
+        let prep_res = if runtime.server.ota_manager.pending_reboot_slot().is_none() {
+            match klipper_cam_fw::OtaDataManager::load_from_flash(flash_adapter) {
+                Ok(mut loaded) => {
+                    if loaded.active_slot() == booted_slot {
+                        loaded.set_running_slot_from_mmu(booted_slot);
+                        runtime.server.ota_manager = loaded;
+                    }
+                    runtime
+                        .server
+                        .ota_manager
+                        .begin_ota_session_cooperative(flash_adapter, content_len)
+                }
+                Err(err) => {
+                    OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    println!(
+                        concat!(
+                            "[KLIPPER-CAM-RS] [OTA] otadata load ",
+                            "failed ({:?}); refusing OTA"
+                        ),
+                        err
+                    );
+                    Err(err)
+                }
+            }
+        } else {
+            Err(klipper_cam_fw::OtaError::RollbackStateInvalid)
+        };
+        match (prep_res, guard.resume()) {
+            (Ok(sess), Ok(())) => {
+                let init_body_len = st.req_len.saturating_sub(hdr_bytes);
+                hdr_buf.copy_within(hdr_bytes..st.req_len, 0);
+                st.req_len = 0;
+                st.ota_streaming = true;
+                st.ota_expected_len = content_len;
+                st.ota_total_received = init_body_len;
+                st.ota_stage_off = 0;
+                st.ota_stage_len = init_body_len;
+                st.req_started_ms = now_u64;
+                st.ota_rx_started_ms = now_u64;
+                p80.ota_active_owner = Some(idx);
+                p80.ota_session = Some(sess);
+                OtaStartOutcome::StartedFlashOp
+            }
+            (Err(err), _) | (Ok(_), Err(err)) => {
+                if reply_p80_ota_error_or_abort(sock80, st, resp_buf, err, now_u64) {
+                    OtaStartOutcome::AbortedEarly
+                } else {
+                    OtaStartOutcome::RepliedError
+                }
+            }
+        }
+    } else if reply_p80_http_error_or_abort(
+        sock80,
+        st,
+        resp_buf,
+        503,
+        "Service Unavailable",
+        "503 Camera core busy; retry OTA\n",
+        now_u64,
+    ) {
+        OtaStartOutcome::AbortedEarly
+    } else {
+        OtaStartOutcome::RepliedError
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn handle_p80_flash_request(
+    parsed_req: Option<&klipper_cam_fw::HttpRequest<'_>>,
+    raw_req: &[u8],
+    ka_conn: &mut KeepAliveConnState,
+    ka_ctx: HttpKeepAliveContext,
+    resp_buf: &mut [u8],
+    p80: &mut P80SharedState,
+    runtime: &mut FirmwareRuntime<'static>,
+    flash_adapter: &mut EspFlashAdapter<'static>,
+    now_u64: u64,
+) -> Result<(usize, u16, bool), klipper_cam_fw::HttpError> {
+    if let Ok(outer_guard) = klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park) {
+        let res = match parsed_req {
+            Some(parsed) => runtime
+                .server
+                .handle_request_with_keep_alive(
+                    ServerPort::Control,
+                    parsed,
+                    ka_conn,
+                    ka_ctx,
+                    resp_buf,
+                    flash_adapter,
+                )
+                .map(|r| (r.bytes.len(), r.status_code, r.keep_alive())),
+            None => runtime
+                .server
+                .handle_raw_request_with_keep_alive(
+                    ServerPort::Control,
+                    raw_req,
+                    ka_conn,
+                    ka_ctx,
+                    resp_buf,
+                    flash_adapter,
+                )
+                .map(|r| (r.bytes.len(), r.status_code, r.keep_alive())),
+        };
+        if runtime.server.is_reboot_scheduled() {
+            // M-019: Keep Core 1 parked across TX flush and reset.
+            core::mem::forget(outer_guard);
+            if p80.reboot_scheduled_at_ms.is_none() {
+                p80.reboot_scheduled_at_ms = Some(now_u64);
+            }
+        } else if outer_guard.resume().is_err() {
+            log_core1_resume_timeout(" after flash request");
+        }
+        res
+    } else {
+        log_core1_pause_timeout("refusing flash write request");
+        ka_conn.mark_closing();
+        write_http_error(
+            resp_buf,
+            503,
+            "Service Unavailable",
+            "503 Camera core busy; retry request\n",
+            false,
+        )
+        .map(|s| (s.len(), 503, false))
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
+fn populate_status_diagnostics(
+    runtime: &mut FirmwareRuntime<'static>,
+    net_device: &mut FwWifiDriver,
+    p80: &mut P80SharedState,
+    now_u64: u64,
+) {
+    sync_wifi_fw_stats(net_device);
+    let status_wifi_rssi = if net_device.is_connected() {
+        Some(i32::from(net_device.rssi()))
+    } else {
+        None
+    };
+    let free_dram = esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into()) as u32;
+    let core1_stack_hwm = if !p80.core1_stack_base.is_null() && p80.core1_stack_len > 0 {
+        // JUSTIFICATION: Volatile byte-level scan of Core 1's downward-growing
+        // stack canary without forming `&[u8]` references that would alias
+        // `&mut Stack<8192>`.
+        // SAFETY:
+        // 1. Preconditions: base and len came from APP_CORE_STACK.
+        // 2. Alignment: `u8` has alignment 1.
+        // 3. Provenance & Lifetime: `'static` `.bss` stack memory.
+        // 4. Aliasing: Raw volatile byte reads form zero refs.
+        // 5. Volatile Semantics: `read_volatile` reads SRAM.
+        // 6. Panic Safety: Bounded scan cannot panic or unwind.
+        unsafe {
+            p80.core1_hwm_cache
+                .sample(p80.core1_stack_base, p80.core1_stack_len, now_u64)
+        }
+    } else {
+        0
+    };
+    runtime.server.set_extended_telemetry(
+        now_u64 as i64,
+        free_dram,
+        p80.free_psram_bytes,
+        status_wifi_rssi,
+    );
+    runtime.server.set_diagnostics(
+        reset_reason_label(BOOT_RESET_REASON.load(Ordering::Relaxed)),
+        boot_app_sha256_str(),
+        free_dram,
+        core1_stack_hwm,
+        FW_STATS.snapshot(),
+    );
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
+#[allow(clippy::too_many_arguments)]
+fn step_p80_socket_hot<F: FrameSource>(
+    sock80: &mut smoltcp::socket::tcp::Socket<'_>,
+    idx: usize,
+    st: &mut Port80WorkerState,
+    hdr_buf: &mut [u8],
+    resp_buf: &mut [u8],
+    snap_pin: &mut Option<F::Pin>,
+    p80: &mut P80SharedState,
+    frame_src: &mut F,
+    runtime: &mut FirmwareRuntime<'static>,
+    net_device: &mut FwWifiDriver,
+    wifi: &mut WifiSupervisorState,
+    flash_adapter: &mut EspFlashAdapter<'static>,
+    ka_ctx: HttpKeepAliveContext,
+    now_u64: u64,
+) -> (bool, bool) {
+    use klipper_cam_fw::HttpMethod;
+    use smoltcp::socket::tcp::State as TcpState;
+
+    let mut did_flash_op = false;
+    let mut did_tx_enqueue = false;
+
+    if !sock80.is_open() {
+        let clean = matches!(sock80.state(), TcpState::TimeWait);
+        teardown_p80_socket(
+            sock80, idx, st, p80, snap_pin, frame_src, now_u64, clean, true,
+        );
+        return (false, false);
+    }
+
+    if sock80.is_active() {
+        if st.conn_active_ms == 0 {
+            st.conn_active_ms = now_u64;
+            st.keep_alive.on_accept(now_u64);
+        }
+    } else {
+        st.conn_active_ms = 0;
+        if !st.closing
+            && st.tx_len == 0
+            && st.req_len == 0
+            && st.fresh_snap_wait.is_none()
+            && !st.ota_streaming
+        {
+            return (false, false);
+        }
+    }
+
+    if st.closing {
+        let close_state = sock80.state();
+        let finished_cleanly = matches!(close_state, TcpState::TimeWait | TcpState::Closed);
+        let active_fin = matches!(
+            close_state,
+            TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
+        );
+        match evaluate_p80_closing(
+            sock80.is_active(),
+            finished_cleanly,
+            active_fin,
+            now_u64,
+            st.close_deadline_ms,
+        ) {
+            Ok(Port80CloseStep::RecycleClean) => {
+                teardown_p80_socket(
+                    sock80, idx, st, p80, snap_pin, frame_src, now_u64, true, false,
+                );
+            }
+            Ok(Port80CloseStep::AbortAndReset) => {
+                teardown_p80_socket(
+                    sock80, idx, st, p80, snap_pin, frame_src, now_u64, false, false,
+                );
+            }
+            Ok(Port80CloseStep::DrainActiveFin) => {
+                did_tx_enqueue = true;
+            }
+            Ok(Port80CloseStep::Wait) | Err(_) => {}
+        }
+        return (false, did_tx_enqueue);
+    }
+
+    if st.tx_len > 0 {
+        let cur_q = sock80.send_queue();
+        if cur_q < st.last_send_queue {
+            st.last_send_queue = cur_q;
+            st.close_deadline_ms = now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
+        }
+        let peer_disconnected = !sock80.is_active()
+            || !sock80.may_send()
+            || matches!(
+                sock80.state(),
+                TcpState::Closing | TcpState::LastAck | TcpState::TimeWait | TcpState::Closed
+            )
+            || p80_tx_deadline_exceeded(now_u64, st.tx_started_ms, st.close_deadline_ms);
+        if peer_disconnected {
+            let clean = matches!(sock80.state(), TcpState::TimeWait | TcpState::Closed);
+            teardown_p80_socket(
+                sock80, idx, st, p80, snap_pin, frame_src, now_u64, clean, false,
+            );
+            return (false, did_tx_enqueue);
+        } else if st.tx_off < st.tx_len {
+            if sock80.can_send() {
+                let prev_off = st.tx_off;
+                if st.is_snapshot {
+                    let yield_sporadic = (p80.snap_sporadic_mask & (1u8 << idx)) != 0
+                        && should_yield_sporadic_p80_to_p81(
+                            p80.p81_tx_busy,
+                            st.tx_started_ms,
+                            now_u64,
+                        );
+                    if !yield_sporadic {
+                        if let (Some(tok), Some(hdr)) =
+                            (snap_pin.as_ref(), resp_buf.get(..st.snap_hdr_len))
+                        {
+                            let payload = frame_src.slot_bytes(tok);
+                            enqueue_hdr_and_payload_zero_copy(sock80, hdr, payload, &mut st.tx_off);
+                        }
+                    }
+                    if st.tx_off >= st.tx_len {
+                        if let Some(tok) = snap_pin.take() {
+                            frame_src.unpin_slot(tok);
+                        }
+                    }
+                } else {
+                    enqueue_tcp_sliding_window(sock80, resp_buf, &mut st.tx_off, st.tx_len);
+                }
+                if st.tx_off != prev_off {
+                    st.close_deadline_ms = now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
+                    st.last_send_queue = sock80.send_queue();
+                    did_tx_enqueue = true;
+                }
+            }
+            return (false, did_tx_enqueue);
+        } else if sock80.send_queue() == 0 {
+            if st.is_snapshot {
+                if let Some(tok) = snap_pin.take() {
+                    frame_src.unpin_slot(tok);
+                }
+                st.is_snapshot = false;
+                p80.snap_sporadic_mask &= !(1u8 << idx);
+                st.snap_hdr_len = 0;
+                p80.post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(2));
+            }
+            match st.keep_alive.on_response_flushed(now_u64) {
+                Ok(PostTxAction::KeepOpen) => {
+                    let leftover = st.req_len;
+                    st.reset_for_keep_alive(leftover, now_u64);
+                }
+                Ok(PostTxAction::CloseSocket) | Err(_) => {
+                    tcp_socket_close(sock80);
+                    st.enter_closing(now_u64);
+                    st.keep_alive.mark_closing();
+                    return (false, did_tx_enqueue);
+                }
+            }
+        } else {
+            return (false, did_tx_enqueue);
+        }
+    }
+
+    if let Some(wait) = st.fresh_snap_wait {
+        if !sock80.is_active() || !sock80.may_send() {
+            teardown_p80_socket(
+                sock80, idx, st, p80, snap_pin, frame_src, now_u64, false, false,
+            );
+        } else if poll_fresh_snapshot_wait(frame_src, wait, now_u64).unwrap_or(true) {
+            st.fresh_snap_wait = None;
+            let planned = st
+                .fresh_snap_conn
+                .take()
+                .unwrap_or(ResponseConnection::Close);
+            start_p80_zero_copy_snapshot_deferred(
+                runtime, frame_src, sock80, idx, st, p80, resp_buf, snap_pin, planned, ka_ctx,
+                now_u64,
+            );
+            if st.tx_off > 0 {
+                did_tx_enqueue = true;
+            }
+            if st.is_snapshot {
+                confirm_static_ip_if_pending(runtime, wifi);
+            }
+        }
+        return (false, did_tx_enqueue);
+    }
+
+    if st.ota_streaming {
+        did_flash_op = step_p80_ota_streaming(
+            sock80,
+            st,
+            hdr_buf,
+            resp_buf,
+            p80,
+            runtime,
+            wifi,
+            flash_adapter,
+            now_u64,
+        );
+        return (did_flash_op, false);
+    }
+
+    let mut aborted_early = false;
+    if sock80.can_recv() || st.req_len > 0 {
+        if sock80.can_recv() {
+            if st.req_started_ms == 0 {
+                st.req_started_ms = now_u64;
+            }
+            let avail = hdr_buf.len().saturating_sub(st.req_len);
+            if avail > 0 {
+                if let Ok(n) = sock80.recv_slice(&mut hdr_buf[st.req_len..st.req_len + avail]) {
+                    st.req_len += n;
+                }
+            }
+        }
+
+        let peer_closed_rx = matches!(sock80.state(), TcpState::CloseWait);
+        let is_ota_or_oversize = match parse_framed_http_request(&hdr_buf[..st.req_len]) {
+            Ok(
+                FramedRequestState::Complete { ref request, .. }
+                | FramedRequestState::IncompleteBody { ref request, .. },
+            ) if request.method == HttpMethod::Post && request.path == "/update" => Some(true),
+            Ok(FramedRequestState::IncompleteBody {
+                needed_total_len, ..
+            }) if needed_total_len > hdr_buf.len() => Some(false),
+            _ => None,
+        };
+
+        let mut handled_ota = false;
+        if let Some(is_update_post) = is_ota_or_oversize {
+            st.keep_alive.mark_closing();
+            if is_update_post {
+                match try_start_p80_ota_request(
+                    sock80,
+                    idx,
+                    st,
+                    hdr_buf,
+                    resp_buf,
+                    p80,
+                    runtime,
+                    flash_adapter,
+                    now_u64,
+                ) {
+                    OtaStartOutcome::StartedFlashOp => {
+                        did_flash_op = true;
+                        handled_ota = true;
+                    }
+                    OtaStartOutcome::AbortedEarly => {
+                        aborted_early = true;
+                        handled_ota = true;
+                    }
+                    OtaStartOutcome::WaitingHeaderBody | OtaStartOutcome::RepliedError => {
+                        handled_ota = true;
+                    }
+                    OtaStartOutcome::NotOta => {}
+                }
+            } else {
+                aborted_early = reply_p80_http_error_or_abort(
+                    sock80,
+                    st,
+                    resp_buf,
+                    413,
+                    "Content Too Large",
+                    "Payload exceeds maximum buffer capacity\n",
+                    now_u64,
+                );
+                handled_ota = true;
+            }
+        }
+
+        if !handled_ota {
+            let framed_state = parse_framed_http_request(&hdr_buf[..st.req_len]);
+            let mut compact_consumed: Option<usize> = None;
+            let mut clear_rx_all = false;
+            match framed_state {
+                Ok(FramedRequestState::Complete {
+                    request,
+                    consumed_len,
+                    ..
+                }) => {
+                    let is_snapshot_req = request.method == HttpMethod::Get
+                        && (request.path == "/snapshot"
+                            || (request.path == "/"
+                                && request.query.is_some_and(|q| {
+                                    klipper_cam_fw::http::query_has_pair(q, "action=snapshot")
+                                })));
+                    let is_status_req =
+                        request.method == HttpMethod::Get && request.path == "/status";
+                    if is_status_req {
+                        populate_status_diagnostics(runtime, net_device, p80, now_u64);
+                    }
+                    if is_snapshot_req {
+                        let sync = if runtime.server.control_state.dirty {
+                            ControlSyncState::Dirty
+                        } else {
+                            ControlSyncState::Clean
+                        };
+                        let armed = if runtime.server.control_state.role.requires_fresh_snapshot() {
+                            FreshSnapshotWait::arm(frame_src.frame_seq(), sync, now_u64).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(wait) = armed {
+                            let planned = st
+                                .keep_alive
+                                .plan_response(
+                                    &request,
+                                    ServerPort::Control,
+                                    runtime.server.is_reboot_scheduled(),
+                                    ka_ctx,
+                                )
+                                .unwrap_or(ResponseConnection::Close);
+                            st.fresh_snap_wait = Some(wait);
+                            st.fresh_snap_conn = Some(planned);
+                            compact_consumed = Some(consumed_len);
+                        } else {
+                            start_p80_zero_copy_snapshot_req(
+                                runtime, frame_src, sock80, idx, st, p80, resp_buf, snap_pin,
+                                &request, ka_ctx, now_u64,
+                            );
+                            if st.is_snapshot {
+                                confirm_static_ip_if_pending(runtime, wifi);
+                            }
+                            if st.tx_off > 0 {
+                                did_tx_enqueue = true;
+                            }
+                            if !st.closing {
+                                compact_consumed = Some(consumed_len);
+                            }
+                        }
+                    } else {
+                        let flash_needs_pause =
+                            runtime.server.request_needs_core1_flash_pause(&request);
+                        let handle_res = if flash_needs_pause {
+                            handle_p80_flash_request(
+                                Some(&request),
+                                &hdr_buf[..consumed_len],
+                                &mut st.keep_alive,
+                                ka_ctx,
+                                resp_buf,
+                                p80,
+                                runtime,
+                                flash_adapter,
+                                now_u64,
+                            )
+                        } else {
+                            runtime
+                                .server
+                                .handle_request_with_keep_alive(
+                                    ServerPort::Control,
+                                    &request,
+                                    &mut st.keep_alive,
+                                    ka_ctx,
+                                    resp_buf,
+                                    flash_adapter,
+                                )
+                                .map(|r| (r.bytes.len(), r.status_code, r.keep_alive()))
+                        };
+                        match handle_res {
+                            Ok((resp_len, status_code, keep_alive)) => {
+                                runtime.on_http_request_served_status(status_code);
+                                if (200..=299).contains(&status_code) {
+                                    confirm_static_ip_if_pending(runtime, wifi);
+                                }
+                                st.arm_tx_keep_alive(resp_len, now_u64);
+                                enqueue_tcp_sliding_window(
+                                    sock80,
+                                    resp_buf,
+                                    &mut st.tx_off,
+                                    st.tx_len,
+                                );
+                                st.last_send_queue = sock80.send_queue();
+                                did_tx_enqueue = true;
+                                if keep_alive {
+                                    compact_consumed = Some(consumed_len);
+                                } else {
+                                    clear_rx_all = true;
+                                    close_p80_after_enqueue(
+                                        sock80,
+                                        st,
+                                        KeepAliveContext {
+                                            client_wants_keep_alive: false,
+                                            status_code,
+                                            is_ota: false,
+                                            reboot_scheduled: runtime.server.is_reboot_scheduled(),
+                                            pending_control_update: runtime
+                                                .server
+                                                .has_pending_control_update(),
+                                            active_p80_sockets: usize::from(
+                                                ka_ctx.active_p80_sockets,
+                                            ),
+                                            requests_served: st.keep_alive.requests_served(),
+                                        },
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                clear_rx_all = true;
+                                tcp_socket_close(sock80);
+                                st.enter_closing(now_u64);
+                                st.keep_alive.mark_closing();
+                            }
+                        }
+                    }
+                }
+                Ok(FramedRequestState::IncompleteBody { .. }) if peer_closed_rx => {
+                    match runtime.server.handle_raw_request_with_keep_alive(
+                        ServerPort::Control,
+                        &hdr_buf[..st.req_len],
+                        &mut st.keep_alive,
+                        ka_ctx,
+                        resp_buf,
+                        flash_adapter,
+                    ) {
+                        Ok(reply) => {
+                            let resp_len = reply.bytes.len();
+                            let status_code = reply.status_code;
+                            runtime.on_http_request_served_status(status_code);
+                            clear_rx_all = true;
+                            st.arm_tx(resp_len, now_u64);
+                            enqueue_tcp_sliding_window(sock80, resp_buf, &mut st.tx_off, st.tx_len);
+                            st.last_send_queue = sock80.send_queue();
+                            did_tx_enqueue = true;
+                            close_p80_after_enqueue(
+                                sock80,
+                                st,
+                                KeepAliveContext {
+                                    client_wants_keep_alive: false,
+                                    status_code,
+                                    is_ota: false,
+                                    reboot_scheduled: runtime.server.is_reboot_scheduled(),
+                                    pending_control_update: runtime
+                                        .server
+                                        .has_pending_control_update(),
+                                    active_p80_sockets: usize::from(ka_ctx.active_p80_sockets),
+                                    requests_served: st.keep_alive.requests_served(),
+                                },
+                            );
+                        }
+                        Err(_) => {
+                            clear_rx_all = true;
+                            tcp_socket_close(sock80);
+                            st.enter_closing(now_u64);
+                            st.keep_alive.mark_closing();
+                        }
+                    }
+                }
+                Ok(FramedRequestState::IncompleteHeaders)
+                    if st.req_len >= hdr_buf.len() || (peer_closed_rx && st.req_len > 0) =>
+                {
+                    match runtime.server.handle_raw_request_with_keep_alive(
+                        ServerPort::Control,
+                        &hdr_buf[..st.req_len],
+                        &mut st.keep_alive,
+                        ka_ctx,
+                        resp_buf,
+                        flash_adapter,
+                    ) {
+                        Ok(reply) => {
+                            let resp_len = reply.bytes.len();
+                            let status_code = reply.status_code;
+                            runtime.on_http_request_served_status(status_code);
+                            clear_rx_all = true;
+                            st.arm_tx(resp_len, now_u64);
+                            enqueue_tcp_sliding_window(sock80, resp_buf, &mut st.tx_off, st.tx_len);
+                            st.last_send_queue = sock80.send_queue();
+                            did_tx_enqueue = true;
+                            close_p80_after_enqueue(
+                                sock80,
+                                st,
+                                KeepAliveContext {
+                                    client_wants_keep_alive: false,
+                                    status_code,
+                                    is_ota: false,
+                                    reboot_scheduled: runtime.server.is_reboot_scheduled(),
+                                    pending_control_update: runtime
+                                        .server
+                                        .has_pending_control_update(),
+                                    active_p80_sockets: usize::from(ka_ctx.active_p80_sockets),
+                                    requests_served: st.keep_alive.requests_served(),
+                                },
+                            );
+                        }
+                        Err(_) => {
+                            clear_rx_all = true;
+                            tcp_socket_close(sock80);
+                            st.enter_closing(now_u64);
+                            st.keep_alive.mark_closing();
+                        }
+                    }
+                }
+                Err(_) if st.req_len > 0 => {
+                    match runtime.server.handle_raw_request_with_keep_alive(
+                        ServerPort::Control,
+                        &hdr_buf[..st.req_len],
+                        &mut st.keep_alive,
+                        ka_ctx,
+                        resp_buf,
+                        flash_adapter,
+                    ) {
+                        Ok(reply) => {
+                            let resp_len = reply.bytes.len();
+                            let status_code = reply.status_code;
+                            runtime.on_http_request_served_status(status_code);
+                            clear_rx_all = true;
+                            st.arm_tx(resp_len, now_u64);
+                            enqueue_tcp_sliding_window(sock80, resp_buf, &mut st.tx_off, st.tx_len);
+                            st.last_send_queue = sock80.send_queue();
+                            did_tx_enqueue = true;
+                            close_p80_after_enqueue(
+                                sock80,
+                                st,
+                                KeepAliveContext {
+                                    client_wants_keep_alive: false,
+                                    status_code,
+                                    is_ota: false,
+                                    reboot_scheduled: runtime.server.is_reboot_scheduled(),
+                                    pending_control_update: runtime
+                                        .server
+                                        .has_pending_control_update(),
+                                    active_p80_sockets: usize::from(ka_ctx.active_p80_sockets),
+                                    requests_served: st.keep_alive.requests_served(),
+                                },
+                            );
+                        }
+                        Err(_) => {
+                            clear_rx_all = true;
+                            tcp_socket_close(sock80);
+                            st.enter_closing(now_u64);
+                            st.keep_alive.mark_closing();
+                        }
+                    }
+                }
+                Ok(
+                    FramedRequestState::IncompleteBody { .. }
+                    | FramedRequestState::IncompleteHeaders,
+                )
+                | Err(_) => {}
+            }
+            if clear_rx_all {
+                st.req_len = 0;
+            } else if let Some(consumed) = compact_consumed {
+                if compact_request_buffer(hdr_buf, &mut st.req_len, consumed).is_err() {
+                    st.req_len = 0;
+                }
+            }
+        }
+    }
+
+    if !aborted_early
+        && st.tx_len == 0
+        && !st.closing
+        && !st.ota_streaming
+        && st.fresh_snap_wait.is_none()
+    {
+        let reap_state = P80IdleReapState {
+            aborted_early,
+            ota_streaming: st.ota_streaming,
+            tx_len: st.tx_len,
+            closing: st.closing,
+            fresh_snap_wait: st.fresh_snap_wait,
+        };
+        let close_wait_empty = matches!(sock80.state(), TcpState::CloseWait) && !sock80.can_recv();
+        match evaluate_p80_keep_alive_idle(reap_state, st, ka_ctx, close_wait_empty) {
+            Ok(Port80IdleDisposition::GracefulClose) => {
+                if let Some(tok) = snap_pin.take() {
+                    frame_src.unpin_slot(tok);
+                }
+                tcp_socket_close(sock80);
+                st.enter_closing(now_u64);
+                st.keep_alive.mark_closing();
+            }
+            Ok(Port80IdleDisposition::AbortAndReset) => {
+                teardown_p80_socket(
+                    sock80, idx, st, p80, snap_pin, frame_src, now_u64, false, false,
+                );
+            }
+            Ok(Port80IdleDisposition::Wait) | Err(_) => {}
+        }
+    }
+    (did_flash_op, did_tx_enqueue)
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn handle_wifi_reconnected(
+    net_device: &mut FwWifiDriver,
+    runtime: &mut FirmwareRuntime<'static>,
+    wifi: &mut WifiSupervisorState,
+    p81: &mut Port81StreamProgress,
+    now_u64: u64,
+) {
+    wifi.was_connected = true;
+    wifi.connect_ms = now_u64;
+    wifi.current_bssid = net_device.bssid();
+    wifi.weak_link_timer.reset();
+    wifi.roam_rssi_ewma_x16 = None;
+    wifi.roam_backoff.on_associated();
+    wifi.roam_scan.cancel();
+    wifi.addba_budget.reset();
+    wifi.last_logged_addba_st = None;
+    wifi.last_logged_ba_active = false;
+    p81.last_tx_progress_ms = wifi.connect_ms;
+    // Keep CoexState::Connect pinned for Wi-Fi-only throughput; assumes BT
+    // coexistence remains inactive (`LOGIC-062`).
+    net_device.set_coex_state(esp32_cam_wifi_mac::CoexState::Connect);
+    print_kcam_args(format_args!(
+        "[WIFI] Reconnected to AP (channel {}, aid {})",
+        net_device.channel(),
+        net_device.aid()
+    ));
+    let announce_ip = wifi.current_ip_octets.zip(wifi.current_gw_octets);
+    after_sta_associated(
+        runtime,
+        &mut wifi.static_ip_arp_pending,
+        net_device,
+        wifi.mac,
+        announce_ip,
+        wifi.is_static_mode,
+    );
+    if announce_ip.is_some() {
+        wifi.last_arp_announce_ms = wifi.connect_ms;
+    }
+    wifi.last_mac_hw_ms = 0;
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn step_wifi_ampdu_and_roam(
+    net_device: &mut FwWifiDriver,
+    runtime: &mut FirmwareRuntime<'static>,
+    wifi: &mut WifiSupervisorState,
+    p81: &mut Port81StreamProgress,
+    ota_active: bool,
+    now_u64: u64,
+) {
+    use klipper_cam_fw::{
+        roam_scan_trigger, RoamDecision, RoamGate, TxRateSample, ROAM_CHECK_INTERVAL_MS,
+        ROAM_TRIGGER_RSSI_DBM,
+    };
+
+    if net_device.ampdu_tx_enabled() {
+        let ampdu_diag = net_device.ampdu_diag();
+        let (ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked) = ampdu_diag;
+        let state_changed = ba_active != wifi.last_logged_ba_active
+            || addba_st != wifi.last_logged_addba_st
+            || a_fail != wifi.last_logged_a_fail;
+        let rate_ok = is_periodic_log_due(
+            !wifi.has_logged_ampdu,
+            now_u64,
+            wifi.last_ampdu_log_ms,
+            PERIODIC_LOG_INTERVAL_MS,
+        )
+        .unwrap_or(false);
+        if state_changed && rate_ok {
+            wifi.last_logged_ba_active = ba_active;
+            wifi.last_logged_addba_st = addba_st;
+            wifi.last_logged_a_fail = a_fail;
+            wifi.has_logged_ampdu = true;
+            wifi.last_ampdu_log_ms = now_u64;
+            let (a_part, a_miss) = net_device.ampdu_ext_diag();
+            let a_probe = net_device.ampdu_probe_diag();
+            let hw_ba = net_device.read_tx_blockack();
+            print_kcam_args(format_args!(
+                "[AMPDU] ba={} st={:?} ok={} fail={} sub={} ba_rx={} ba_ack={} part={} miss={} hw_ba={:x?} ht={:#x}/{:#x} ack_m={:#x} last={} ok4={}/{} nb4={}/{}",
+                ba_active,
+                addba_st,
+                a_ok,
+                a_fail,
+                a_sub,
+                ba_rx,
+                ba_acked,
+                a_part,
+                a_miss,
+                hw_ba,
+                a_probe.ap_ht_cap,
+                a_probe.ap_ht_ampdu,
+                a_probe.ack_fail_mask,
+                a_probe.ack_fail_last,
+                a_probe.ok_le4,
+                a_probe.ok_gt4,
+                a_probe.noba_le4,
+                a_probe.noba_gt4
+            ));
+        }
+        wifi.addba_budget.observe_status(addba_st);
+        wifi.addba_budget.observe_session(now_u64, ba_active);
+        if wifi
+            .addba_budget
+            .may_negotiate(now_u64, ba_active, wifi.roam_scan.active)
+        {
+            let sent = net_device.initiate_tx_ba(0, now_u64);
+            wifi.addba_budget.record_try(now_u64, sent.is_ok());
+            if let Err(err) = sent {
+                if now_u64.saturating_sub(wifi.last_addba_err_log_ms) >= PERIODIC_LOG_INTERVAL_MS {
+                    wifi.last_addba_err_log_ms = now_u64;
+                    print_kcam_args(format_args!("[AMPDU] initiate_tx_ba err={err:?}"));
+                }
+            }
+        }
+    }
+
+    if is_pwctrl_due(
+        now_u64,
+        wifi.last_pwctrl_ms,
+        net_device.is_tx_in_flight(),
+        PWCTRL_MIN_INTERVAL_MS,
+        PWCTRL_MAX_INTERVAL_MS,
+    )
+    .unwrap_or(false)
+    {
+        wifi.last_pwctrl_ms = now_u64;
+        phy_run_tx_pwctrl_bg();
+    }
+
+    if wifi.roam_scan.active && ota_active {
+        write_kcam_line("[ROAM] OTA upload started; roam scan cancelled");
+        wifi.roam_scan.cancel();
+        wifi.weak_link_timer.reset();
+        wifi.addba_budget.on_scan_end();
+    }
+
+    if wifi.roam_scan.active
+        && now_u64.saturating_sub(wifi.roam_scan.last_ch_done_ms) >= ROAM_HOME_GAP_MS
+    {
+        let ch = wifi.roam_scan.next_ch;
+        let isr_rx_q = net_device
+            .is_isr_rx_owned()
+            .then_some(wifi_mac_isr_opt_in::raw_rx_queue());
+        let step_res = net_device.scan_roam_single_channel_with_isr_rx(
+            ch,
+            wifi.ssid.as_bytes(),
+            ROAM_SINGLE_CH_DWELL_MS,
+            (now_millis, feed_rtc_wdt),
+            (&mut wifi.roam_scan.out, &mut wifi.roam_scan.count),
+            isr_rx_q,
+        );
+        p81.last_tx_progress_ms = now_millis();
+        match step_res {
+            Ok(true) => {
+                wifi.roam_scan.next_ch = ch.saturating_add(1);
+                wifi.roam_scan.last_ch_done_ms = now_millis();
+            }
+            Ok(false) => {
+                wifi.roam_scan.next_ch = ROAM_MAX_CHANNEL.saturating_add(1);
+            }
+            Err(e) => {
+                print_kcam_args(format_args!("[ROAM] Channel {} scan failed: {:?}", ch, e));
+                wifi.roam_scan.cancel();
+                wifi.roam_backoff.on_no_better_ap();
+                wifi.weak_link_timer.reset();
+                wifi.addba_budget.on_scan_end();
+            }
+        }
+        if wifi.roam_scan.active && wifi.roam_scan.next_ch > ROAM_MAX_CHANNEL {
+            let r_cur = net_device.rssi();
+            let decision = wifi.roam_scan.finish_decision(net_device.channel(), r_cur);
+            wifi.addba_budget.on_scan_end();
+            if let RoamDecision::Roam(target) = decision {
+                let tb = target.bssid();
+                print_kcam_args(format_args!(
+                    concat!(
+                        "[ROAM] Roaming {}dBm -> ",
+                        "bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ",
+                        "ch={} avg={}dBm"
+                    ),
+                    r_cur,
+                    tb[0],
+                    tb[1],
+                    tb[2],
+                    tb[3],
+                    tb[4],
+                    tb[5],
+                    target.channel(),
+                    target.rssi_avg()
+                ));
+                let roam_res = roam_to_candidate(net_device, wifi.ssid, wifi.pass, &target, || {});
+                wifi.roam_backoff
+                    .on_roam_result(wifi.roam_scan.trigger, roam_res.is_some());
+                match roam_res {
+                    Some(info) => {
+                        wifi.addba_budget.reset();
+                        FW_STATS.record_roam_handoff();
+                        print_kcam_args(format_args!(
+                            "[ROAM] Roamed to AP (channel {}, aid {})",
+                            info.channel, info.aid
+                        ));
+                        wifi.current_bssid = Some(info.bssid);
+                        wifi.roam_rssi_ewma_x16 = None;
+                        wifi.connect_ms = now_millis();
+                        wifi.last_wifi_connected_ms = wifi.connect_ms;
+                        p81.last_tx_progress_ms = wifi.connect_ms;
+                        let announce_ip = wifi.current_ip_octets.zip(wifi.current_gw_octets);
+                        after_sta_associated(
+                            runtime,
+                            &mut wifi.static_ip_arp_pending,
+                            net_device,
+                            wifi.mac,
+                            announce_ip,
+                            wifi.is_static_mode,
+                        );
+                        if announce_ip.is_some() {
+                            wifi.last_arp_announce_ms = wifi.connect_ms;
+                        }
+                    }
+                    None => {
+                        write_kcam_line(concat!(
+                            "[ROAM] Roam failed; ",
+                            "base config restored, reconnect path will recover"
+                        ));
+                        wifi.current_bssid = None;
+                        wifi.was_connected = false;
+                    }
+                }
+            } else {
+                wifi.roam_backoff.on_no_better_ap();
+                print_kcam_args(format_args!(
+                    "[ROAM] No better AP; staying (next scan in {} s)",
+                    wifi.roam_backoff.interval_ms() / 1000
+                ));
+            }
+            wifi.weak_link_timer.reset();
+        }
+    }
+
+    if !wifi.roam_scan.active
+        && now_u64.saturating_sub(wifi.last_roam_check_ms) >= ROAM_CHECK_INTERVAL_MS
+    {
+        wifi.last_roam_check_ms = now_u64;
+        let r = net_device.rssi();
+        let (next_x16, r_smooth) = smooth_rssi_ewma_x16(wifi.roam_rssi_ewma_x16, r);
+        wifi.roam_rssi_ewma_x16 = Some(next_x16);
+        let tx_rate_x2 = net_device.sta_tx_rate_mbps_x2();
+        let health = wifi.weak_link_timer.update_link_health(
+            now_u64,
+            r_smooth,
+            ROAM_TRIGGER_RSSI_DBM,
+            klipper_cam_fw::ROAM_RECOVERY_HYSTERESIS_DB,
+            TxRateSample {
+                mbps_x2: tx_rate_x2,
+                max_mbps_x2: net_device.sta_tx_max_rate_mbps_x2(),
+                frames_total: net_device.sta_tx_frames_total(),
+            },
+        );
+        wifi.roam_backoff.on_link_health(&health);
+        let gate = RoamGate {
+            interval_elapsed: wifi
+                .last_roam_scan_ms
+                .is_none_or(|t| now_u64.saturating_sub(t) >= wifi.roam_backoff.interval_ms()),
+            stream_active: p81.owner.is_some(),
+            ota_active,
+            rssi: r_smooth,
+        };
+        if let Some(bssid) = wifi.current_bssid {
+            if let Some(trigger) = roam_scan_trigger(&health, &gate) {
+                print_kcam_args(format_args!(
+                    concat!(
+                        "[ROAM] Link weak for {} ms ",
+                        "(rssi={}dBm trig={}dBm, tx_x2={}, {:?}, hyst={}dB); ",
+                        "starting incremental roam scan"
+                    ),
+                    health.weak_ms,
+                    r,
+                    ROAM_TRIGGER_RSSI_DBM,
+                    tx_rate_x2,
+                    trigger,
+                    trigger.hysteresis_db()
+                ));
+                wifi.last_roam_scan_ms = Some(now_u64);
+                FW_STATS.record_roam_scan();
+                wifi.roam_scan.start(now_u64, bssid, trigger);
+            }
         }
     }
 }
 
-// DEVIATION R2-9, R2-10, R4-2, R8-8, R9-1, R9-2: Legacy Xtensa server loop exceeds 60 lines and retains pre-existing main loop and RNG/stack-HWM/SPSC unsafe blocks under S-4. Approved by user on 2026-12-14.
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn handle_wifi_disconnected(
+    net_device: &mut FwWifiDriver,
+    runtime: &mut FirmwareRuntime<'static>,
+    wifi: &mut WifiSupervisorState,
+    ota_active: bool,
+    now_u64: u64,
+) {
+    wifi.roam_scan.cancel();
+    wifi.weak_link_timer.reset();
+    wifi.roam_rssi_ewma_x16 = None;
+    if wifi.was_connected {
+        sync_wifi_fw_stats(net_device);
+        wifi.was_connected = false;
+        wifi.current_bssid = None;
+        runtime.on_wifi_sta_disconnected();
+    }
+    let check = WifiDisconnectCheck {
+        now_ms: now_u64,
+        last_connected_ms: wifi.last_wifi_connected_ms,
+        last_reconnect_ms: wifi.last_reconnect_attempt_ms,
+        ota_active,
+        reboot_scheduled: runtime.server.is_reboot_scheduled(),
+        sta_idle: matches!(net_device.state(), StaState::Idle),
+        reconnect_interval_ms: WIFI_RECONNECT_INTERVAL_MS,
+        watchdog_ms: WIFI_DISCONNECT_WATCHDOG_MS,
+    };
+    match evaluate_wifi_disconnect(check) {
+        Ok(WifiDisconnectAction::WatchdogReboot) => {
+            reboot_after_psram_quiesce("[WATCHDOG] Wi-Fi disconnected > 90s", "; ");
+        }
+        Ok(WifiDisconnectAction::AttemptReconnect) => {
+            wifi.last_reconnect_attempt_ms = now_u64;
+            print_kcam_args(format_args!(
+                concat!(
+                    "[WIFI] Attempting reconnect to SSID ",
+                    "'{}' (disconnected {}ms)..."
+                ),
+                wifi.ssid,
+                now_u64.saturating_sub(wifi.last_wifi_connected_ms)
+            ));
+            let _ = net_device.connect(build_sta_config(wifi.ssid, wifi.pass, None), now_u64);
+        }
+        Ok(WifiDisconnectAction::Wait) | Err(_) => {
+            if now_u64.saturating_sub(wifi.last_reconnect_attempt_ms) >= WIFI_RECONNECT_INTERVAL_MS
+            {
+                wifi.last_reconnect_attempt_ms = now_u64;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn step_ip_mode_dhcp_or_static(
+    iface: &mut smoltcp::iface::Interface,
+    net_device: &mut FwWifiDriver,
+    sockets: &mut smoltcp::iface::SocketSet<'_>,
+    dhcp_handle: Option<smoltcp::iface::SocketHandle>,
+    runtime: &mut FirmwareRuntime<'static>,
+    wifi: &mut WifiSupervisorState,
+    ota_active: bool,
+    now_u64: u64,
+) {
+    use smoltcp::socket::dhcpv4;
+    use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address};
+
+    if let Some(dh) = dhcp_handle {
+        let dhcp_sock = sockets.get_mut::<dhcpv4::Socket>(dh);
+        dhcp_sock.set_retry_config(dhcp_retry_config(
+            now_u64.saturating_sub(wifi.last_ip_acquired_ms.max(wifi.connect_ms)),
+        ));
+        match dhcp_sock.poll() {
+            Some(dhcpv4::Event::Configured(cfg)) => {
+                let octets = cfg.address.address().octets();
+                let prefix_len = cfg.address.prefix_len();
+                iface.update_ip_addrs(|addrs| {
+                    addrs.clear();
+                    let _ = addrs.push(IpCidr::Ipv4(cfg.address));
+                });
+                let gw_octets = if let Some(router) = cfg.router {
+                    let _ = iface.routes_mut().add_default_ipv4_route(router);
+                    router.octets()
+                } else {
+                    iface.routes_mut().remove_default_ipv4_route();
+                    [octets[0], octets[1], octets[2], 1]
+                };
+                let dhcp_ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+                wifi.current_ip_octets = Some(octets);
+                wifi.current_gw_octets = Some(gw_octets);
+                runtime.on_wifi_sta_connected();
+                runtime.on_wifi_ip_confirmed(dhcp_ip);
+                wifi.static_ip_arp_pending = false;
+                wifi.ip_configured = true;
+                wifi.last_ip_acquired_ms = now_u64;
+                phy_set_max_tx_power_qdbm(WIFI_MAX_TX_POWER_QDBM);
+                send_arp_announce(net_device, wifi.mac, octets, gw_octets);
+                wifi.last_arp_announce_ms = now_u64;
+                print_kcam_args(format_args!(
+                    concat!(
+                        "[NET] DHCP IP Configured: ",
+                        "{}.{}.{}.{}/{} GW {}.{}.{}.{} (Port 80 x4 & Port 81 x2 Ready)"
+                    ),
+                    octets[0],
+                    octets[1],
+                    octets[2],
+                    octets[3],
+                    prefix_len,
+                    gw_octets[0],
+                    gw_octets[1],
+                    gw_octets[2],
+                    gw_octets[3]
+                ));
+            }
+            Some(dhcpv4::Event::Deconfigured) => {
+                iface.update_ip_addrs(|addrs| addrs.clear());
+                iface.routes_mut().remove_default_ipv4_route();
+                wifi.current_ip_octets = None;
+                wifi.current_gw_octets = None;
+                wifi.ip_configured = false;
+                runtime.ip_confirmed = false;
+                write_kcam_line("[NET] DHCP lease lost; awaiting renewal");
+            }
+            None => {}
+        }
+        if wifi.ip_configured {
+            wifi.last_ip_acquired_ms = now_u64;
+            wifi.last_dhcp_wait_diag_ms = now_u64;
+        } else if net_device.is_connected() {
+            let check = DhcpWaitCheck {
+                now_ms: now_u64,
+                last_ip_acquired_ms: wifi.last_ip_acquired_ms,
+                last_diag_ms: wifi.last_dhcp_wait_diag_ms,
+                ota_active,
+                reboot_scheduled: runtime.server.is_reboot_scheduled(),
+                diag_interval_ms: DHCP_WAIT_DIAG_INTERVAL_MS,
+                watchdog_ms: DHCP_WAIT_WATCHDOG_MS,
+            };
+            match evaluate_dhcp_wait(check) {
+                Ok(DhcpWaitAction::WatchdogReboot) => {
+                    reboot_after_psram_quiesce(
+                        "[WATCHDOG] DHCP lease not acquired within 90s",
+                        "; ",
+                    );
+                }
+                Ok(DhcpWaitAction::LogDiagnostics) => {
+                    wifi.last_dhcp_wait_diag_ms = now_u64;
+                    let (rx_pop, rx_ctrl, rx_next, head_w0, eof_mask, non_bcn, tx_ok, malf) =
+                        net_device.take_rx_diag_snapshot();
+                    let (pri_ok, fb_ok, rx_prot, prot_info) = net_device.extra_diag_counts();
+                    let (eth_rx, bssid_rx, bssid_err, bssid_last, bssid_inv, bssid_nfu, inv_lens) =
+                        net_device.bssid_rx_diag();
+                    print_kcam_args(format_args!(
+                        concat!(
+                            "[DHCP-WAIT] tx_ok={} tx_fail={} sta_err={:?} ",
+                            "last_data_rx={:?} rx_pop={} malf={} rx_ctrl=0x{:08x} rx_next=0x{:08x} ",
+                            "head_w0=0x{:08x} eof=0x{:02x} non_bcn={:?} ",
+                            "pri_ok={} fb_ok={} rx_prot={} prot={:?} ",
+                            "eth_rx={} bssid_rx={} bssid_err={} bssid_last={:?} ",
+                            "bssid_inv={} bssid_nfu={} inv_lens={:?}"
+                        ),
+                        tx_ok,
+                        net_device.pending_eth_tx_failures(),
+                        net_device.take_last_sta_error(),
+                        net_device.take_last_connected_rx_info(),
+                        rx_pop,
+                        malf,
+                        rx_ctrl,
+                        rx_next,
+                        head_w0,
+                        eof_mask,
+                        non_bcn,
+                        pri_ok,
+                        fb_ok,
+                        rx_prot,
+                        prot_info,
+                        eth_rx,
+                        bssid_rx,
+                        bssid_err,
+                        bssid_last,
+                        bssid_inv,
+                        bssid_nfu,
+                        inv_lens
+                    ));
+                }
+                Ok(DhcpWaitAction::Wait) | Err(_) => {}
+            }
+        }
+    } else if !wifi.ip_configured {
+        if let IpMode::Static(static_cfg) = wifi.ip_mode {
+            let ip_octets = static_cfg.ip.octets();
+            let gw_octets = static_cfg.gateway.octets();
+            iface.update_ip_addrs(|addrs| {
+                addrs.clear();
+                let _ = addrs.push(IpCidr::new(
+                    IpAddress::v4(ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3]),
+                    static_cfg.prefix_len,
+                ));
+            });
+            let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(
+                gw_octets[0],
+                gw_octets[1],
+                gw_octets[2],
+                gw_octets[3],
+            ));
+            wifi.current_ip_octets = Some(ip_octets);
+            wifi.current_gw_octets = Some(gw_octets);
+            if net_device.is_connected() {
+                runtime.on_wifi_sta_connected();
+            }
+            wifi.static_ip_arp_pending = true;
+            runtime.wifi_state = klipper_cam_fw::WifiStaState::ConnectedGotIp { ip: static_cfg.ip };
+            runtime.server.set_active_ip(static_cfg.ip);
+            runtime.webservers_started = true;
+            wifi.ip_configured = true;
+            wifi.last_ip_acquired_ms = now_u64;
+            phy_set_max_tx_power_qdbm(WIFI_MAX_TX_POWER_QDBM);
+            if net_device.is_connected() {
+                send_arp_announce(net_device, wifi.mac, ip_octets, gw_octets);
+                wifi.last_arp_announce_ms = now_u64;
+            }
+            print_kcam_args(format_args!(
+                concat!(
+                    "[NET] Static IP Configured: {}/{} ",
+                    "GW {} (DHCP disabled; Port 80 x4 & Port 81 x2 Ready)"
+                ),
+                static_cfg.ip, static_cfg.prefix_len, static_cfg.gateway
+            ));
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn step_fallback_single_core_capture(
+    fallback_i2s_cam: &mut Option<Esp32I2sCamera>,
+    runtime: &mut FirmwareRuntime<'static>,
+    iface: &mut smoltcp::iface::Interface,
+    net_device: &mut FwWifiDriver,
+    sockets: &mut smoltcp::iface::SocketSet<'_>,
+    p80_states: &[Port80WorkerState; PORT80_SOCKET_COUNT],
+    post_snapshot_refresh_at_ms: &mut Option<u64>,
+    last_capture_ms: &mut u64,
+    p81_stream_active: bool,
+    ov2640_dma_ok: bool,
+    ota_active: bool,
+    now_u64: u64,
+) {
+    let p80_actively_sending = p80_states
+        .iter()
+        .any(|s| s.tx_len > 0 && !s.closing && s.close_deadline_ms.saturating_sub(now_u64) > 3_500);
+    let capture_sched = SingleCoreCaptureSchedule {
+        now_ms: now_u64,
+        last_capture_ms: *last_capture_ms,
+        post_snapshot_refresh_at_ms: *post_snapshot_refresh_at_ms,
+        any_fresh_snap_wait: p80_states.iter().any(|s| s.fresh_snap_wait.is_some()),
+        p80_actively_sending,
+        p81_stream_active,
+    };
+    if ov2640_dma_ok
+        && !ota_active
+        && !runtime.server.is_reboot_scheduled()
+        && capture_sched.is_capture_due()
+    {
+        *post_snapshot_refresh_at_ms = None;
+        *last_capture_ms = now_u64;
+        if let Some(ref mut hw_i2s_cam) = fallback_i2s_cam {
+            if capture_live_hd_jpeg_with_diag(
+                hw_i2s_cam,
+                &mut runtime.server.camera,
+                runtime.server.control_state.framesize,
+                Some(&mut (iface, net_device, sockets)),
+            )
+            .is_ok()
+            {
+                *last_capture_ms = now_millis();
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn apply_pending_camera_controls<B: klipper_cam_fw::SccbBus, F: FrameSource>(
+    runtime: &mut FirmwareRuntime<'static>,
+    kept_sccb: &mut Option<B>,
+    live_ov2640: &mut Option<Ov2640>,
+    last_applied_ctrl: &mut klipper_cam_fw::CameraControlState,
+    frame_src: &mut F,
+    post_snapshot_refresh_at_ms: &mut Option<u64>,
+    now_u64: u64,
+) {
+    match klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park) {
+        Err(_) => {
+            write_uart_line("camera: Core 1 pause timed out; deferring /control update");
+        }
+        Ok(guard) => {
+            if let (Some(ref mut sccb), Some(ref mut ov)) = (kept_sccb, live_ov2640) {
+                let mut applier = Ov2640ControlApplier(ov, sccb);
+                let errs = runtime
+                    .server
+                    .reconcile_controls(&mut applier, last_applied_ctrl);
+                for _ in 0..errs {
+                    FW_STATS.inc_sccb_errors();
+                }
+            } else if let Some(ctrl) = runtime.server.take_pending_control_update() {
+                *last_applied_ctrl = ctrl;
+                last_applied_ctrl.quality_needs_reapply = false;
+            } else {
+                last_applied_ctrl.quality_needs_reapply = false;
+            }
+            let _pool_park = if FRAME_POOL.is_bound() {
+                FRAME_POOL.begin_park(ParkMode::InvalidateReady).ok()
+            } else {
+                None
+            };
+            frame_src.on_control_reset();
+            drop(_pool_park);
+            *post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(150));
+            if guard.resume().is_err() {
+                log_core1_resume_timeout(" after /control update");
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn check_scheduled_reboot(
+    runtime: &FirmwareRuntime<'static>,
+    p80_states: &[Port80WorkerState; PORT80_SOCKET_COUNT],
+    tcp80_handles: &[smoltcp::iface::SocketHandle; PORT80_SOCKET_COUNT],
+    iface: &mut smoltcp::iface::Interface,
+    net_device: &mut FwWifiDriver,
+    sockets: &mut smoltcp::iface::SocketSet<'_>,
+    reboot_scheduled_at_ms: &mut Option<u64>,
+    now_u64: u64,
+) {
+    use esp_hal::delay::Delay;
+    use smoltcp::socket::tcp::Socket as TcpSocket;
+
+    let sched_ms = *reboot_scheduled_at_ms.get_or_insert(now_u64);
+    let all_flushed = p80_states.iter().zip(tcp80_handles.iter()).all(|(st, &h)| {
+        st.tx_off >= st.tx_len && sockets.get_mut::<TcpSocket>(h).send_queue() == 0
+    });
+    if should_execute_scheduled_reboot(all_flushed, now_u64, sched_ms, OTA_REBOOT_FORCE_TIMEOUT_MS)
+        .unwrap_or(false)
+    {
+        let _ = poll_net_device(net_device, now_millis());
+        let _ = iface.poll(smol_now(), net_device, sockets);
+        net_device.flush_tx_burst();
+        Delay::new().delay_millis(250);
+        if runtime.server.last_ota_target_slot().is_some() {
+            write_kcam_line(concat!(
+                "[OTA] Flash complete, deasserting ",
+                "PSRAM CS# and rebooting into updated slot..."
+            ));
+            quiesce_psram_and_software_reset();
+        }
+        reboot_after_psram_quiesce("[SETUP] Provisioning config saved", ", ");
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn teardown_p81_owner<F: FrameSource>(
+    p81: &mut Port81StreamProgress,
+    p81_pinned_slot: &mut Option<F::Pin>,
+    frame_src: &mut F,
+    runtime: &FirmwareRuntime<'static>,
+) {
+    p81.clear_owner();
+    if let Some(tok) = p81_pinned_slot.take() {
+        frame_src.unpin_slot(tok);
+    }
+    runtime
+        .server
+        .stream_active_flag()
+        .store(false, Ordering::Release);
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn step_p81_non_owner_socket(
+    sock81: &mut smoltcp::socket::tcp::Socket<'_>,
+    st: &mut Port81WorkerState,
+    req_buf: &mut [u8],
+    err_buf: &mut [u8],
+    runtime: &mut FirmwareRuntime<'static>,
+    now_u64: u64,
+) -> bool {
+    use klipper_cam_fw::{parse_http_request, HttpMethod};
+    use smoltcp::socket::tcp::State as TcpState;
+
+    if !sock81.is_open() {
+        if matches!(sock81.state(), TcpState::TimeWait) {
+            sock81.recycle_silent();
+        }
+        *st = Port81WorkerState::default();
+        sock81.set_ack_delay(None);
+        sock81.set_timeout(None);
+        sock81.set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
+        let _ = sock81.listen(81);
+        return false;
+    }
+
+    if sock81.is_active() {
+        if st.conn_active_ms == 0 {
+            st.conn_active_ms = now_u64;
+        }
+    } else {
+        st.conn_active_ms = 0;
+    }
+
+    if st.closing {
+        let finished_cleanly = matches!(sock81.state(), TcpState::TimeWait | TcpState::Closed);
+        if !sock81.is_active() || finished_cleanly || now_u64 >= st.close_deadline_ms {
+            if finished_cleanly {
+                sock81.recycle_silent();
+            } else {
+                sock81.abort();
+            }
+            *st = Port81WorkerState::default();
+        }
+        return false;
+    }
+
+    let mut preempt_and_start = false;
+    if sock81.can_recv() {
+        if st.req_started_ms == 0 {
+            st.req_started_ms = now_u64;
+        }
+        let avail = req_buf.len().saturating_sub(st.req_len);
+        if avail > 0 {
+            if let Ok(n) = sock81.recv_slice(&mut req_buf[st.req_len..st.req_len + avail]) {
+                st.req_len += n;
+            }
+        }
+        if let Ok(parsed) = parse_http_request(&req_buf[..st.req_len]) {
+            let is_stream_get = parsed.method == HttpMethod::Get
+                && (parsed.path == "/stream" || parsed.path == "/");
+            if is_stream_get && runtime.server.control_state.role.is_stream_enabled() {
+                preempt_and_start = true;
+            } else {
+                if let Ok(resp) =
+                    runtime
+                        .server
+                        .handle_request(ServerPort::Stream, &parsed, err_buf)
+                {
+                    match sock81.send_slice(resp) {
+                        Ok(sent) if sent == resp.len() => {}
+                        Ok(_) | Err(_) => FW_STATS.inc_send_partial(),
+                    }
+                }
+                sock81.close();
+                st.enter_closing(now_u64);
+            }
+        } else if st.req_len >= req_buf.len() || matches!(sock81.state(), TcpState::CloseWait) {
+            sock81.close();
+            st.enter_closing(now_u64);
+        }
+    }
+
+    if !preempt_and_start && !st.closing {
+        let close_wait_empty = matches!(sock81.state(), TcpState::CloseWait) && !sock81.can_recv();
+        if should_reap_p81_idle(
+            st.conn_active_ms,
+            now_u64,
+            close_wait_empty,
+            P81_IDLE_REAP_TIMEOUT_MS,
+        )
+        .unwrap_or(false)
+        {
+            sock81.abort();
+            *st = Port81WorkerState::default();
+        }
+    }
+    preempt_and_start
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+#[allow(clippy::too_many_arguments)]
+fn preempt_and_start_p81_stream<F: FrameSource>(
+    sockets: &mut smoltcp::iface::SocketSet<'_>,
+    tcp81_handles: &[smoltcp::iface::SocketHandle; PORT81_SOCKET_COUNT],
+    p81_states: &mut [Port81WorkerState; PORT81_SOCKET_COUNT],
+    p81: &mut Port81StreamProgress,
+    p81_hdr_buf: &mut [u8],
+    p81_pinned_slot: &mut Option<F::Pin>,
+    frame_src: &mut F,
+    runtime: &mut FirmwareRuntime<'static>,
+    idx: usize,
+    now_u64: u64,
+) {
+    use klipper_cam_fw::StreamSessionGuard;
+    use smoltcp::socket::tcp::Socket as TcpSocket;
+
+    if let Some(prev_owner) = p81.owner {
+        if prev_owner != idx {
+            sockets
+                .get_mut::<TcpSocket>(tcp81_handles[prev_owner])
+                .abort();
+            p81_states[prev_owner] = Port81WorkerState::default();
+        }
+    }
+    teardown_p81_owner(p81, p81_pinned_slot, frame_src, runtime);
+
+    let _ = frame_src.promote_ready_to_active();
+    let tok = frame_src.pin_active_slot();
+    let initial_jpeg_len = F::pin_info(&tok).len;
+    runtime
+        .server
+        .camera
+        .set_frame_size(runtime.server.control_state.framesize);
+
+    let mut started_ok = false;
+    if let Some(mut guard) = StreamSessionGuard::try_acquire(runtime.server.stream_active_flag()) {
+        if let Ok(stream_hdr_len) = guard.write_stream_headers(p81_hdr_buf).map(|b| b.len()) {
+            if let Ok(part_hdr_len) = guard
+                .write_next_frame_header_only(initial_jpeg_len, &mut p81_hdr_buf[stream_hdr_len..])
+                .map(|h| h.len())
+            {
+                p81.arm_frame(stream_hdr_len + part_hdr_len, initial_jpeg_len);
+                started_ok = true;
+            }
+        }
+        if started_ok {
+            core::mem::forget(guard);
+        }
+    }
+
+    let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
+    if started_ok {
+        FW_STATS.inc_p81_frames_sent();
+        p81.owner = Some(idx);
+        p81_states[idx] = Port81WorkerState::default();
+        enqueue_hdr_and_payload_zero_copy(
+            sock81,
+            &p81_hdr_buf[..p81.hdr_len],
+            frame_src.slot_bytes(&tok),
+            &mut p81.tx_off,
+        );
+        if p81.tx_off < p81.tx_len {
+            *p81_pinned_slot = Some(tok);
+        } else {
+            frame_src.unpin_slot(tok);
+        }
+        p81.last_send_ms = now_u64;
+        p81.last_tx_progress_ms = now_u64;
+        p81.last_send_queue = sock81.send_queue();
+    } else {
+        frame_src.unpin_slot(tok);
+        sock81.close();
+        p81_states[idx].enter_closing(now_u64);
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
+#[allow(clippy::too_many_arguments)]
+fn step_p81_owner_hot<F: FrameSource>(
+    iface: &mut smoltcp::iface::Interface,
+    net_device: &mut FwWifiDriver,
+    sockets: &mut smoltcp::iface::SocketSet<'_>,
+    sock_handle: smoltcp::iface::SocketHandle,
+    p81: &mut Port81StreamProgress,
+    p81_hdr_buf: &mut [u8],
+    p81_drain_buf: &mut [u8],
+    p81_pinned_slot: &mut Option<F::Pin>,
+    frame_src: &mut F,
+    runtime: &mut FirmwareRuntime<'static>,
+    fallback_i2s_cam: &mut Option<Esp32I2sCamera>,
+    ov2640_dma_ok: bool,
+    ota_active: bool,
+    now_u64: u64,
+) -> bool {
+    use klipper_cam_fw::write_mjpeg_part_header;
+    use smoltcp::socket::tcp::Socket as TcpSocket;
+
+    let mut enqueued_more = false;
+    let all_enqueued = {
+        let sock81 = sockets.get_mut::<TcpSocket>(sock_handle);
+        if sock81.can_recv() {
+            let _ = sock81.recv_slice(p81_drain_buf);
+        }
+        if p81.tx_off < p81.tx_len {
+            if let Some(ref tok) = p81_pinned_slot {
+                let prev_off = p81.tx_off;
+                enqueue_hdr_and_payload_zero_copy(
+                    sock81,
+                    &p81_hdr_buf[..p81.hdr_len],
+                    frame_src.slot_bytes(tok),
+                    &mut p81.tx_off,
+                );
+                if p81.tx_off != prev_off {
+                    p81.last_tx_progress_ms = now_u64;
+                    p81.last_send_queue = sock81.send_queue();
+                    enqueued_more = true;
+                }
+            }
+        }
+        p81.tx_off >= p81.tx_len
+    };
+
+    if all_enqueued {
+        if let Some(tok) = p81_pinned_slot.take() {
+            frame_src.unpin_slot(tok);
+        }
+    }
+
+    let mut p81_q: usize;
+    let can_coalesce_next = {
+        let s = sockets.get_mut::<TcpSocket>(sock_handle);
+        p81_q = s.send_queue();
+        can_coalesce_next_p81_frame(
+            all_enqueued,
+            frame_src.has_new_ready(),
+            s.can_send(),
+            p81_q,
+            P81_PIPELINE_LOW_WATER_BYTES,
+        )
+        .unwrap_or(false)
+    };
+
+    let mut flushed_p81 = false;
+    if enqueued_more && !can_coalesce_next {
+        feed_rtc_wdt();
+        poll_net_burst(iface, net_device, sockets);
+        feed_rtc_wdt();
+        flushed_p81 = true;
+    }
+
+    let tx_drained = if can_coalesce_next {
+        true
+    } else {
+        let sock81 = sockets.get_mut::<TcpSocket>(sock_handle);
+        p81_q = sock81.send_queue();
+        all_enqueued && sock81.can_send() && p81_q <= P81_PIPELINE_LOW_WATER_BYTES
+    };
+
+    if tx_drained {
+        if let Some(tok) = p81_pinned_slot.take() {
+            frame_src.unpin_slot(tok);
+        }
+        let seq_before_capture = frame_src.frame_seq();
+        if !CORE1_ACTIVE.load(Ordering::Acquire)
+            && ov2640_dma_ok
+            && !frame_src.has_new_ready()
+            && !ota_active
+            && !runtime.server.is_reboot_scheduled()
+        {
+            if let Some(ref mut hw_i2s_cam) = fallback_i2s_cam {
+                let _ = capture_live_hd_jpeg_with_diag(
+                    hw_i2s_cam,
+                    &mut runtime.server.camera,
+                    runtime.server.control_state.framesize,
+                    Some(&mut (iface, net_device, sockets)),
+                );
+            }
+        }
+
+        if should_send_next_stream_frame(
+            frame_src,
+            seq_before_capture,
+            ov2640_dma_ok,
+            now_u64,
+            p81.last_send_ms,
+            SYNTHETIC_STREAM_INTERVAL_MS,
+        )
+        .unwrap_or(false)
+        {
+            let tok = frame_src.pin_active_slot();
+            let jpeg_len = F::pin_info(&tok).len;
+            runtime
+                .server
+                .camera
+                .set_frame_size(runtime.server.control_state.framesize);
+            if let Ok(part_hdr_len) =
+                write_mjpeg_part_header(jpeg_len, p81_hdr_buf).map(|h| h.len())
+            {
+                FW_STATS.inc_p81_frames_sent();
+                p81.arm_frame(part_hdr_len, jpeg_len);
+                {
+                    let sock81 = sockets.get_mut::<TcpSocket>(sock_handle);
+                    enqueue_hdr_and_payload_zero_copy(
+                        sock81,
+                        &p81_hdr_buf[..p81.hdr_len],
+                        frame_src.slot_bytes(&tok),
+                        &mut p81.tx_off,
+                    );
+                    let sent_ms = now_millis();
+                    p81.last_send_ms = sent_ms;
+                    p81.last_tx_progress_ms = sent_ms;
+                    p81_q = sock81.send_queue();
+                    p81.last_send_queue = p81_q;
+                }
+                if p81.tx_off < p81.tx_len {
+                    *p81_pinned_slot = Some(tok);
+                } else {
+                    frame_src.unpin_slot(tok);
+                }
+                feed_rtc_wdt();
+                poll_net_burst(iface, net_device, sockets);
+                feed_rtc_wdt();
+                flushed_p81 = true;
+            } else {
+                frame_src.unpin_slot(tok);
+            }
+        }
+    }
+
+    if enqueued_more && !flushed_p81 {
+        feed_rtc_wdt();
+        poll_net_burst(iface, net_device, sockets);
+        feed_rtc_wdt();
+    }
+    p81.tx_off < p81.tx_len || p81_q > 0
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn log_server_heartbeat<F: FrameSource>(
+    now_u64: u64,
+    connected: bool,
+    stream_active: bool,
+    frame_src: &F,
+) {
+    let pool_stats = FRAME_POOL.stats();
+    print_kcam_args(format_args!(
+        concat!(
+            "Heartbeat: uptime={}ms connected={} ",
+            "stream_active={} frame_seq={} last_jpeg={}B ",
+            "c1_pushed={} c1_dropped={} ota_err={} c1_to={} vsync_to={}"
+        ),
+        now_u64,
+        connected,
+        stream_active,
+        frame_src.frame_seq(),
+        frame_src.active_len(),
+        pool_stats.frames_committed,
+        pool_stats.frames_aborted,
+        OTA_FLASH_ERRORS.load(Ordering::Relaxed),
+        CORE1_SYNC_TIMEOUTS.load(Ordering::Relaxed),
+        VSYNC_TIMEOUTS.load(Ordering::Relaxed)
+    ));
+}
+
+#[cfg(target_arch = "xtensa")]
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".cold.text")]
+fn start_core1_producer_if_enabled(
+    ov2640_dma_ok: bool,
+    cpu_ctrl_peri: esp_hal::peripherals::CPU_CTRL<'static>,
+    p80: &mut P80SharedState,
+) {
+    if OTA_ONLY_MODE || !ov2640_dma_ok {
+        return;
+    }
+    let mut cpu_ctrl = CpuControl::new(cpu_ctrl_peri);
+    if let Some(app_stack) = APP_CORE_STACK.take() {
+        let stack_bytes = core::mem::size_of::<Stack<8192>>();
+        let stack_raw_mut = core::ptr::from_mut(app_stack).cast::<u8>();
+        // JUSTIFICATION: Paint 0xA5 canary across the 8 KB Core 1 stack
+        // prior to booting APP_CPU so `/status` can measure live stack HWM.
+        // SAFETY:
+        // 1. Preconditions: `stack_raw_mut` points to 8192-byte static stack.
+        // 2. Alignment: `Stack<8192>` is 16-byte aligned; `u8` requires 1.
+        // 3. Provenance & Lifetime: Static `.bss` storage valid for `'static`.
+        // 4. Aliasing: Core 1 is still parked in reset before start_app_core.
+        // 5. Volatile Semantics: `paint_stack_sentinel` uses `write_volatile`.
+        // 6. Panic Safety: Bounded byte loop cannot panic or unwind.
+        unsafe {
+            paint_stack_sentinel(stack_raw_mut, stack_bytes);
+        }
+        CORE1_ACTIVE.store(true, Ordering::Release);
+        // `esp-hal`'s `start_core1()` calls `flush_cache(Cpu::AppCpu)` without
+        // writeback; flush both `POOL0` and `POOL1` back to PSRAM and disable
+        // `APP_CACHE` first so zero boot-time `POOL1` PSRAM writes are lost.
+        if psram_mode_uses_shared_app_cache(FW_PSRAM_VADDR_MODE) {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            writeback_esp32_psram_cache();
+            core::sync::atomic::fence(Ordering::SeqCst);
+            disable_app_cache_for_shared_start_core1();
+        }
+        if let Ok(guard) = cpu_ctrl.start_app_core(app_stack, || core1_camera_producer_loop()) {
+            // CRITICAL: Never drop AppCoreGuard or esp-hal parks APP_CPU!
+            core::mem::forget(guard);
+            p80.core1_stack_base = APP_CORE_STACK.raw_ptr().cast::<u8>();
+            p80.core1_stack_len = stack_bytes;
+            write_kcam_line("[CORE1] APP_CPU continuous I2S0 camera producer started");
+        } else {
+            enable_app_cache_for_shared_psram();
+            CORE1_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+}
+
+// DEVIATION R2-9, R2-10, R4-2, R8-8, R9-1, R9-2: Xtensa main server orchestrator retains the non-terminating firmware loop and hardware RNG seed read under S-4. Approved by user on 2026-12-14.
 #[cfg(target_arch = "xtensa")]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".hot.text")]
 fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     net_device: &'static mut FwWifiDriver,
     mac: [u8; 6],
@@ -5858,31 +8469,25 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     cpu_ctrl_peri: esp_hal::peripherals::CPU_CTRL<'static>,
 ) -> ! {
     use esp_hal::delay::Delay;
-    use esp_println::println;
-    use klipper_cam_fw::{
-        extract_http_status_code, parse_http_request, roam_scan_trigger, write_mjpeg_part_header,
-        AddbaBudget, HttpMethod, RoamBackoff, RoamDecision, RoamGate, StreamSessionGuard,
-        TxRateSample, WeakLinkTimer, OTA_PARTITION_MAX_SIZE, ROAM_CHECK_INTERVAL_MS,
-        ROAM_TRIGGER_RSSI_DBM,
-    };
+    use klipper_cam_fw::{AddbaBudget, RoamBackoff, WeakLinkTimer};
     use smoltcp::iface::{Config as IfaceConfig, Interface as NetInterface, SocketSet};
     use smoltcp::socket::dhcpv4;
     use smoltcp::socket::tcp::{
         Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
     };
-    use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+    use smoltcp::wire::{EthernetAddress, HardwareAddress};
 
     let delay = Delay::new();
     record_boot_breadcrumb_post_wifi(5, 0, 0);
     phy_set_max_tx_power_qdbm(WIFI_MAX_TX_POWER_QDBM);
 
-    println!(
+    print_kcam_args(format_args!(
         concat!(
-            "[KLIPPER-CAM-RS] [WIFI] Connecting to SSID '{}' ",
+            "[WIFI] Connecting to SSID '{}' ",
             "(MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})..."
         ),
         ssid, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    );
+    ));
     let _ = FIRMWARE_RUNTIME.with_mut(FirmwareRuntime::on_wifi_sta_start);
 
     let mut attempts: u8 = 1;
@@ -5898,9 +8503,9 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             let reset_low = (BOOT_RESET_REASON.load(Ordering::Relaxed) as u8) & 0x0F;
             let aid_diag = (sta_error_code(last_sta_err) << 4) | u16::from(reset_low);
             record_boot_breadcrumb_post_wifi(7, state_code, aid_diag);
-            println!(
+            print_kcam_args(format_args!(
                 concat!(
-                    "[KLIPPER-CAM-RS] [SETUP] STA association failed after {} attempts ",
+                    "[SETUP] STA association failed after {} attempts ",
                     "(last_elapsed={}ms, state={:?}, sta_err={:?}, rst={}); ",
                     "falling back to SoftAP Setup Mode ({}s idle retry)"
                 ),
@@ -5910,13 +8515,12 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 last_sta_err,
                 reset_low,
                 AP_FALLBACK_IDLE_RETRY_MS / 1000
-            );
+            ));
             run_provisioning_ap_loop(net_device, mac, ssid, true, flash_adapter);
         }
     }
 
     let Some(PsramBuffers {
-        triple_fb: mut triple_fb_owned,
         p80_rx_bufs,
         p80_tx_bufs,
         p80_hdr_bufs: mut p80_hdr_bufs_owned,
@@ -5932,7 +8536,12 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let [p80_tx0, p80_tx1, p80_tx2, p80_tx3, p80_tx4, p80_tx5] = p80_tx_bufs;
     let [tcp81_rx0, tcp81_rx1, tcp81_rx2] = tcp81_rx_bufs;
     let [tcp81_tx0, tcp81_tx1, tcp81_tx2] = tcp81_tx_bufs;
-    let triple_fb = &mut triple_fb_owned;
+    let Ok(mut frame_src_owned) =
+        FwFrameSource::new(&FRAME_POOL, &klipper_cam_fw::SYNTHETIC_HD_JFIF_FRAME)
+    else {
+        quiesce_psram_and_software_reset();
+    };
+    let frame_src = &mut frame_src_owned;
     let p80_hdr_bufs = &mut p80_hdr_bufs_owned;
     let p80_resp_bufs = &mut p80_resp_bufs_owned;
 
@@ -5941,15 +8550,14 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     };
     let runtime = &mut runtime_owned;
 
-    // BSSID of the current association; drives the runtime roam decision.
-    let mut current_bssid: Option<[u8; 6]> = boot_connected.ok().map(|info| info.bssid);
+    let initial_bssid: Option<[u8; 6]> = boot_connected.ok().map(|info| info.bssid);
     match boot_connected {
         Ok(info) => {
             record_boot_breadcrumb_post_wifi(6, info.channel, info.aid);
-            println!(
-                "[KLIPPER-CAM-RS] [WIFI] Connected to AP (channel {}, aid {})",
+            print_kcam_args(format_args!(
+                "[WIFI] Connected to AP (channel {}, aid {})",
                 info.channel, info.aid
-            );
+            ));
             runtime.on_wifi_sta_connected();
         }
         Err((last_state, last_err, elapsed_ms)) => {
@@ -5957,25 +8565,20 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             let reset_low = (BOOT_RESET_REASON.load(Ordering::Relaxed) as u8) & 0x0F;
             let aid_diag = (sta_error_code(last_err) << 4) | u16::from(reset_low);
             record_boot_breadcrumb_post_wifi(7, state_code, aid_diag);
-            println!(
+            print_kcam_args(format_args!(
                 concat!(
-                    "[KLIPPER-CAM-RS] [WIFI] Initial connect warning/timeout ",
+                    "[WIFI] Initial connect warning/timeout ",
                     "(elapsed={}ms, state={:?}, err={:?}); will retry in loop"
                 ),
                 elapsed_ms, last_state, last_err
-            );
+            ));
             runtime.on_wifi_sta_disconnected();
         }
     }
 
-    // 7. Configure smoltcp Ethernet Interface according to IpMode (pure Static
-    //    disables DHCPv4; pure DHCP omits any hardcoded static IP) + 4-socket
-    //    Port 80 pool + 2-socket Port 81 pool (up to 7 sockets total).
     let ip_mode = runtime.config.ip_mode();
-    let is_static_mode = matches!(ip_mode, IpMode::Static(_));
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-    // WDEV_RND_REG (`wdev_reg.h:19`: 0x6003_5144 APB /
-    // 0x3FF7_5144 DPORT peripheral bus alias)
+    // WDEV_RND_REG (`wdev_reg.h:19`: 0x6003_5144 APB / 0x3FF7_5144 DPORT alias)
     const RNG_DATA_REG: *const u32 = 0x3FF7_5144 as *const u32;
     // JUSTIFICATION: Read hardware random number generator for smoltcp seed.
     // SAFETY: RNG_DATA_REG is a valid MMIO register mapped to APB bus.
@@ -5996,7 +8599,6 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
 
     let dhcp_handle = match ip_mode {
         IpMode::Dhcp => {
-            // The first poll sends a DISCOVER before the loop sets the spacing.
             let mut dhcp_sock = dhcpv4::Socket::new();
             dhcp_sock.set_retry_config(dhcp_retry_config(0));
             Some(sockets.add(dhcp_sock))
@@ -6040,11 +8642,8 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let Some(p80_states) = P80_STATES.take() else {
         quiesce_psram_and_software_reset();
     };
-    let mut ota_active_owner: Option<usize> = None;
-    let mut ota_session: Option<klipper_cam_fw::OtaWriteSession> = None;
-    let mut p80_snap_pins: [Option<PinnedFrameSlot>; PORT80_SOCKET_COUNT] =
+    let mut p80_snap_pins: [Option<FwFramePin>; PORT80_SOCKET_COUNT] =
         [const { None }; PORT80_SOCKET_COUNT];
-    let mut reboot_scheduled_at_ms: Option<u64> = None;
 
     let tcp81_handles: [smoltcp::iface::SocketHandle; PORT81_SOCKET_COUNT] = [
         sockets.add(TcpSocket::new(
@@ -6085,85 +8684,64 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     let Some(p81_drain_buf) = P81_DRAIN_BUF.take() else {
         quiesce_psram_and_software_reset();
     };
-    let mut p81_stream_owner: Option<usize> = None;
-    let mut p81_last_tx_progress_ms: u64 = 0;
-    let mut p81_last_send_queue: usize = 0;
-    let mut p81_hdr_len: usize = 0;
-    let mut p81_pinned_slot: Option<PinnedFrameSlot> = None;
-    let mut p81_tx_off: usize = 0;
-    let mut p81_tx_len: usize = 0;
 
-    let mut ip_configured = false;
-    let mut current_ip_octets: Option<[u8; 4]> = None;
-    let mut current_gw_octets: Option<[u8; 4]> = None;
-    let mut static_ip_arp_pending = false;
-    let mut last_rollback_retry_ms: u64 = 0;
-    let mut connect_ms: u64 = now_millis();
-    let mut last_ip_acquired_ms: u64 = connect_ms;
-    let mut last_dhcp_wait_diag_ms: u64 = connect_ms;
-    let mut last_wifi_connected_ms: u64 = connect_ms;
-    let mut last_reconnect_attempt_ms: u64 = connect_ms;
-    let mut last_heartbeat_ms: u64 = connect_ms;
-    let mut last_arp_announce_ms: u64 = connect_ms;
-    let mut last_mac_hw_ms: u64 = 0;
-    let mut last_capture_ms: u64 = connect_ms;
-    let mut last_p81_send_ms: u64 = connect_ms.saturating_sub(250);
-    let mut post_snapshot_refresh_at_ms: Option<u64> = None;
+    let boot_now = now_millis();
+    let mut wifi = WifiSupervisorState {
+        mac,
+        ssid,
+        pass,
+        ip_mode,
+        is_static_mode: matches!(ip_mode, IpMode::Static(_)),
+        current_bssid: initial_bssid,
+        was_connected: net_device.is_connected(),
+        ip_configured: false,
+        current_ip_octets: None,
+        current_gw_octets: None,
+        static_ip_arp_pending: false,
+        connect_ms: boot_now,
+        last_ip_acquired_ms: boot_now,
+        last_dhcp_wait_diag_ms: boot_now,
+        last_wifi_connected_ms: boot_now,
+        last_reconnect_attempt_ms: boot_now,
+        last_heartbeat_ms: boot_now,
+        last_arp_announce_ms: boot_now,
+        last_mac_hw_ms: 0,
+        last_pwctrl_ms: boot_now,
+        last_rollback_retry_ms: 0,
+        weak_link_timer: WeakLinkTimer::new(),
+        roam_rssi_ewma_x16: None,
+        last_roam_check_ms: boot_now,
+        last_roam_scan_ms: None,
+        roam_backoff: RoamBackoff::new(),
+        roam_scan: IncrementalRoamScan::new(),
+        addba_budget: AddbaBudget::new(),
+        last_addba_err_log_ms: 0,
+        last_logged_addba_st: None,
+        last_logged_ba_active: false,
+        last_logged_a_fail: 0,
+        has_logged_ampdu: false,
+        last_ampdu_log_ms: 0,
+    };
+    let mut p80 = P80SharedState {
+        ota_active_owner: None,
+        ota_session: None,
+        reboot_scheduled_at_ms: None,
+        post_snapshot_refresh_at_ms: None,
+        last_snapshot_start_ms: 0,
+        p81_streaming: false,
+        p81_tx_busy: false,
+        snap_sporadic_mask: 0,
+        free_psram_bytes,
+        core1_stack_base: core::ptr::null(),
+        core1_stack_len: 0,
+        core1_hwm_cache: StackHwmCache::new(),
+    };
+    let mut p81 = Port81StreamProgress::new(boot_now);
+    let mut p81_pinned_slot: Option<FwFramePin> = None;
+    let mut last_capture_ms = boot_now;
     let mut last_applied_ctrl = klipper_cam_fw::CameraControlState::new_default();
-    // Runtime roaming state (see `ROAM_*` in `klipper_cam_fw::ap_select`).
-    let mut weak_link_timer = WeakLinkTimer::new();
-    let mut roam_rssi_ewma_x16: Option<i16> = None;
-    let mut last_roam_check_ms: u64 = connect_ms;
-    let mut last_roam_scan_ms: Option<u64> = None;
-    // Spacing between roam scans; grows while scans find no better AP.
-    let mut roam_backoff = RoamBackoff::new();
-    let mut roam_scan = IncrementalRoamScan::new();
-    let mut spsc_asm = Core0SpscAssembler::new();
-    let mut was_connected = net_device.is_connected();
-    let mut last_pwctrl_ms: u64 = connect_ms;
-    let mut addba_budget = AddbaBudget::new();
-    let mut last_addba_err_log_ms: u64 = 0;
-    let mut last_logged_addba_st: Option<u16> = None;
-    let mut last_logged_ba_active: bool = false;
-    let mut last_logged_a_fail: u32 = 0;
-    let mut has_logged_ampdu: bool = false;
-    let mut last_ampdu_log_ms: u64 = 0;
-    let mut core1_stack_base: *const u8 = core::ptr::null();
-    let mut core1_stack_len: usize = 0;
-    let mut core1_hwm_cache = StackHwmCache::new();
 
-    if !OTA_ONLY_MODE && ov2640_dma_ok {
-        let mut cpu_ctrl = CpuControl::new(cpu_ctrl_peri);
-        if let Some(app_stack) = APP_CORE_STACK.take() {
-            let stack_bytes = core::mem::size_of::<Stack<8192>>();
-            let stack_raw_mut = core::ptr::from_mut(app_stack).cast::<u8>();
-            // JUSTIFICATION: Paint 0xA5 canary across the 8 KB Core 1 stack
-            // prior to booting APP_CPU so `/status` can measure live stack HWM.
-            // SAFETY:
-            // 1. Preconditions: `stack_raw_mut` points to 8192-byte static stack.
-            // 2. Alignment: `Stack<8192>` is 16-byte aligned; `u8` requires 1.
-            // 3. Provenance & Lifetime: Static `.bss` storage valid for `'static`.
-            // 4. Aliasing: Core 1 is still parked in reset before start_app_core.
-            // 5. Volatile Semantics: `paint_stack_sentinel` uses `write_volatile`.
-            // 6. Panic Safety: Bounded byte loop cannot panic or unwind.
-            unsafe {
-                paint_stack_sentinel(stack_raw_mut, stack_bytes);
-            }
-            CORE1_ACTIVE.store(true, Ordering::Release);
-            if let Ok(guard) = cpu_ctrl.start_app_core(app_stack, || core1_camera_producer_loop()) {
-                // CRITICAL: Never drop AppCoreGuard or esp-hal parks APP_CPU!
-                core::mem::forget(guard);
-                core1_stack_base = APP_CORE_STACK.raw_ptr().cast::<u8>();
-                core1_stack_len = stack_bytes;
-                println!(
-                    "[KLIPPER-CAM-RS] [CORE1] APP_CPU continuous I2S0 camera producer started"
-                );
-            } else {
-                CORE1_ACTIVE.store(false, Ordering::Release);
-            }
-        }
-    }
-    // Own fallback `Esp32I2sCamera` locally only when Core 1 was not started.
+    start_core1_producer_if_enabled(ov2640_dma_ok, cpu_ctrl_peri, &mut p80);
     let mut fallback_i2s_cam = if !OTA_ONLY_MODE && !CORE1_ACTIVE.load(Ordering::Acquire) {
         HW_I2S_CAM.take()
     } else {
@@ -6173,1612 +8751,160 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
     loop {
         let loop_t0 = ccount();
         feed_rtc_wdt();
-        if !OTA_ONLY_MODE {
-            drain_core1_spsc_to_triple(
-                &mut spsc_asm,
-                triple_fb,
-                &mut runtime.server.camera,
-                runtime.server.control_state.framesize,
-                p81_stream_owner.is_some(),
-            );
-        }
         let now_u64 = now_millis();
         let net_poll_t0 = ccount();
         let _ = poll_net_device(net_device, now_u64);
         FW_STATS.add_c0_net_cycles(ccount().wrapping_sub(net_poll_t0));
 
         if net_device.is_connected() {
-            if !was_connected {
-                was_connected = true;
-                connect_ms = now_u64;
-                current_bssid = net_device.bssid();
-                weak_link_timer.reset();
-                roam_rssi_ewma_x16 = None;
-                roam_backoff.on_associated();
-                roam_scan.cancel();
-                addba_budget.reset();
-                last_logged_addba_st = None;
-                last_logged_ba_active = false;
-                p81_last_tx_progress_ms = connect_ms;
-                // Keep CoexState::Connect pinned for Wi-Fi-only throughput;
-                // assumes Bluetooth coexistence remains inactive (`LOGIC-062`).
-                net_device.set_coex_state(esp32_cam_wifi_mac::CoexState::Connect);
-                println!(
-                    "[KLIPPER-CAM-RS] [WIFI] Reconnected to AP (channel {}, aid {})",
-                    net_device.channel(),
-                    net_device.aid()
-                );
-                let announce_ip = current_ip_octets.zip(current_gw_octets);
-                after_sta_associated(
-                    runtime,
-                    &mut static_ip_arp_pending,
-                    &mut *net_device,
-                    mac,
-                    announce_ip,
-                    is_static_mode,
-                );
-                if announce_ip.is_some() {
-                    last_arp_announce_ms = connect_ms;
-                }
-                last_mac_hw_ms = 0;
+            if !wifi.was_connected {
+                handle_wifi_reconnected(net_device, runtime, &mut wifi, &mut p81, now_u64);
             }
-            last_wifi_connected_ms = now_u64;
-            if now_u64.saturating_sub(last_mac_hw_ms) >= MAC_HW_STATS_INTERVAL_MS {
-                last_mac_hw_ms = now_u64;
+            wifi.last_wifi_connected_ms = now_u64;
+            if now_u64.saturating_sub(wifi.last_mac_hw_ms) >= MAC_HW_STATS_INTERVAL_MS {
+                wifi.last_mac_hw_ms = now_u64;
                 sync_wifi_fw_stats(net_device);
             }
-            if net_device.ampdu_tx_enabled() {
-                let ampdu_diag = net_device.ampdu_diag();
-                let (ba_active, addba_st, a_ok, a_fail, a_sub, ba_rx, ba_acked) = ampdu_diag;
-                let state_changed = ba_active != last_logged_ba_active
-                    || addba_st != last_logged_addba_st
-                    || a_fail != last_logged_a_fail;
-                let rate_ok =
-                    !has_logged_ampdu || now_u64.saturating_sub(last_ampdu_log_ms) >= 30_000;
-                if state_changed && rate_ok {
-                    last_logged_ba_active = ba_active;
-                    last_logged_addba_st = addba_st;
-                    last_logged_a_fail = a_fail;
-                    has_logged_ampdu = true;
-                    last_ampdu_log_ms = now_u64;
-                    let (a_part, a_miss) = net_device.ampdu_ext_diag();
-                    let a_probe = net_device.ampdu_probe_diag();
-                    let hw_ba = net_device.read_tx_blockack();
-                    println!(
-                        "[KLIPPER-CAM-RS] [AMPDU] ba={} st={:?} ok={} fail={} sub={} ba_rx={} ba_ack={} part={} miss={} hw_ba={:x?} ht={:#x}/{:#x} ack_m={:#x} last={} ok4={}/{} nb4={}/{}",
-                        ba_active,
-                        addba_st,
-                        a_ok,
-                        a_fail,
-                        a_sub,
-                        ba_rx,
-                        ba_acked,
-                        a_part,
-                        a_miss,
-                        hw_ba,
-                        a_probe.ap_ht_cap,
-                        a_probe.ap_ht_ampdu,
-                        a_probe.ack_fail_mask,
-                        a_probe.ack_fail_last,
-                        a_probe.ok_le4,
-                        a_probe.ok_gt4,
-                        a_probe.noba_le4,
-                        a_probe.noba_gt4
-                    );
-                }
-                addba_budget.observe_status(addba_st);
-                addba_budget.observe_session(now_u64, ba_active);
-                if addba_budget.may_negotiate(now_u64, ba_active, roam_scan.active) {
-                    let sent = net_device.initiate_tx_ba(0, now_u64);
-                    addba_budget.record_try(now_u64, sent.is_ok());
-                    if let Err(err) = sent {
-                        if now_u64.saturating_sub(last_addba_err_log_ms) >= 30_000 {
-                            last_addba_err_log_ms = now_u64;
-                            println!("[KLIPPER-CAM-RS] [AMPDU] initiate_tx_ba err={err:?}");
-                        }
-                    }
-                }
-            }
-            let pwctrl_elapsed = now_u64.saturating_sub(last_pwctrl_ms);
-            if pwctrl_elapsed >= 15_000
-                && (!net_device.is_tx_in_flight() || pwctrl_elapsed >= 20_000)
-            {
-                last_pwctrl_ms = now_u64;
-                phy_run_tx_pwctrl_bg();
-            }
-            // Incremental 1-channel-per-tick roam scan with >= 50 ms home-channel gap.
-            const LIVE_ROAM_SCAN_ENABLED: bool = true;
-            if roam_scan.active && ota_active_owner.is_some() {
-                // A roam would stop the loop for seconds and can end the upload.
-                println!("[KLIPPER-CAM-RS] [ROAM] OTA upload started; roam scan cancelled");
-                roam_scan.cancel();
-                weak_link_timer.reset();
-                addba_budget.on_scan_end();
-            }
-            if roam_scan.active
-                && now_u64.saturating_sub(roam_scan.last_ch_done_ms) >= ROAM_HOME_GAP_MS
-            {
-                let ch = roam_scan.next_ch;
-                let fs = runtime.server.control_state.framesize;
-                let p81_active = p81_stream_owner.is_some();
-                let isr_rx_q = net_device
-                    .is_isr_rx_owned()
-                    .then_some(wifi_mac_isr_opt_in::raw_rx_queue());
-                let step_res = net_device.scan_roam_single_channel_with_isr_rx(
-                    ch,
-                    ssid.as_bytes(),
-                    ROAM_SINGLE_CH_DWELL_MS,
-                    (now_millis, || {
-                        feed_rtc_wdt();
-                        if !OTA_ONLY_MODE {
-                            drain_core1_spsc_to_triple(
-                                &mut spsc_asm,
-                                triple_fb,
-                                &mut runtime.server.camera,
-                                fs,
-                                p81_active,
-                            );
-                        }
-                    }),
-                    (&mut roam_scan.out, &mut roam_scan.count),
-                    isr_rx_q,
-                );
-                p81_last_tx_progress_ms = now_millis();
-                match step_res {
-                    Ok(true) => {
-                        roam_scan.next_ch = ch.saturating_add(1);
-                        roam_scan.last_ch_done_ms = now_millis();
-                    }
-                    Ok(false) => {
-                        roam_scan.next_ch = ROAM_MAX_CHANNEL.saturating_add(1);
-                    }
-                    Err(e) => {
-                        println!(
-                            "[KLIPPER-CAM-RS] [ROAM] Channel {} scan failed: {:?}",
-                            ch, e
-                        );
-                        roam_scan.cancel();
-                        roam_backoff.on_no_better_ap();
-                        weak_link_timer.reset();
-                        addba_budget.on_scan_end();
-                    }
-                }
-                if roam_scan.active && roam_scan.next_ch > ROAM_MAX_CHANNEL {
-                    let r_cur = net_device.rssi();
-                    let decision = roam_scan.finish_decision(net_device.channel(), r_cur);
-                    addba_budget.on_scan_end();
-                    if LIVE_ROAM_SCAN_ENABLED {
-                        if let RoamDecision::Roam(target) = decision {
-                            let tb = target.bssid();
-                            println!(
-                                concat!(
-                                    "[KLIPPER-CAM-RS] [ROAM] Roaming {}dBm -> ",
-                                    "bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ",
-                                    "ch={} avg={}dBm"
-                                ),
-                                r_cur,
-                                tb[0],
-                                tb[1],
-                                tb[2],
-                                tb[3],
-                                tb[4],
-                                tb[5],
-                                target.channel(),
-                                target.rssi_avg()
-                            );
-                            let roam_fs = runtime.server.control_state.framesize;
-                            let roam_p81_active = p81_stream_owner.is_some();
-                            let roam_res =
-                                roam_to_candidate(&mut *net_device, ssid, pass, &target, || {
-                                    if !OTA_ONLY_MODE {
-                                        drain_core1_spsc_to_triple(
-                                            &mut spsc_asm,
-                                            triple_fb,
-                                            &mut runtime.server.camera,
-                                            roam_fs,
-                                            roam_p81_active,
-                                        );
-                                    }
-                                });
-                            roam_backoff.on_roam_result(roam_scan.trigger, roam_res.is_some());
-                            match roam_res {
-                                Some(info) => {
-                                    addba_budget.reset();
-                                    FW_STATS.record_roam_handoff();
-                                    println!(
-                                        concat!(
-                                            "[KLIPPER-CAM-RS] [ROAM] Roamed to AP ",
-                                            "(channel {}, aid {})"
-                                        ),
-                                        info.channel, info.aid
-                                    );
-                                    current_bssid = Some(info.bssid);
-                                    roam_rssi_ewma_x16 = None;
-                                    connect_ms = now_millis();
-                                    last_wifi_connected_ms = connect_ms;
-                                    // The roam blocked the loop for seconds;
-                                    // give the port 81 stream a fresh 10 s
-                                    // window instead of aborting it as stalled.
-                                    p81_last_tx_progress_ms = connect_ms;
-                                    let announce_ip = current_ip_octets.zip(current_gw_octets);
-                                    after_sta_associated(
-                                        runtime,
-                                        &mut static_ip_arp_pending,
-                                        &mut *net_device,
-                                        mac,
-                                        announce_ip,
-                                        is_static_mode,
-                                    );
-                                    if announce_ip.is_some() {
-                                        last_arp_announce_ms = connect_ms;
-                                    }
-                                }
-                                None => {
-                                    println!(concat!(
-                                        "[KLIPPER-CAM-RS] [ROAM] Roam failed; ",
-                                        "base config restored, reconnect path will recover"
-                                    ));
-                                    current_bssid = None;
-                                    was_connected = false;
-                                }
-                            }
-                        } else {
-                            roam_backoff.on_no_better_ap();
-                            println!(
-                                concat!(
-                                    "[KLIPPER-CAM-RS] [ROAM] No better AP; staying ",
-                                    "(next scan in {} s)"
-                                ),
-                                roam_backoff.interval_ms() / 1000
-                            );
-                        }
-                    } else {
-                        roam_backoff.on_no_better_ap();
-                    }
-                    weak_link_timer.reset();
-                }
-            }
-            if !roam_scan.active
-                && now_u64.saturating_sub(last_roam_check_ms) >= ROAM_CHECK_INTERVAL_MS
-            {
-                last_roam_check_ms = now_u64;
-                let r = net_device.rssi();
-                let (next_x16, r_smooth) = smooth_rssi_ewma_x16(roam_rssi_ewma_x16, r);
-                roam_rssi_ewma_x16 = Some(next_x16);
-                let tx_rate_x2 = net_device.sta_tx_rate_mbps_x2();
-                let health = weak_link_timer.update_link_health(
-                    now_u64,
-                    r_smooth,
-                    ROAM_TRIGGER_RSSI_DBM,
-                    klipper_cam_fw::ROAM_RECOVERY_HYSTERESIS_DB,
-                    TxRateSample {
-                        mbps_x2: tx_rate_x2,
-                        max_mbps_x2: net_device.sta_tx_max_rate_mbps_x2(),
-                        frames_total: net_device.sta_tx_frames_total(),
-                    },
-                );
-                roam_backoff.on_link_health(&health);
-                let gate = RoamGate {
-                    interval_elapsed: last_roam_scan_ms
-                        .is_none_or(|t| now_u64.saturating_sub(t) >= roam_backoff.interval_ms()),
-                    stream_active: p81_stream_owner.is_some(),
-                    ota_active: ota_active_owner.is_some(),
-                    rssi: r_smooth,
-                };
-                if let Some(bssid) = current_bssid {
-                    if let Some(trigger) = roam_scan_trigger(&health, &gate) {
-                        println!(
-                            concat!(
-                                "[KLIPPER-CAM-RS] [ROAM] Link weak for {} ms ",
-                                "(rssi={}dBm trig={}dBm, tx_x2={}, {:?}, hyst={}dB); ",
-                                "starting incremental roam scan"
-                            ),
-                            health.weak_ms,
-                            r,
-                            ROAM_TRIGGER_RSSI_DBM,
-                            tx_rate_x2,
-                            trigger,
-                            trigger.hysteresis_db()
-                        );
-                        last_roam_scan_ms = Some(now_u64);
-                        FW_STATS.record_roam_scan();
-                        roam_scan.start(now_u64, bssid, trigger);
-                    }
-                }
-            }
+            step_wifi_ampdu_and_roam(
+                net_device,
+                runtime,
+                &mut wifi,
+                &mut p81,
+                p80.ota_active_owner.is_some(),
+                now_u64,
+            );
         } else {
-            roam_scan.cancel();
-            weak_link_timer.reset();
-            roam_rssi_ewma_x16 = None;
-            if was_connected {
-                sync_wifi_fw_stats(net_device);
-                was_connected = false;
-                current_bssid = None;
-                runtime.on_wifi_sta_disconnected();
-            }
-            if now_u64.saturating_sub(last_wifi_connected_ms) >= 90_000
-                && ota_active_owner.is_none()
-                && !runtime.server.is_reboot_scheduled()
-            {
-                println!(concat!(
-                    "[KLIPPER-CAM-RS] [WATCHDOG] Wi-Fi disconnected > 90s; ",
-                    "deasserting PSRAM CS# and rebooting..."
-                ));
-                quiesce_psram_and_software_reset();
-            }
-            if now_u64.saturating_sub(last_reconnect_attempt_ms) >= 5000 {
-                last_reconnect_attempt_ms = now_u64;
-                if matches!(net_device.state(), StaState::Idle) {
-                    println!(
-                        concat!(
-                            "[KLIPPER-CAM-RS] [WIFI] Attempting reconnect to SSID ",
-                            "'{}' (disconnected {}ms)..."
-                        ),
-                        ssid,
-                        now_u64.saturating_sub(last_wifi_connected_ms)
-                    );
-                    let _ = net_device.connect(build_sta_config(ssid, pass, None), now_u64);
-                }
-            }
+            handle_wifi_disconnected(
+                net_device,
+                runtime,
+                &mut wifi,
+                p80.ota_active_owner.is_some(),
+                now_u64,
+            );
         }
 
         poll_net_burst(&mut iface, net_device, &mut sockets);
 
-        // Apply configured IP mode: pure Static (DHCPv4 disabled) vs pure DHCP
-        // (omits hardcoded 172.22.1.52/24, updates active_ip + ARP on lease).
-        if let Some(dh) = dhcp_handle {
-            let dhcp_sock = sockets.get_mut::<dhcpv4::Socket>(dh);
-            dhcp_sock.set_retry_config(dhcp_retry_config(
-                now_u64.saturating_sub(last_ip_acquired_ms.max(connect_ms)),
-            ));
-            match dhcp_sock.poll() {
-                Some(dhcpv4::Event::Configured(cfg)) => {
-                    let addr = cfg.address.address();
-                    let octets = addr.octets();
-                    let prefix_len = cfg.address.prefix_len();
-                    iface.update_ip_addrs(|addrs| {
-                        addrs.clear();
-                        let _ = addrs.push(IpCidr::Ipv4(cfg.address));
-                    });
-                    let gw_octets = if let Some(router) = cfg.router {
-                        let _ = iface.routes_mut().add_default_ipv4_route(router);
-                        router.octets()
-                    } else {
-                        iface.routes_mut().remove_default_ipv4_route();
-                        [octets[0], octets[1], octets[2], 1]
-                    };
-                    let dhcp_ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
-                    current_ip_octets = Some(octets);
-                    current_gw_octets = Some(gw_octets);
-                    runtime.on_wifi_sta_connected();
-                    runtime.on_wifi_ip_confirmed(dhcp_ip);
-                    static_ip_arp_pending = false;
-                    ip_configured = true;
-                    last_ip_acquired_ms = now_u64;
-                    phy_set_max_tx_power_qdbm(WIFI_MAX_TX_POWER_QDBM);
-                    send_arp_announce(&mut *net_device, mac, octets, gw_octets);
-                    last_arp_announce_ms = now_u64;
-                    println!(
-                        concat!(
-                            "[KLIPPER-CAM-RS] [NET] DHCP IP Configured: ",
-                            "{}.{}.{}.{}/{} GW {}.{}.{}.{} (Port 80 x4 & Port 81 x2 Ready)"
-                        ),
-                        octets[0],
-                        octets[1],
-                        octets[2],
-                        octets[3],
-                        prefix_len,
-                        gw_octets[0],
-                        gw_octets[1],
-                        gw_octets[2],
-                        gw_octets[3]
-                    );
-                }
-                Some(dhcpv4::Event::Deconfigured) => {
-                    iface.update_ip_addrs(|addrs| addrs.clear());
-                    iface.routes_mut().remove_default_ipv4_route();
-                    current_ip_octets = None;
-                    current_gw_octets = None;
-                    ip_configured = false;
-                    runtime.ip_confirmed = false;
-                    println!("[KLIPPER-CAM-RS] [NET] DHCP lease lost; awaiting renewal");
-                }
-                None => {}
-            }
-            if ip_configured {
-                last_ip_acquired_ms = now_u64;
-                last_dhcp_wait_diag_ms = now_u64;
-            } else if net_device.is_connected() {
-                if now_u64.saturating_sub(last_dhcp_wait_diag_ms) >= 5_000 {
-                    last_dhcp_wait_diag_ms = now_u64;
-                    let (rx_pop, rx_ctrl, rx_next, head_w0, eof_mask, non_bcn, tx_ok, malf) =
-                        net_device.take_rx_diag_snapshot();
-                    let (pri_ok, fb_ok, rx_prot, prot_info) = net_device.extra_diag_counts();
-                    let (eth_rx, bssid_rx, bssid_err, bssid_last, bssid_inv, bssid_nfu, inv_lens) =
-                        net_device.bssid_rx_diag();
-                    println!(
-                        concat!(
-                            "[KLIPPER-CAM-RS] [DHCP-WAIT] tx_ok={} tx_fail={} sta_err={:?} ",
-                            "last_data_rx={:?} rx_pop={} malf={} rx_ctrl=0x{:08x} rx_next=0x{:08x} ",
-                            "head_w0=0x{:08x} eof=0x{:02x} non_bcn={:?} ",
-                            "pri_ok={} fb_ok={} rx_prot={} prot={:?} ",
-                            "eth_rx={} bssid_rx={} bssid_err={} bssid_last={:?} ",
-                            "bssid_inv={} bssid_nfu={} inv_lens={:?}"
-                        ),
-                        tx_ok,
-                        net_device.pending_eth_tx_failures(),
-                        net_device.take_last_sta_error(),
-                        net_device.take_last_connected_rx_info(),
-                        rx_pop,
-                        malf,
-                        rx_ctrl,
-                        rx_next,
-                        head_w0,
-                        eof_mask,
-                        non_bcn,
-                        pri_ok,
-                        fb_ok,
-                        rx_prot,
-                        prot_info,
-                        eth_rx,
-                        bssid_rx,
-                        bssid_err,
-                        bssid_last,
-                        bssid_inv,
-                        bssid_nfu,
-                        inv_lens
-                    );
-                }
-                if now_u64.saturating_sub(last_ip_acquired_ms) >= 90_000
-                    && ota_active_owner.is_none()
-                    && !runtime.server.is_reboot_scheduled()
-                {
-                    println!(concat!(
-                        "[KLIPPER-CAM-RS] [WATCHDOG] DHCP lease not acquired within 90s; ",
-                        "deasserting PSRAM CS# and rebooting..."
-                    ));
-                    quiesce_psram_and_software_reset();
-                }
-            }
-        } else if !ip_configured {
-            if let IpMode::Static(static_cfg) = ip_mode {
-                let ip_octets = static_cfg.ip.octets();
-                let gw_octets = static_cfg.gateway.octets();
-                iface.update_ip_addrs(|addrs| {
-                    addrs.clear();
-                    let _ = addrs.push(IpCidr::new(
-                        IpAddress::v4(ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3]),
-                        static_cfg.prefix_len,
-                    ));
-                });
-                let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(
-                    gw_octets[0],
-                    gw_octets[1],
-                    gw_octets[2],
-                    gw_octets[3],
-                ));
-                current_ip_octets = Some(ip_octets);
-                current_gw_octets = Some(gw_octets);
-                if net_device.is_connected() {
-                    runtime.on_wifi_sta_connected();
-                }
-                static_ip_arp_pending = true;
-                runtime.wifi_state =
-                    klipper_cam_fw::WifiStaState::ConnectedGotIp { ip: static_cfg.ip };
-                runtime.server.set_active_ip(static_cfg.ip);
-                runtime.webservers_started = true;
-                ip_configured = true;
-                last_ip_acquired_ms = now_u64;
-                phy_set_max_tx_power_qdbm(WIFI_MAX_TX_POWER_QDBM);
-                if net_device.is_connected() {
-                    send_arp_announce(&mut *net_device, mac, ip_octets, gw_octets);
-                    last_arp_announce_ms = now_u64;
-                }
-                println!(
-                    concat!(
-                        "[KLIPPER-CAM-RS] [NET] Static IP Configured: {}/{} ",
-                        "GW {} (DHCP disabled; Port 80 x4 & Port 81 x2 Ready)"
-                    ),
-                    static_cfg.ip, static_cfg.prefix_len, static_cfg.gateway
-                );
-            }
+        if dhcp_handle.is_some() || !wifi.ip_configured {
+            step_ip_mode_dhcp_or_static(
+                &mut iface,
+                net_device,
+                &mut sockets,
+                dhcp_handle,
+                runtime,
+                &mut wifi,
+                p80.ota_active_owner.is_some(),
+                now_u64,
+            );
         }
 
-        let arp_interval_ms = if now_u64.saturating_sub(connect_ms) < 3000 {
-            500
-        } else {
-            5000
-        };
         if net_device.is_connected()
-            && now_u64.saturating_sub(last_arp_announce_ms) >= arp_interval_ms
+            && is_arp_announce_due(
+                now_u64,
+                wifi.connect_ms,
+                wifi.last_arp_announce_ms,
+                ARP_FAST_INTERVAL_MS,
+                ARP_STEADY_INTERVAL_MS,
+            )
+            .unwrap_or(false)
         {
-            if let Some((ip_octets, gw_octets)) = current_ip_octets.zip(current_gw_octets) {
-                last_arp_announce_ms = now_u64;
-                send_arp_announce(&mut *net_device, mac, ip_octets, gw_octets);
-            }
-        }
-
-        // ============================================================
-        // Fallback Single-Core I2S0 Capture (only when Core 1 inactive)
-        // ============================================================
-        if !CORE1_ACTIVE.load(Ordering::Acquire) {
-            let p80_actively_sending = p80_states.iter().any(|s| {
-                s.tx_len > 0 && !s.closing && s.close_deadline_ms.saturating_sub(now_u64) > 3_500
-            });
-            let capture_sched = SingleCoreCaptureSchedule {
-                now_ms: now_u64,
-                last_capture_ms,
-                post_snapshot_refresh_at_ms,
-                any_fresh_snap_wait: p80_states.iter().any(|s| s.fresh_snap_wait.is_some()),
-                p80_actively_sending,
-                p81_stream_active: p81_stream_owner.is_some(),
-            };
-            if ov2640_dma_ok
-                && ota_active_owner.is_none()
-                && !runtime.server.is_reboot_scheduled()
-                && capture_sched.is_capture_due()
+            if let Some((ip_octets, gw_octets)) = wifi.current_ip_octets.zip(wifi.current_gw_octets)
             {
-                post_snapshot_refresh_at_ms = None;
-                last_capture_ms = now_u64;
-                if let Some(ref mut hw_i2s_cam) = fallback_i2s_cam {
-                    if capture_live_hd_jpeg_with_diag(
-                        hw_i2s_cam,
-                        triple_fb,
-                        &mut runtime.server.camera,
-                        runtime.server.control_state.framesize,
-                        Some(&mut (&mut iface, net_device, &mut sockets)),
-                    )
-                    .is_ok()
-                    {
-                        last_capture_ms = now_millis();
-                    }
-                }
+                wifi.last_arp_announce_ms = now_u64;
+                send_arp_announce(&mut *net_device, wifi.mac, ip_octets, gw_octets);
             }
         }
 
-        // ============================================================
-        // Port 80 4-Socket Listener Pool (Control / Snapshot / Status / OTA)
-        // ============================================================
+        if !CORE1_ACTIVE.load(Ordering::Acquire) {
+            step_fallback_single_core_capture(
+                &mut fallback_i2s_cam,
+                runtime,
+                &mut iface,
+                net_device,
+                &mut sockets,
+                p80_states,
+                &mut p80.post_snapshot_refresh_at_ms,
+                &mut last_capture_ms,
+                p81.owner.is_some(),
+                ov2640_dma_ok,
+                p80.ota_active_owner.is_some(),
+                now_u64,
+            );
+        }
+
         let p80_t0 = ccount();
         let p80_net0 = FW_STATS.c0_net_cycles();
+        p80.p81_streaming = p81.owner.is_some();
         let mut p80_did_work = false;
-        for idx in 0..PORT80_SOCKET_COUNT {
-            let mut did_flash_op = false;
-            let mut did_tx_enqueue = false;
-            {
-                let sock80 = sockets.get_mut::<TcpSocket>(tcp80_handles[idx]);
-                let st = &mut p80_states[idx];
-
-                if !sock80.is_open() {
-                    if st.is_snapshot && post_snapshot_refresh_at_ms.is_none() {
-                        post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
-                    }
-                    if matches!(sock80.state(), TcpState::TimeWait) {
-                        sock80.recycle_silent();
-                    }
-                    if ota_active_owner == Some(idx) {
-                        ota_active_owner = None;
-                        ota_session = None;
-                    }
-                    if let Some(tok) = p80_snap_pins[idx].take() {
-                        triple_fb.unpin_slot(tok);
-                    }
-                    *st = Port80WorkerState::default();
-                    sock80.set_ack_delay(None);
-                    sock80.set_timeout(None);
-                    sock80.set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
-                    let _ = sock80.listen(80);
-                    continue;
-                }
-
-                if sock80.is_active() {
-                    if st.conn_active_ms == 0 {
-                        st.conn_active_ms = now_u64;
-                    }
-                } else {
-                    st.conn_active_ms = 0;
-                }
-
-                if st.closing {
-                    let close_state = sock80.state();
-                    let finished_cleanly =
-                        matches!(close_state, TcpState::TimeWait | TcpState::Closed);
-                    if !sock80.is_active() || finished_cleanly || now_u64 >= st.close_deadline_ms {
-                        let was_snapshot = st.is_snapshot;
-                        if was_snapshot && post_snapshot_refresh_at_ms.is_none() {
-                            post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
-                        }
-                        if finished_cleanly {
-                            sock80.recycle_silent();
-                        } else {
-                            sock80.abort();
-                        }
-                        if ota_active_owner == Some(idx) {
-                            ota_active_owner = None;
-                            ota_session = None;
-                        }
-                        if let Some(tok) = p80_snap_pins[idx].take() {
-                            triple_fb.unpin_slot(tok);
-                        }
-                        *st = Port80WorkerState::default();
-                    } else if matches!(
-                        close_state,
-                        TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
-                    ) {
-                        did_tx_enqueue = true;
-                    }
-                } else if st.tx_len > 0 {
-                    let cur_q = sock80.send_queue();
-                    if cur_q < st.last_send_queue {
-                        st.last_send_queue = cur_q;
-                        st.close_deadline_ms = now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                    }
-                    let peer_disconnected = !sock80.is_active()
-                        || !sock80.may_send()
-                        || matches!(
-                            sock80.state(),
-                            TcpState::Closing
-                                | TcpState::LastAck
-                                | TcpState::TimeWait
-                                | TcpState::Closed
-                        )
-                        || p80_tx_deadline_exceeded(
-                            now_u64,
-                            st.tx_started_ms,
-                            st.close_deadline_ms,
-                        );
-                    if peer_disconnected {
-                        let was_snapshot = st.is_snapshot;
-                        if was_snapshot && post_snapshot_refresh_at_ms.is_none() {
-                            post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(50));
-                        }
-                        if matches!(sock80.state(), TcpState::TimeWait | TcpState::Closed) {
-                            sock80.recycle_silent();
-                        } else {
-                            sock80.abort();
-                        }
-                        if ota_active_owner == Some(idx) {
-                            ota_active_owner = None;
-                            ota_session = None;
-                        }
-                        if let Some(tok) = p80_snap_pins[idx].take() {
-                            triple_fb.unpin_slot(tok);
-                        }
-                        *st = Port80WorkerState::default();
-                    } else if st.tx_off < st.tx_len {
-                        if sock80.can_send() {
-                            let prev_off = st.tx_off;
-                            if st.is_snapshot {
-                                if let Some(ref tok) = p80_snap_pins[idx] {
-                                    enqueue_hdr_and_payload_zero_copy(
-                                        sock80,
-                                        &p80_resp_bufs[idx][..st.snap_hdr_len],
-                                        triple_fb.slot_bytes(tok),
-                                        &mut st.tx_off,
-                                    );
-                                }
-                                if st.tx_off >= st.tx_len {
-                                    if let Some(tok) = p80_snap_pins[idx].take() {
-                                        triple_fb.unpin_slot(tok);
-                                    }
-                                }
-                            } else {
-                                enqueue_tcp_sliding_window(
-                                    sock80,
-                                    p80_resp_bufs[idx],
-                                    &mut st.tx_off,
-                                    st.tx_len,
-                                );
-                            }
-                            if st.tx_off != prev_off {
-                                st.close_deadline_ms =
-                                    now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                                st.last_send_queue = sock80.send_queue();
-                                did_tx_enqueue = true;
-                            }
-                        }
-                    } else if sock80.send_queue() == 0 {
-                        if st.is_snapshot {
-                            if let Some(tok) = p80_snap_pins[idx].take() {
-                                triple_fb.unpin_slot(tok);
-                            }
-                            st.is_snapshot = false;
-                            st.snap_hdr_len = 0;
-                            post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(2));
-                        }
-                        tcp_socket_close(sock80);
-                        st.closing = true;
-                        st.close_deadline_ms = now_u64.saturating_add(2_000);
-                    }
-                } else if let Some(wait) = st.fresh_snap_wait {
-                    if !sock80.is_active() || !sock80.may_send() {
-                        sock80.abort();
-                        *st = Port80WorkerState::default();
-                    } else {
-                        // Whether a ready slot was just promoted or not, frame_seq() reflects the latest frame.
-                        let _ = triple_fb.promote_ready_to_active();
-                        if wait
-                            .is_satisfied(triple_fb.frame_seq(), now_u64)
-                            .unwrap_or(true)
-                        {
-                            st.fresh_snap_wait = None;
-                            start_p80_zero_copy_snapshot(
-                                runtime,
-                                triple_fb,
-                                sock80,
-                                st,
-                                p80_resp_bufs[idx],
-                                &mut p80_snap_pins[idx],
-                                (now_u64, P80_TX_IDLE_TIMEOUT_MS),
-                            );
-                            if st.tx_off > 0 {
-                                did_tx_enqueue = true;
-                            }
-                            if st.is_snapshot && static_ip_arp_pending {
-                                if let Some(ip_octets) = current_ip_octets {
-                                    runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
-                                        ip_octets[0],
-                                        ip_octets[1],
-                                        ip_octets[2],
-                                        ip_octets[3],
-                                    ));
-                                }
-                                static_ip_arp_pending = false;
-                            }
-                        }
-                    }
-                } else if st.ota_streaming {
-                    if st.ota_stage_off == st.ota_stage_len
-                        && st.ota_total_received < st.ota_expected_len
-                        && sock80.can_recv()
-                    {
-                        let rem = st.ota_expected_len - st.ota_total_received;
-                        let cap = p80_hdr_bufs[idx].len().min(rem);
-                        if cap > 0 {
-                            if let Ok(n) = sock80.recv_slice(&mut p80_hdr_bufs[idx][..cap]) {
-                                if n > 0 {
-                                    st.ota_stage_off = 0;
-                                    st.ota_stage_len = n;
-                                    st.ota_total_received += n;
-                                    st.req_started_ms = now_u64;
-                                }
-                            }
-                        }
-                    }
-
-                    let mut ota_reply_len: Option<(usize, u16)> = None;
-                    if let Some(ref mut sess) = ota_session {
-                        if st.ota_stage_off < st.ota_stage_len {
-                            let take = (st.ota_stage_len - st.ota_stage_off)
-                                .min(klipper_cam_fw::OTA_CHUNK_SIZE);
-                            if let Ok(guard) =
-                                klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
-                            {
-                                let step_res = if sess.needs_erase_for(take) {
-                                    sess.erase_next_sector(&mut flash_adapter).map(|_| 0usize)
-                                } else {
-                                    sess.write_chunk(
-                                        &mut flash_adapter,
-                                        &p80_hdr_bufs[idx]
-                                            [st.ota_stage_off..st.ota_stage_off + take],
-                                    )
-                                    .map(|()| take)
-                                };
-                                let resume_res = guard.resume();
-                                match (step_res, resume_res) {
-                                    (Ok(consumed), Ok(())) => {
-                                        st.ota_stage_off += consumed;
-                                        st.req_started_ms = now_u64;
-                                        did_flash_op = true;
-                                    }
-                                    (Err(err), _) | (Ok(_), Err(err)) => {
-                                        ota_session = None;
-                                        ota_active_owner = None;
-                                        st.ota_streaming = false;
-                                        if let Ok(r) =
-                                            klipper_cam_fw::http::write_ota_error_response(
-                                                err,
-                                                p80_resp_bufs[idx],
-                                            )
-                                        {
-                                            let st_code =
-                                                extract_http_status_code(r).unwrap_or(500);
-                                            ota_reply_len = Some((r.len(), st_code));
-                                        } else {
-                                            sock80.abort();
-                                            *st = Port80WorkerState::default();
-                                        }
-                                    }
-                                }
-                            } else {
-                                println!(
-                                    "[KLIPPER-CAM-RS] [CORE1] pause timeout; aborting OTA step"
-                                );
-                                ota_session = None;
-                                ota_active_owner = None;
-                                st.ota_streaming = false;
-                                if let Ok(r) = write_http_error(
-                                    p80_resp_bufs[idx],
-                                    503,
-                                    "Service Unavailable",
-                                    "503 Camera core busy; retry OTA\n",
-                                    false,
-                                ) {
-                                    ota_reply_len = Some((r.len(), 503));
-                                } else {
-                                    sock80.abort();
-                                    *st = Port80WorkerState::default();
-                                }
-                            }
-                        } else if st.ota_total_received == st.ota_expected_len {
-                            if !sess.is_verified() {
-                                if let Ok(guard) =
-                                    klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
-                                {
-                                    let vres = sess.step_verify(&mut flash_adapter);
-                                    let resume_res = guard.resume();
-                                    match (vres, resume_res) {
-                                        (Ok(_), Ok(())) => {
-                                            st.req_started_ms = now_u64;
-                                            did_flash_op = true;
-                                        }
-                                        (Err(err), _) | (Ok(_), Err(err)) => {
-                                            ota_session = None;
-                                            ota_active_owner = None;
-                                            st.ota_streaming = false;
-                                            if let Ok(r) =
-                                                klipper_cam_fw::http::write_ota_error_response(
-                                                    err,
-                                                    p80_resp_bufs[idx],
-                                                )
-                                            {
-                                                let st_code =
-                                                    extract_http_status_code(r).unwrap_or(500);
-                                                ota_reply_len = Some((r.len(), st_code));
-                                            } else {
-                                                sock80.abort();
-                                                *st = Port80WorkerState::default();
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    ota_session = None;
-                                    ota_active_owner = None;
-                                    st.ota_streaming = false;
-                                    if let Ok(r) = write_http_error(
-                                        p80_resp_bufs[idx],
-                                        503,
-                                        "Service Unavailable",
-                                        "503 Camera core busy; retry OTA\n",
-                                        false,
-                                    ) {
-                                        ota_reply_len = Some((r.len(), 503));
-                                    } else {
-                                        sock80.abort();
-                                        *st = Port80WorkerState::default();
-                                    }
-                                }
-                            } else if let Some(finished_sess) = ota_session.take() {
-                                if let Ok(outer_guard) =
-                                    klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
-                                {
-                                    let target_slot = finished_sess.target_slot();
-                                    let fin_res = finished_sess.finish(
-                                        &mut runtime.server.ota_manager,
-                                        &mut flash_adapter,
-                                    );
-                                    ota_active_owner = None;
-                                    st.ota_streaming = false;
-                                    match fin_res {
-                                        Ok(_) => {
-                                            if let Ok(r) =
-                                                runtime.server.complete_ota_session_response(
-                                                    st.ota_expected_len,
-                                                    target_slot,
-                                                    p80_resp_bufs[idx],
-                                                )
-                                            {
-                                                ota_reply_len = Some((r.len(), 200));
-                                            } else {
-                                                tcp_socket_close(sock80);
-                                                st.closing = true;
-                                                st.close_deadline_ms =
-                                                    now_u64.saturating_add(2_000);
-                                            }
-                                            if runtime.server.is_reboot_scheduled() {
-                                                // M-019: Keep Core 1 parked across TX flush & reset.
-                                                core::mem::forget(outer_guard);
-                                                if reboot_scheduled_at_ms.is_none() {
-                                                    reboot_scheduled_at_ms = Some(now_u64);
-                                                }
-                                            } else if outer_guard.resume().is_err() {
-                                                println!(
-                                                    "camera: Core 1 resume timed out after OTA"
-                                                );
-                                            }
-                                        }
-                                        Err(err) => {
-                                            if outer_guard.resume().is_err() {
-                                                println!(
-                                                    "camera: Core 1 resume timed out after aborted OTA"
-                                                );
-                                            }
-                                            if let Ok(r) =
-                                                klipper_cam_fw::http::write_ota_error_response(
-                                                    err,
-                                                    p80_resp_bufs[idx],
-                                                )
-                                            {
-                                                let st_code =
-                                                    extract_http_status_code(r).unwrap_or(500);
-                                                ota_reply_len = Some((r.len(), st_code));
-                                            } else {
-                                                sock80.abort();
-                                                *st = Port80WorkerState::default();
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    ota_active_owner = None;
-                                    st.ota_streaming = false;
-                                    if let Ok(r) = write_http_error(
-                                        p80_resp_bufs[idx],
-                                        503,
-                                        "Service Unavailable",
-                                        "503 Camera core busy; retry OTA\n",
-                                        false,
-                                    ) {
-                                        ota_reply_len = Some((r.len(), 503));
-                                    } else {
-                                        sock80.abort();
-                                        *st = Port80WorkerState::default();
-                                    }
-                                }
-                            }
-                        } else if matches!(sock80.state(), TcpState::CloseWait)
-                            && !sock80.can_recv()
-                        {
-                            ota_session = None;
-                            ota_active_owner = None;
-                            st.ota_streaming = false;
-                            if let Ok(r) = write_http_error(
-                                p80_resp_bufs[idx],
-                                400,
-                                "Bad Request",
-                                "Firmware image validation failed",
-                                false,
-                            ) {
-                                ota_reply_len = Some((r.len(), 400));
-                            } else {
-                                sock80.abort();
-                                *st = Port80WorkerState::default();
-                            }
-                        } else if p80_ota_rx_expired(
-                            now_u64,
-                            st.req_started_ms,
-                            st.ota_rx_started_ms,
-                        ) {
-                            sock80.abort();
-                            ota_session = None;
-                            ota_active_owner = None;
-                            *st = Port80WorkerState::default();
-                        }
-                    } else {
-                        ota_active_owner = None;
-                        st.ota_streaming = false;
-                        sock80.abort();
-                        *st = Port80WorkerState::default();
-                    }
-
-                    if let Some((resp_len, status_code)) = ota_reply_len {
-                        runtime.on_http_request_served_status(status_code);
-                        if static_ip_arp_pending && (200..=299).contains(&status_code) {
-                            if let Some(ip_octets) = current_ip_octets {
-                                runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
-                                    ip_octets[0],
-                                    ip_octets[1],
-                                    ip_octets[2],
-                                    ip_octets[3],
-                                ));
-                            }
-                            static_ip_arp_pending = false;
-                        }
-                        st.req_len = 0;
-                        st.tx_len = resp_len;
-                        st.tx_off = 0;
-                        st.tx_started_ms = now_u64;
-                        st.close_deadline_ms = now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                        enqueue_tcp_sliding_window(
-                            sock80,
-                            p80_resp_bufs[idx],
-                            &mut st.tx_off,
-                            st.tx_len,
-                        );
-                        st.last_send_queue = sock80.send_queue();
-                    }
-                } else {
-                    let mut aborted_early = false;
-                    let mut waiting_ota_header_body = false;
-                    if sock80.can_recv() {
-                        if st.req_started_ms == 0 {
-                            st.req_started_ms = now_u64;
-                        }
-                        let avail = p80_hdr_bufs[idx].len().saturating_sub(st.req_len);
-                        if avail > 0 {
-                            if let Ok(n) = sock80
-                                .recv_slice(&mut p80_hdr_bufs[idx][st.req_len..st.req_len + avail])
-                            {
-                                st.req_len += n;
-                            }
-                        }
-
-                        // M-081 & M-171: Enforce `check_ota_auth` unconditionally
-                        // on EVERY `POST /update` once headers parse, before
-                        // session creation, Core 1 pause, or flash read.
-                        let mut ota_start_err: Option<(u16, &str, &str)> = None;
-                        let mut ota_ready_to_begin: Option<(usize, usize)> = None;
-                        let parsed_req = parse_http_request(&p80_hdr_bufs[idx][..st.req_len]);
-                        if let Ok(ref parsed) = parsed_req {
-                            let is_update_post =
-                                parsed.method == HttpMethod::Post && parsed.path == "/update";
-                            let needed_body = match parsed.content_length {
-                                Some(cl) if cl > 0 => cl,
-                                _ => 0,
-                            };
-                            let hdr_bytes = st.req_len.saturating_sub(parsed.body.len());
-                            let total_needed = hdr_bytes.saturating_add(needed_body);
-
-                            if is_update_post {
-                                if !runtime.server.is_allowed_host(parsed.host) {
-                                    ota_start_err = Some((
-                                        403,
-                                        "Forbidden",
-                                        "Host header not allowed for /update\n",
-                                    ));
-                                } else if let Err(rej) = runtime
-                                    .server
-                                    .check_ota_auth(parsed.ota_token.unwrap_or(b""))
-                                {
-                                    ota_start_err = Some((rej.status, rej.reason, rej.body));
-                                } else if runtime.server.is_reboot_scheduled() {
-                                    ota_start_err = Some((
-                                        409,
-                                        "Conflict",
-                                        "OTA update already committed; reboot pending\n",
-                                    ));
-                                } else if runtime.server.is_stream_active() {
-                                    ota_start_err = Some((
-                                        409,
-                                        "Conflict",
-                                        "Active MJPEG stream must stop before OTA update\n",
-                                    ));
-                                } else if needed_body == 0 {
-                                    ota_start_err = Some((
-                                        400,
-                                        "Bad Request",
-                                        "Content-Length header required",
-                                    ));
-                                } else {
-                                    let max_size = runtime
-                                        .server
-                                        .ota_manager
-                                        .next_update_slot()
-                                        .partition()
-                                        .size
-                                        .min(OTA_PARTITION_MAX_SIZE as u32)
-                                        as usize;
-                                    if needed_body > max_size {
-                                        ota_start_err = Some((
-                                            400,
-                                            "Bad Request",
-                                            "OTA image size exceeds target partition size",
-                                        ));
-                                    } else if needed_body < klipper_cam_fw::ESP_IMAGE_HEADER_LEN
-                                        || parsed.body.len() > needed_body
-                                    {
-                                        ota_start_err = Some((
-                                            400,
-                                            "Bad Request",
-                                            "Firmware image validation failed",
-                                        ));
-                                    } else if ota_active_owner.is_some() {
-                                        ota_start_err = Some((
-                                            503,
-                                            "Service Unavailable",
-                                            "OTA update in progress on another connection\n",
-                                        ));
-                                    } else if parsed.body.len()
-                                        < klipper_cam_fw::ESP_IMAGE_HEADER_LEN
-                                    {
-                                        if ota_headers_exceed_headroom(
-                                            hdr_bytes,
-                                            p80_hdr_bufs[idx].len(),
-                                        ) {
-                                            ota_start_err = Some((
-                                                431,
-                                                "Request Header Fields Too Large",
-                                                "HTTP headers exceed OTA buffer headroom\n",
-                                            ));
-                                        } else {
-                                            if st.ota_rx_started_ms == 0 {
-                                                st.ota_rx_started_ms = now_u64;
-                                            }
-                                            if matches!(sock80.state(), TcpState::CloseWait)
-                                                && !sock80.can_recv()
-                                            {
-                                                ota_start_err = Some((
-                                                    400,
-                                                    "Bad Request",
-                                                    "Firmware image validation failed",
-                                                ));
-                                            } else {
-                                                waiting_ota_header_body = true;
-                                            }
-                                        }
-                                    } else if klipper_cam_fw::validate_ota_image_header(
-                                        &parsed.body[..klipper_cam_fw::ESP_IMAGE_HEADER_LEN],
-                                        needed_body,
-                                        max_size,
-                                    )
-                                    .is_err()
-                                    {
-                                        ota_start_err = Some((
-                                            400,
-                                            "Bad Request",
-                                            "Firmware image validation failed",
-                                        ));
-                                    } else {
-                                        ota_ready_to_begin = Some((hdr_bytes, needed_body));
-                                    }
-                                }
-                            } else if total_needed > p80_hdr_bufs[idx].len() {
-                                ota_start_err = Some((
-                                    413,
-                                    "Content Too Large",
-                                    "Payload exceeds maximum buffer capacity\n",
-                                ));
-                            }
-                        }
-
-                        if let Some((status, reason, body)) = ota_start_err {
-                            if let Ok(err) =
-                                write_http_error(p80_resp_bufs[idx], status, reason, body, false)
-                            {
-                                st.req_len = 0;
-                                st.tx_len = err.len();
-                                st.tx_off = 0;
-                                st.tx_started_ms = now_u64;
-                                st.close_deadline_ms =
-                                    now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                                enqueue_tcp_sliding_window(
-                                    sock80,
-                                    p80_resp_bufs[idx],
-                                    &mut st.tx_off,
-                                    st.tx_len,
-                                );
-                                st.last_send_queue = sock80.send_queue();
-                            } else {
-                                sock80.abort();
-                                *st = Port80WorkerState::default();
-                                aborted_early = true;
-                            }
-                        } else if let Some((hdr_bytes, content_len)) = ota_ready_to_begin {
-                            if let Ok(guard) =
-                                klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
-                            {
-                                let booted_slot = runtime.server.ota_manager.running_slot();
-                                let prep_res =
-                                    if runtime.server.ota_manager.pending_reboot_slot().is_none() {
-                                        match klipper_cam_fw::OtaDataManager::load_from_flash(
-                                            &mut flash_adapter,
-                                        ) {
-                                            Ok(mut loaded) => {
-                                                if loaded.active_slot() == booted_slot {
-                                                    loaded.set_running_slot_from_mmu(booted_slot);
-                                                    runtime.server.ota_manager = loaded;
-                                                }
-                                                runtime
-                                                    .server
-                                                    .ota_manager
-                                                    .begin_ota_session_cooperative(
-                                                        &mut flash_adapter,
-                                                        content_len,
-                                                    )
-                                            }
-                                            Err(err) => {
-                                                OTA_FLASH_ERRORS.fetch_add(1, Ordering::Relaxed);
-                                                println!(
-                                                    concat!(
-                                                        "[KLIPPER-CAM-RS] [OTA] otadata load ",
-                                                        "failed ({:?}); refusing OTA"
-                                                    ),
-                                                    err
-                                                );
-                                                Err(err)
-                                            }
-                                        }
-                                    } else {
-                                        Err(klipper_cam_fw::OtaError::RollbackStateInvalid)
-                                    };
-                                let resume_res = guard.resume();
-                                match (prep_res, resume_res) {
-                                    (Ok(sess), Ok(())) => {
-                                        let init_body_len = st.req_len.saturating_sub(hdr_bytes);
-                                        p80_hdr_bufs[idx].copy_within(hdr_bytes..st.req_len, 0);
-                                        st.req_len = 0;
-                                        st.ota_streaming = true;
-                                        st.ota_expected_len = content_len;
-                                        st.ota_total_received = init_body_len;
-                                        st.ota_stage_off = 0;
-                                        st.ota_stage_len = init_body_len;
-                                        st.req_started_ms = now_u64;
-                                        st.ota_rx_started_ms = now_u64;
-                                        ota_active_owner = Some(idx);
-                                        ota_session = Some(sess);
-                                        did_flash_op = true;
-                                    }
-                                    (Err(err), _) | (Ok(_), Err(err)) => {
-                                        if let Ok(r) =
-                                            klipper_cam_fw::http::write_ota_error_response(
-                                                err,
-                                                p80_resp_bufs[idx],
-                                            )
-                                        {
-                                            st.req_len = 0;
-                                            st.tx_len = r.len();
-                                            st.tx_off = 0;
-                                            st.tx_started_ms = now_u64;
-                                            st.close_deadline_ms =
-                                                now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                                            enqueue_tcp_sliding_window(
-                                                sock80,
-                                                p80_resp_bufs[idx],
-                                                &mut st.tx_off,
-                                                st.tx_len,
-                                            );
-                                            st.last_send_queue = sock80.send_queue();
-                                        } else {
-                                            sock80.abort();
-                                            *st = Port80WorkerState::default();
-                                            aborted_early = true;
-                                        }
-                                    }
-                                }
-                            } else if let Ok(r) = write_http_error(
-                                p80_resp_bufs[idx],
-                                503,
-                                "Service Unavailable",
-                                "503 Camera core busy; retry OTA\n",
-                                false,
-                            ) {
-                                st.req_len = 0;
-                                st.tx_len = r.len();
-                                st.tx_off = 0;
-                                st.tx_started_ms = now_u64;
-                                st.close_deadline_ms =
-                                    now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                                enqueue_tcp_sliding_window(
-                                    sock80,
-                                    p80_resp_bufs[idx],
-                                    &mut st.tx_off,
-                                    st.tx_len,
-                                );
-                                st.last_send_queue = sock80.send_queue();
-                            } else {
-                                sock80.abort();
-                                *st = Port80WorkerState::default();
-                                aborted_early = true;
-                            }
-                        } else if !waiting_ota_header_body {
-                            let mut req_complete = false;
-                            let mut flash_needs_pause = false;
-                            let mut is_snapshot_req = false;
-                            let mut is_status_req = false;
-                            let peer_closed_rx = matches!(sock80.state(), TcpState::CloseWait);
-                            if let Ok(ref parsed) = parsed_req {
-                                let needed_body = match parsed.content_length {
-                                    Some(cl) if cl > 0 => cl.min(OTA_PARTITION_MAX_SIZE + 4096),
-                                    _ => 0,
-                                };
-                                if parsed.body.len() >= needed_body || peer_closed_rx {
-                                    req_complete = true;
-                                    flash_needs_pause =
-                                        runtime.server.request_needs_core1_flash_pause(parsed);
-                                    if parsed.method == HttpMethod::Get
-                                        && (parsed.path == "/snapshot"
-                                            || (parsed.path == "/"
-                                                && parsed.query.is_some_and(|q| {
-                                                    klipper_cam_fw::http::query_has_pair(
-                                                        q,
-                                                        "action=snapshot",
-                                                    )
-                                                })))
-                                    {
-                                        is_snapshot_req = true;
-                                    } else if parsed.method == HttpMethod::Get
-                                        && parsed.path == "/status"
-                                    {
-                                        is_status_req = true;
-                                    }
-                                }
-                            } else if st.req_len >= p80_hdr_bufs[idx].len() || peer_closed_rx {
-                                req_complete = true;
-                            }
-
-                            if req_complete {
-                                if is_status_req {
-                                    sync_wifi_fw_stats(net_device);
-                                    let status_wifi_rssi = if net_device.is_connected() {
-                                        Some(i32::from(net_device.rssi()))
-                                    } else {
-                                        None
-                                    };
-                                    let free_dram = esp_alloc::HEAP
-                                        .free_caps(esp_alloc::MemoryCapability::Internal.into())
-                                        as u32;
-                                    let core1_stack_hwm =
-                                        if !core1_stack_base.is_null() && core1_stack_len > 0 {
-                                            // JUSTIFICATION: Volatile byte-level scan of Core 1's
-                                            // downward-growing stack canary without forming `&[u8]`
-                                            // references that would alias `&mut Stack<8192>`.
-                                            // SAFETY:
-                                            // 1. Preconditions: base and len came from APP_CORE_STACK.
-                                            // 2. Alignment: `u8` has alignment 1.
-                                            // 3. Provenance & Lifetime: `'static` `.bss` stack memory.
-                                            // 4. Aliasing: Raw volatile byte reads form zero refs.
-                                            // 5. Volatile Semantics: `read_volatile` reads SRAM.
-                                            // 6. Panic Safety: Bounded scan cannot panic or unwind.
-                                            unsafe {
-                                                core1_hwm_cache.sample(
-                                                    core1_stack_base,
-                                                    core1_stack_len,
-                                                    now_u64,
-                                                )
-                                            }
-                                        } else {
-                                            0
-                                        };
-                                    runtime.server.set_extended_telemetry(
-                                        now_u64 as i64,
-                                        free_dram,
-                                        free_psram_bytes,
-                                        status_wifi_rssi,
-                                    );
-                                    runtime.server.set_diagnostics(
-                                        reset_reason_label(
-                                            BOOT_RESET_REASON.load(Ordering::Relaxed),
-                                        ),
-                                        boot_app_sha256_str(),
-                                        free_dram,
-                                        core1_stack_hwm,
-                                        FW_STATS.snapshot(),
-                                    );
-                                }
-
-                                if is_snapshot_req {
-                                    // M-018 / PERF-019: In TimelapseStill, wait non-blockingly for
-                                    // a fresh post-request frame before pinning zero-copy slot.
-                                    let sync = if runtime.server.control_state.dirty {
-                                        ControlSyncState::Dirty
-                                    } else {
-                                        ControlSyncState::Clean
-                                    };
-                                    let armed = if runtime
-                                        .server
-                                        .control_state
-                                        .role
-                                        .requires_fresh_snapshot()
-                                    {
-                                        FreshSnapshotWait::arm(triple_fb.frame_seq(), sync, now_u64)
-                                            .ok()
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(wait) = armed {
-                                        st.fresh_snap_wait = Some(wait);
-                                        st.req_len = 0;
-                                    } else {
-                                        start_p80_zero_copy_snapshot(
-                                            runtime,
-                                            triple_fb,
-                                            sock80,
-                                            st,
-                                            p80_resp_bufs[idx],
-                                            &mut p80_snap_pins[idx],
-                                            (now_u64, P80_TX_IDLE_TIMEOUT_MS),
-                                        );
-                                        if st.is_snapshot && static_ip_arp_pending {
-                                            if let Some(ip_octets) = current_ip_octets {
-                                                runtime.on_wifi_ip_confirmed(Ipv4Addr::new(
-                                                    ip_octets[0],
-                                                    ip_octets[1],
-                                                    ip_octets[2],
-                                                    ip_octets[3],
-                                                ));
-                                            }
-                                            static_ip_arp_pending = false;
-                                        }
-                                    }
-                                } else {
-                                    let handle_res = if flash_needs_pause {
-                                        if let Ok(outer_guard) =
-                                            klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park)
-                                        {
-                                            let res = match parsed_req {
-                                                Ok(ref parsed) => runtime
-                                                    .server
-                                                    .handle_request_with_flash(
-                                                        ServerPort::Control,
-                                                        parsed,
-                                                        p80_resp_bufs[idx],
-                                                        &mut flash_adapter,
-                                                    )
-                                                    .map(|s| s.len()),
-                                                Err(_) => runtime
-                                                    .server
-                                                    .handle_raw_request_with_flash(
-                                                        ServerPort::Control,
-                                                        &p80_hdr_bufs[idx][..st.req_len],
-                                                        p80_resp_bufs[idx],
-                                                        &mut flash_adapter,
-                                                    )
-                                                    .map(|s| s.len()),
-                                            };
-                                            if runtime.server.is_reboot_scheduled() {
-                                                // M-019: Keep Core 1 parked across TX flush and reset.
-                                                core::mem::forget(outer_guard);
-                                                if reboot_scheduled_at_ms.is_none() {
-                                                    reboot_scheduled_at_ms = Some(now_u64);
-                                                }
-                                            } else if outer_guard.resume().is_err() {
-                                                println!(
-                                                    "camera: Core 1 resume timed out after flash request"
-                                                );
-                                            }
-                                            res
-                                        } else {
-                                            println!(
-                                                "[KLIPPER-CAM-RS] [CORE1] pause timeout; refusing flash write request"
-                                            );
-                                            write_http_error(
-                                                p80_resp_bufs[idx],
-                                                503,
-                                                "Service Unavailable",
-                                                "503 Camera core busy; retry request\n",
-                                                false,
-                                            )
-                                            .map(|s| s.len())
-                                        }
-                                    } else {
-                                        match parsed_req {
-                                            Ok(ref parsed) => runtime
-                                                .server
-                                                .handle_request_with_flash(
-                                                    ServerPort::Control,
-                                                    parsed,
-                                                    p80_resp_bufs[idx],
-                                                    &mut flash_adapter,
-                                                )
-                                                .map(|s| s.len()),
-                                            Err(_) => runtime
-                                                .server
-                                                .handle_raw_request_with_flash(
-                                                    ServerPort::Control,
-                                                    &p80_hdr_bufs[idx][..st.req_len],
-                                                    p80_resp_bufs[idx],
-                                                    &mut flash_adapter,
-                                                )
-                                                .map(|s| s.len()),
-                                        }
-                                    };
-
-                                    match handle_res {
-                                        Ok(resp_len) => {
-                                            if let Some(status_code) = extract_http_status_code(
-                                                &p80_resp_bufs[idx][..resp_len],
-                                            ) {
-                                                runtime.on_http_request_served_status(status_code);
-                                                if static_ip_arp_pending
-                                                    && (200..=299).contains(&status_code)
-                                                {
-                                                    if let Some(ip_octets) = current_ip_octets {
-                                                        runtime.on_wifi_ip_confirmed(
-                                                            Ipv4Addr::new(
-                                                                ip_octets[0],
-                                                                ip_octets[1],
-                                                                ip_octets[2],
-                                                                ip_octets[3],
-                                                            ),
-                                                        );
-                                                    }
-                                                    static_ip_arp_pending = false;
-                                                }
-                                            }
-                                            st.req_len = 0;
-                                            st.tx_len = resp_len;
-                                            st.tx_off = 0;
-                                            st.tx_started_ms = now_u64;
-                                            st.close_deadline_ms =
-                                                now_u64.saturating_add(P80_TX_IDLE_TIMEOUT_MS);
-                                            enqueue_tcp_sliding_window(
-                                                sock80,
-                                                p80_resp_bufs[idx],
-                                                &mut st.tx_off,
-                                                st.tx_len,
-                                            );
-                                            st.last_send_queue = sock80.send_queue();
-                                            did_tx_enqueue = true;
-                                            close_p80_after_enqueue(
-                                                sock80,
-                                                st,
-                                                !runtime.server.has_pending_control_update()
-                                                    && !runtime.server.is_reboot_scheduled(),
-                                            );
-                                        }
-                                        Err(_) => {
-                                            st.req_len = 0;
-                                            tcp_socket_close(sock80);
-                                            st.closing = true;
-                                            st.close_deadline_ms = now_u64.saturating_add(2_000);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let reap_state = P80IdleReapState {
-                        aborted_early,
-                        ota_streaming: st.ota_streaming,
-                        tx_len: st.tx_len,
-                        closing: st.closing,
-                        fresh_snap_wait: st.fresh_snap_wait,
-                    };
-                    if reap_state.can_reap_idle_or_half_closed() {
-                        let idle_or_half_closed = (st.ota_rx_started_ms == 0
-                            && st.conn_active_ms > 0
-                            && now_u64.saturating_sub(st.conn_active_ms) > 3_000)
-                            || (st.ota_rx_started_ms > 0
-                                && p80_ota_rx_expired(
-                                    now_u64,
-                                    st.req_started_ms,
-                                    st.ota_rx_started_ms,
-                                ))
-                            || (matches!(sock80.state(), TcpState::CloseWait)
-                                && !sock80.can_recv());
-                        if idle_or_half_closed {
-                            sock80.abort();
-                            *st = Port80WorkerState::default();
-                        }
-                    }
-                }
+        let mut active_p80_sockets: u8 = 0;
+        for handle in &tcp80_handles {
+            if sockets.get::<TcpSocket>(*handle).is_active() {
+                active_p80_sockets = active_p80_sockets.saturating_add(1);
             }
+        }
+        let ka_ctx = HttpKeepAliveContext::new(P80_KEEP_ALIVE_POLICY, active_p80_sockets, now_u64);
+        if P80_KEEP_ALIVE_POLICY.is_saturated(active_p80_sockets)
+            && try_preempt_idle_p80_victim(
+                &mut sockets,
+                &tcp80_handles,
+                p80_states,
+                &mut p80_snap_pins,
+                frame_src,
+                ka_ctx,
+                now_u64,
+            )
+        {
+            p80_did_work = true;
+        }
+        let mut p80_tx_active = false;
+        let mut p80_ctrl_tx_active = false;
+        for idx in 0..PORT80_SOCKET_COUNT {
+            let (did_flash_op, did_tx_enqueue) = {
+                let sock80 = sockets.get_mut::<TcpSocket>(tcp80_handles[idx]);
+                step_p80_socket_hot(
+                    sock80,
+                    idx,
+                    &mut p80_states[idx],
+                    p80_hdr_bufs[idx],
+                    p80_resp_bufs[idx],
+                    &mut p80_snap_pins[idx],
+                    &mut p80,
+                    frame_src,
+                    runtime,
+                    net_device,
+                    &mut wifi,
+                    &mut flash_adapter,
+                    ka_ctx,
+                    now_u64,
+                )
+            };
             if did_flash_op {
                 poll_net_burst(&mut iface, net_device, &mut sockets);
             }
-            p80_did_work |= did_tx_enqueue;
+            if did_tx_enqueue {
+                p80_did_work = true;
+            }
+            let st_done = &p80_states[idx];
+            if st_done.tx_len > 0 && !st_done.closing {
+                p80_tx_active = true;
+                if !st_done.is_snapshot {
+                    p80_ctrl_tx_active = true;
+                }
+            }
         }
         let p80_nested = FW_STATS.c0_net_cycles().wrapping_sub(p80_net0);
         let p80_excl = u64::from(ccount().wrapping_sub(p80_t0)).saturating_sub(p80_nested);
         FW_STATS.add_c0_p80_cycles(p80_excl.min(u64::from(u32::MAX)) as u32);
-        let p81_mid_frame =
-            p81_stream_owner.is_some() && (p81_tx_off < p81_tx_len || p81_pinned_slot.is_some());
-        if !p81_mid_frame {
+
+        if !p81.is_mid_frame(p81_pinned_slot.is_some()) {
             poll_deferred_rollback_cancel(
                 runtime,
                 &mut flash_adapter,
                 now_u64,
-                &mut last_rollback_retry_ms,
+                &mut wifi.last_rollback_retry_ms,
             );
         }
 
-        // Apply pending camera control updates from `/control`. Decoupled from
-        // slow `/snapshot` TX so slow snapshot readers cannot starve `/control`
-        // (`M-082` / `C3-016`).
-        let p80_tx_active = p80_states.iter().any(|s| s.tx_len > 0 && !s.closing);
-        let p80_ctrl_tx_active = p80_states
-            .iter()
-            .any(|s| s.tx_len > 0 && !s.closing && !s.is_snapshot);
         if p80_did_work || p80_tx_active {
             poll_net_burst(&mut iface, net_device, &mut sockets);
         }
@@ -7786,122 +8912,72 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
             && (runtime.server.has_pending_control_update()
                 || last_applied_ctrl.quality_needs_reapply)
         {
-            match klipper_cam_fw::Core1PauseGuard::new(&XtensaCore1Park) {
-                Err(_) => {
-                    println!("camera: Core 1 pause timed out; deferring /control update");
-                }
-                Ok(guard) => {
-                    if let (Some(ref mut sccb), Some(ref mut ov)) =
-                        (&mut kept_sccb, &mut live_ov2640)
-                    {
-                        let mut applier = Ov2640ControlApplier(ov, sccb);
-                        let errs = runtime
-                            .server
-                            .reconcile_controls(&mut applier, &mut last_applied_ctrl);
-                        for _ in 0..errs {
-                            FW_STATS.inc_sccb_errors();
-                        }
-                    } else if let Some(ctrl) = runtime.server.take_pending_control_update() {
-                        last_applied_ctrl = ctrl;
-                        last_applied_ctrl.quality_needs_reapply = false;
-                    } else {
-                        last_applied_ctrl.quality_needs_reapply = false;
-                    }
-                    // JUSTIFICATION: Drain stale SPSC chunks while Core 1 is
-                    // parked after applying camera control changes (`M-017`).
-                    // SAFETY: Core 0 is sole SPSC consumer and outside `pop_with`.
-                    unsafe {
-                        CORE1_SPSC.reset_consumer();
-                    }
-                    spsc_asm = Core0SpscAssembler::new();
-                    post_snapshot_refresh_at_ms = Some(now_u64.saturating_add(150));
-                    if guard.resume().is_err() {
-                        println!("camera: Core 1 resume timed out after /control update");
-                    }
-                }
-            }
+            apply_pending_camera_controls(
+                runtime,
+                &mut kept_sccb,
+                &mut live_ov2640,
+                &mut last_applied_ctrl,
+                frame_src,
+                &mut p80.post_snapshot_refresh_at_ms,
+                now_u64,
+            );
         }
 
-        // Reboot if OTA firmware update completed and all Port 80 TX buffers
-        // have flushed (`tx_off >= tx_len` and `send_queue == 0`, `M-171`), or
-        // once the bounded reboot force-timeout expires (`M-082`).
         if runtime.server.is_reboot_scheduled() {
-            let sched_ms = *reboot_scheduled_at_ms.get_or_insert(now_u64);
-            let all_flushed = (0..PORT80_SOCKET_COUNT).all(|i| {
-                p80_states[i].tx_off >= p80_states[i].tx_len
-                    && sockets.get_mut::<TcpSocket>(tcp80_handles[i]).send_queue() == 0
-            });
-            let force_expired = now_u64.saturating_sub(sched_ms) >= OTA_REBOOT_FORCE_TIMEOUT_MS;
-            if all_flushed || force_expired {
-                let _ = poll_net_device(net_device, now_millis());
-                let _ = iface.poll(smol_now(), &mut *net_device, &mut sockets);
-                net_device.flush_tx_burst();
-                delay.delay_millis(250);
-                if runtime.server.last_ota_target_slot().is_some() {
-                    println!(concat!(
-                        "[KLIPPER-CAM-RS] [OTA] Flash complete, deasserting ",
-                        "PSRAM CS# and rebooting into updated slot..."
-                    ));
-                } else {
-                    println!(concat!(
-                        "[KLIPPER-CAM-RS] [SETUP] Provisioning config saved, ",
-                        "deasserting PSRAM CS# and rebooting..."
-                    ));
-                }
-                quiesce_psram_and_software_reset();
-            }
+            check_scheduled_reboot(
+                runtime,
+                p80_states,
+                &tcp80_handles,
+                &mut iface,
+                net_device,
+                &mut sockets,
+                &mut p80.reboot_scheduled_at_ms,
+                now_u64,
+            );
         }
 
-        // ============================================================
-        // Port 81 2-Socket Symmetric MJPEG Stream Pool (/stream & /)
-        // ============================================================
         if !OTA_ONLY_MODE {
             let p81_t0 = ccount();
             let p81_net0 = FW_STATS.c0_net_cycles();
-            let p81_spsc0 = FW_STATS.c0_spsc_cycles();
             let mut p81_aborted_this_tick: Option<usize> = None;
-            if let Some(owner) = p81_stream_owner {
+            p80.p81_tx_busy = false;
+            if let Some(owner) = p81.owner {
                 let sock = sockets.get_mut::<TcpSocket>(tcp81_handles[owner]);
-                let cur_q = sock.send_queue();
-                if cur_q < p81_last_send_queue || (p81_tx_off == p81_tx_len && cur_q == 0) {
-                    p81_last_send_queue = cur_q;
-                    p81_last_tx_progress_ms = now_u64;
-                }
-                let tx_stalled = (p81_tx_off < p81_tx_len || cur_q > 0)
-                    && (now_u64.saturating_sub(p81_last_tx_progress_ms) >= 10_000);
-                let peer_disconnected = !sock.is_open()
-                    || !sock.is_active()
-                    || !sock.may_send()
-                    || !runtime.server.control_state.role.is_stream_enabled()
-                    || matches!(
+                let snap = Port81OwnerSnapshot {
+                    is_open: sock.is_open(),
+                    is_active: sock.is_active(),
+                    may_send: sock.may_send(),
+                    stream_enabled: runtime.server.control_state.role.is_stream_enabled(),
+                    in_closing_or_closed_state: matches!(
                         sock.state(),
                         TcpState::CloseWait
                             | TcpState::TimeWait
                             | TcpState::Closed
                             | TcpState::Closing
                             | TcpState::LastAck
-                    )
-                    || tx_stalled;
-                if peer_disconnected {
-                    if matches!(sock.state(), TcpState::TimeWait | TcpState::Closed) {
-                        sock.recycle_silent();
-                    } else {
-                        sock.abort();
+                    ),
+                    in_clean_closed_state: matches!(
+                        sock.state(),
+                        TcpState::TimeWait | TcpState::Closed
+                    ),
+                    send_queue: sock.send_queue(),
+                    now_ms: now_u64,
+                };
+                match evaluate_p81_owner_health(&mut p81, snap) {
+                    Ok(
+                        action @ (Port81OwnerHealth::DisconnectRecycle
+                        | Port81OwnerHealth::DisconnectAbort),
+                    ) => {
+                        if matches!(action, Port81OwnerHealth::DisconnectRecycle) {
+                            sock.recycle_silent();
+                        } else {
+                            sock.abort();
+                        }
+                        p81_aborted_this_tick = Some(owner);
+                        p81_states[owner] = Port81WorkerState::default();
+                        teardown_p81_owner(&mut p81, &mut p81_pinned_slot, frame_src, runtime);
                     }
-                    p81_aborted_this_tick = Some(owner);
-                    p81_states[owner] = Port81WorkerState::default();
-                    p81_stream_owner = None;
-                    p81_hdr_len = 0;
-                    if let Some(tok) = p81_pinned_slot.take() {
-                        triple_fb.unpin_slot(tok);
-                    }
-                    p81_tx_off = 0;
-                    p81_tx_len = 0;
-                    p81_last_send_queue = 0;
-                    runtime
-                        .server
-                        .stream_active_flag()
-                        .store(false, Ordering::Release);
+                    Ok(Port81OwnerHealth::Healthy) | Err(_) => {}
                 }
             }
 
@@ -7909,368 +8985,73 @@ fn run_post_wifi_server_loop<B: klipper_cam_fw::SccbBus>(
                 if p81_aborted_this_tick == Some(idx) {
                     continue;
                 }
-                if p81_stream_owner == Some(idx) {
-                    let mut enqueued_more = false;
-                    let all_enqueued = {
-                        let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                        if sock81.can_recv() {
-                            let _ = sock81.recv_slice(p81_drain_buf);
-                        }
-                        if p81_tx_off < p81_tx_len {
-                            if let Some(ref tok) = p81_pinned_slot {
-                                let prev_off = p81_tx_off;
-                                enqueue_hdr_and_payload_zero_copy(
-                                    sock81,
-                                    &p81_hdr_buf[..p81_hdr_len],
-                                    triple_fb.slot_bytes(tok),
-                                    &mut p81_tx_off,
-                                );
-                                if p81_tx_off != prev_off {
-                                    p81_last_tx_progress_ms = now_u64;
-                                    p81_last_send_queue = sock81.send_queue();
-                                    enqueued_more = true;
-                                }
-                            }
-                        }
-                        p81_tx_off >= p81_tx_len
-                    };
-
-                    if all_enqueued {
-                        if let Some(tok) = p81_pinned_slot.take() {
-                            triple_fb.unpin_slot(tok);
-                        }
-                    }
-
-                    let can_coalesce_next = all_enqueued && triple_fb.has_new_ready() && {
-                        let s = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                        s.can_send() && s.send_queue() <= P81_PIPELINE_LOW_WATER_BYTES
-                    };
-
-                    let mut flushed_p81 = false;
-                    if enqueued_more && !can_coalesce_next {
-                        feed_rtc_wdt();
-                        poll_net_burst(&mut iface, net_device, &mut sockets);
-                        feed_rtc_wdt();
-                        drain_core1_spsc_to_triple(
-                            &mut spsc_asm,
-                            triple_fb,
-                            &mut runtime.server.camera,
-                            runtime.server.control_state.framesize,
-                            true,
-                        );
-                        flushed_p81 = true;
-                    }
-
-                    let tx_drained = if can_coalesce_next {
-                        true
-                    } else {
-                        let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                        all_enqueued
-                            && sock81.can_send()
-                            && sock81.send_queue() <= P81_PIPELINE_LOW_WATER_BYTES
-                    };
-
-                    if tx_drained {
-                        // Release previous frame pin before promoting/capturing
-                        // so `promote_ready_to_active` can swap `read_idx` (`M-018`).
-                        if let Some(tok) = p81_pinned_slot.take() {
-                            triple_fb.unpin_slot(tok);
-                        }
-                        let seq_before_capture = triple_fb.frame_seq();
-                        if !CORE1_ACTIVE.load(Ordering::Acquire)
-                            && ov2640_dma_ok
-                            && !triple_fb.has_new_ready()
-                            && ota_active_owner.is_none()
-                            && !runtime.server.is_reboot_scheduled()
-                        {
-                            if let Some(ref mut hw_i2s_cam) = fallback_i2s_cam {
-                                let _ = capture_live_hd_jpeg_with_diag(
-                                    hw_i2s_cam,
-                                    triple_fb,
-                                    &mut runtime.server.camera,
-                                    runtime.server.control_state.framesize,
-                                    Some(&mut (&mut iface, net_device, &mut sockets)),
-                                );
-                            }
-                        }
-
-                        let got_fresh = triple_fb.promote_ready_to_active()
-                            || triple_fb.frame_seq() != seq_before_capture;
-                        if got_fresh
-                            || (!ov2640_dma_ok && now_u64.saturating_sub(last_p81_send_ms) >= 200)
-                        {
-                            let tok = triple_fb.pin_active_slot();
-                            let jpeg_len = tok.len();
-                            runtime
-                                .server
-                                .camera
-                                .set_frame_size(runtime.server.control_state.framesize);
-                            if let Ok(part_hdr_len) =
-                                write_mjpeg_part_header(jpeg_len, p81_hdr_buf).map(|h| h.len())
-                            {
-                                FW_STATS.inc_p81_frames_sent();
-                                p81_hdr_len = part_hdr_len;
-                                p81_tx_len = p81_hdr_len + jpeg_len;
-                                p81_tx_off = 0;
-                                {
-                                    let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                                    enqueue_hdr_and_payload_zero_copy(
-                                        sock81,
-                                        &p81_hdr_buf[..p81_hdr_len],
-                                        triple_fb.slot_bytes(&tok),
-                                        &mut p81_tx_off,
-                                    );
-                                    let sent_ms = now_millis();
-                                    last_p81_send_ms = sent_ms;
-                                    p81_last_tx_progress_ms = sent_ms;
-                                    p81_last_send_queue = sock81.send_queue();
-                                }
-                                if p81_tx_off < p81_tx_len {
-                                    p81_pinned_slot = Some(tok);
-                                } else {
-                                    triple_fb.unpin_slot(tok);
-                                }
-                                feed_rtc_wdt();
-                                poll_net_burst(&mut iface, net_device, &mut sockets);
-                                feed_rtc_wdt();
-                                drain_core1_spsc_to_triple(
-                                    &mut spsc_asm,
-                                    triple_fb,
-                                    &mut runtime.server.camera,
-                                    runtime.server.control_state.framesize,
-                                    true,
-                                );
-                                flushed_p81 = true;
-                            } else {
-                                triple_fb.unpin_slot(tok);
-                            }
-                        }
-                    }
-
-                    if enqueued_more && !flushed_p81 {
-                        feed_rtc_wdt();
-                        poll_net_burst(&mut iface, net_device, &mut sockets);
-                        feed_rtc_wdt();
-                        drain_core1_spsc_to_triple(
-                            &mut spsc_asm,
-                            triple_fb,
-                            &mut runtime.server.camera,
-                            runtime.server.control_state.framesize,
-                            true,
-                        );
-                    }
+                if p81.owner == Some(idx) {
+                    p80.p81_tx_busy = step_p81_owner_hot(
+                        &mut iface,
+                        net_device,
+                        &mut sockets,
+                        tcp81_handles[idx],
+                        &mut p81,
+                        p81_hdr_buf,
+                        p81_drain_buf,
+                        &mut p81_pinned_slot,
+                        frame_src,
+                        runtime,
+                        &mut fallback_i2s_cam,
+                        ov2640_dma_ok,
+                        p80.ota_active_owner.is_some(),
+                        now_u64,
+                    );
                 } else {
-                    let mut preempt_and_start = false;
-                    {
+                    let preempt_and_start = {
                         let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                        let st = &mut p81_states[idx];
-
-                        if !sock81.is_open() {
-                            if matches!(sock81.state(), TcpState::TimeWait) {
-                                sock81.recycle_silent();
-                            }
-                            *st = Port81WorkerState::default();
-                            sock81.set_ack_delay(None);
-                            sock81.set_timeout(None);
-                            sock81
-                                .set_keep_alive(Some(smoltcp::time::Duration::from_millis(2_000)));
-                            let _ = sock81.listen(81);
-                        } else {
-                            if sock81.is_active() {
-                                if st.conn_active_ms == 0 {
-                                    st.conn_active_ms = now_u64;
-                                }
-                            } else {
-                                st.conn_active_ms = 0;
-                            }
-
-                            if st.closing {
-                                let finished_cleanly =
-                                    matches!(sock81.state(), TcpState::TimeWait | TcpState::Closed);
-                                if !sock81.is_active()
-                                    || finished_cleanly
-                                    || now_u64 >= st.close_deadline_ms
-                                {
-                                    if finished_cleanly {
-                                        sock81.recycle_silent();
-                                    } else {
-                                        sock81.abort();
-                                    }
-                                    *st = Port81WorkerState::default();
-                                }
-                            } else {
-                                if sock81.can_recv() {
-                                    if st.req_started_ms == 0 {
-                                        st.req_started_ms = now_u64;
-                                    }
-                                    let avail = p81_req_bufs[idx].len().saturating_sub(st.req_len);
-                                    if avail > 0 {
-                                        if let Ok(n) = sock81.recv_slice(
-                                            &mut p81_req_bufs[idx][st.req_len..st.req_len + avail],
-                                        ) {
-                                            st.req_len += n;
-                                        }
-                                    }
-                                    if let Ok(parsed) =
-                                        parse_http_request(&p81_req_bufs[idx][..st.req_len])
-                                    {
-                                        let is_stream_get = parsed.method == HttpMethod::Get
-                                            && (parsed.path == "/stream" || parsed.path == "/");
-                                        if is_stream_get
-                                            && runtime.server.control_state.role.is_stream_enabled()
-                                        {
-                                            preempt_and_start = true;
-                                        } else {
-                                            if let Ok(resp) = runtime.server.handle_request(
-                                                ServerPort::Stream,
-                                                &parsed,
-                                                p81_err_buf,
-                                            ) {
-                                                match sock81.send_slice(resp) {
-                                                    Ok(sent) if sent == resp.len() => {}
-                                                    Ok(_) | Err(_) => FW_STATS.inc_send_partial(),
-                                                }
-                                            }
-                                            sock81.close();
-                                            st.closing = true;
-                                            st.close_deadline_ms = now_u64.saturating_add(2_000);
-                                        }
-                                    } else if st.req_len >= p81_req_bufs[idx].len()
-                                        || matches!(sock81.state(), TcpState::CloseWait)
-                                    {
-                                        sock81.close();
-                                        st.closing = true;
-                                        st.close_deadline_ms = now_u64.saturating_add(2_000);
-                                    }
-                                }
-
-                                if !preempt_and_start && !st.closing {
-                                    let idle_or_half_closed = (st.conn_active_ms > 0
-                                        && now_u64.saturating_sub(st.conn_active_ms) > 3_000)
-                                        || (matches!(sock81.state(), TcpState::CloseWait)
-                                            && !sock81.can_recv());
-                                    if idle_or_half_closed {
-                                        sock81.abort();
-                                        *st = Port81WorkerState::default();
-                                    }
-                                }
-                            }
-                        }
-                    }
-
+                        step_p81_non_owner_socket(
+                            sock81,
+                            &mut p81_states[idx],
+                            &mut p81_req_bufs[idx],
+                            p81_err_buf,
+                            runtime,
+                            now_u64,
+                        )
+                    };
                     if preempt_and_start {
-                        // Cleanly preempt any prior/stale Port 81 stream so browser
-                        // reloads or immediate reconnects succeed 100% of the time.
-                        if let Some(prev_owner) = p81_stream_owner {
-                            if prev_owner != idx {
-                                let prev_sock =
-                                    sockets.get_mut::<TcpSocket>(tcp81_handles[prev_owner]);
-                                prev_sock.abort();
-                                p81_states[prev_owner] = Port81WorkerState::default();
-                            }
-                        }
-                        p81_stream_owner = None;
-                        p81_hdr_len = 0;
-                        if let Some(tok) = p81_pinned_slot.take() {
-                            triple_fb.unpin_slot(tok);
-                        }
-                        p81_tx_off = 0;
-                        p81_tx_len = 0;
-                        p81_last_send_queue = 0;
-                        runtime
-                            .server
-                            .stream_active_flag()
-                            .store(false, Ordering::Release);
-
-                        let _ = triple_fb.promote_ready_to_active();
-                        let tok = triple_fb.pin_active_slot();
-                        let initial_jpeg_len = tok.len();
-                        runtime
-                            .server
-                            .camera
-                            .set_frame_size(runtime.server.control_state.framesize);
-
-                        let mut started_ok = false;
-                        if let Some(mut guard) =
-                            StreamSessionGuard::try_acquire(runtime.server.stream_active_flag())
-                        {
-                            let stream_hdr_res =
-                                guard.write_stream_headers(p81_hdr_buf).map(|b| b.len());
-                            if let Ok(stream_hdr_len) = stream_hdr_res {
-                                let part_hdr_res = guard
-                                    .write_next_frame_header_only(
-                                        initial_jpeg_len,
-                                        &mut p81_hdr_buf[stream_hdr_len..],
-                                    )
-                                    .map(|h| h.len());
-                                if let Ok(part_hdr_len) = part_hdr_res {
-                                    p81_hdr_len = stream_hdr_len + part_hdr_len;
-                                    p81_tx_len = p81_hdr_len + initial_jpeg_len;
-                                    p81_tx_off = 0;
-                                    started_ok = true;
-                                }
-                            }
-                            if started_ok {
-                                core::mem::forget(guard);
-                            }
-                        }
-
-                        let sock81 = sockets.get_mut::<TcpSocket>(tcp81_handles[idx]);
-                        if started_ok {
-                            FW_STATS.inc_p81_frames_sent();
-                            p81_stream_owner = Some(idx);
-                            p81_states[idx] = Port81WorkerState::default();
-                            enqueue_hdr_and_payload_zero_copy(
-                                sock81,
-                                &p81_hdr_buf[..p81_hdr_len],
-                                triple_fb.slot_bytes(&tok),
-                                &mut p81_tx_off,
-                            );
-                            if p81_tx_off < p81_tx_len {
-                                p81_pinned_slot = Some(tok);
-                            } else {
-                                triple_fb.unpin_slot(tok);
-                            }
-                            last_p81_send_ms = now_u64;
-                            p81_last_tx_progress_ms = now_u64;
-                            p81_last_send_queue = sock81.send_queue();
-                        } else {
-                            triple_fb.unpin_slot(tok);
-                            sock81.close();
-                            p81_states[idx].closing = true;
-                            p81_states[idx].close_deadline_ms = now_u64.saturating_add(2_000);
-                        }
+                        preempt_and_start_p81_stream(
+                            &mut sockets,
+                            &tcp81_handles,
+                            p81_states,
+                            &mut p81,
+                            p81_hdr_buf,
+                            &mut p81_pinned_slot,
+                            frame_src,
+                            runtime,
+                            idx,
+                            now_u64,
+                        );
+                        p80.p81_tx_busy = true;
                     }
                 }
             }
-            let p81_nested = FW_STATS
-                .c0_net_cycles()
-                .wrapping_sub(p81_net0)
-                .saturating_add(FW_STATS.c0_spsc_cycles().wrapping_sub(p81_spsc0));
+            let p81_nested = FW_STATS.c0_net_cycles().wrapping_sub(p81_net0);
             let p81_excl = u64::from(ccount().wrapping_sub(p81_t0)).saturating_sub(p81_nested);
             FW_STATS.add_c0_p81_cycles(p81_excl.min(u64::from(u32::MAX)) as u32);
         }
 
         poll_net_burst(&mut iface, net_device, &mut sockets);
 
-        if now_u64.saturating_sub(last_heartbeat_ms) >= 30_000 {
-            last_heartbeat_ms = now_u64;
-            println!(
-                concat!(
-                    "[KLIPPER-CAM-RS] Heartbeat: uptime={}ms connected={} ",
-                    "stream_active={} frame_seq={} last_jpeg={}B ",
-                    "c1_pushed={} c1_dropped={} ota_err={} c1_to={} vsync_to={}"
-                ),
+        if is_periodic_log_due(
+            false,
+            now_u64,
+            wifi.last_heartbeat_ms,
+            PERIODIC_LOG_INTERVAL_MS,
+        )
+        .unwrap_or(false)
+        {
+            wifi.last_heartbeat_ms = now_u64;
+            log_server_heartbeat(
                 now_u64,
                 net_device.is_connected(),
-                p81_stream_owner.is_some(),
-                triple_fb.frame_seq(),
-                triple_fb.active_len(),
-                CORE1_SPSC.frames_pushed(),
-                CORE1_SPSC.frames_dropped(),
-                OTA_FLASH_ERRORS.load(Ordering::Relaxed),
-                CORE1_SYNC_TIMEOUTS.load(Ordering::Relaxed),
-                VSYNC_TIMEOUTS.load(Ordering::Relaxed)
+                p81.owner.is_some(),
+                frame_src,
             );
         }
 
@@ -8337,7 +9118,6 @@ fn configure_i2c0_and_ov2640(
     use esp_hal::delay::Delay;
     use esp_hal::i2c::master::{Config as I2cConfig, I2c};
     use esp_hal::time::Rate;
-    use esp_println::println;
     use klipper_cam_fw::EmbeddedHalSccb;
 
     let i2c_cfg = I2cConfig::default().with_frequency(Rate::from_khz(200));
@@ -8349,7 +9129,7 @@ fn configure_i2c0_and_ov2640(
             (prog_ok, ov, Some(hw_sccb))
         }
         Err(_) => {
-            println!("[KLIPPER-CAM-RS] [HW-2] I2C0 Master Init: FAIL");
+            write_kcam_line("[HW-2] I2C0 Master Init: FAIL");
             (false, None, None)
         }
     }
@@ -8465,8 +9245,7 @@ impl<'a, B: esp32_cam_sccb::SccbBus> klipper_cam_fw::http::CameraControlApplier
 fn main() -> ! {
     use esp_hal::clock::CpuClock;
     use esp_hal::delay::Delay;
-    use esp_hal::psram::{Psram, PsramCacheSpeed, PsramConfig, PsramSize, PsramVaddrMode};
-    use esp_println::println;
+    use esp_hal::psram::{Psram, PsramCacheSpeed, PsramConfig, PsramSize};
 
     // 0. Exact ESP-IDF v5.5.4 + klipper_cam.c Startup Sequence:
     //    1) Read reset_reason, hold GPIO 16 (PSRAM CS#) HIGH from IRAM,
@@ -8531,12 +9310,13 @@ fn main() -> ! {
         PsramConfig {
             size: PsramSize::Size(4 * 1024 * 1024),
             cache_speed: PsramCacheSpeed::PsramCacheF40mS40m,
-            psram_vaddr_mode: PsramVaddrMode::Normal,
+            psram_vaddr_mode: FW_PSRAM_VADDR_MODE,
         },
     );
     if !ensure_psram_qpi_mode_spi1() {
-        println!("[KLIPPER-CAM-RS] [PSRAM] Initial QPI transition timed out; will verify");
+        write_kcam_line("[PSRAM] Initial QPI transition timed out; will verify");
     }
+    enable_app_cache_for_shared_psram();
     feed_rtc_wdt();
 
     let (psram_ptr, psram_len) = psram.raw_parts();
@@ -8545,10 +9325,10 @@ fn main() -> ! {
     //    compiled in `ota-only` recovery mode.
     let (xclk_hw_ok, ov2640_hw_ok, live_ov2640, kept_sccb) = if !OTA_ONLY_MODE {
         let xclk_ok = configure_xclk(peripherals.LEDC, peripherals.GPIO21);
-        println!(
-            "[KLIPPER-CAM-RS] [HW-1] LEDC 24 MHz XCLK on GPIO 21: {}",
+        print_kcam_args(format_args!(
+            "[HW-1] LEDC 24 MHz XCLK on GPIO 21: {}",
             if xclk_ok { "PASS" } else { "FAIL" }
-        );
+        ));
         delay.delay_millis(25);
         feed_rtc_wdt();
 
@@ -8559,7 +9339,7 @@ fn main() -> ! {
         feed_rtc_wdt();
         (xclk_ok, ov_ok, ov, sccb)
     } else {
-        println!("[KLIPPER-CAM-RS] [OTA-ONLY] Skipping XCLK, I2C0/OV2640, and camera GPIO init");
+        write_kcam_line("[OTA-ONLY] Skipping XCLK, I2C0/OV2640, and camera GPIO init");
         (false, false, None, None)
     };
 
@@ -8596,17 +9376,17 @@ fn main() -> ! {
     feed_rtc_wdt();
 
     let Some(dma_bufs) = WIFI_DMA_SLOT.take_and_init() else {
-        println!("[KLIPPER-CAM-RS] [WIFI-ERR] WIFI_DMA_SLOT already taken");
+        write_kcam_line("[WIFI-ERR] WIFI_DMA_SLOT already taken");
         delay.delay_millis(20);
         quiesce_psram_and_software_reset();
     };
     let Some(wifi_driver_mem) = WIFI_DRIVER_PSRAM_SLOT.take() else {
-        println!("[KLIPPER-CAM-RS] [WIFI-ERR] WIFI_DRIVER_PSRAM_SLOT missing");
+        write_kcam_line("[WIFI-ERR] WIFI_DRIVER_PSRAM_SLOT missing");
         delay.delay_millis(20);
         quiesce_psram_and_software_reset();
     };
     let Some(wifi_driver_slot) = align_psram_wifi_driver_slot(wifi_driver_mem) else {
-        println!("[KLIPPER-CAM-RS] [WIFI-ERR] PSRAM Wi-Fi driver alignment failed");
+        write_kcam_line("[WIFI-ERR] PSRAM Wi-Fi driver alignment failed");
         delay.delay_millis(20);
         quiesce_psram_and_software_reset();
     };
@@ -8640,7 +9420,7 @@ fn main() -> ! {
     let sta_mac = match unsafe { wifi_driver.init(None) } {
         Ok(sta_mac) => sta_mac,
         Err(err) => {
-            println!("[KLIPPER-CAM-RS] [WIFI-ERR] wifi_driver.init failed: {err:?}");
+            print_kcam_args(format_args!("[WIFI-ERR] wifi_driver.init failed: {err:?}"));
             delay.delay_millis(20);
             quiesce_psram_and_software_reset();
         }
@@ -8659,8 +9439,8 @@ fn main() -> ! {
     // 5. Synchronization: `install` disables `WIFI_MAC` and uses `rsil 15`.
     // 6. Panic Safety: Bare-metal firmware builds with `panic = "abort"`.
     match unsafe { wifi_mac_isr_opt_in::install(wifi_driver) } {
-        Ok(()) => println!("[KLIPPER-CAM-RS] [WIFI-ISR] Interrupt::WIFI_MAC installed (Priority1)"),
-        Err(e) => println!("[KLIPPER-CAM-RS] [WIFI-ISR] install skipped: {e}"),
+        Ok(()) => write_kcam_line("[WIFI-ISR] Interrupt::WIFI_MAC installed (Priority1)"),
+        Err(e) => print_kcam_args(format_args!("[WIFI-ISR] install skipped: {e}")),
     }
     if let Some(ampdu_pool) = WIFI_AMPDU_CHAIN_POOL.take() {
         match wifi_driver.try_set_ampdu_chain(ampdu_pool) {
@@ -8668,25 +9448,23 @@ fn main() -> ! {
                 wifi_driver.set_ampdu_tuning(8, 0);
                 wifi_driver.set_ampdu_tx_enabled(true);
                 if !esp32_cam_wifi_mac::AMPDU_TX_HW_CERTIFIED {
-                    println!(
-                        "[KLIPPER-CAM-RS] [AMPDU] WARNING: AMPDU_TX_HW_CERTIFIED=false (uncertified-soak field trial active)"
+                    write_kcam_line(
+                        "[AMPDU] WARNING: AMPDU_TX_HW_CERTIFIED=false (uncertified-soak field trial active)",
                     );
                 }
-                println!(
-                    "[KLIPPER-CAM-RS] [AMPDU] chain pool<8> installed (max=8, delims=0, certified={})",
+                print_kcam_args(format_args!(
+                    "[AMPDU] chain pool<8> installed (max=8, delims=0, certified={})",
                     esp32_cam_wifi_mac::AMPDU_TX_HW_CERTIFIED
-                );
+                ));
             }
             Err(err) => {
-                println!(
-                    "[KLIPPER-CAM-RS] [AMPDU] WARNING: try_set_ampdu_chain failed: {err:?}; A-MPDU TX disabled"
-                );
+                print_kcam_args(format_args!(
+                    "[AMPDU] WARNING: try_set_ampdu_chain failed: {err:?}; A-MPDU TX disabled"
+                ));
             }
         }
     } else {
-        println!(
-            "[KLIPPER-CAM-RS] [AMPDU] WARNING: WIFI_AMPDU_CHAIN_POOL already taken; A-MPDU TX disabled"
-        );
+        write_kcam_line("[AMPDU] WARNING: WIFI_AMPDU_CHAIN_POOL already taken; A-MPDU TX disabled");
     }
     feed_rtc_wdt();
     // JUSTIFICATION: Wrap FlashStorage with multicore_ignore; Core1PauseGuard
@@ -8713,29 +9491,29 @@ fn main() -> ! {
             saved_camera_settings = loaded.camera_settings();
             let prov_ref: &'static ProvisionedConfig = PROV_CONFIG_CELL.init(loaded);
             if let Err(err) = prov_ref.apply_to(&mut fw_config) {
-                println!(
-                    "[KLIPPER-CAM-RS] [PROV] Stored flash config invalid ({:?}); ignoring",
+                print_kcam_args(format_args!(
+                    "[PROV] Stored flash config invalid ({:?}); ignoring",
                     err
-                );
+                ));
             } else {
-                println!(
-                    "[KLIPPER-CAM-RS] [PROV] Loaded flash config: ssid='{}' ip_mode={:?}",
+                print_kcam_args(format_args!(
+                    "[PROV] Loaded flash config: ssid='{}' ip_mode={:?}",
                     fw_config.network.wifi_ssid,
                     fw_config.ip_mode()
-                );
+                ));
             }
         }
         Ok(None) => {
-            println!("[KLIPPER-CAM-RS] [PROV] No flash provisioning record found");
+            write_kcam_line("[PROV] No flash provisioning record found");
         }
         Err(err) => {
-            println!(
+            print_kcam_args(format_args!(
                 concat!(
-                    "[KLIPPER-CAM-RS] [PROV] Flash provisioning load error ({:?}); ",
+                    "[PROV] Flash provisioning load error ({:?}); ",
                     "using build defaults"
                 ),
                 err
-            );
+            ));
         }
     }
     // Missing runtime slot is unreachable after boot init and has the same no-op continuation.
@@ -8756,9 +9534,7 @@ fn main() -> ! {
         cfg!(feature = "provisioning-ap"),
         fw_config.has_sta_credentials(),
     ) {
-        println!(
-            "[KLIPPER-CAM-RS] [SETUP] No valid Wi-Fi STA credentials; entering SoftAP Setup Mode"
-        );
+        write_kcam_line("[SETUP] No valid Wi-Fi STA credentials; entering SoftAP Setup Mode");
         run_provisioning_ap_loop(wifi_driver, sta_mac, "", false, flash_adapter);
     }
 
@@ -9172,13 +9948,21 @@ mod tests {
     }
 
     #[test]
-    fn test_psram_512k_triple_slot_budget_leaves_over_1_2_mib_free_in_4_mib() {
-        assert_eq!(PSRAM_JPEG_SLOT_BYTES, 512 * 1024);
+    fn test_psram_4x384k_pool_budget_leaves_over_1_2_mib_free_in_4_mib() {
+        assert_eq!(PSRAM_JPEG_POOL_SLOTS, 4);
+        assert_eq!(PSRAM_JPEG_SLOT_BYTES, 384 * 1024);
+        assert_eq!(PSRAM_JPEG_POOL_SLOTS * PSRAM_JPEG_SLOT_BYTES, 1_536 * 1024);
         assert_eq!(REQUIRED_PSRAM_BYTES, 2_616 * 1024);
         let total_wrover_psram = 4 * 1024 * 1024;
-        let wifi_driver_budget = 256 * 1024;
-        let remaining = total_wrover_psram - REQUIRED_PSRAM_BYTES - wifi_driver_budget;
-        assert!(remaining >= 1_200 * 1024);
+        let wifi_driver_budget = 269_112;
+        let low_used = PSRAM_CARVED_TCP_BUFFERS_BYTES + wifi_driver_budget;
+        let high_used = PSRAM_JPEG_POOL_SLOTS * PSRAM_JPEG_SLOT_BYTES;
+        assert!(low_used < PSRAM_LOW_HIGH_SPLIT_BYTES);
+        assert!(high_used < PSRAM_LOW_HIGH_SPLIT_BYTES);
+        assert_eq!(total_wrover_psram, 2 * PSRAM_LOW_HIGH_SPLIT_BYTES);
+        let free_low = PSRAM_LOW_HIGH_SPLIT_BYTES - low_used;
+        let free_high = PSRAM_LOW_HIGH_SPLIT_BYTES - high_used;
+        assert_eq!(free_low + free_high, 1_283_272);
     }
 
     #[test]

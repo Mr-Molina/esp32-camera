@@ -1309,7 +1309,8 @@ impl ApMacCore {
         }
     }
 
-    /// Processes a received 802.11 MPDU (FCS already stripped).
+    /// Processes a received 802.11 MPDU (FCS already stripped) on the SoftAP
+    /// interface.
     ///
     /// Management frames are answered via `sink`. Valid `ToDS=1` Data/QoS-Data
     /// frames from authorized stations are decapsulated (and decrypted in
@@ -1318,6 +1319,21 @@ impl ApMacCore {
     pub fn handle_rx_mpdu(
         &mut self,
         raw_mpdu: &[u8],
+        now_ms: u64,
+        sink: &mut impl ApTxSink,
+        eth_out: &mut [u8],
+    ) -> Option<usize> {
+        self.handle_rx_mpdu_ext(raw_mpdu, false, now_ms, sink, eth_out)
+    }
+
+    /// Processes an incoming 802.11 MPDU on the SoftAP interface, optionally
+    /// accepting hardware-decrypted CCMP payloads (`hw_ccmp_decrypted`) when
+    /// the LMAC verified the MIC (`ctrl.rx_state == 0`) and the transmitting
+    /// client has an installed hardware PTK slot.
+    pub fn handle_rx_mpdu_ext(
+        &mut self,
+        raw_mpdu: &[u8],
+        hw_ccmp_decrypted: bool,
         now_ms: u64,
         sink: &mut impl ApTxSink,
         eth_out: &mut [u8],
@@ -1348,7 +1364,9 @@ impl ApMacCore {
                 self.handle_mgmt_frame(raw_mpdu, &parsed, now_ms, sink);
                 None
             }
-            FrameType::Data => self.handle_data_frame(raw_mpdu, &parsed, now_ms, sink, eth_out),
+            FrameType::Data => {
+                self.handle_data_frame(raw_mpdu, &parsed, hw_ccmp_decrypted, now_ms, sink, eth_out)
+            }
             FrameType::Control if parsed.subtype == 0x08 => {
                 if parsed.addr1 == self.config.ap_mac {
                     if let Ok((tid, ssn)) = parse_bar(raw_mpdu) {
@@ -1365,17 +1383,23 @@ impl ApMacCore {
                     if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
                         if self.tx_ba_peer == Some(parsed.addr2) && tid == self.tx_ba.tid() {
                             let _ = self.tx_ba.process_block_ack(start_seq, bitmap);
-                            let mut retry_idx = 0usize;
-                            while let Some((_seq, len)) = self
-                                .tx_ba
-                                .next_retry_frame(retry_idx, &mut self.ps_mpdu_scratch)
-                            {
-                                let _ = sink.send_mpdu(
+                            for retry_idx in 0..AP_BA_WIN {
+                                let Some((_seq, len)) = self
+                                    .tx_ba
+                                    .next_retry_frame(retry_idx, &mut self.ps_mpdu_scratch)
+                                else {
+                                    break;
+                                };
+                                let retry_crypto = self.retry_tx_crypto_for_peer(
+                                    &parsed.addr2,
+                                    &self.ps_mpdu_scratch[..len],
+                                );
+                                let _ = sink.send_mpdu_with_crypto(
                                     &self.ps_mpdu_scratch[..len],
                                     WifiPhyRate::Mcs0Lgi,
                                     true,
+                                    retry_crypto,
                                 );
-                                retry_idx += 1;
                             }
                         }
                     }
@@ -1461,16 +1485,65 @@ impl ApMacCore {
         &mut self.tx_ba
     }
 
+    /// Returns `true` when `mac` is an authorized SoftAP client with an
+    /// installed hardware CCMP PTK slot (`5..=19`).
+    #[must_use]
+    pub(crate) fn client_has_hw_key_slot(&self, mac: &[u8; 6]) -> bool {
+        self.find_client_slot(mac)
+            .and_then(|idx| self.clients[idx].as_ref())
+            .is_some_and(|c| c.state.is_authorized() && c.hw_key_slot.is_some())
+    }
+
+    fn retry_tx_crypto_for_peer(&self, peer_mac: &[u8; 6], mpdu: &[u8]) -> TxCrypto {
+        if mpdu.len() < 2 || (mpdu[1] & 0x40) == 0 {
+            return TxCrypto::None;
+        }
+        if self.config.security != ApSecurity::Open && self.use_hw_ccmp_tx {
+            if let Some(key_slot) = self
+                .find_client_slot(peer_mac)
+                .and_then(|idx| self.clients[idx].as_ref())
+                .and_then(|c| c.hw_key_slot)
+            {
+                return TxCrypto::Hardware { key_slot };
+            }
+        }
+        TxCrypto::SoftwareBypass
+    }
+
+    /// Lazily installs the active SoftAP GTK into its hardware CCMP key slot
+    /// (`2` or `3`) before driver-managed group TX when hardware CCMP is active.
+    pub(crate) fn ensure_gtk_hw_key_installed(&mut self, sink: &mut dyn ApTxSink) {
+        if self.config.security != ApSecurity::Open && self.use_hw_ccmp_tx && !self.gtk_hw_installed
+        {
+            let gtk_slot = Self::ap_gtk_hw_slot(self.gtk_key_id);
+            if sink
+                .on_install_ccmp_key(
+                    gtk_slot,
+                    self.gtk_key_id,
+                    Some(self.config.ap_mac),
+                    &self.gtk,
+                )
+                .is_ok()
+            {
+                self.gtk_hw_installed = true;
+            }
+        }
+    }
+
+    /// Handles TX Packet Number exhaustion on driver-staged SoftAP frames by
+    /// rotating the GTK (for group frames) or evicting the unicast client.
+    pub(crate) fn on_tx_pn_exhausted(&mut self, da: &[u8; 6], sink: &mut impl ApTxSink) {
+        self.handle_pn_exhaustion(da, sink);
+    }
+
     /// Validates and encapsulates `eth_frame` directly into `out_mpdu`,
-    /// returning `(mpdu_len, is_group)`.
+    /// returning `(mpdu_len, is_group, tx_crypto)`.
     pub(crate) fn prepare_eth_mpdu(
         &mut self,
         eth_frame: &[u8],
         out_mpdu: &mut [u8],
-    ) -> Result<(usize, bool), ApError> {
-        let (len, is_group, _crypto) =
-            self.prepare_eth_mpdu_with_crypto(eth_frame, out_mpdu, None)?;
-        Ok((len, is_group))
+    ) -> Result<(usize, bool, TxCrypto), ApError> {
+        self.prepare_eth_mpdu_with_crypto(eth_frame, out_mpdu, None)
     }
 
     fn prepare_eth_mpdu_with_crypto(
@@ -2787,6 +2860,7 @@ impl ApMacCore {
         &mut self,
         raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
+        hw_ccmp_decrypted: bool,
         now_ms: u64,
         sink: &mut impl ApTxSink,
         eth_out: &mut [u8],
@@ -2866,18 +2940,67 @@ impl ApMacCore {
             return None;
         }
 
-        self.decrypt_wpa2_data_frame(slot_idx, raw_mpdu, parsed, now_ms, sink, eth_out)
+        self.decrypt_wpa2_data_frame(
+            (slot_idx, hw_ccmp_decrypted, now_ms),
+            raw_mpdu,
+            parsed,
+            sink,
+            eth_out,
+        )
+    }
+
+    fn parse_hw_decrypted_ccmp_payload<'a>(
+        raw_mpdu: &'a [u8],
+        parsed: &crate::frames_80211::ParsedFrame<'_>,
+    ) -> Option<(&'a [u8], u8, u64)> {
+        let is_qos = (parsed.subtype & 0x08) != 0 && parsed.subtype != 0x0C;
+        let has_htc = is_qos && (raw_mpdu[1] & 0x80) != 0;
+        let hdr_len = 24usize + if is_qos { 2 } else { 0 } + if has_htc { 4 } else { 0 };
+        let min_len = hdr_len.checked_add(16)?;
+        if raw_mpdu.len() < min_len {
+            return None;
+        }
+        let iv = &raw_mpdu[hdr_len..hdr_len + 8];
+        if iv[2] != 0 || (iv[3] & 0x20) == 0 || (iv[3] & 0x1F) != 0 {
+            return None;
+        }
+        let key_id = (iv[3] >> 6) & 0x03;
+        let pn = u64::from(iv[0])
+            | (u64::from(iv[1]) << 8)
+            | (u64::from(iv[4]) << 16)
+            | (u64::from(iv[5]) << 24)
+            | (u64::from(iv[6]) << 32)
+            | (u64::from(iv[7]) << 40);
+        if pn == 0 || pn > MAX_CCMP_PN {
+            return None;
+        }
+        Some((&raw_mpdu[hdr_len + 8..], key_id, pn))
     }
 
     fn decrypt_wpa2_data_frame(
         &mut self,
-        slot_idx: usize,
+        (slot_idx, hw_ccmp_decrypted, now_ms): (usize, bool, u64),
         raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
-        now_ms: u64,
         sink: &mut impl ApTxSink,
         eth_out: &mut [u8],
     ) -> Option<usize> {
+        let use_hw_decap = hw_ccmp_decrypted
+            && self.clients[slot_idx]
+                .as_ref()
+                .is_some_and(|c| c.hw_key_slot.is_some());
+        if use_hw_decap {
+            let (plain, key_id, pn) = Self::parse_hw_decrypted_ccmp_payload(raw_mpdu, parsed)?;
+            return self.finish_wpa2_rx_payload(
+                (slot_idx, key_id, pn, now_ms),
+                raw_mpdu,
+                parsed,
+                plain,
+                sink,
+                eth_out,
+            );
+        }
+
         let mut pt_buf = [0u8; 1600];
         let (pt_len, key_id, pn) = {
             let client = self.clients[slot_idx].as_ref()?;
@@ -2897,62 +3020,61 @@ impl ApMacCore {
                 }
             }
         };
-        if key_id != 0 {
-            zeroize_bytes(&mut pt_buf[..pt_len]);
+        let out = self.finish_wpa2_rx_payload(
+            (slot_idx, key_id, pn, now_ms),
+            raw_mpdu,
+            parsed,
+            &pt_buf[..pt_len],
+            sink,
+            eth_out,
+        );
+        zeroize_bytes(&mut pt_buf[..pt_len]);
+        out
+    }
+
+    fn finish_wpa2_rx_payload(
+        &mut self,
+        (slot_idx, key_id, pn, now_ms): (usize, u8, u64, u64),
+        raw_mpdu: &[u8],
+        parsed: &crate::frames_80211::ParsedFrame<'_>,
+        plain: &[u8],
+        sink: &mut impl ApTxSink,
+        eth_out: &mut [u8],
+    ) -> Option<usize> {
+        if key_id != 0 || self.check_and_insert_dup(raw_mpdu, parsed) {
             return None;
         }
-        if self.check_and_insert_dup(raw_mpdu, parsed) {
-            zeroize_bytes(&mut pt_buf[..pt_len]);
-            return None;
-        }
-        let qos_tid = if (parsed.subtype & 0x08) != 0 && raw_mpdu.len() >= 26 {
-            Some(raw_mpdu[24] & 0x0F)
-        } else {
-            None
-        };
+        let qos_tid =
+            ((parsed.subtype & 0x08) != 0 && raw_mpdu.len() >= 26).then(|| raw_mpdu[24] & 0x0F);
         {
             let client = self.clients[slot_idx].as_mut()?;
             match qos_tid {
-                Some(tid) => {
-                    if !client.rx_replay_qos[usize::from(tid & 0x0F)].check_and_accept(pn) {
-                        zeroize_bytes(&mut pt_buf[..pt_len]);
-                        return None;
-                    }
+                Some(tid)
+                    if !client.rx_replay_qos[usize::from(tid & 0x0F)].check_and_accept(pn) =>
+                {
+                    return None;
                 }
-                None => {
-                    if pn <= client.rx_pn {
-                        zeroize_bytes(&mut pt_buf[..pt_len]);
-                        return None;
-                    }
-                    client.rx_pn = pn;
-                }
+                None if pn <= client.rx_pn => return None,
+                None => client.rx_pn = pn,
+                Some(_) => {}
             }
         }
-
         self.update_client_pm_state(slot_idx, raw_mpdu, sink);
-
-        if pt_len < 8 || pt_buf[0..6] != LLC_SNAP_HDR {
-            zeroize_bytes(&mut pt_buf[..pt_len]);
+        if plain.len() < 8 || plain[0..6] != LLC_SNAP_HDR {
             return None;
         }
-        if pt_buf[6..8] == ETHERTYPE_EAPOL {
-            self.handle_eapol_rx(slot_idx, &pt_buf[8..pt_len], now_ms, sink);
-            zeroize_bytes(&mut pt_buf[..pt_len]);
+        if plain[6..8] == ETHERTYPE_EAPOL {
+            self.handle_eapol_rx(slot_idx, &plain[8..], now_ms, sink);
             return None;
         }
-        let body_len = pt_len - 8;
-        let eth_len = 14usize.checked_add(body_len)?;
+        let eth_len = 14usize.checked_add(plain.len() - 8)?;
         if eth_out.len() < eth_len {
-            zeroize_bytes(&mut pt_buf[..pt_len]);
             return None;
         }
-
         eth_out[0..6].copy_from_slice(&parsed.addr3);
         eth_out[6..12].copy_from_slice(&parsed.addr2);
-        eth_out[12..14].copy_from_slice(&pt_buf[6..8]);
-        eth_out[14..eth_len].copy_from_slice(&pt_buf[8..pt_len]);
-        zeroize_bytes(&mut pt_buf[..pt_len]);
-
+        eth_out[12..14].copy_from_slice(&plain[6..8]);
+        eth_out[14..eth_len].copy_from_slice(&plain[8..]);
         if let Some(entry) = &mut self.clients[slot_idx] {
             entry.last_seen_ms = now_ms;
         }

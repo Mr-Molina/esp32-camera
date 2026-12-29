@@ -3193,8 +3193,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 return Err(LmacError::TxBusy);
             }
 
-            // 1. Program EDCA MSDU lifetime: 32 TU (32.768 ms) for ACK-waiting
-            // STA frames (note: slightly below `smoltcp_phy.rs`'s 35 ms software
+            // 1. Program EDCA MSDU lifetime: 32 TU (32.768 ms) for single-MPDU
+            // STA frames (`smoltcp_phy.rs` 40 ms `ASYNC_TX_ATTEMPT_TIMEOUT_MS`)
+            // and 48 TU (49.152 ms) for STA A-MPDU bursts (below 62 ms
             // `ampdu_timeout_ms` floor), else 512 TU (`libpp.a::lmacSetTxFrame`).
             // Best Effort STA data shares hardware slot 0 with management frames, so
             // `access` carries its own AIFSN and current contention window. Hardware
@@ -3208,7 +3209,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 edca.cw_min &= rnd;
             }
             let lifetime_tu = if matches!(vif, VifId::Sta) && wait_ack {
-                32
+                if is_ampdu {
+                    48
+                } else {
+                    32
+                }
             } else {
                 512
             };
@@ -4064,7 +4069,7 @@ mod tests {
             bus.reg(regs::TX_PLCP1_REG) & regs::TX_PLCP1_BANDWIDTH_BIT,
             0
         );
-        // Upper nibble 0xA preserved | AcVo AIFSN=2, randomized backoff 0..=15, timeout=32 (0x20).
+        // Upper nibble 0xA preserved | AcVo AIFSN=2, backoff 0..=15, timeout=32 (0x20).
         let edca_reg = bus.reg(regs::TX_TIMEOUT_EDCA_REG);
         assert_eq!(edca_reg & 0xFF00_0FFF, 0xA200_0020);
         assert!(((edca_reg >> 12) & 0x03FF) <= 15);
@@ -4074,6 +4079,30 @@ mod tests {
             expected_psdu_len & 0xFFFF
         );
         assert_eq!(bus.reg(regs::TX_ERR_STATUS_REG), 0);
+    }
+
+    #[test]
+    fn test_submit_ampdu_chain_programs_48tu_lifetime() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        let mut mock = MockWifiMmioBus::new();
+        mock.set_reg(regs::TX_TIMEOUT_EDCA_REG, 0xA000_FFFF);
+        let mut hal = LmacHal::new(mock);
+
+        hal.submit_ampdu_chain_slot(
+            regs::HwTxSlot::AcVo,
+            0x3FFE_1000,
+            1400,
+            11_264,
+            WifiPhyRate::Mcs7Lgi,
+            1500,
+            TxCrypto::None,
+            VifId::Sta,
+        )
+        .expect("chained A-MPDU submit");
+
+        // Upper nibble 0xA preserved | AcVo AIFSN=2, timeout=48 TU (0x030).
+        let edca_reg = hal.bus().reg(regs::TX_TIMEOUT_EDCA_REG);
+        assert_eq!(edca_reg & 0xFF00_0FFF, 0xA200_0030);
     }
 
     #[test]

@@ -12,8 +12,10 @@
 //! - [`prov_store`]: Brownout-safe dual-sector flash provisioning store.
 //! - [`prov_uart`]: Setup-Mode-only UART0 provisioning CLI fallback.
 //! - [`runtime`]: Bare-metal multi-core execution and cooperative scheduling.
+//! - [`server`]: Modular Port 80, Port 81, Wi-Fi/ARP, net-poll, and frame seams.
 //! - [`spsc_ring`]: Lock-free SPSC ring buffer for inter-core JPEG transfer.
 //! - [`telemetry`]: Performance counters, stream diagnostics, and telemetry.
+//! - [`zero_copy_pool`]: Lock-free 4-slot atomic PSRAM zero-copy frame pool.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -36,10 +38,12 @@ pub mod prov_store;
 #[allow(unsafe_code)]
 pub mod prov_uart;
 pub mod runtime;
+pub mod server;
 pub mod spsc_drain;
 pub mod spsc_ring;
 #[allow(unsafe_code)]
 pub mod telemetry;
+pub mod zero_copy_pool;
 
 pub use addba_budget::{
     AddbaBudget, ADDBA_RETRY_MAX_MS, ADDBA_RETRY_MIN_MS, ADDBA_UNSENT_RETRY_MS,
@@ -57,8 +61,9 @@ pub use ap_select::{
 pub use camera_role::{
     validate_jpeg_quality, validate_manual_aec_value, validate_manual_agc_gain, validate_wb_mode,
     CameraRole, ControlSyncState, FreshSnapshotWait, MAX_JPEG_QUALITY, MAX_MANUAL_AEC_VALUE,
-    MAX_MANUAL_AGC_GAIN, MAX_WB_MODE, MIN_JPEG_QUALITY, PSRAM_JPEG_SLOT_BYTES,
-    PSRAM_NON_FRAME_FIXED_BYTES, REQUIRED_PSRAM_BYTES, SNAPSHOT_FRESH_WAIT_MAX_MS,
+    MAX_MANUAL_AGC_GAIN, MAX_WB_MODE, MIN_JPEG_QUALITY, PSRAM_JPEG_POOL_SLOTS,
+    PSRAM_JPEG_SLOT_BYTES, PSRAM_NON_FRAME_FIXED_BYTES, REQUIRED_PSRAM_BYTES,
+    SNAPSHOT_FRESH_WAIT_MAX_MS,
 };
 pub use captive_net::{
     handle_captive_dns_query, DhcpServer, AP_IP, AP_SUBNET_MASK, CAPTIVE_PORTAL_URI,
@@ -140,4 +145,10 @@ pub use spsc_ring::{
 pub use telemetry::{
     ccount, format_sha256_hex, measure_stack_hwm, measure_stack_hwm_volatile, paint_stack_sentinel,
     reset_reason_label, FwStats, FwStatsSnapshot, StackHwmCache, STACK_HWM_CACHE_MS,
+};
+pub use zero_copy_pool::{
+    align_cache_span, AcquirePolicy, CoherentFenceCacheSync, FrameCacheSync, FramePoolError,
+    FrameSlotPin, NoopFrameCacheSync, ParkMode, PoolParkGuard, PoolStats, SlotPhase,
+    WriteSlotLease, ZeroCopyFramePool, DEFAULT_CACHE_LINE_BYTES, MAX_SLOT_PINS, POOL_SLOTS,
+    SLOT_ALIGNMENT,
 };

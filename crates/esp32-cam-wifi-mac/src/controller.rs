@@ -1294,13 +1294,16 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             };
 
             if ap_should_handle {
+                let ap_hw_ccmp_decrypted =
+                    ctrl.rx_state == 0 && tx.lmac.is_vif_hw_crypto_enabled(VifId::Ap);
                 if !ap_rx_queue.is_full() {
                     let eth_len = {
                         let (lmac, tx_slot, ap_opt) = tx.ap_sink_and_core();
                         if let Some(ap) = ap_opt {
                             let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
-                            ap.handle_rx_mpdu(
+                            ap.handle_rx_mpdu_ext(
                                 mpdu_no_fcs,
+                                ap_hw_ccmp_decrypted,
                                 now_ms,
                                 &mut ap_sink,
                                 ap_rx_queue.tail_buf_mut(),
@@ -1337,7 +1340,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                         let (lmac, tx_slot, ap_opt) = tx.ap_sink_and_core();
                         if let Some(ap) = ap_opt {
                             let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
-                            ap.handle_rx_mpdu(mpdu_no_fcs, now_ms, &mut ap_sink, spill_buf)
+                            ap.handle_rx_mpdu_ext(
+                                mpdu_no_fcs,
+                                ap_hw_ccmp_decrypted,
+                                now_ms,
+                                &mut ap_sink,
+                                spill_buf,
+                            )
                         } else {
                             None
                         }
@@ -1370,7 +1379,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                     if let Some(ap) = ap_opt {
                         let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
                         // Management/control frames still update AP state even when full queues drop data output.
-                        let _ = ap.handle_rx_mpdu(mpdu_no_fcs, now_ms, &mut ap_sink, &mut discard);
+                        let _ = ap.handle_rx_mpdu_ext(
+                            mpdu_no_fcs,
+                            ap_hw_ccmp_decrypted,
+                            now_ms,
+                            &mut ap_sink,
+                            &mut discard,
+                        );
                     }
                     if mpdu_no_fcs.len() >= 24 && ((mpdu_no_fcs[0] >> 2) & 0x03) == 2 {
                         diag.rx_dropped_overflow = diag.rx_dropped_overflow.saturating_add(1);
@@ -1536,26 +1551,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 self.diag.last_bssid_data_rx = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
             }
         }
-        let sta_addr_match = if tx.sta_active && mpdu_len >= 10 {
-            let addr1 = &mpdu[4..10];
-            let is_bcast_mcast = (addr1[0] & 1) != 0;
-            addr1 == tx.sta.sta_mac()
-                || (is_bcast_mcast
-                    && mpdu_len >= 16
-                    && tx.sta.bssid().is_some_and(|b| mpdu[10..16] == b))
-        } else {
-            false
-        };
-        let is_sta_hw_decap = sta_addr_match
-            && ctrl.rx_state == 0
-            && tx.lmac.is_sta_hw_crypto_enabled()
-            && mpdu_len >= 2
-            && (mpdu[1] & 0x40) != 0;
-        let payload_no_fcs_len = if is_sta_hw_decap {
-            sig_len.saturating_sub(12)
-        } else {
-            sig_len.saturating_sub(4)
-        };
+        let payload_no_fcs_len = Self::rx_payload_no_fcs_len(tx, ctrl, mpdu, sig_len);
         let mut rx_accepted = false;
         if self.promiscuous_enabled || self.vendor_ie_cb.is_some() {
             Self::notify_sniffer_and_vendor_ie(
@@ -1613,6 +1609,51 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             self.diag.last_invalid_lens = Some((ctrl.sig_len, mpdu_len as u16));
         }
         rx_accepted
+    }
+
+    /// Computes the trailing-stripped RX MPDU payload length.
+    ///
+    /// On ESP32 silicon (`rx_state == 0`), the LMAC hardware CCMP engine
+    /// verifies and strips both the 8-byte MIC and 4-byte FCS (`sig_len - 12`)
+    /// on protected frames matching an active STA VIF 0 key or an authorized
+    /// SoftAP VIF 1 client with an installed hardware PTK slot. All other
+    /// frames strip only the 4-byte FCS (`sig_len - 4`).
+    fn rx_payload_no_fcs_len(
+        tx: &DriverTxState<C, B, D>,
+        ctrl: &WifiRxCtrl,
+        mpdu: &[u8],
+        sig_len: usize,
+    ) -> usize {
+        let mpdu_len = mpdu.len();
+        if ctrl.rx_state != 0 || mpdu_len < 10 || (mpdu[1] & 0x40) == 0 {
+            return sig_len.saturating_sub(4);
+        }
+        let addr1 = &mpdu[4..10];
+        let is_bcast_mcast = (addr1[0] & 1) != 0;
+        let is_sta_hw_decap = tx.sta_active
+            && tx.lmac.is_sta_hw_crypto_enabled()
+            && (addr1 == tx.sta.sta_mac()
+                || (is_bcast_mcast
+                    && mpdu_len >= 16
+                    && tx.sta.bssid().is_some_and(|b| mpdu[10..16] == b)));
+        let is_ap_hw_decap = tx.ap_active
+            && tx.lmac.is_vif_hw_crypto_enabled(VifId::Ap)
+            && mpdu_len >= 16
+            && ((mpdu[0] >> 2) & 0x03) == 2
+            && (mpdu[1] & 0x03) == 0x01
+            && tx.ap_ref().is_some_and(|ap| {
+                if addr1 != ap.config().ap_mac {
+                    return false;
+                }
+                let mut ta = [0u8; 6];
+                ta.copy_from_slice(&mpdu[10..16]);
+                ap.client_has_hw_key_slot(&ta)
+            });
+        if is_sta_hw_decap || is_ap_hw_decap {
+            sig_len.saturating_sub(12)
+        } else {
+            sig_len.saturating_sub(4)
+        }
     }
 
     /// Marks whether [`crate::irq::wifi_mac_hard_isr`] exclusively owns `rx_ring`.
@@ -1960,26 +2001,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                         self.diag.last_bssid_data_rx = Some((ctrl.rx_state, mpdu[0], ctrl.sig_len));
                     }
                 }
-                let sta_addr_match = if tx.sta_active && mpdu_len >= 10 {
-                    let addr1 = &mpdu[4..10];
-                    let is_bcast_mcast = (addr1[0] & 1) != 0;
-                    addr1 == tx.sta.sta_mac()
-                        || (is_bcast_mcast
-                            && mpdu_len >= 16
-                            && tx.sta.bssid().is_some_and(|b| mpdu[10..16] == b))
-                } else {
-                    false
-                };
-                let is_sta_hw_decap = sta_addr_match
-                    && ctrl.rx_state == 0
-                    && tx.lmac.is_sta_hw_crypto_enabled()
-                    && mpdu_len >= 2
-                    && (mpdu[1] & 0x40) != 0;
-                let payload_no_fcs_len = if is_sta_hw_decap {
-                    sig_len.saturating_sub(12)
-                } else {
-                    sig_len.saturating_sub(4)
-                };
+                let payload_no_fcs_len = Self::rx_payload_no_fcs_len(tx, &ctrl, mpdu, sig_len);
                 let mut rx_accepted = false;
                 if self.promiscuous_enabled || self.vendor_ie_cb.is_some() {
                     Self::notify_sniffer_and_vendor_ie(

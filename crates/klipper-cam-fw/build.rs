@@ -15,7 +15,7 @@ use std::path::PathBuf;
 /// Pure-Rust ESP32 application linker script for `esp-hal 1.3.x`, which moved
 /// `linkall.x` out of `esp-hal` while still emitting `hal-defaults.x` and
 /// `esp_hal_*.x` fragments into its build `OUT_DIR`.
-const ESP32_LINKALL_X: &str = r#"/* Pure-Rust ESP32 linker script for klipper-cam-fw (esp-hal 1.3.x). */
+const ESP32_LINKALL_X: &str = r#"/* Pure-Rust ESP32 linker script for klipper-cam-fw. */
 
 ENTRY(Reset)
 
@@ -75,7 +75,7 @@ SECTIONS
     _data_start = ABSOLUTE(.);
     . = ALIGN(4);
     INCLUDE "esp_hal_rwdata.x"
-    . = 0x0ff8;
+    . = ALIGN(8);
     *(.sdata .sdata.* .sdata2 .sdata2.*);
     *(.data .data.*);
     *(.data1)
@@ -154,13 +154,107 @@ SECTIONS
 
   .text : ALIGN(4)
   {
-    INCLUDE "esp_hal_text_radio.x"
-    . = . + 52;
+    /* Zone 1: Unified hot Core 0 fast-path server and net-poll routines. */
+    . = ALIGN(32);
+    _hot_text_start = ABSOLUTE(.);
+    *(.hot.text.literal .hot.text .hot.text.literal.* .hot.text.*)
+    _hot_text_end = ABSOLUTE(.);
+
+    /* Zone 2: Cold error, OTA, roam, boot-breadcrumb, and fallback paths.
+     * Unreferenced during steady-state streaming (never fetched into SPI0 cache),
+     * while keeping Zone 4 (`StaMacCore`), Zone 5 (`esp_hal_start_app_core`),
+     * and Zone 6 (`libphy`) in their Wave 11 address bands.
+     */
+    . = ALIGN(32);
+    _cold_text_start = ABSOLUTE(.);
+    *(.cold.text.literal .cold.text .cold.text.literal.* .cold.text.*)
+    _cold_text_end = ABSOLUTE(.);
+
+    /* Zone 3: General application prefix (`klipper-cam-fw`, `smoltcp`, camera
+     * crates, `hmac_sha256_vector`, `rust_vsnprintf_abi`, `rf_clock`) ahead of
+     * `StaMacCore` so `handle_tx_done_action` reaches its exact Wave 11 floor
+     * address (`0x40155930`) with natural 32-byte alignment (`0x400ead40`).
+     */
+    . = ALIGN(32);
+    . = MAX(., 0x400ead40 - 0x400D0020);
+    _app_pre_start = ABSOLUTE(.);
+    *(.literal.*14klipper_cam_fw* .text.*14klipper_cam_fw*)
+    . = ALIGN(32) + 172;
+    *(.literal.*7smoltcp* .text.*7smoltcp*)
+    *(.literal.*21esp32_cam_conversions* .text.*21esp32_cam_conversions*)
+    *(.literal.*12esp32_cam_ll* .text.*12esp32_cam_ll*)
+    *(.literal.*17esp32_cam_sensors* .text.*17esp32_cam_sensors*)
+    *(.literal.*14esp32_cam_sccb* .text.*14esp32_cam_sccb*)
+    *(.literal.*13esp32_cam_hal* .text.*13esp32_cam_hal*)
+    *(.literal.*18hmac_sha256_vector* .text.*18hmac_sha256_vector*)
+    *(.literal.rust_vsnprintf_abi .text.rust_vsnprintf_abi)
+    *(.literal.*18esp32_cam_rf_clock* .text.*18esp32_cam_rf_clock*)
+    _app_pre_end = ABSOLUTE(.);
+
+    /* Zone 4: Deterministic `StaMacCore` hot TX/RX handlers anchored onto
+     * exact Wave 11 floor addresses (`handle_tx_done_action == 0x40155930`
+     * mod 32 == 16; `poll_tick == 0x4015da28` mod 32 == 8) with exact cold
+     * functions (`main`, `phy_bridge`) in the 19 KB interval between them
+     * (`hot_symbol_shift == 0`).
+     */
+    . = ALIGN(32);
+    _wifi_mac_hot_start = ABSOLUTE(.);
+    *(.literal.*StaMacCore21handle_tx_done_action*)
+    . = MAX(., 0x40155930 - 0x400D0020);
+    _sta_tx_done_start = ABSOLUTE(.);
+    *(.text.*StaMacCore21handle_tx_done_action*)
+    _sta_tx_done_end = ABSOLUTE(.);
+    . = ALIGN(32);
+    *(.literal.main .text.main)
+    *(.literal.*10phy_bridge* .text.*10phy_bridge*)
+    *(.literal.*StaMacCore9poll_tick*)
+    . = MAX(., 0x4015da28 - 0x400D0020);
+    _sta_poll_tick_start = ABSOLUTE(.);
+    *(.text.*StaMacCore9poll_tick*)
+    _sta_poll_tick_end = ABSOLUTE(.);
+    _wifi_mac_hot_end = ABSOLUTE(.);
+
+    /* Zone 5: Remaining application, Wi-Fi MAC, WPA2, `esp-hal`, and `esp-phy`
+     * Flash text (excluding precompiled `libphy` objects).
+     */
+    . = ALIGN(32) + 32;
+    _app_text_start = ABSOLUTE(.);
     *(.literal)
     *(.text.__post_init)
     *(.text.__pre_init)
-    *(.literal.* .text .text.*)
-    *(.cold.text.literal .cold.text .cold.text.literal.* .cold.text.*)
+    *(
+      EXCLUDE_FILE(
+        *libphy.a *libesp_wifi_sys_esp32*.rlib *phy.o *phy_chip_v7*.o *phy_fpga_v7*.o
+      ) .literal.*
+      EXCLUDE_FILE(
+        *libphy.a *libesp_wifi_sys_esp32*.rlib *phy.o *phy_chip_v7*.o *phy_fpga_v7*.o
+      ) .text
+      EXCLUDE_FILE(
+        *libphy.a *libesp_wifi_sys_esp32*.rlib *phy.o *phy_chip_v7*.o *phy_fpga_v7*.o
+      ) .text.*
+    )
+    _app_text_end = ABSOLUTE(.);
+
+    /* Zone 6: Contiguous precompiled `libphy.a` / `esp-wifi-sys-esp32` tail zone
+     * in Wave 11's `0x401c` address band (within Xtensa +/-512 KB CALL reach of
+     * `esp_phy::enable_phy`). Locks Wave 11's exact calibration phases and sizes
+     * (`bb_init` 0x0b8 @ mod 32 == 4, `register_chipv7_phy` 0x28f @ mod 32 == 12,
+     * `ram_rfcal_pwrctrl` 0x21e @ mod 32 == 0).
+     */
+    . = ALIGN(32) + 16;
+    _phy_text_start = ABSOLUTE(.);
+    INCLUDE "esp_hal_text_radio.x"
+    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(
+      .literal.register_chipv7_phy .text.register_chipv7_phy
+    )
+    . = ALIGN(32) + 4;
+    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(.literal.* .text .text.*)
+    *libesp_wifi_sys_esp32*.rlib:phy.o(.literal.* .text .text.*)
+    *libesp_wifi_sys_esp32*.rlib:phy_fpga_v7_cal.o(.literal.* .text .text.*)
+    . = ALIGN(32) + 8;
+    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7_cal.o(.literal.* .text .text.*)
+    *libesp_wifi_sys_esp32*.rlib:(.literal.* .text .text.*)
+    _phy_text_end = ABSOLUTE(.);
   } > ROTEXT
 
   .rtc_fast.text :
@@ -242,7 +336,7 @@ SECTIONS
     . = ALIGN(4);
   } > rtc_slow_seg
 
-  .stack (NOLOAD) : ALIGN(4)
+  .stack (NOLOAD) : ALIGN(32)
   {
     _stack_end = ABSOLUTE(.);
     _stack_end_cpu0 = ABSOLUTE(.);
@@ -398,43 +492,74 @@ pub fn check_release_secrets_with_mode(
     Ok(())
 }
 
-/// Renders the Xtensa ESP32 linker script with SPI0 cache-line `ASSERT` guards
-/// on `libphy.a` calibration routines (`bb_init`, `register_chipv7_phy`,
-/// `ram_rfcal_pwrctrl`) and the WPA2-CCMP AES / `esp_hal_start_app_core` block.
+/// Renders the Xtensa ESP32 linker script with deterministic Flash cache-line
+/// zones and unconditional SPI0 cache-line `ASSERT` guards on `libphy.a`
+/// calibration routines (`bb_init`, `register_chipv7_phy`,
+/// `ram_rfcal_pwrctrl`) and `esp_hal_start_app_core`.
 pub fn render_esp32_linkall_x(allow_provisioning_ap: bool) -> String {
     let mut script = String::from(ESP32_LINKALL_X);
+    script.push_str(concat!(
+        "\nASSERT(\n",
+        "  !DEFINED(bb_init)\n",
+        "    || ((ABSOLUTE(bb_init) & 31) == 4)\n",
+        "    || ((ABSOLUTE(bb_init) & 31) == 12),\n",
+        "  \"ESP32 SPI0 cache-line guard: bb_init mod 32 must be 4 or 12\"\n",
+        ")\n",
+    ));
+    script.push_str(concat!(
+        "ASSERT(\n",
+        "  !DEFINED(register_chipv7_phy)\n",
+        "    || ((ABSOLUTE(register_chipv7_phy) & 31) == 12)\n",
+        "    || ((ABSOLUTE(register_chipv7_phy) & 31) == 20),\n",
+        "  \"ESP32 SPI0 cache-line guard: register_chipv7_phy mod 32 must be 12 or 20\"\n",
+        ")\n",
+    ));
+    script.push_str(concat!(
+        "ASSERT(\n",
+        "  !DEFINED(ram_rfcal_pwrctrl)\n",
+        "    || ((ABSOLUTE(ram_rfcal_pwrctrl) & 31) == 0)\n",
+        "    || ((ABSOLUTE(ram_rfcal_pwrctrl) & 31) == 12),\n",
+        "  \"ESP32 SPI0 cache-line guard: ram_rfcal_pwrctrl mod 32 must be 0 or 12\"\n",
+        ")\n",
+    ));
+    script.push_str(concat!(
+        "ASSERT(\n",
+        "  !DEFINED(esp_hal_start_app_core)\n",
+        "    || ((ABSOLUTE(esp_hal_start_app_core) & 31) == 20)\n",
+        "    || ((ABSOLUTE(esp_hal_start_app_core) & 31) == 24),\n",
+        "  \"ESP32 SPI0 cache-line guard: esp_hal_start_app_core mod 32 ",
+        "must be 20 or 24 (CCMP AES + esp_phy::enable_phy mod 32 in {24, 28})\"\n",
+        ")\n",
+    ));
+    script.push_str(concat!(
+        "ASSERT(\n",
+        "  (_sta_tx_done_end == _sta_tx_done_start)\n",
+        "    || (_sta_tx_done_start == 0x40155930),\n",
+        "  \"Wave 11 floor guard: StaMacCore::handle_tx_done_action must anchor at 0x40155930\"\n",
+        ")\n",
+    ));
+    script.push_str(concat!(
+        "ASSERT(\n",
+        "  (_sta_poll_tick_end == _sta_poll_tick_start)\n",
+        "    || (_sta_poll_tick_start == 0x4015da28),\n",
+        "  \"Wave 11 floor guard: StaMacCore::poll_tick must anchor at 0x4015da28\"\n",
+        ")\n",
+    ));
     if allow_provisioning_ap {
         script.push_str(concat!(
-            "\nASSERT(\n",
-            "  !DEFINED(bb_init)\n",
-            "    || ((ABSOLUTE(bb_init) & 31) == 4)\n",
-            "    || ((ABSOLUTE(bb_init) & 31) == 12),\n",
-            "  \"ESP32 SPI0 cache-line guard: bb_init mod 32 must be 4 or 12\"\n",
+            "ASSERT(\n",
+            "  (_hot_text_end == _hot_text_start)\n",
+            "    || ((_hot_text_start == 0x400d0020) && (_hot_text_end == 0x400dc259)),\n",
+            "  \"Wave 12U guard: hot text must span 0x400d0020..0x400dc259 ",
+            "(poll_net_burst 0x400d8104, poll_net_device 0x400d8974)\"\n",
             ")\n",
         ));
         script.push_str(concat!(
             "ASSERT(\n",
-            "  !DEFINED(register_chipv7_phy)\n",
-            "    || ((ABSOLUTE(register_chipv7_phy) & 31) == 12)\n",
-            "    || ((ABSOLUTE(register_chipv7_phy) & 31) == 20),\n",
-            "  \"ESP32 SPI0 cache-line guard: register_chipv7_phy mod 32 must be 12 or 20\"\n",
-            ")\n",
-        ));
-        script.push_str(concat!(
-            "ASSERT(\n",
-            "  !DEFINED(ram_rfcal_pwrctrl)\n",
-            "    || ((ABSOLUTE(ram_rfcal_pwrctrl) & 31) == 0)\n",
-            "    || ((ABSOLUTE(ram_rfcal_pwrctrl) & 31) == 12),\n",
-            "  \"ESP32 SPI0 cache-line guard: ram_rfcal_pwrctrl mod 32 must be 0 or 12\"\n",
-            ")\n",
-        ));
-        script.push_str(concat!(
-            "ASSERT(\n",
-            "  !DEFINED(esp_hal_start_app_core)\n",
-            "    || ((ABSOLUTE(esp_hal_start_app_core) & 31) == 20)\n",
-            "    || ((ABSOLUTE(esp_hal_start_app_core) & 31) == 24),\n",
-            "  \"ESP32 SPI0 cache-line guard: esp_hal_start_app_core mod 32 ",
-            "must be 20 or 24 (CCMP AES + esp_phy::enable_phy mod 32 in {24, 28})\"\n",
+            "  (_app_pre_end == _app_pre_start)\n",
+            "    || (_app_pre_start == 0x400ead40),\n",
+            "  \"Wave 12U guard: Zone 3 must anchor at 0x400ead40 ",
+            "(LmacHal::reload_rx_dma_ring 0x400ef3f4)\"\n",
             ")\n",
         ));
     }

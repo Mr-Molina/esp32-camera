@@ -24,18 +24,25 @@ pub const MAX_WB_MODE: i32 = 4;
 /// in [`CameraRole::TimelapseStill`] (`400 ms`, ~5 `UXGA` frame periods).
 pub const SNAPSHOT_FRESH_WAIT_MAX_MS: u64 = 400;
 
-/// Byte capacity of each PSRAM JPEG frame slot in `TripleFrameBuffer` and
-/// Core 1 `I2S0` DMA (`512 KiB`, sized for `1600x1200` `QS = 2..3` stills).
-pub const PSRAM_JPEG_SLOT_BYTES: usize = 512 * 1024;
+/// Number of zero-copy PSRAM JPEG frame slots in `ZeroCopyFramePool`
+/// (`1` Core 1 write + `1` Port 81 pin + `1` Port 80 pin + `1` latest ready).
+pub const PSRAM_JPEG_POOL_SLOTS: usize = 4;
+
+/// Byte capacity of each PSRAM JPEG frame slot in `ZeroCopyFramePool` and
+/// Core 1 `I2S0` DMA (`384 KiB`, keeping `4 x 384 KiB = 1,536 KiB` identical
+/// to Wave 11's `3 x 512 KiB` while cleanly fitting `1280x720` and `1600x1200`
+/// hardware JPEGs).
+pub const PSRAM_JPEG_SLOT_BYTES: usize = 384 * 1024;
 
 /// Fixed non-frame PSRAM allocation budget for Port 80 and Port 81 TCP buffers
 /// (`1,080 KiB`).
 pub const PSRAM_NON_FRAME_FIXED_BYTES: usize = 1_080 * 1024;
 
 /// Minimum mapped external PSRAM bytes required at boot (`2,616 KiB` across
-/// `3 x 512 KiB` frame slots plus TCP buffers, leaving `> 1.2 MiB` free on
-/// `4 MiB` `ESP32-WROVER`).
-pub const REQUIRED_PSRAM_BYTES: usize = 3 * PSRAM_JPEG_SLOT_BYTES + PSRAM_NON_FRAME_FIXED_BYTES;
+/// `4 x 384 KiB` frame slots plus TCP buffers, leaving `>= 1,283,272 B` free
+/// on `4 MiB` `ESP32-WROVER`).
+pub const REQUIRED_PSRAM_BYTES: usize =
+    PSRAM_JPEG_POOL_SLOTS * PSRAM_JPEG_SLOT_BYTES + PSRAM_NON_FRAME_FIXED_BYTES;
 
 const MAX_ROLE_FORM_BYTES: usize = 32;
 

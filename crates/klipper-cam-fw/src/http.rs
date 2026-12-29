@@ -28,6 +28,18 @@ use crate::prov_store::{
 };
 use crate::telemetry::FwStatsSnapshot;
 
+mod keep_alive;
+
+pub use keep_alive::{
+    compact_request_buffer, is_keep_alive_eligible_request, parse_framed_http_request,
+    select_preemption_victim, write_connection_header, ConnectionHeader, FramedRequestState,
+    KeepAliveConnState, KeepAliveContext, KeepAliveIdleAction, KeepAlivePhase, KeepAliveResponse,
+    Port80KeepAlivePolicy, PostTxAction, ResponseConnection,
+    PORT80_KEEP_ALIVE_DEFAULT_IDLE_TIMEOUT_MS, PORT80_KEEP_ALIVE_DEFAULT_MAX_REQUESTS,
+    PORT80_KEEP_ALIVE_DEFAULT_SATURATION_SOCKETS, PORT80_KEEP_ALIVE_IDLE_TIMEOUT_MS_LIMIT,
+    PORT80_KEEP_ALIVE_MAX_REQUESTS_LIMIT, PORT80_KEEP_ALIVE_MIN_SATURATION_SOCKETS,
+};
+
 // DEVIATION R8-8: Minimal camera-off OTA recovery build mode (`ota-only`)
 // disables camera enablement telemetry. Approved by user on 2026-12-13.
 #[cfg(feature = "ota-only")]
@@ -186,8 +198,57 @@ pub struct HttpRequest<'a> {
     /// it cross-origin without a CORS preflight, which this server never
     /// grants (`FW-NET-27`).
     pub x_requested_with: bool,
+    /// Parsed `Connection` header token directive (`close`, `keep-alive`, or
+    /// unspecified).
+    pub connection: ConnectionHeader,
+    /// Exact byte length of the HTTP header block including `\r\n\r\n`.
+    pub header_len: usize,
     /// Request body slice following `\r\n\r\n`.
     pub body: &'a [u8],
+}
+
+impl HttpRequest<'_> {
+    /// Returns `true` when the request line specified `HTTP/1.1`.
+    #[must_use]
+    #[inline]
+    pub const fn is_http_1_1(&self) -> bool {
+        let bytes = self.version.as_bytes();
+        bytes.len() == 8 && bytes[7] == b'1'
+    }
+
+    /// Returns `true` when the client requests or defaults to a persistent
+    /// connection under RFC 9112 §9.3 (`HTTP/1.1` defaults to keep-alive
+    /// unless `Connection: close` is present; `HTTP/1.0` defaults to close
+    /// unless `Connection: keep-alive` is explicitly present).
+    #[must_use]
+    #[inline]
+    pub const fn client_wants_keep_alive(&self) -> bool {
+        match self.connection {
+            ConnectionHeader::Close => false,
+            ConnectionHeader::KeepAlive => true,
+            ConnectionHeader::Unspecified => self.is_http_1_1(),
+        }
+    }
+
+    /// Returns the total bytes consumed by this request (`header_len +
+    /// content_length.unwrap_or(0)`) if all bytes are present in a receive
+    /// buffer of `buffered_len` bytes, or `None` if incomplete or overflowing.
+    #[must_use]
+    #[inline]
+    pub const fn frame_consumed_len(&self, buffered_len: usize) -> Option<usize> {
+        let body_len = match self.content_length {
+            Some(cl) => cl,
+            None => 0,
+        };
+        let Some(total) = self.header_len.checked_add(body_len) else {
+            return None;
+        };
+        if total <= buffered_len {
+            Some(total)
+        } else {
+            None
+        }
+    }
 }
 
 /// Errors that can occur during HTTP parsing or response formatting.
@@ -752,32 +813,100 @@ fn write_stream_redirect_307<'b>(host: &str, out_buf: &'b mut [u8]) -> Result<&'
     Ok(writer.into_bytes())
 }
 
-/// Zero-allocation HTTP/1.1 request parser (`#![no_std]`).
-/// Enforces RFC 9110/9112 request-line and header syntax invariants
-/// (`SEC-201`).
-pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest<'_>, HttpError> {
-    let hdr_end = find_header_end(raw).ok_or(HttpError::MalformedRequest)?;
-    let header_block = core::str::from_utf8(&raw[..hdr_end]).map_err(|_| HttpError::InvalidUtf8)?;
+struct ParsedRequestHeaders<'a> {
+    ota_token: Option<&'a [u8]>,
+    content_length: Option<usize>,
+    content_type: Option<&'a str>,
+    host: Option<&'a str>,
+    origin: Option<&'a str>,
+    x_requested_with: bool,
+    connection: ConnectionHeader,
+}
+
+#[inline]
+fn parse_request_target(
+    header_block: &str,
+    start_pos: usize,
+) -> Result<(&str, Option<&str>, usize), HttpError> {
+    const MAX_TARGET_LEN: usize = 2048;
     let bytes = header_block.as_bytes();
     let len = bytes.len();
+    ensure_http(
+        start_pos < len && bytes[start_pos] == b'/',
+        HttpError::MalformedRequest,
+    )?;
+
+    let limit = len.min(start_pos.saturating_add(MAX_TARGET_LEN));
+    let mut pos = start_pos;
+    let mut query_start: Option<usize> = None;
+    let mut found_sp = false;
+    for &b in &bytes[start_pos..limit] {
+        if b == b' ' {
+            found_sp = true;
+            break;
+        }
+        ensure_http((0x21..=0x7E).contains(&b), HttpError::MalformedRequest)?;
+        if b == b'?' && query_start.is_none() {
+            query_start = Some(pos + 1);
+        }
+        pos += 1;
+    }
+    ensure_http(found_sp, HttpError::MalformedRequest)?;
+
+    let target_end = pos;
+    let (path, query) = match query_start {
+        Some(qs) => {
+            ensure_http(
+                target_end - qs <= MAX_URL_QUERY_LEN,
+                HttpError::MalformedRequest,
+            )?;
+            (
+                &header_block[start_pos..qs - 1],
+                Some(&header_block[qs..target_end]),
+            )
+        }
+        None => (&header_block[start_pos..target_end], None),
+    };
+    Ok((path, query, pos + 1))
+}
+
+#[inline]
+fn parse_request_line<'a>(
+    header_block: &'a str,
+) -> Result<(HttpMethod<'a>, &'a str, Option<&'a str>, &'a str, usize), HttpError> {
+    const MAX_LEADING_CRLF: usize = 8;
+    const MAX_METHOD_LEN: usize = 32;
+    let bytes = header_block.as_bytes();
+    let len = bytes.len();
+    ensure_http(len >= 12, HttpError::MalformedRequest)?;
 
     // RFC 9112 §2.2: skip leading empty CRLF lines before request-line (CONC-005).
-    let mut pos = 0;
-    while pos + 1 < len && bytes[pos] == b'\r' && bytes[pos + 1] == b'\n' {
-        pos += 2;
+    let mut pos = 0usize;
+    if bytes[0] == b'\r' {
+        for _ in 0..MAX_LEADING_CRLF {
+            if pos + 1 < len && bytes[pos] == b'\r' && bytes[pos + 1] == b'\n' {
+                pos += 2;
+            } else {
+                break;
+            }
+        }
     }
-    if pos >= len {
-        return Err(HttpError::MalformedRequest);
-    }
+    ensure_http(pos < len, HttpError::MalformedRequest)?;
 
     // Fused single-pass request-line validation and tokenization (M-044, M-141).
     let method_start = pos;
-    while pos < len && is_http_tchar(bytes[pos]) {
-        pos += 1;
+    let method_limit = len.min(method_start.saturating_add(MAX_METHOD_LEN));
+    for &b in &bytes[method_start..method_limit] {
+        if is_http_tchar(b) {
+            pos += 1;
+        } else {
+            break;
+        }
     }
-    if pos == method_start || pos >= len || bytes[pos] != b' ' {
-        return Err(HttpError::MalformedRequest);
-    }
+    ensure_http(
+        pos > method_start && pos < len && bytes[pos] == b' ',
+        HttpError::MalformedRequest,
+    )?;
     let method = match &bytes[method_start..pos] {
         b"GET" => HttpMethod::Get,
         b"POST" => HttpMethod::Post,
@@ -785,103 +914,116 @@ pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest<'_>, HttpError> {
         b"OPTIONS" => HttpMethod::Options,
         _ => HttpMethod::Other(&header_block[method_start..pos]),
     };
-    pos += 1; // consume single SP
 
-    if pos >= len || bytes[pos] != b'/' {
-        return Err(HttpError::MalformedRequest);
+    let (path, query, ver_start) = parse_request_target(header_block, pos + 1)?;
+    let ver_end = ver_start
+        .checked_add(8)
+        .ok_or(HttpError::MalformedRequest)?;
+    let ver_bytes = bytes
+        .get(ver_start..ver_end)
+        .ok_or(HttpError::MalformedRequest)?;
+    ensure_http(
+        ver_bytes == b"HTTP/1.1" || ver_bytes == b"HTTP/1.0",
+        HttpError::MalformedRequest,
+    )?;
+    let version = &header_block[ver_start..ver_end];
+    let mut next_pos = ver_end;
+    if next_pos < len {
+        ensure_http(
+            next_pos + 1 < len && bytes[next_pos] == b'\r' && bytes[next_pos + 1] == b'\n',
+            HttpError::MalformedRequest,
+        )?;
+        next_pos += 2;
     }
-    let target_start = pos;
-    let mut query_start: Option<usize> = None;
-    while pos < len {
-        let b = bytes[pos];
-        if b == b' ' {
+    Ok((method, path, query, version, next_pos))
+}
+
+#[inline]
+fn apply_request_header<'a>(
+    name: &[u8],
+    val: &'a str,
+    out: &mut ParsedRequestHeaders<'a>,
+) -> Result<(), HttpError> {
+    ensure_http(!name.is_empty(), HttpError::MalformedRequest)?;
+    // Length pre-filtering eliminates redundant eq_ignore_ascii_case scans (PERF-054).
+    match name.len() {
+        4 if name.eq_ignore_ascii_case(b"Host") => {
+            ensure_http(is_valid_http_host(val), HttpError::MalformedRequest)?;
+            set_header_once(&mut out.host, val)?;
+        }
+        6 if name.eq_ignore_ascii_case(b"Origin") => {
+            set_header_once(&mut out.origin, val)?;
+        }
+        10 if name.eq_ignore_ascii_case(b"Connection") => {
+            out.connection = keep_alive::merge_connection_header(val, out.connection)?;
+        }
+        11 if name.eq_ignore_ascii_case(b"X-OTA-Token") => {
+            set_header_once(&mut out.ota_token, val.as_bytes())?;
+        }
+        12 if name.eq_ignore_ascii_case(b"Content-Type") => {
+            set_header_once(&mut out.content_type, val)?;
+        }
+        14 if name.eq_ignore_ascii_case(b"Content-Length") => {
+            let cl = parse_strict_content_length(val.as_bytes())?;
+            set_header_once(&mut out.content_length, cl)?;
+        }
+        16 if name.eq_ignore_ascii_case(b"X-Requested-With") => {
+            out.x_requested_with = true;
+        }
+        17 if name.eq_ignore_ascii_case(b"Transfer-Encoding") => {
+            return Err(HttpError::MalformedRequest);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[inline]
+fn parse_request_headers<'a>(
+    header_block: &'a str,
+    start_pos: usize,
+) -> Result<ParsedRequestHeaders<'a>, HttpError> {
+    const MAX_REQUEST_HEADERS: usize = 128;
+    let len = header_block.len();
+    ensure_http(start_pos <= len, HttpError::MalformedRequest)?;
+
+    let mut pos = start_pos;
+    let mut parsed = ParsedRequestHeaders {
+        ota_token: None,
+        content_length: None,
+        content_type: None,
+        host: None,
+        origin: None,
+        x_requested_with: false,
+        connection: ConnectionHeader::Unspecified,
+    };
+
+    for _ in 0..MAX_REQUEST_HEADERS {
+        if pos >= len {
             break;
         }
-        if !(0x21..=0x7E).contains(&b) {
-            return Err(HttpError::MalformedRequest);
-        }
-        if b == b'?' && query_start.is_none() {
-            query_start = Some(pos + 1);
-        }
-        pos += 1;
-    }
-    if pos >= len || bytes[pos] != b' ' {
-        return Err(HttpError::MalformedRequest);
-    }
-    let target_end = pos;
-    let (path, query) = match query_start {
-        Some(qs) => {
-            if target_end - qs > MAX_URL_QUERY_LEN {
-                return Err(HttpError::MalformedRequest);
-            }
-            (
-                &header_block[target_start..qs - 1],
-                Some(&header_block[qs..target_end]),
-            )
-        }
-        None => (&header_block[target_start..target_end], None),
-    };
-    pos += 1; // consume single SP
-
-    let ver_end = pos + 8;
-    let ver_bytes = bytes.get(pos..ver_end).ok_or(HttpError::MalformedRequest)?;
-    if ver_bytes != b"HTTP/1.1" && ver_bytes != b"HTTP/1.0" {
-        return Err(HttpError::MalformedRequest);
-    }
-    let version = &header_block[pos..ver_end];
-    pos = ver_end;
-    if pos < len {
-        if pos + 1 < len && bytes[pos] == b'\r' && bytes[pos + 1] == b'\n' {
-            pos += 2;
-        } else {
-            return Err(HttpError::MalformedRequest);
-        }
-    }
-
-    let mut ota_token: Option<&[u8]> = None;
-    let mut content_length: Option<usize> = None;
-    let mut content_type: Option<&str> = None;
-    let mut host: Option<&str> = None;
-    let mut origin: Option<&str> = None;
-    let mut x_requested_with = false;
-
-    while pos < len {
         let (name, val) = parse_header_line(header_block, &mut pos)?;
-        // Length pre-filtering eliminates redundant eq_ignore_ascii_case scans (PERF-054).
-        match name.len() {
-            4 if name.eq_ignore_ascii_case(b"Host") => {
-                if !is_valid_http_host(val) {
-                    return Err(HttpError::MalformedRequest);
-                }
-                set_header_once(&mut host, val)?;
-            }
-            6 if name.eq_ignore_ascii_case(b"Origin") => {
-                set_header_once(&mut origin, val)?;
-            }
-            11 if name.eq_ignore_ascii_case(b"X-OTA-Token") => {
-                set_header_once(&mut ota_token, val.as_bytes())?;
-            }
-            12 if name.eq_ignore_ascii_case(b"Content-Type") => {
-                set_header_once(&mut content_type, val)?;
-            }
-            14 if name.eq_ignore_ascii_case(b"Content-Length") => {
-                let cl = parse_strict_content_length(val.as_bytes())?;
-                set_header_once(&mut content_length, cl)?;
-            }
-            16 if name.eq_ignore_ascii_case(b"X-Requested-With") => {
-                x_requested_with = true;
-            }
-            17 if name.eq_ignore_ascii_case(b"Transfer-Encoding") => {
-                return Err(HttpError::MalformedRequest);
-            }
-            _ => {}
-        }
+        apply_request_header(name, val, &mut parsed)?;
     }
+    ensure_http(pos >= len, HttpError::MalformedRequest)?;
+    Ok(parsed)
+}
+
+/// Zero-allocation HTTP/1.1 request parser (`#![no_std]`).
+/// Enforces RFC 9110/9112 request-line and header syntax invariants
+/// (`SEC-201`).
+pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest<'_>, HttpError> {
+    let hdr_end = find_header_end(raw).ok_or(HttpError::MalformedRequest)?;
+    let header_len = hdr_end.checked_add(4).ok_or(HttpError::MalformedRequest)?;
+    ensure_http(header_len <= raw.len(), HttpError::MalformedRequest)?;
+    let header_block = core::str::from_utf8(&raw[..hdr_end]).map_err(|_| HttpError::InvalidUtf8)?;
+    let (method, path, query, version, next_pos) = parse_request_line(header_block)?;
+    let headers = parse_request_headers(header_block, next_pos)?;
 
     // RFC 9112 §6.3: without Content-Length (and Transfer-Encoding is
     // rejected above), message body length is 0 (M-141).
-    let body = if content_length.is_some() {
-        &raw[hdr_end + 4..]
+    let body = if headers.content_length.is_some() {
+        &raw[header_len..]
     } else {
         &[]
     };
@@ -891,12 +1033,14 @@ pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest<'_>, HttpError> {
         path,
         query,
         version,
-        ota_token,
-        content_length,
-        content_type,
-        host,
-        origin,
-        x_requested_with,
+        ota_token: headers.ota_token,
+        content_length: headers.content_length,
+        content_type: headers.content_type,
+        host: headers.host,
+        origin: headers.origin,
+        x_requested_with: headers.x_requested_with,
+        connection: headers.connection,
+        header_len,
         body,
     })
 }
@@ -971,6 +1115,10 @@ pub struct HttpResponseView<'a> {
     pub x_framerate: Option<&'a str>,
     /// `Location` header value if present (e.g. `307 Temporary Redirect`).
     pub location: Option<&'a str>,
+    /// `Connection` header value if present (e.g. `"close"` or `"keep-alive"`).
+    pub connection: Option<&'a str>,
+    /// `Keep-Alive` header value if present (e.g. `"timeout=3, max=63"`).
+    pub keep_alive: Option<&'a str>,
     /// Response body bytes following `\r\n\r\n`.
     pub body: &'a [u8],
 }
@@ -1028,6 +1176,43 @@ fn parse_response_status_line(headers_raw: &str) -> Result<(u16, &str, usize), H
     Ok((status_code, &headers_raw[..end], pos))
 }
 
+#[inline]
+fn assign_response_header<'a>(
+    name: &[u8],
+    val: &'a str,
+    view: &mut HttpResponseView<'a>,
+) -> Result<(), HttpError> {
+    ensure_http(!name.is_empty(), HttpError::MalformedRequest)?;
+    match name.len() {
+        8 if name.eq_ignore_ascii_case(b"Location") => {
+            set_header_once(&mut view.location, val)?;
+        }
+        10 if name.eq_ignore_ascii_case(b"Connection") => {
+            set_header_once(&mut view.connection, val)?;
+        }
+        10 if name.eq_ignore_ascii_case(b"Keep-Alive") => {
+            set_header_once(&mut view.keep_alive, val)?;
+        }
+        11 if name.eq_ignore_ascii_case(b"X-Framerate") => {
+            set_header_once(&mut view.x_framerate, val)?;
+        }
+        12 if name.eq_ignore_ascii_case(b"Content-Type") => {
+            set_header_once(&mut view.content_type, val)?;
+        }
+        13 if name.eq_ignore_ascii_case(b"Cache-Control") => {
+            set_header_once(&mut view.cache_control, val)?;
+        }
+        19 if name.eq_ignore_ascii_case(b"Content-Disposition") => {
+            set_header_once(&mut view.content_disposition, val)?;
+        }
+        27 if name.eq_ignore_ascii_case(b"Access-Control-Allow-Origin") => {
+            set_header_once(&mut view.access_control_allow_origin, val)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_response_headers<'a>(
     headers_raw: &'a str,
     start_pos: usize,
@@ -1040,54 +1225,30 @@ fn parse_response_headers<'a>(
     ensure_http(start_pos <= len, HttpError::MalformedRequest)?;
 
     let mut pos = start_pos;
-    let mut content_type = None;
-    let mut content_disposition = None;
-    let mut access_control_allow_origin = None;
-    let mut cache_control = None;
-    let mut x_framerate = None;
-    let mut location = None;
+    let mut view = HttpResponseView {
+        status_code,
+        status_line,
+        headers_raw,
+        content_type: None,
+        content_disposition: None,
+        access_control_allow_origin: None,
+        cache_control: None,
+        x_framerate: None,
+        location: None,
+        connection: None,
+        keep_alive: None,
+        body,
+    };
 
     for _ in 0..MAX_RESPONSE_HEADERS {
         if pos >= len {
             break;
         }
         let (name, val) = parse_header_line(headers_raw, &mut pos)?;
-        match name.len() {
-            8 if name.eq_ignore_ascii_case(b"Location") => {
-                set_header_once(&mut location, val)?;
-            }
-            11 if name.eq_ignore_ascii_case(b"X-Framerate") => {
-                set_header_once(&mut x_framerate, val)?;
-            }
-            12 if name.eq_ignore_ascii_case(b"Content-Type") => {
-                set_header_once(&mut content_type, val)?;
-            }
-            13 if name.eq_ignore_ascii_case(b"Cache-Control") => {
-                set_header_once(&mut cache_control, val)?;
-            }
-            19 if name.eq_ignore_ascii_case(b"Content-Disposition") => {
-                set_header_once(&mut content_disposition, val)?;
-            }
-            27 if name.eq_ignore_ascii_case(b"Access-Control-Allow-Origin") => {
-                set_header_once(&mut access_control_allow_origin, val)?;
-            }
-            _ => {}
-        }
+        assign_response_header(name, val, &mut view)?;
     }
     ensure_http(pos >= len, HttpError::MalformedRequest)?;
-
-    Ok(HttpResponseView {
-        status_code,
-        status_line,
-        headers_raw,
-        content_type,
-        content_disposition,
-        access_control_allow_origin,
-        cache_control,
-        x_framerate,
-        location,
-        body,
-    })
+    Ok(view)
 }
 
 impl<'a> HttpResponseView<'a> {
@@ -2231,7 +2392,25 @@ pub fn write_snapshot_headers_with_cors<'b>(
     cors_origin: Option<&str>,
     out_buf: &'b mut [u8],
 ) -> Result<&'b [u8], HttpError> {
-    if cors_origin.is_none() {
+    write_snapshot_headers_with_connection(
+        content_len,
+        cors_origin,
+        ResponseConnection::Close,
+        out_buf,
+    )
+}
+
+/// Formats HTTP 200 `/snapshot` headers with an optional `cors_origin` override
+/// and explicit [`ResponseConnection`] (`Connection: close` or
+/// `Connection: keep-alive` + `Keep-Alive: timeout=..., max=...`).
+pub fn write_snapshot_headers_with_connection<'b>(
+    content_len: usize,
+    cors_origin: Option<&str>,
+    conn: ResponseConnection,
+    out_buf: &'b mut [u8],
+) -> Result<&'b [u8], HttpError> {
+    ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
+    if cors_origin.is_none() && conn == ResponseConnection::Close {
         return write_snapshot_headers(content_len, out_buf);
     }
     let mut writer = SliceWriter::new(out_buf);
@@ -2240,14 +2419,12 @@ pub fn write_snapshot_headers_with_cors<'b>(
         Content-Disposition: inline; filename=capture.jpg\r\n",
     )?;
     write_cors_header(&mut writer, cors_origin)?;
-    writer.write_bytes(
-        b"X-Content-Type-Options: nosniff\r\n\
-        Connection: close\r\n\
-        Cache-Control: no-store\r\n\
-        Content-Length: ",
-    )?;
+    writer.write_bytes(b"X-Content-Type-Options: nosniff\r\n")?;
+    write_connection_header(&mut writer, conn)?;
+    writer.write_bytes(b"Cache-Control: no-store\r\nContent-Length: ")?;
     writer.write_usize(content_len)?;
     writer.write_bytes(SNAPSHOT_HDR_SUFFIX)?;
+    ensure_http(writer.written_len() > 0, HttpError::BufferTooSmall)?;
     Ok(writer.into_bytes())
 }
 
@@ -3135,8 +3312,8 @@ impl<'a> KlipperCamServer<'a> {
     }
 
     /// Routes a parsed [`HttpRequest`] on `port` (`Control` = 80, `Stream` = 81)
-    /// with an
-    /// [`OtaFlashStorage`] backend.
+    /// with an [`OtaFlashStorage`] backend in single-shot (`Connection: close`)
+    /// mode.
     pub fn handle_request_with_flash<'b, F: OtaFlashStorage>(
         &mut self,
         port: ServerPort,
@@ -3145,9 +3322,122 @@ impl<'a> KlipperCamServer<'a> {
         flash: &mut F,
     ) -> Result<&'b [u8], HttpError> {
         match port {
-            ServerPort::Control => self.handle_port80(req, out_buf, flash),
+            ServerPort::Control => {
+                self.handle_port80_with_conn(req, ResponseConnection::Close, out_buf, flash)
+            }
             ServerPort::Stream => self.handle_port81(req, out_buf),
         }
+    }
+
+    /// Routes a parsed [`HttpRequest`] under bounded HTTP/1.1 `Keep-Alive`
+    /// state management, committing the resulting [`ResponseConnection`] into
+    /// `conn` and guaranteeing wire-header / socket-action parity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::BufferTooSmall`] if `out_buf` cannot hold the
+    /// response or [`HttpError::MalformedRequest`] if `conn` or `ctx.policy`
+    /// violates bounded `Keep-Alive` invariants.
+    pub fn handle_request_with_keep_alive<'b, F: OtaFlashStorage>(
+        &mut self,
+        port: ServerPort,
+        req: &HttpRequest<'_>,
+        conn: &mut KeepAliveConnState,
+        ctx: KeepAliveContext,
+        out_buf: &'b mut [u8],
+        flash: &mut F,
+    ) -> Result<KeepAliveResponse<'b>, HttpError> {
+        ensure_http(!req.path.is_empty(), HttpError::MalformedRequest)?;
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
+        let planned = conn.plan_response(req, port, self.is_reboot_scheduled(), ctx)?;
+        let bytes = match port {
+            ServerPort::Control => self.handle_port80_with_conn(req, planned, out_buf, flash)?,
+            ServerPort::Stream => self.handle_port81(req, out_buf)?,
+        };
+        let status_code = extract_http_status_code(bytes).ok_or(HttpError::MalformedRequest)?;
+        let connection =
+            conn.commit_response(status_code, planned, self.is_reboot_scheduled(), ctx.now_ms)?;
+        Ok(KeepAliveResponse {
+            bytes,
+            status_code,
+            connection,
+        })
+    }
+
+    /// Parses and handles a raw HTTP/1.x request under bounded HTTP/1.1
+    /// `Keep-Alive` state management, forcing `Connection: close` on malformed
+    /// requests (`400 Bad Request`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::BufferTooSmall`] if `out_buf` cannot hold the
+    /// formatted response or [`HttpError::MalformedRequest`] if `conn` or
+    /// `ctx.policy` violates bounded `Keep-Alive` invariants.
+    pub fn handle_raw_request_with_keep_alive<'b, F: OtaFlashStorage>(
+        &mut self,
+        port: ServerPort,
+        raw_req: &[u8],
+        conn: &mut KeepAliveConnState,
+        ctx: KeepAliveContext,
+        out_buf: &'b mut [u8],
+        flash: &mut F,
+    ) -> Result<KeepAliveResponse<'b>, HttpError> {
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
+        let parsed = match parse_http_request(raw_req) {
+            Ok(req) => req,
+            Err(_) => {
+                let bytes =
+                    write_http_error(out_buf, 400, "Bad Request", "400 Bad Request\n", false)?;
+                let connection = conn.commit_response(
+                    400,
+                    ResponseConnection::Close,
+                    self.is_reboot_scheduled(),
+                    ctx.now_ms,
+                )?;
+                return Ok(KeepAliveResponse {
+                    bytes,
+                    status_code: 400,
+                    connection,
+                });
+            }
+        };
+        self.handle_request_with_keep_alive(port, &parsed, conn, ctx, out_buf, flash)
+    }
+
+    /// Formats zero-copy HTTP 200 `/snapshot` headers under bounded Port 80
+    /// `Keep-Alive` state management for callers streaming JPEG payloads
+    /// directly from a frame buffer pool (`fw-arch` / `fw-framepool`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::BufferTooSmall`] if `out_buf` cannot hold the
+    /// formatted headers or [`HttpError::MalformedRequest`] if `req`, `conn`,
+    /// or `ctx.policy` violates bounded `Keep-Alive` invariants.
+    pub fn write_snapshot_headers_with_keep_alive<'b>(
+        &self,
+        content_len: usize,
+        req: &HttpRequest<'_>,
+        conn: &mut KeepAliveConnState,
+        ctx: KeepAliveContext,
+        out_buf: &'b mut [u8],
+    ) -> Result<KeepAliveResponse<'b>, HttpError> {
+        ensure_http(!req.path.is_empty(), HttpError::MalformedRequest)?;
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
+        let planned =
+            conn.plan_response(req, ServerPort::Control, self.is_reboot_scheduled(), ctx)?;
+        let bytes = write_snapshot_headers_with_connection(
+            content_len,
+            self.cors_allow_origin,
+            planned,
+            out_buf,
+        )?;
+        let connection =
+            conn.commit_response(200, planned, self.is_reboot_scheduled(), ctx.now_ms)?;
+        Ok(KeepAliveResponse {
+            bytes,
+            status_code: 200,
+            connection,
+        })
     }
 
     /// Returns `true` when a Port 80 request can erase or write `KCFG` flash
@@ -3175,21 +3465,22 @@ impl<'a> KlipperCamServer<'a> {
     }
 
     /// Handles requests arriving on Port 80 (`s_camera_httpd` in `klipper_cam.c`).
-    fn handle_port80<'b, F: OtaFlashStorage>(
+    fn handle_port80_with_conn<'b, F: OtaFlashStorage>(
         &mut self,
         req: &HttpRequest<'_>,
+        conn: ResponseConnection,
         out_buf: &'b mut [u8],
         flash: &mut F,
     ) -> Result<&'b [u8], HttpError> {
         ensure_http(!req.path.is_empty(), HttpError::MalformedRequest)?;
         ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
         match (req.method, req.path) {
-            (HttpMethod::Get, "/") => self.handle_root_p80(req, out_buf),
+            (HttpMethod::Get, "/") => self.handle_root_p80_with_conn(req, conn, out_buf),
             (HttpMethod::Get, "/stream") => self.handle_stream_redirect_p80(req, out_buf),
-            (HttpMethod::Get, "/snapshot") => self.handle_snapshot(out_buf),
-            (HttpMethod::Get, "/status") => self.handle_status(out_buf),
+            (HttpMethod::Get, "/snapshot") => self.handle_snapshot_with_conn(conn, out_buf),
+            (HttpMethod::Get, "/status") => self.handle_status_with_conn(conn, out_buf),
             (HttpMethod::Get | HttpMethod::Post, "/control") => {
-                self.handle_control(req, out_buf, flash)
+                self.handle_control_with_conn(req, conn, out_buf, flash)
             }
             (HttpMethod::Post, "/control/reset") => self.handle_control_reset(req, out_buf, flash),
             (HttpMethod::Get, "/control/reset") => write_control_method_not_allowed(out_buf),
@@ -3248,9 +3539,10 @@ impl<'a> KlipperCamServer<'a> {
 
     /// Handles `GET /` on Port 80, including `?action=snapshot` delegation and
     /// `?action=stream` `307 Temporary Redirect` to Port 81.
-    fn handle_root_p80<'b>(
+    fn handle_root_p80_with_conn<'b>(
         &self,
         req: &HttpRequest<'_>,
+        conn: ResponseConnection,
         out_buf: &'b mut [u8],
     ) -> Result<&'b [u8], HttpError> {
         ensure_http(req.path == "/", HttpError::MalformedRequest)?;
@@ -3266,7 +3558,7 @@ impl<'a> KlipperCamServer<'a> {
                 );
             }
             if query_has_pair(q, "action=snapshot") {
-                return self.handle_snapshot(out_buf);
+                return self.handle_snapshot_with_conn(conn, out_buf);
             }
             if query_has_pair(q, "action=stream") {
                 return self.handle_stream_redirect_p80(req, out_buf);
@@ -3298,8 +3590,13 @@ impl<'a> KlipperCamServer<'a> {
         write_snapshot_headers_with_cors(content_len, self.cors_allow_origin, out_buf)
     }
 
-    /// Handles `GET /snapshot` on Port 80 (`klipper_cam.c` lines 170-194).
-    fn handle_snapshot<'b>(&self, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
+    /// Handles `GET /snapshot` on Port 80 with explicit [`ResponseConnection`].
+    fn handle_snapshot_with_conn<'b>(
+        &self,
+        conn: ResponseConnection,
+        out_buf: &'b mut [u8],
+    ) -> Result<&'b [u8], HttpError> {
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
         let frame = match self.camera.acquire_frame_bytes_retry(8) {
             Ok(bytes) => bytes,
             Err(CameraError::InvalidState) => {
@@ -3322,20 +3619,28 @@ impl<'a> KlipperCamServer<'a> {
             }
         };
 
-        let written_hdr =
-            write_snapshot_headers_with_cors(frame.len(), self.cors_allow_origin, out_buf)?.len();
+        let written_hdr = write_snapshot_headers_with_connection(
+            frame.len(),
+            self.cors_allow_origin,
+            conn,
+            out_buf,
+        )?
+        .len();
         let total_len = written_hdr
             .checked_add(frame.len())
             .ok_or(HttpError::BufferTooSmall)?;
-        if out_buf.len() < total_len {
-            return Err(HttpError::BufferTooSmall);
-        }
+        ensure_http(out_buf.len() >= total_len, HttpError::BufferTooSmall)?;
         out_buf[written_hdr..total_len].copy_from_slice(frame);
         Ok(&out_buf[..total_len])
     }
 
     /// Handles `GET /status` on Port 80 (`klipper_cam.c` lines 196-230).
-    fn handle_status<'b>(&self, out_buf: &'b mut [u8]) -> Result<&'b [u8], HttpError> {
+    fn handle_status_with_conn<'b>(
+        &self,
+        conn: ResponseConnection,
+        out_buf: &'b mut [u8],
+    ) -> Result<&'b [u8], HttpError> {
+        ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
         let active_label = self.ota_manager.running_slot().label();
         let telemetry = TelemetrySnapshot {
             uptime_ms: self.uptime_ms,
@@ -3357,11 +3662,18 @@ impl<'a> KlipperCamServer<'a> {
             let mut writer = SliceWriter::new(out_buf);
             writer.write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")?;
             write_cors_header(&mut writer, self.cors_allow_origin)?;
-            writer.write_bytes(
-                b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
-            )?;
+            if matches!(conn, ResponseConnection::Close) {
+                writer.write_bytes(
+                    b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
+                )?;
+            } else {
+                writer.write_bytes(b"X-Content-Type-Options: nosniff\r\n")?;
+                write_connection_header(&mut writer, conn)?;
+                writer.write_bytes(b"Content-Length: ")?;
+            }
             writer.pos
         };
+        ensure_http(hdr_prefix_len <= out_buf.len(), HttpError::BufferTooSmall)?;
         finish_json_http_response(out_buf, hdr_prefix_len, 4, |writer| {
             write_status_json_to(&telemetry, writer)
         })
@@ -3523,9 +3835,10 @@ impl<'a> KlipperCamServer<'a> {
         }
     }
 
-    fn write_control_json_response<'b>(
+    fn write_control_json_response_with_conn<'b>(
         &self,
         cors: bool,
+        conn: ResponseConnection,
         out_buf: &'b mut [u8],
     ) -> Result<&'b [u8], HttpError> {
         ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
@@ -3538,12 +3851,48 @@ impl<'a> KlipperCamServer<'a> {
             if cors {
                 write_cors_header(&mut writer, self.cors_allow_origin)?;
             }
-            writer.write_bytes(b"Connection: close\r\nContent-Length: ")?;
+            if matches!(conn, ResponseConnection::Close) {
+                writer.write_bytes(b"Connection: close\r\nContent-Length: ")?;
+            } else {
+                write_connection_header(&mut writer, conn)?;
+                writer.write_bytes(b"Content-Length: ")?;
+            }
             writer.pos
         };
+        ensure_http(hdr_prefix_len <= out_buf.len(), HttpError::BufferTooSmall)?;
         finish_json_http_response(out_buf, hdr_prefix_len, 3, |writer| {
             write_control_json_to(&self.control_state, writer)
         })
+    }
+
+    fn apply_control_params_and_save<F: OtaFlashStorage>(
+        &mut self,
+        q: &str,
+        flash: &mut F,
+    ) -> Result<(), (u16, &'static str, &'static str)> {
+        let parsed = parse_control_query_params(q).map_err(|msg| (400, "Bad Request", msg))?;
+        if let (Some(var_name), Some(val)) = (parsed.var, parsed.val) {
+            self.apply_control_var(var_name, val)
+                .map_err(|msg| (400, "Bad Request", msg))?;
+            self.control_state.dirty = true;
+        }
+        if parsed.save {
+            let saved = self.control_state.to_saved_settings();
+            ProvStore::save_camera_role_and_settings(
+                flash,
+                &self.config,
+                self.control_state.role,
+                Some(saved),
+            )
+            .map_err(|_| {
+                (
+                    500,
+                    "Internal Server Error",
+                    "Failed to persist camera settings to flash\n",
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Handles `POST /control/reset` on Port 80: restores default
@@ -3579,14 +3928,15 @@ impl<'a> KlipperCamServer<'a> {
         self.control_state = CameraControlState::new_default();
         self.control_state.dirty = true;
         self.camera.set_frame_size(self.control_state.framesize);
-        self.write_control_json_response(false, out_buf)
+        self.write_control_json_response_with_conn(false, ResponseConnection::Close, out_buf)
     }
 
     /// Handles `/control` on Port 80 (`FW-NET-27`), including optional
     /// `&save=1` flash persistence into the dual-sector `KCFG` store.
-    fn handle_control<'b, F: OtaFlashStorage>(
+    fn handle_control_with_conn<'b, F: OtaFlashStorage>(
         &mut self,
         req: &HttpRequest<'_>,
+        conn: ResponseConnection,
         out_buf: &'b mut [u8],
         flash: &mut F,
     ) -> Result<&'b [u8], HttpError> {
@@ -3607,37 +3957,11 @@ impl<'a> KlipperCamServer<'a> {
         }
         let cors = params.is_none() && !is_post;
         if let Some(q) = params {
-            let parsed = match parse_control_query_params(q) {
-                Ok(parsed) => parsed,
-                Err(msg) => return write_http_error(out_buf, 400, "Bad Request", msg, false),
-            };
-            if let (Some(var_name), Some(val)) = (parsed.var, parsed.val) {
-                if let Err(msg) = self.apply_control_var(var_name, val) {
-                    return write_http_error(out_buf, 400, "Bad Request", msg, false);
-                }
-                self.control_state.dirty = true;
-            }
-            if parsed.save {
-                let saved = self.control_state.to_saved_settings();
-                if ProvStore::save_camera_role_and_settings(
-                    flash,
-                    &self.config,
-                    self.control_state.role,
-                    Some(saved),
-                )
-                .is_err()
-                {
-                    return write_http_error(
-                        out_buf,
-                        500,
-                        "Internal Server Error",
-                        "Failed to persist camera settings to flash\n",
-                        false,
-                    );
-                }
+            if let Err((status, reason, msg)) = self.apply_control_params_and_save(q, flash) {
+                return write_http_error(out_buf, status, reason, msg, false);
             }
         }
-        self.write_control_json_response(cors, out_buf)
+        self.write_control_json_response_with_conn(cors, conn, out_buf)
     }
 
     /// Handles `GET /panel` on Port 80, serving the dark-mode Camera Control & Live
@@ -5660,7 +5984,7 @@ Content-Type: image/jpeg\r\nContent-Length: 43\r\n\r\n";
         // 200 OK image/jpeg
         let mut snap_buf = [0u8; 512];
         let snap_resp = server
-            .handle_snapshot(&mut snap_buf)
+            .handle_snapshot_with_conn(ResponseConnection::Close, &mut snap_buf)
             .expect("concurrent snapshot must succeed");
         let snap_view = HttpResponseView::parse(snap_resp).expect("parse snapshot");
         assert_eq!(snap_view.status_code, 200);
@@ -5671,7 +5995,7 @@ Content-Type: image/jpeg\r\nContent-Length: 43\r\n\r\n";
         // "stream_active":true
         let mut status_buf = [0u8; STATUS_JSON_BUF_LEN];
         let status_resp = server
-            .handle_status(&mut status_buf)
+            .handle_status_with_conn(ResponseConnection::Close, &mut status_buf)
             .expect("concurrent status must succeed");
         let status_view = HttpResponseView::parse(status_resp).expect("parse status");
         let status_str = core::str::from_utf8(status_view.body).expect("utf8 status");
@@ -8596,7 +8920,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
 
         let mut resp_buf = [0u8; STATUS_JSON_BUF_LEN];
         let resp = server
-            .handle_status(&mut resp_buf)
+            .handle_status_with_conn(ResponseConnection::Close, &mut resp_buf)
             .expect("handle_status succeeds");
         let view = HttpResponseView::parse(resp).expect("valid HTTP status response");
 
@@ -8633,7 +8957,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
 
         let mut tiny = [0u8; 64];
         assert_eq!(
-            server.handle_status(&mut tiny),
+            server.handle_status_with_conn(ResponseConnection::Close, &mut tiny),
             Err(HttpError::BufferTooSmall)
         );
     }
@@ -8695,7 +9019,7 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         };
         let mut full_buf = [0u8; 512];
         let full_snap = server
-            .handle_snapshot(&mut full_buf)
+            .handle_snapshot_with_conn(ResponseConnection::Close, &mut full_buf)
             .expect("full snapshot");
         assert!(full_snap.starts_with(&hdr_copy[..hdr_only_len]));
         assert_eq!(&full_snap[hdr_only_len..], &SYNTHETIC_HD_JFIF_FRAME);
@@ -9047,6 +9371,8 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
                 host: bad_host,
                 origin: None,
                 x_requested_with: false,
+                connection: ConnectionHeader::Unspecified,
+                header_len: 0,
                 body: &[],
             };
             let resp = server

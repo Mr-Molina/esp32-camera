@@ -2448,6 +2448,31 @@ impl StaMacCore {
         self.queue_eth_for_ampdu_inner(eth_frame, now_ms, sink, false)
     }
 
+    #[inline]
+    fn expected_ampdu_mpdu_len(&self, eth_frame_len: usize, tid: u8) -> Option<usize> {
+        let payload_len = eth_frame_len.checked_sub(14)?;
+        let non_ccmp_hdr = if (tid & 0x07) != 0 { 26usize } else { 24usize };
+        let overhead = if self.ptk_gcmp256.is_some() {
+            non_ccmp_hdr + 8 + 8 + 16
+        } else {
+            #[cfg(feature = "wapi")]
+            if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
+                non_ccmp_hdr + 18 + 8 + 16
+            } else if self.ptk.is_some() {
+                26 + 8 + 8 + 8
+            } else {
+                non_ccmp_hdr + 8
+            }
+            #[cfg(not(feature = "wapi"))]
+            if self.ptk.is_some() {
+                26 + 8 + 8 + 8
+            } else {
+                non_ccmp_hdr + 8
+            }
+        };
+        payload_len.checked_add(overhead)
+    }
+
     fn queue_eth_for_ampdu_inner(
         &mut self,
         eth_frame: &[u8],
@@ -2457,6 +2482,12 @@ impl StaMacCore {
     ) -> Result<bool, StaError> {
         let tid = classify_eth_wmm_tid(eth_frame);
         if !self.can_tx_ampdu(tid) {
+            return Ok(false);
+        }
+        let Some(expected_len) = self.expected_ampdu_mpdu_len(eth_frame.len(), tid) else {
+            return Err(StaError::Frame(FrameError::InvalidPayload));
+        };
+        if expected_len > crate::ampdu_tx::TX_BA_MAX_MPDU || expected_len > self.tx_buf.len() {
             return Ok(false);
         }
         let next_seq = self.tid_seq_num[usize::from(tid & 0x07)];
@@ -2707,14 +2738,7 @@ impl StaMacCore {
         &mut self.tx_buf
     }
 
-    pub(crate) fn begin_staged_eth_tx(
-        &mut self,
-        now_ms: u64,
-        sink: &mut dyn StaTxSink,
-    ) -> Result<([u8; 6], u64, u16), StaError> {
-        self.begin_staged_eth_tx_tid(0, now_ms, sink)
-    }
-
+    #[inline]
     pub(crate) fn begin_staged_eth_tx_tid(
         &mut self,
         tid: u8,
@@ -2891,21 +2915,25 @@ impl StaMacCore {
         res
     }
 
-    pub(crate) fn encode_staged_eth_mpdu(
+    #[inline]
+    pub(crate) fn encode_staged_eth_mpdu_tid(
         &self,
         eth_len: usize,
+        tid: u8,
         bssid: [u8; 6],
         pn: u64,
         seq: u16,
         out_mpdu: &mut [u8],
     ) -> Result<usize, StaError> {
         let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
-        self.encode_eth_mpdu_slice(eth_frame, bssid, pn, seq, out_mpdu)
+        self.encode_eth_mpdu_slice_tid(eth_frame, tid, bssid, pn, seq, out_mpdu)
     }
 
-    pub(crate) fn encode_eth_mpdu_slice(
+    #[inline]
+    pub(crate) fn encode_eth_mpdu_slice_tid(
         &self,
         eth_frame: &[u8],
+        tid: u8,
         bssid: [u8; 6],
         pn: u64,
         seq: u16,
@@ -2914,7 +2942,6 @@ impl StaMacCore {
         #[cfg(feature = "wapi")]
         if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
             let usk = self.wapi_usk.as_ref().ok_or(StaError::NotConnected)?;
-            let tid = classify_eth_wmm_tid(eth_frame);
             return Self::encode_wapi_eth_mpdu_into(
                 usk,
                 (bssid, pn, seq),
@@ -2926,7 +2953,6 @@ impl StaMacCore {
         if self.active_key_mgmt != WPA_KEY_MGMT_NONE && !self.has_ptk() {
             return Err(StaError::NotConnected);
         }
-        let tid = classify_eth_wmm_tid(eth_frame);
         if let Some(ref tk) = self.ptk_gcmp256 {
             return Self::encode_gcmp256_eth_mpdu_into(
                 tk,
