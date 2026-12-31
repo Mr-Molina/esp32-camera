@@ -43,6 +43,14 @@ const MAX_RX_RELOAD_POLLS: u32 = 10_000;
 #[cfg(miri)]
 const MAX_RX_RELOAD_POLLS: u32 = 64;
 
+/// Maximum poll iterations waiting for `RX_CTRL_BIT_RELOAD` while holding
+/// `MMIO_RMW_LOCK` (matches `irq.rs::ISR_MAX_RX_RELOAD_POLLS`).
+#[cfg(not(miri))]
+const MAX_RX_RELOAD_POLLS_LOCKED: u32 = 256;
+/// Reduced locked poll bound exclusively under Miri (`cfg(miri)`).
+#[cfg(miri)]
+const MAX_RX_RELOAD_POLLS_LOCKED: u32 = 64;
+
 /// Maximum poll iterations in [`LmacHal::send_raw_80211_frame`].
 #[cfg(not(miri))]
 const RAW_TX_POLL_LIMIT: u32 = 50_000;
@@ -472,6 +480,7 @@ static LAST_REJECTED_MMIO_WRITE_ADDR: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
 #[cfg(target_arch = "xtensa")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[inline]
 fn xtensa_read_ccount() -> u32 {
     let val: u32;
@@ -1472,6 +1481,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             bm_lo,
             bm_hi,
         )
+    }
+
+    /// Issues an MMIO memory barrier on the underlying Wi-Fi register bus.
+    #[inline]
+    pub(crate) fn mem_barrier(&mut self) {
+        self.bus.mem_barrier();
     }
 
     /// Enables or disables 40 MHz (HT40) TX PLCP/HT-SIG bandwidth signaling.
@@ -2652,6 +2667,30 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         }
     }
 
+    #[must_use]
+    fn poll_rx_reload_cleared(&self, max_polls: u32) -> bool {
+        let mut poll = 0;
+        while poll < max_polls {
+            if (self.bus.read_reg(C::REG_MAP.rx_ctrl) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+            poll += 1;
+        }
+        false
+    }
+
+    /// Pulses `RX_CTRL_BIT_RELOAD` and bounded-polls while the caller holds
+    /// `MMIO_RMW_LOCK`.
+    #[must_use]
+    fn pulse_rx_reload_locked(&mut self, max_polls: u32) -> bool {
+        let r = self.bus.read_reg(C::REG_MAP.rx_ctrl);
+        self.bus
+            .write_reg(C::REG_MAP.rx_ctrl, r | regs::RX_CTRL_BIT_RELOAD);
+        self.bus.mem_barrier();
+        self.poll_rx_reload_cleared(max_polls)
+    }
+
     /// Signals the RX DMA controller to reload descriptor ring pointers under
     /// the crate-wide MMIO RMW spinlock (M-166 / M-072) and bounded-polls until
     /// hardware auto-clears `RX_CTRL_BIT_RELOAD`.
@@ -2666,38 +2705,39 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 .write_reg(C::REG_MAP.rx_ctrl, r | regs::RX_CTRL_BIT_RELOAD);
             self.bus.mem_barrier();
         });
-        let mut poll = 0;
-        while poll < MAX_RX_RELOAD_POLLS {
-            if (self.bus.read_reg(C::REG_MAP.rx_ctrl) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-            poll += 1;
-        }
-        false
+        self.poll_rx_reload_cleared(MAX_RX_RELOAD_POLLS)
     }
 
     /// Reloads RX DMA and restarts `rx_base_dscr` from the first newly appended
     /// descriptor when hardware halted at a former null-terminated tail
     /// (`rx_next_dscr == 0x3FF0_0000`).
+    ///
+    /// Holds `MMIO_RMW_LOCK` across the entire reload, halted-tail inspection
+    /// (`C::REG_MAP.rx_last_dscr`), re-verification, `rx_base_dscr` update, and
+    /// follow-up reload to prevent TOCTOU races against `reload_rx_dma_iram` or
+    /// hardware advancing out of the halted state.
     // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 under S-5, and void reload helper cannot return Result. Approved by Jose Molina on 2026-12-14.
+    #[inline(never)]
     pub(crate) fn reload_rx_dma_ring<const N: usize, const BUF_LEN: usize>(
         &mut self,
         ring: &crate::dma_ring::WifiRxRing<N, BUF_LEN>,
     ) {
-        let _ = self.reload_rx_dma();
-        let rx_next = self.bus.read_reg(C::REG_MAP.rx_next_dscr);
-        if rx_next == 0x3FF0_0000 {
-            let last = self.bus.read_reg(C::REG_MAP.rx_next_dscr + 4);
-            if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
-                crate::phy_bridge::with_mmio_rmw_lock(|| {
-                    self.bus.mem_barrier();
-                    self.bus.write_reg(C::REG_MAP.rx_base_dscr, restart);
-                    self.bus.mem_barrier();
-                });
-                let _ = self.reload_rx_dma();
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let _ = self.pulse_rx_reload_locked(MAX_RX_RELOAD_POLLS_LOCKED);
+            if self.bus.read_reg(C::REG_MAP.rx_next_dscr) == 0x3FF0_0000 {
+                let last = self.bus.read_reg(C::REG_MAP.rx_last_dscr);
+                if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
+                    if self.bus.read_reg(C::REG_MAP.rx_next_dscr) == 0x3FF0_0000
+                        && self.bus.read_reg(C::REG_MAP.rx_last_dscr) == last
+                    {
+                        self.bus.mem_barrier();
+                        self.bus.write_reg(C::REG_MAP.rx_base_dscr, restart);
+                        self.bus.mem_barrier();
+                        let _ = self.pulse_rx_reload_locked(MAX_RX_RELOAD_POLLS_LOCKED);
+                    }
+                }
             }
-        }
+        });
     }
 
     /// Returns `true` when the RX DMA has no next descriptor
@@ -3324,6 +3364,82 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             self.bus.mem_barrier();
             Ok(())
         })
+    }
+
+    /// Spins in IRAM while an 802.11n HT A-MPDU burst is on the air so SPI0
+    /// Flash/PSRAM instruction fetches do not contend with Wi-Fi TX DMA.
+    ///
+    /// Returns `true` as soon as `slot` reports TX completion, timeout/collision
+    /// error, or a latched hard-ISR notification, or when quiescing is skipped
+    /// (`!C::is_esp32_classic()`, `max_wait_us == 0`, or `cpu_mhz == 0`).
+    /// Returns `false` if the wait budget expires first.
+    // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 under S-5, and bool timeout indicator cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R6-4: Public visibility retained for workspace benchmarks and telemetry tests. Approved by Jose Molina on 2026-12-14.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    #[inline(never)]
+    #[must_use]
+    pub fn quiesce_spi0_during_ht_burst(
+        &self,
+        slot: regs::HwTxSlot,
+        max_wait_us: u32,
+        cpu_mhz: u32,
+    ) -> bool {
+        if !C::is_esp32_classic() || max_wait_us == 0 || cpu_mhz == 0 {
+            return true;
+        }
+        let done_mask = regs::tx_done_slot_mask(slot);
+        let err_mask = regs::tx_timeout_slot_mask(slot) | regs::tx_coll_slot_mask(slot);
+        #[cfg(target_arch = "xtensa")]
+        {
+            const MAX_QUIESCE_POLL_ITERS: u32 = 600_000;
+            let budget_cycles = max_wait_us.saturating_mul(cpu_mhz);
+            let start = xtensa_read_ccount();
+            for _ in 0..MAX_QUIESCE_POLL_ITERS {
+                // JUSTIFICATION: Direct volatile MMIO reads inside `.iram1.text` avoid
+                // SPI0 Flash instruction fetches through bus/trait dispatch during HT TX.
+                // SAFETY: `C::is_esp32_classic()` was checked above; `TX_DONE_STATUS_REG`
+                // (`0x3FF7_3CC8`) and `TX_ERR_STATUS_REG` (`0x3FF7_3CC0`) are valid
+                // 4-byte aligned ESP32 Wi-Fi MAC status registers.
+                let (done, err) = unsafe {
+                    let done = core::ptr::read_volatile(regs::TX_DONE_STATUS_REG as *const u32);
+                    let err = core::ptr::read_volatile(regs::TX_ERR_STATUS_REG as *const u32);
+                    (done, err)
+                };
+                if (done & done_mask) != 0
+                    || (err & err_mask) != 0
+                    || crate::irq::WIFI_IRQ_NOTIFY.is_tx_slot_done_or_timeout(slot)
+                {
+                    return true;
+                }
+                if xtensa_read_ccount().wrapping_sub(start) >= budget_cycles {
+                    break;
+                }
+            }
+            false
+        }
+        #[cfg(not(target_arch = "xtensa"))]
+        {
+            #[cfg(miri)]
+            const HOST_MAX_QUIESCE_POLLS: u32 = 32;
+            #[cfg(not(miri))]
+            const HOST_MAX_QUIESCE_POLLS: u32 = 256;
+            let max_polls = max_wait_us
+                .saturating_mul(cpu_mhz)
+                .div_ceil(240)
+                .clamp(1, HOST_MAX_QUIESCE_POLLS);
+            for poll in 0..HOST_MAX_QUIESCE_POLLS {
+                if poll >= max_polls {
+                    break;
+                }
+                if (self.bus.read_reg(regs::TX_DONE_STATUS_REG) & done_mask) != 0
+                    || (self.bus.read_reg(regs::TX_ERR_STATUS_REG) & err_mask) != 0
+                    || crate::irq::WIFI_IRQ_NOTIFY.is_tx_slot_done_or_timeout(slot)
+                {
+                    return true;
+                }
+            }
+            false
+        }
     }
 
     /// Performs a single non-blocking check of slot-0 hardware TX status.
@@ -5689,6 +5805,139 @@ mod tests {
     }
 
     #[test]
+    fn test_reload_rx_dma_ring_holds_lock_uses_rx_last_dscr_and_guards_toctou() {
+        use crate::hal::{ChipLmacHal, Esp32Chip};
+
+        struct RaceProbeBus {
+            inner: MockWifiMmioBus,
+            all_ops_locked: core::cell::Cell<bool>,
+            rx_last_reads: core::cell::Cell<usize>,
+            flip_rx_next_to: Option<u32>,
+            flip_rx_last_to: Option<u32>,
+            override_rx_next: core::cell::Cell<Option<u32>>,
+            override_rx_last: core::cell::Cell<Option<u32>>,
+            flipped: core::cell::Cell<bool>,
+        }
+
+        impl RaceProbeBus {
+            fn check_lock(&self) {
+                if crate::phy_bridge::try_with_mmio_rmw_lock_isr(|| ()).is_some() {
+                    self.all_ops_locked.set(false);
+                }
+            }
+        }
+
+        impl WifiMmioBus for RaceProbeBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                self.check_lock();
+                if addr == Esp32Chip::REG_MAP.rx_next_dscr {
+                    if let Some(v) = self.override_rx_next.get() {
+                        return v;
+                    }
+                }
+                if addr == Esp32Chip::REG_MAP.rx_last_dscr {
+                    self.rx_last_reads.set(self.rx_last_reads.get() + 1);
+                    let val = self
+                        .override_rx_last
+                        .get()
+                        .unwrap_or_else(|| self.inner.read_reg(addr));
+                    if !self.flipped.get() {
+                        if let Some(next_val) = self.flip_rx_next_to {
+                            self.override_rx_next.set(Some(next_val));
+                            self.flipped.set(true);
+                        } else if let Some(last_val) = self.flip_rx_last_to {
+                            self.override_rx_last.set(Some(last_val));
+                            self.flipped.set(true);
+                        }
+                    }
+                    return val;
+                }
+                self.inner.read_reg(addr)
+            }
+
+            fn write_reg(&mut self, addr: u32, val: u32) {
+                self.check_lock();
+                self.inner.write_reg(addr, val);
+            }
+
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+
+            fn mem_barrier(&mut self) {
+                self.inner.mem_barrier();
+            }
+        }
+
+        let mut ring = crate::dma_ring::WifiRxRing::<8, 1600>::new();
+        // JUSTIFICATION: The test arms a real ring, and that call is `unsafe`.
+        // SAFETY: Test-only ring that does not move after this call; no live
+        // hardware RX DMA is active before drop.
+        unsafe { ring.arm_ring() }.expect("arm_ring");
+
+        let stride = core::mem::size_of::<crate::dma_ring::WifiRxDmaDesc>() as u32;
+        let desc0_addr = ring.base_desc_addr();
+        let desc1_addr = desc0_addr + stride;
+        let desc2_addr = desc0_addr + 2 * stride;
+
+        // Scenario 1: `rx_next_dscr` leaves the halted sentinel after `rx_last_dscr` read.
+        let mut inner = MockWifiMmioBus::new();
+        inner.set_reg(Esp32Chip::REG_MAP.rx_next_dscr, 0x3FF0_0000);
+        inner.set_reg(Esp32Chip::REG_MAP.rx_last_dscr, desc0_addr);
+        let probe = RaceProbeBus {
+            inner,
+            all_ops_locked: core::cell::Cell::new(true),
+            rx_last_reads: core::cell::Cell::new(0),
+            flip_rx_next_to: Some(desc1_addr),
+            flip_rx_last_to: None,
+            override_rx_next: core::cell::Cell::new(None),
+            override_rx_last: core::cell::Cell::new(None),
+            flipped: core::cell::Cell::new(false),
+        };
+        let mut hal = LmacHal::new(probe);
+        hal.reload_rx_dma_ring(&ring);
+
+        assert!(
+            hal.bus().all_ops_locked.get(),
+            "All MMIO accesses in reload_rx_dma_ring must execute under MMIO_RMW_LOCK"
+        );
+        assert!(
+            hal.bus().rx_last_reads.get() >= 1,
+            "reload_rx_dma_ring must read C::REG_MAP.rx_last_dscr"
+        );
+        assert_eq!(
+            hal.bus().inner.reg(Esp32Chip::REG_MAP.rx_base_dscr),
+            0,
+            "Must not overwrite rx_base_dscr when rx_next_dscr left 0x3FF0_0000 mid-check"
+        );
+        assert_eq!(hal.bus().inner.rx_ctrl_reload_count, 1);
+
+        // Scenario 2: `rx_last_dscr` changes while `rx_next_dscr` stays at sentinel.
+        let mut inner2 = MockWifiMmioBus::new();
+        inner2.set_reg(Esp32Chip::REG_MAP.rx_next_dscr, 0x3FF0_0000);
+        inner2.set_reg(Esp32Chip::REG_MAP.rx_last_dscr, desc0_addr);
+        let probe2 = RaceProbeBus {
+            inner: inner2,
+            all_ops_locked: core::cell::Cell::new(true),
+            rx_last_reads: core::cell::Cell::new(0),
+            flip_rx_next_to: None,
+            flip_rx_last_to: Some(desc2_addr),
+            override_rx_next: core::cell::Cell::new(None),
+            override_rx_last: core::cell::Cell::new(None),
+            flipped: core::cell::Cell::new(false),
+        };
+        let mut hal2 = LmacHal::new(probe2);
+        hal2.reload_rx_dma_ring(&ring);
+        assert!(hal2.bus().all_ops_locked.get());
+        assert_eq!(
+            hal2.bus().inner.reg(Esp32Chip::REG_MAP.rx_base_dscr),
+            0,
+            "Must not overwrite rx_base_dscr when rx_last_dscr changed mid-check"
+        );
+        assert_eq!(hal2.bus().inner.rx_ctrl_reload_count, 1);
+    }
+
+    #[test]
     fn test_init_mac_clears_hal_mac_init_bit11_and_deinit_gates_17ff() {
         let mut bus = MockWifiMmioBus::new();
         bus.set_reg(regs::MAC_CLK_RST_REG, 0x0000_1FFF);
@@ -6402,5 +6651,107 @@ mod tests {
         assert!(hal.bus().reset_released);
         assert_eq!(hal.bus().post_reset_reads.get(), 6);
         assert!(hal.bus().gated_after_release);
+    }
+
+    #[test]
+    fn quiesce_spi0_during_ht_burst_checks_hw_regs_and_irq_latch() {
+        struct CountingBus {
+            inner: MockWifiMmioBus,
+            reads: core::cell::Cell<u32>,
+        }
+
+        impl WifiMmioBus for CountingBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                self.reads.set(self.reads.get().saturating_add(1));
+                self.inner.read_reg(addr)
+            }
+
+            fn write_reg(&mut self, addr: u32, val: u32) {
+                self.inner.write_reg(addr, val);
+            }
+
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+
+            fn mem_barrier(&mut self) {
+                self.inner.mem_barrier();
+            }
+        }
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(regs::HwTxSlot::AcVo);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
+
+        let mut hal = LmacHal::new(CountingBus {
+            inner: MockWifiMmioBus::new(),
+            reads: core::cell::Cell::new(0),
+        });
+
+        // Zero wait budget or CPU MHz short-circuits immediately with zero bus reads.
+        assert!(hal.quiesce_spi0_during_ht_burst(regs::HwTxSlot::AcVo, 0, 240));
+        assert!(hal.quiesce_spi0_during_ht_burst(regs::HwTxSlot::AcVo, 2_350, 0));
+        assert_eq!(hal.bus().reads.get(), 0);
+
+        // All status sources zero -> times out and returns false.
+        assert!(!hal.quiesce_spi0_during_ht_burst(regs::HwTxSlot::AcVo, 2_350, 240));
+        assert!(hal.bus().reads.get() > 2);
+
+        // Unrelated slot bits must not satisfy AcVo.
+        hal.bus_mut().inner.set_reg(
+            regs::TX_DONE_STATUS_REG,
+            regs::tx_done_slot_mask(regs::HwTxSlot::AcBe),
+        );
+        hal.bus_mut().inner.set_reg(
+            regs::TX_ERR_STATUS_REG,
+            regs::tx_timeout_slot_mask(regs::HwTxSlot::AcBe)
+                | regs::tx_coll_slot_mask(regs::HwTxSlot::AcBe),
+        );
+        assert!(!hal.quiesce_spi0_during_ht_burst(regs::HwTxSlot::AcVo, 2_350, 240));
+        hal.bus_mut().inner.set_reg(regs::TX_DONE_STATUS_REG, 0);
+        hal.bus_mut().inner.set_reg(regs::TX_ERR_STATUS_REG, 0);
+
+        // TX_DONE_STATUS_REG slot bit -> immediate true on first poll.
+        hal.bus().reads.set(0);
+        hal.bus_mut().inner.set_reg(
+            regs::TX_DONE_STATUS_REG,
+            regs::tx_done_slot_mask(regs::HwTxSlot::AcVo),
+        );
+        assert!(hal.quiesce_spi0_during_ht_burst(regs::HwTxSlot::AcVo, 2_350, 240));
+        assert_eq!(hal.bus().reads.get(), 1);
+        hal.bus_mut().inner.set_reg(regs::TX_DONE_STATUS_REG, 0);
+
+        // TX_ERR_STATUS_REG timeout bit -> immediate true on first poll.
+        hal.bus().reads.set(0);
+        hal.bus_mut().inner.set_reg(
+            regs::TX_ERR_STATUS_REG,
+            regs::tx_timeout_slot_mask(regs::HwTxSlot::AcVo),
+        );
+        assert!(hal.quiesce_spi0_during_ht_burst(regs::HwTxSlot::AcVo, 2_350, 240));
+        assert_eq!(hal.bus().reads.get(), 2);
+
+        // TX_ERR_STATUS_REG collision bit -> immediate true on first poll.
+        hal.bus().reads.set(0);
+        hal.bus_mut().inner.set_reg(
+            regs::TX_ERR_STATUS_REG,
+            regs::tx_coll_slot_mask(regs::HwTxSlot::AcVo),
+        );
+        assert!(hal.quiesce_spi0_during_ht_burst(regs::HwTxSlot::AcVo, 2_350, 240));
+        assert_eq!(hal.bus().reads.get(), 2);
+        hal.bus_mut().inner.set_reg(regs::TX_ERR_STATUS_REG, 0);
+
+        // WIFI_IRQ_NOTIFY slot-done latch -> immediate true on first poll.
+        hal.bus().reads.set(0);
+        crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(regs::HwTxSlot::AcVo, 0);
+        assert!(hal.quiesce_spi0_during_ht_burst(regs::HwTxSlot::AcVo, 2_350, 240));
+        assert_eq!(hal.bus().reads.get(), 2);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(regs::HwTxSlot::AcVo);
+
+        // WIFI_IRQ_NOTIFY global timeout latch -> immediate true on first poll.
+        hal.bus().reads.set(0);
+        crate::irq::WIFI_IRQ_NOTIFY.latch_tx_timeout();
+        assert!(hal.quiesce_spi0_during_ht_burst(regs::HwTxSlot::AcVo, 2_350, 240));
+        assert_eq!(hal.bus().reads.get(), 2);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
     }
 }

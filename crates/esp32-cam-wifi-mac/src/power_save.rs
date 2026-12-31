@@ -474,13 +474,19 @@ impl ModemSleepScheduler {
             return (need_wake_phy, need_pm0);
         }
         let need_wake_phy = !self.rf_awake;
-        let need_pm0 = self.pm_state != PmState::Awake;
+        let need_pm0 = self.pending_pm0_exit || self.pm_state != PmState::Awake;
         self.rf_awake = true;
         self.pm_state = PmState::Awake;
         self.pending_pm0_exit = false;
         self.dtim_bcast_pending = false;
         self.unicast_pending = false;
         (need_wake_phy, need_pm0)
+    }
+
+    /// Re-latches `pending_pm0_exit` when transmitting a PM0 Null-Data wake
+    /// frame fails so the next TX retries the wake notification.
+    pub fn restore_pending_pm0_exit(&mut self) {
+        self.pending_pm0_exit = true;
     }
 }
 
@@ -646,5 +652,25 @@ mod tests {
         let end_ms = 100 + u64::from(MAX_SLEEP_ACK_RETRIES + 1) * SLEEP_ACK_RETRY_INTERVAL_MS;
         assert_eq!(sched.poll_tick(end_ms, 0, false), SleepAction::None);
         assert_eq!(sched.pm_state(), PmState::Awake);
+    }
+
+    #[test]
+    fn restore_pending_pm0_exit_retries_wake_across_all_ps_modes() {
+        for mode in [PowerSaveMode::None, PowerSaveMode::Minimum] {
+            let mut sched = ModemSleepScheduler::new();
+            sched.set_mode(mode);
+            let _ = sched.on_tx_wakeup(100);
+            sched.restore_pending_pm0_exit();
+            let (_, first_pm0) = sched.on_tx_wakeup(110);
+            assert!(
+                first_pm0,
+                "mode {mode:?} must emit PM0 wake after restore_pending_pm0_exit"
+            );
+            let (_, second_pm0) = sched.on_tx_wakeup(120);
+            assert!(
+                !second_pm0,
+                "mode {mode:?} must clear pending_pm0_exit after retrying wake"
+            );
+        }
     }
 }

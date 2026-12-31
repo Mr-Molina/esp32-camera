@@ -836,6 +836,54 @@ pub const REA_PROVEN_WIFI_MAC_MMIO_REGISTERS: &[(&str, u32)] = &[
     ("MAC_LOW_RATE_DISABLE_REG_687C", 0x6001_C87C),
 ];
 
+/// REA-proven Wi-Fi MAC base/range MMIO constants without the `*_REG` suffix.
+const REA_PROVEN_WIFI_MAC_EXTRA_MMIO_REGS: &[(&str, u32)] = &[
+    ("BSSID_FILTER_BASE_LOW", 0x3FF7_3000),
+    ("BSSID_FILTER_BASE_HIGH", 0x3FF7_3004),
+    ("BSSID_MASK_BASE_LOW", 0x3FF7_3020),
+    ("BSSID_MASK_BASE_HIGH_CTRL", 0x3FF7_3024),
+    ("STA_MAC_BASE_LOW", 0x3FF7_3040),
+    ("STA_MAC_BASE_HIGH", 0x3FF7_3044),
+    ("STA_MAC_MASK_BASE_LOW", 0x3FF7_3060),
+    ("STA_MAC_MASK_BASE_HIGH_CTRL", 0x3FF7_3064),
+    ("HW_CRYPTO_DISABLE_START", 0x3FF7_3800),
+    ("HW_CRYPTO_DISABLE_END", 0x3FF7_3814),
+];
+
+/// REA-proven Wi-Fi MAC MMIO register address arrays (`regs.rs`).
+const REA_PROVEN_WIFI_MAC_ARRAY_REGS: &[(&str, &[u32])] = &[
+    (
+        "MAC_STATS_REGS",
+        &[
+            0x3FF7_32BC,
+            0x3FF7_32C4,
+            0x3FF7_32C0,
+            0x3FF7_3D58,
+            0x3FF7_3D5C,
+            0x3FF7_32CC,
+            0x3FF7_32A0,
+            0x3FF7_3290,
+            0x3FF7_328C,
+            0x3FF7_329C,
+            0x3FF7_3294,
+            0x3FF7_3D6C,
+        ],
+    ),
+    (
+        "AUTOACK_RATE_INIT_REGS",
+        &[
+            0x3FF7_3400,
+            0x3FF7_3404,
+            0x3FF7_3408,
+            0x3FF7_340C,
+            0x3FF7_3410,
+            0x3FF7_3414,
+            0x3FF7_3418,
+            0x3FF7_341C,
+        ],
+    ),
+];
+
 /// Advances `i` past a Rust string literal (`"..."`) or raw string literal
 /// (`r#"..."#`) starting at `bytes[i]`, returning the new index if matched.
 fn skip_rust_string_literal(bytes: &[u8], start: usize) -> Option<usize> {
@@ -2353,10 +2401,12 @@ fn inspect_udev_rules_file(path: &Path, errors: &mut Vec<String>) {
     }
 }
 
-/// Verifies udev rules for forbidden reset hooks, failing closed on I/O errors
-/// (`M-205` / `C4-047`).
-#[must_use]
-pub fn verify_udev_rules(repo_root: &Path) -> Vec<String> {
+struct UdevAuditReport {
+    errors: Vec<String>,
+    etc_rule_checked: bool,
+}
+
+fn verify_udev_rules_in(repo_root: &Path, etc_dir: &Path) -> UdevAuditReport {
     let mut errors = Vec::new();
 
     // 1. Repository template docs/99-esp32-wrover.rules
@@ -2370,10 +2420,10 @@ pub fn verify_udev_rules(repo_root: &Path) -> Vec<String> {
         inspect_udev_rules_file(&docs_rule, &mut errors);
     }
 
-    // 2. Host udev rules under /etc/udev/rules.d/
-    let etc_dir = Path::new("/etc/udev/rules.d");
+    // 2. Host udev rules under etc_dir (default /etc/udev/rules.d/)
     let etc_rule = etc_dir.join("99-esp32-wrover.rules");
-    if etc_rule.is_file() {
+    let etc_rule_checked = etc_rule.is_file();
+    if etc_rule_checked {
         inspect_udev_rules_file(&etc_rule, &mut errors);
     } else {
         println!(
@@ -2400,14 +2450,20 @@ pub fn verify_udev_rules(repo_root: &Path) -> Vec<String> {
                     {
                         continue;
                     }
-                    if let Ok(text) = std::fs::read_to_string(&path) {
-                        let lower = text.to_ascii_lowercase();
-                        let touches_esp32 = lower.contains("1a86")
-                            || lower.contains("10c4")
-                            || lower.contains("ttyusb-esp32");
-                        if touches_esp32 {
-                            inspect_udev_rules_file(&path, &mut errors);
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => {
+                            let lower = text.to_ascii_lowercase();
+                            let touches_esp32 = lower.contains("1a86")
+                                || lower.contains("10c4")
+                                || lower.contains("ttyusb-esp32");
+                            if touches_esp32 {
+                                inspect_udev_rules_file(&path, &mut errors);
+                            }
                         }
+                        Err(e) => errors.push(format!(
+                            "Failed to read udev rule file {}: {e} (fail-closed)",
+                            path.display()
+                        )),
                     }
                 }
             }
@@ -2417,7 +2473,17 @@ pub fn verify_udev_rules(repo_root: &Path) -> Vec<String> {
         }
     }
 
-    errors
+    UdevAuditReport {
+        errors,
+        etc_rule_checked,
+    }
+}
+
+/// Verifies udev rules for forbidden reset hooks, failing closed on I/O errors
+/// (`M-205` / `C4-047`).
+#[must_use]
+pub fn verify_udev_rules(repo_root: &Path) -> Vec<String> {
+    verify_udev_rules_in(repo_root, Path::new("/etc/udev/rules.d")).errors
 }
 
 /// Checks whether `src` contains a `write_volatile(SPI0_PIN_REG, ...)` call
@@ -3069,6 +3135,149 @@ fn wifi_mac_hal_soc_table(rel_label: &str) -> Option<WifiMacHalSocSpec> {
     }
 }
 
+fn parse_wifi_mac_extra_mmio_decls(src: &str) -> Vec<(&str, u32, String)> {
+    let mut results = Vec::new();
+    let consts = collect_u32_consts(src);
+    let bytes = src.as_bytes();
+    for kw in ["const ", "static "] {
+        let mut cursor = 0;
+        while let Some(pos) = src[cursor..].find(kw) {
+            let kw_start = cursor + pos;
+            let decl_start = kw_start + kw.len();
+            cursor = decl_start;
+            if kw_start > 0
+                && (bytes[kw_start - 1].is_ascii_alphanumeric() || bytes[kw_start - 1] == b'_')
+            {
+                continue;
+            }
+            let rest = src[decl_start..].trim_start();
+            let rest = rest.strip_prefix("mut ").map_or(rest, str::trim_start);
+            let Some(name_end) = rest.find(|c: char| c.is_whitespace() || c == ':') else {
+                continue;
+            };
+            let name = &rest[..name_end];
+            let is_extra_suffix = name.ends_with("_BASE_LOW")
+                || name.ends_with("_BASE_HIGH")
+                || name.ends_with("_BASE_HIGH_CTRL")
+                || name.ends_with("_START")
+                || name.ends_with("_END");
+            if !is_extra_suffix {
+                continue;
+            }
+            let after_name = &rest[name_end..];
+            let Some(colon_pos) = after_name.find(':') else {
+                continue;
+            };
+            let after_colon = &after_name[colon_pos + 1..];
+            let Some(semi_pos) = after_colon.find(';') else {
+                continue;
+            };
+            let decl_tail = &after_colon[..semi_pos];
+            let Some(eq_pos) = decl_tail.find('=') else {
+                continue;
+            };
+            let after_eq = decl_tail[eq_pos + 1..].trim();
+            if let Some(addr) = eval_const_u32_expr(after_eq, &consts) {
+                if is_esp32_mmio_addr(addr) {
+                    results.push((name, addr, format!("0x{addr:08X}")));
+                }
+            }
+        }
+    }
+    results
+}
+
+fn parse_wifi_mac_mmio_array_decls(src: &str) -> Vec<(&str, Vec<u32>)> {
+    let mut results = Vec::new();
+    let bytes = src.as_bytes();
+    let mut cursor = 0;
+    while let Some(pos) = src[cursor..].find("const ") {
+        let kw_start = cursor + pos;
+        let decl_start = kw_start + "const ".len();
+        cursor = decl_start;
+        if kw_start > 0
+            && (bytes[kw_start - 1].is_ascii_alphanumeric() || bytes[kw_start - 1] == b'_')
+        {
+            continue;
+        }
+        let rest = src[decl_start..].trim_start();
+        let Some(name_end) = rest.find(|c: char| c.is_whitespace() || c == ':') else {
+            continue;
+        };
+        let name = &rest[..name_end];
+        if !name.ends_with("_REGS") {
+            continue;
+        }
+        let after_name = &rest[name_end..];
+        let Some(colon_pos) = after_name.find(':') else {
+            continue;
+        };
+        let after_colon = &after_name[colon_pos + 1..];
+        let Some(eq_pos) = after_colon.find('=') else {
+            continue;
+        };
+        let ty = after_colon[..eq_pos].trim();
+        if !ty.starts_with("[u32;") {
+            continue;
+        }
+        let after_eq = after_colon[eq_pos + 1..].trim_start();
+        let Some(body) = after_eq.strip_prefix('[') else {
+            continue;
+        };
+        let Some(close_pos) = body.find(']') else {
+            continue;
+        };
+        let addrs: Vec<u32> = extract_hex_u32_literals(&body[..close_pos])
+            .into_iter()
+            .map(|(_, val)| val)
+            .collect();
+        if !addrs.is_empty() {
+            results.push((name, addrs));
+        }
+    }
+    results
+}
+
+fn verify_wifi_mac_extra_and_array_mmio(file_label: &str, src: &str, errors: &mut Vec<String>) {
+    let extra_map: BTreeMap<&'static str, u32> = REA_PROVEN_WIFI_MAC_EXTRA_MMIO_REGS
+        .iter()
+        .copied()
+        .collect();
+    for (reg_name, actual_addr, hex_lit) in parse_wifi_mac_extra_mmio_decls(src) {
+        match extra_map.get(reg_name) {
+            None => errors.push(format!(
+                "{file_label}: unverified Wi-Fi MAC base/range MMIO constant `{reg_name}` ({hex_lit}) missing from REA_PROVEN_WIFI_MAC_EXTRA_MMIO_REGS"
+            )),
+            Some(&expected) if actual_addr != expected => errors.push(format!(
+                "{file_label}: MMIO address mismatch for `{reg_name}`: found 0x{actual_addr:08X}, expected 0x{expected:08X} per REA_PROVEN_WIFI_MAC_EXTRA_MMIO_REGS"
+            )),
+            Some(_) => {}
+        }
+    }
+
+    let array_map: BTreeMap<&'static str, &'static [u32]> =
+        REA_PROVEN_WIFI_MAC_ARRAY_REGS.iter().copied().collect();
+    for (arr_name, actual_addrs) in parse_wifi_mac_mmio_array_decls(src) {
+        match array_map.get(arr_name) {
+            None => {
+                if actual_addrs.iter().any(|&a| is_esp32_mmio_addr(a)) {
+                    errors.push(format!(
+                        "{file_label}: unverified Wi-Fi MAC MMIO array `{arr_name}` missing from REA_PROVEN_WIFI_MAC_ARRAY_REGS"
+                    ));
+                }
+            }
+            Some(&expected_addrs) if actual_addrs.as_slice() != expected_addrs => {
+                errors.push(format!(
+                    "{file_label}: MMIO array mismatch for `{arr_name}`: found {} entries, expected {} entries per REA_PROVEN_WIFI_MAC_ARRAY_REGS",
+                    actual_addrs.len(),
+                    expected_addrs.len()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 /// Verifies all Rust sources in `crates/esp32-cam-wifi-mac/src/**/*.rs`.
 ///
 /// Enforces Invariants 70, 71, and 72 across all Wi-Fi MAC modules,
@@ -3166,6 +3375,7 @@ pub fn verify_wifi_mac_sources(repo_root: &Path) -> Vec<String> {
                 &decls,
                 extra,
             ));
+            verify_wifi_mac_extra_and_array_mmio(&file_label, &src, &mut errors);
             errors.extend(check_raw_mmio_pointer_casts(
                 &file_label,
                 &src,
@@ -3188,31 +3398,30 @@ fn contains_subslice(data: &[u8], sub: &[u8]) -> bool {
     data.windows(sub.len()).any(|w| w == sub)
 }
 
-fn strip_line_comment(line: &str) -> &str {
-    line.split("//").next().unwrap_or("")
-}
-
-fn production_code_before_cfg_test(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let trimmed = line.trim();
-        if trimmed == "#[cfg(test)]" {
-            break;
-        }
-        out.push_str(strip_line_comment(line));
-        out.push('\n');
-    }
-    out
-}
-
 fn has_call_with_bool_literal(code: &str, callee: &str, flag: &str) -> bool {
     let mut rest = code;
     while let Some(pos) = rest.find(callee) {
         let after = &rest[pos + callee.len()..];
-        if let Some(close) = after.find(')') {
-            let args = &after[..close];
-            let compact: String = args.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact.ends_with(&format!(",{flag}")) || compact == flag {
+        let mut depth = 1usize;
+        let mut arg_start = 0usize;
+        let mut close_idx = None;
+        for (idx, ch) in after.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                }
+                ',' if depth == 1 => arg_start = idx + 1,
+                _ => {}
+            }
+        }
+        if let Some(close) = close_idx {
+            let last_arg = after[arg_start..close].trim();
+            if last_arg == flag {
                 return true;
             }
         }
@@ -3260,7 +3469,7 @@ pub fn verify_feedback_symmetry(repo_root: &Path) -> Vec<String> {
             .unwrap_or(&path)
             .display()
             .to_string();
-        let prod = production_code_before_cfg_test(&src);
+        let prod = strip_string_literals(&strip_comments_and_tests(&src));
 
         for callee in ["record_minstrel_sample(", "record_eth_tx_sample("] {
             let has_false = has_call_with_bool_literal(&prod, callee, "false");
@@ -3278,12 +3487,13 @@ pub fn verify_feedback_symmetry(repo_root: &Path) -> Vec<String> {
             let line = lines[i];
             let is_sw_err_arm = line.contains("if drain_failed")
                 || line.contains("TxDrainFailed)")
+                || line.contains("== LmacError::TxDrainFailed")
                 || line.contains("buffer_mut_slice()")
                 || line.contains("len > slot_buf.len()");
             if is_sw_err_arm && line.contains('{') {
                 let mut depth: i32 = 0;
                 let mut j = i;
-                while j < lines.len() && j < i + 40 {
+                while j < lines.len() {
                     let cur = lines[j];
                     for ch in cur.chars() {
                         if ch == '{' {
@@ -3312,7 +3522,12 @@ pub fn verify_feedback_symmetry(repo_root: &Path) -> Vec<String> {
     errors
 }
 
-/// Verifies the 2nd-stage bootloader binary.
+fn is_esp32_exec_segment_addr(load_addr: u32) -> bool {
+    (0x4000_0000..0x400C_0000).contains(&load_addr)
+}
+
+/// Verifies the 2nd-stage bootloader binary structure, integrity, and
+/// executable-segment `GPIO 16` / RTC / GPIO literal sequences.
 #[must_use]
 pub fn verify_bootloader_bin(
     target_path: &Path,
@@ -3350,10 +3565,122 @@ pub fn verify_bootloader_bin(
             "Invalid ESP32 bootloader header or size ({len} bytes) in {}",
             target_path.display()
         ));
+        return (errors, Some(len));
     }
-    if !contains_subslice(&data, b"\x4c\x90\xf4\x3f") {
+
+    let seg_count = usize::from(data[1]);
+    let entry_addr = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let hash_appended = data[23];
+    if seg_count == 0 {
         errors.push(format!(
-            "{}: missing IO_MUX_GPIO16_REG literal 0x3FF4904C (\\x4c\\x90\\xf4\\x3f)",
+            "{}: ESP32 bootloader image declares 0 segments",
+            target_path.display()
+        ));
+        return (errors, Some(len));
+    }
+
+    let mut off = 24usize;
+    let mut checksum = 0xEFu8;
+    let mut exec_segments: Vec<(u32, &[u8])> = Vec::new();
+    let mut entry_in_exec = false;
+    for seg_idx in 0..seg_count {
+        let Some(hdr_end) = off.checked_add(8) else {
+            errors.push(format!(
+                "{}: segment header overflow",
+                target_path.display()
+            ));
+            return (errors, Some(len));
+        };
+        if hdr_end > len {
+            errors.push(format!(
+                "{}: truncated segment {seg_idx} header at offset {off}",
+                target_path.display()
+            ));
+            return (errors, Some(len));
+        }
+        let load_addr =
+            u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+        let seg_len =
+            u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]])
+                as usize;
+        let Some(seg_end) = hdr_end.checked_add(seg_len) else {
+            errors.push(format!(
+                "{}: segment {seg_idx} length overflow ({seg_len})",
+                target_path.display()
+            ));
+            return (errors, Some(len));
+        };
+        if seg_end > len {
+            errors.push(format!(
+                "{}: truncated segment {seg_idx} body ({hdr_end}..{seg_end} > {len})",
+                target_path.display()
+            ));
+            return (errors, Some(len));
+        }
+        let seg_bytes = &data[hdr_end..seg_end];
+        for &b in seg_bytes {
+            checksum ^= b;
+        }
+        if is_esp32_exec_segment_addr(load_addr) {
+            if let Some(end_addr) = load_addr.checked_add(seg_len as u32) {
+                if (load_addr..end_addr).contains(&entry_addr) {
+                    entry_in_exec = true;
+                }
+            }
+            exec_segments.push((load_addr, seg_bytes));
+        }
+        off = seg_end;
+    }
+
+    let pad_end = (off.saturating_add(16)) & !15usize;
+    if pad_end == 0 || pad_end > len {
+        errors.push(format!(
+            "{}: truncated ESP32 bootloader checksum padding (need {pad_end}, got {len})",
+            target_path.display()
+        ));
+    } else {
+        let stored_ck = data[pad_end - 1];
+        if stored_ck != checksum {
+            errors.push(format!(
+                "{}: ESP32 bootloader XOR checksum mismatch (stored 0x{stored_ck:02X}, calculated 0x{checksum:02X})",
+                target_path.display()
+            ));
+        }
+        if hash_appended == 1 {
+            let Some(hash_end) = pad_end.checked_add(32) else {
+                errors.push(format!(
+                    "{}: SHA-256 footer overflow",
+                    target_path.display()
+                ));
+                return (errors, Some(len));
+            };
+            if hash_end > len {
+                errors.push(format!(
+                    "{}: missing 32-byte appended SHA-256 digest (need {hash_end}, got {len})",
+                    target_path.display()
+                ));
+            } else if let Ok(expected_sha) = crate::sha256::Sha256::try_digest(&data[..pad_end]) {
+                if &data[pad_end..hash_end] != expected_sha.as_slice() {
+                    errors.push(format!(
+                        "{}: ESP32 bootloader appended SHA-256 digest mismatch",
+                        target_path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    if !entry_in_exec {
+        errors.push(format!(
+            "{}: entry address 0x{entry_addr:08X} does not lie inside an executable IRAM segment",
+            target_path.display()
+        ));
+    }
+
+    let exec_contains = |pat: &[u8]| exec_segments.iter().any(|(_, s)| contains_subslice(s, pat));
+    if !exec_contains(b"\x4c\x90\xf4\x3f") {
+        errors.push(format!(
+            "{}: missing IO_MUX_GPIO16_REG literal 0x3FF4904C (\\x4c\\x90\\xf4\\x3f) in executable segment",
             target_path.display()
         ));
     }
@@ -3367,12 +3694,10 @@ pub fn verify_bootloader_bin(
         b"\x2c\xa9\x80\x88\x11",
         b"\x0c\xa9\x80\x88\x11",
     ];
-    let has_gpio16_pat = valid_gpio16_patterns
-        .iter()
-        .any(|pat| contains_subslice(&data, pat));
+    let has_gpio16_pat = valid_gpio16_patterns.iter().any(|pat| exec_contains(pat));
     if !has_gpio16_pat {
         errors.push(format!(
-            "{}: missing GPIO 16 pull-up constant 0x2B00 sequence in bootloader_before_init",
+            "{}: missing GPIO 16 pull-up constant 0x2B00 sequence in executable segment",
             target_path.display()
         ));
     }
@@ -3387,9 +3712,9 @@ pub fn verify_bootloader_bin(
         ("GPIO_ENABLE_W1TS_REG 0x3FF44024", b"\x24\x40\xf4\x3f"),
     ];
     for (reg_label, reg_bytes) in reg_literals {
-        if !contains_subslice(&data, reg_bytes) {
+        if !exec_contains(reg_bytes) {
             errors.push(format!(
-                "{}: missing {reg_label} in bootloader_before_init",
+                "{}: missing {reg_label} in executable segment",
                 target_path.display()
             ));
         }
@@ -3600,11 +3925,19 @@ fn print_run_pass_summary(
     bootloader_path: &Path,
     boot_size: Option<usize>,
     live_status_url: Option<&str>,
+    etc_udev_checked: bool,
 ) {
-    println!(
-        "[PASS] Invariant 69: /etc/udev/rules.d/99-esp32-wrover.rules & \
-         docs/99-esp32-wrover.rules are clean (zero RUN+=/stty/TIOCM* hooks)."
-    );
+    if etc_udev_checked {
+        println!(
+            "[PASS] Invariant 69: /etc/udev/rules.d/99-esp32-wrover.rules & \
+             docs/99-esp32-wrover.rules are clean (zero RUN+=/stty/TIOCM* hooks)."
+        );
+    } else {
+        println!(
+            "[PASS] Invariant 69: docs/99-esp32-wrover.rules is clean \
+             (/etc/udev/rules.d/99-esp32-wrover.rules absent on host; skipped)."
+        );
+    }
     println!(
         "[PASS] Invariant 70/71/72 (klipper-cam-fw): zero SD0..SD3 bit-banging, \
          arm_rtc_wdt_15s(), hardware SPI1 0xF5+0x35 (PsramCacheF40mS40m), \
@@ -3664,7 +3997,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let mut all_errors = Vec::new();
-    all_errors.extend(verify_udev_rules(&opts.repo_root));
+    let udev_report = verify_udev_rules_in(&opts.repo_root, Path::new("/etc/udev/rules.d"));
+    let etc_udev_checked = udev_report.etc_rule_checked;
+    all_errors.extend(udev_report.errors);
     all_errors.extend(verify_main_rs(&opts.repo_root));
     all_errors.extend(verify_bootloader_sources(&opts.repo_root));
     all_errors.extend(verify_rf_clock_sources(&opts.repo_root));
@@ -3695,7 +4030,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             all_errors.len()
         ));
     }
-    print_run_pass_summary(&bootloader_path, boot_size, opts.live_status_url.as_deref());
+    print_run_pass_summary(
+        &bootloader_path,
+        boot_size,
+        opts.live_status_url.as_deref(),
+        etc_udev_checked,
+    );
     Ok(())
 }
 
@@ -4252,5 +4592,194 @@ mod tests {
 
         let errs = verify_feedback_symmetry(&temp_root);
         assert!(errs.is_empty(), "expected clean check, got: {errs:?}");
+    }
+
+    #[test]
+    fn test_verify_feedback_symmetry_hardened_cfg_test_nested_and_long_arm() {
+        let temp_root = unique_temp_root("p1_hardened");
+        let _guard = TempDirGuard(temp_root.clone());
+        let src_dir = temp_root
+            .join("crates")
+            .join("esp32-cam-wifi-mac")
+            .join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+
+        // 1. Inline #[cfg(test)] helper + block comment + string literal + nested call.
+        std::fs::write(
+            src_dir.join("case_cfg.rs"),
+            "#[cfg(test)]\nfn helper() {}\n\
+             /* record_minstrel_sample(r, true); */\n\
+             fn prod() {\n\
+                 let _s = \"record_minstrel_sample(r, true)\";\n\
+                 rc.record_minstrel_sample(pick(a, b), false);\n\
+             }\n",
+        )
+        .expect("write case_cfg.rs");
+
+        // 2. Long (> 40-line) drain_failed arm calling rate control on line 45.
+        let mut long_arm = String::from("fn step() {\n    if drain_failed {\n");
+        for n in 0..43 {
+            long_arm.push_str(&format!("        let _x{n} = {n};\n"));
+        }
+        long_arm.push_str("        self.sta.record_eth_tx_outcome_ext(false, false, false, 0);\n");
+        long_arm.push_str("    }\n}\n");
+        std::fs::write(src_dir.join("case_long.rs"), long_arm).expect("write case_long.rs");
+
+        let errs = verify_feedback_symmetry(&temp_root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("case_cfg.rs") && e.contains("P-1 asymmetric feedback")),
+            "expected asymmetric feedback failure in case_cfg.rs, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("case_long.rs") && e.contains("P-1 error segregation")),
+            "expected error segregation failure past 40 lines in case_long.rs, got: {errs:?}"
+        );
+    }
+
+    fn build_test_esp32_image(dram: &[u8], iram: &[u8], corrupt_cksum: bool) -> Vec<u8> {
+        let mut out = vec![0xE9, 2, 0x02, 0x20];
+        out.extend_from_slice(&0x4007_8000u32.to_le_bytes()); // entry_addr in IRAM
+        out.extend_from_slice(&[0u8; 15]);
+        out.push(1); // hash_appended = 1
+        out.extend_from_slice(&0x3FFF_0030u32.to_le_bytes());
+        out.extend_from_slice(&(dram.len() as u32).to_le_bytes());
+        out.extend_from_slice(dram);
+        out.extend_from_slice(&0x4007_8000u32.to_le_bytes());
+        out.extend_from_slice(&(iram.len() as u32).to_le_bytes());
+        out.extend_from_slice(iram);
+        let mut ck = 0xEFu8;
+        for &b in dram.iter().chain(iram.iter()) {
+            ck ^= b;
+        }
+        let pad_end = (out.len() + 1 + 15) & !15;
+        out.resize(pad_end, 0);
+        out[pad_end - 1] = if corrupt_cksum { ck ^ 0xFF } else { ck };
+        let digest = crate::sha256::Sha256::digest(&out[..pad_end]);
+        out.extend_from_slice(&digest);
+        out
+    }
+
+    #[test]
+    fn test_verify_bootloader_bin_requires_exec_segment_and_integrity() {
+        let temp_root = unique_temp_root("bl_seg_test");
+        let _guard = TempDirGuard(temp_root.clone());
+        std::fs::create_dir_all(&temp_root).expect("mkdir temp_root");
+
+        let mut payload = vec![0u8; 4096];
+        let needles: &[&[u8]] = &[
+            b"\x4c\x90\xf4\x3f",
+            b"\x00\x2b\x00\x00",
+            b"\x74\x84\xf4\x3f",
+            b"\x08\x40\xf4\x3f",
+            b"\x70\x45\xf4\x3f",
+            b"\x24\x40\xf4\x3f",
+        ];
+        let mut pos = 16usize;
+        for n in needles {
+            payload[pos..pos + n.len()].copy_from_slice(n);
+            pos += 32;
+        }
+
+        // Valid layout: literals in IRAM exec segment.
+        let ok_bin = temp_root.join("ok.bin");
+        std::fs::write(&ok_bin, build_test_esp32_image(&[0u8; 64], &payload, false))
+            .expect("write ok.bin");
+        let (ok_errs, _) = verify_bootloader_bin(&ok_bin, false);
+        assert!(ok_errs.is_empty(), "expected valid image, got: {ok_errs:?}");
+
+        // Invalid layout: literals hidden in non-exec DRAM segment.
+        let dram_bin = temp_root.join("dram_only.bin");
+        std::fs::write(
+            &dram_bin,
+            build_test_esp32_image(&payload, &[0u8; 256], false),
+        )
+        .expect("write dram_only.bin");
+        let (dram_errs, _) = verify_bootloader_bin(&dram_bin, false);
+        assert!(
+            !dram_errs.is_empty(),
+            "expected DRAM-only literals to fail executable segment check"
+        );
+
+        // Invalid checksum.
+        let bad_ck_bin = temp_root.join("bad_ck.bin");
+        std::fs::write(
+            &bad_ck_bin,
+            build_test_esp32_image(&[0u8; 64], &payload, true),
+        )
+        .expect("write bad_ck.bin");
+        let (ck_errs, _) = verify_bootloader_bin(&bad_ck_bin, false);
+        assert!(
+            !ck_errs.is_empty(),
+            "expected corrupted checksum to fail verification"
+        );
+    }
+
+    #[test]
+    fn test_verify_wifi_mac_sources_checks_extra_and_array_mmio() {
+        let temp_root = unique_temp_root("wifi_mac_extra");
+        let _guard = TempDirGuard(temp_root.clone());
+        let src_dir = temp_root
+            .join("crates")
+            .join("esp32-cam-wifi-mac")
+            .join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::write(
+            src_dir.join("regs.rs"),
+            "pub const RX_CTRL_REG: u32 = 0x3FF7_3084;\n\
+             pub const BSSID_FILTER_BASE_LOW: u32 = 0x3FF7_3008;\n\
+             pub const BOGUS_BASE_LOW: u32 = 0x3FF7_9990;\n\
+             pub const ESP32_DMA_DRAM_START: u32 = 0x3FFA_E000;\n\
+             pub const BAD_REGS: [u32; 1] = [0x3FF7_9994];\n",
+        )
+        .expect("write regs.rs");
+
+        let errs = verify_wifi_mac_sources(&temp_root);
+        assert!(
+            errs.iter().any(|e| e.contains("BSSID_FILTER_BASE_LOW")),
+            "expected mismatch error for BSSID_FILTER_BASE_LOW, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("BOGUS_BASE_LOW")),
+            "expected unverified error for BOGUS_BASE_LOW, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("BAD_REGS")),
+            "expected unverified error for BAD_REGS, got: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("ESP32_DMA_DRAM_START")),
+            "DRAM range constant must not fail MMIO check: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn test_verify_udev_rules_in_reports_missing_etc_and_fails_closed() {
+        let temp_root = unique_temp_root("udev_status");
+        let _guard = TempDirGuard(temp_root.clone());
+        let docs_dir = temp_root.join("docs");
+        let etc_dir = temp_root.join("etc_udev");
+        std::fs::create_dir_all(&docs_dir).expect("mkdir docs");
+        std::fs::create_dir_all(&etc_dir).expect("mkdir etc_udev");
+        std::fs::write(
+            docs_dir.join("99-esp32-wrover.rules"),
+            "SUBSYSTEM==\"tty\", MODE=\"0660\"\n",
+        )
+        .expect("write docs rule");
+
+        let report = verify_udev_rules_in(&temp_root, &etc_dir);
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+        assert!(!report.etc_rule_checked);
+
+        let etc_rule = etc_dir.join("99-esp32-wrover.rules");
+        std::fs::write(&etc_rule, "SUBSYSTEM==\"tty\", MODE=\"0660\"\n").expect("write etc rule");
+        let report_present = verify_udev_rules_in(&temp_root, &etc_dir);
+        assert!(report_present.errors.is_empty());
+        assert!(report_present.etc_rule_checked);
     }
 }

@@ -1735,6 +1735,7 @@ fn run_scheduled_legs(
             required_bssid: lock_bssid.as_deref(),
             required_channel: lock_ch,
             min_uptime_ms: cfg.min_uptime_ms,
+            boot_log_dir: Some(&cfg.out_dir),
         };
         let flashed = flash_and_wait_locked_timed(&target)?;
         if lock_bssid.is_none() {

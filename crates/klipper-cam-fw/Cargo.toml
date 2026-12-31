@@ -19,6 +19,12 @@ provisioning-ap = []
 # parity) requires a Cargo feature flag to skip camera peripheral init and
 # Port 81 streaming. Approved by user on 2026-12-13.
 ota-only = []
+# Opt-in Track 2 experimental 80 MHz Flash + 40 MHz PSRAM cache clock trial.
+# Default stays `PsramCacheF40mS40m` until soak and 0V->5V cold-POR certified.
+psram-80m-s40m = []
+# Opt-in Track 2 experimental 80 MHz Flash + 80 MHz PSRAM cache clock trial.
+# Mutually exclusive with `psram-80m-s40m`.
+psram-80m-s80m = []
 
 [dependencies]
 esp32-cam-types.workspace = true

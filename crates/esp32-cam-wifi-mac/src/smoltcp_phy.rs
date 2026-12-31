@@ -41,6 +41,37 @@ use crate::sta_fsm::StaTxSink;
 use crate::tx_adapt::BurstOutcome;
 use crate::tx_adapt::TxAdapt;
 
+/// Returns the SPI0 quiesce wait budget in microseconds for an HT A-MPDU burst.
+///
+/// Only HT20 64-QAM bursts (`MCS5..=MCS7`, LGI or SGI) with at least 3
+/// subframes need Core 0 to quiesce in IRAM.
+#[inline]
+#[must_use]
+pub(crate) const fn ht_ampdu_quiesce_wait_us(
+    rate: WifiPhyRate,
+    subframe_cnt: u8,
+    airtime_us: u16,
+) -> Option<u32> {
+    const MIN_QUIESCE_MCS: u8 = 5;
+    const MIN_QUIESCE_SUBFRAMES: u8 = 3;
+    const MAX_QUIESCE_AIRTIME_US: u32 = 1_900;
+    const QUIESCE_MARGIN_US: u32 = 450;
+
+    if !rate.is_ht() || (rate.hw_code() & 0x07) < MIN_QUIESCE_MCS {
+        return None;
+    }
+    if subframe_cnt < MIN_QUIESCE_SUBFRAMES {
+        return None;
+    }
+    let airtime = airtime_us as u32;
+    let capped = if airtime < MAX_QUIESCE_AIRTIME_US {
+        airtime
+    } else {
+        MAX_QUIESCE_AIRTIME_US
+    };
+    Some(capped.saturating_add(QUIESCE_MARGIN_US))
+}
+
 /// Error type emitted by the Wi-Fi PHY device driver.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,20 +517,20 @@ impl WmmTxQueue {
     #[cfg(test)]
     fn push_with<R, F: FnOnce(&mut [u8]) -> R>(&mut self, idx: usize, len: usize, f: F) -> R {
         self.push_with_vif(idx, crate::lmac_mmio::VifId::Sta, len, f)
+            .0
     }
 
-    #[cfg(test)]
     fn push_with_vif<R, F: FnOnce(&mut [u8]) -> R>(
         &mut self,
         idx: usize,
         vif: crate::lmac_mmio::VifId,
         len: usize,
         f: F,
-    ) -> R {
+    ) -> (R, u8) {
         let result = f(&mut self.frames[idx][..len]);
         let tid = classify_eth_wmm_tid(&self.frames[idx][..len]);
         self.record_pushed_slot(idx, vif, len, tid);
-        result
+        (result, tid)
     }
 
     #[inline]
@@ -1297,10 +1328,15 @@ impl<const CAP: usize> RxEthQueue<CAP> {
 
     #[inline]
     pub(crate) fn peek_slice(&self) -> Option<&[u8]> {
-        if self.count == 0 {
+        self.peek_at(0)
+    }
+
+    #[inline]
+    pub(crate) fn peek_at(&self, offset: usize) -> Option<&[u8]> {
+        if offset >= self.count {
             return None;
         }
-        let idx = self.head;
+        let idx = (self.head + offset) % CAP;
         let len = usize::from(self.lens[idx]).min(self.frames[idx].len());
         Some(&self.frames[idx][..len])
     }
@@ -1405,6 +1441,9 @@ pub(crate) struct DriverTxState<
     pub(crate) ampdu_slot: Option<&'static mut crate::ampdu_tx::AmpduTxSlot>,
     pub(crate) ampdu_chain: Option<&'static mut crate::dma_ring::AmpduChainPool<8>>,
     pub(crate) ampdu_max_subframes: u8,
+    /// Low 7 bits (`0..=127`) hold empty A-MPDU delimiters; bit 7 (`0x80`)
+    /// packs `ampdu_window_pre_staged` so `DriverTxState` keeps zero extra
+    /// PSRAM footprint.
     pub(crate) ampdu_empty_delims: u8,
     pub(crate) ampdu_prev_hw_ba: (u8, u16, u32, u32),
     pub(crate) ampdu_sw_fcs: bool,
@@ -1428,6 +1467,10 @@ pub(crate) struct DriverTxState<
     pub(crate) ampdu_auto_disabled: bool,
     pub(crate) ampdu_reenable_after_ms: u64,
     pub(crate) ampdu_retry_from_failure: bool,
+    /// Packed into the 7-byte alignment hole between `ampdu_retry_from_failure`
+    /// (at `8k + 0` right after `u64`) and `ampdu_retry_started_ms: u64` for
+    /// 0 B `DriverTxState` growth on both `x86_64` and `xtensa`.
+    pub(crate) ampdu_quiesce_timeouts: u32,
     pub(crate) ampdu_retry_started_ms: u64,
     pub(crate) ampdu_tx_crypto: TxCrypto,
     pub(crate) ampdu_timeout_ms: u64,
@@ -1516,6 +1559,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, DynamicWifi
             ampdu_auto_disabled: false,
             ampdu_reenable_after_ms: 0,
             ampdu_retry_from_failure: false,
+            ampdu_quiesce_timeouts: 0,
             ampdu_retry_started_ms: 0,
             ampdu_tx_crypto: TxCrypto::SoftwareBypass,
             ampdu_timeout_ms: 62,
@@ -1588,6 +1632,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, Externa
             ampdu_auto_disabled: false,
             ampdu_reenable_after_ms: 0,
             ampdu_retry_from_failure: false,
+            ampdu_quiesce_timeouts: 0,
             ampdu_retry_started_ms: 0,
             ampdu_tx_crypto: TxCrypto::SoftwareBypass,
             ampdu_timeout_ms: 62,
@@ -1648,6 +1693,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 ampdu_auto_disabled: _,
                 ampdu_reenable_after_ms: _,
                 ampdu_retry_from_failure: _,
+                ampdu_quiesce_timeouts: _,
                 ampdu_retry_started_ms: _,
                 ampdu_tx_crypto: _,
                 ampdu_timeout_ms: _,
@@ -1703,6 +1749,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             core::ptr::addr_of_mut!((*ptr).ampdu_auto_disabled).write(false);
             core::ptr::addr_of_mut!((*ptr).ampdu_reenable_after_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).ampdu_retry_from_failure).write(false);
+            core::ptr::addr_of_mut!((*ptr).ampdu_quiesce_timeouts).write(0);
             core::ptr::addr_of_mut!((*ptr).ampdu_retry_started_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).ampdu_tx_crypto).write(TxCrypto::SoftwareBypass);
             core::ptr::addr_of_mut!((*ptr).ampdu_timeout_ms).write(62);
@@ -1712,6 +1759,33 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             core::ptr::addr_of_mut!((*ptr).ampdu_retry_next).write(None);
             core::ptr::addr_of_mut!((*ptr).tx_adapt).write(TxAdapt::new());
         }
+    }
+
+    const AMPDU_PRE_STAGED_BIT: u8 = 0x80;
+
+    #[inline]
+    pub(crate) fn ampdu_window_pre_staged(&self) -> bool {
+        (self.ampdu_empty_delims & Self::AMPDU_PRE_STAGED_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_ampdu_window_pre_staged(&mut self, active: bool) {
+        if active {
+            self.ampdu_empty_delims |= Self::AMPDU_PRE_STAGED_BIT;
+        } else {
+            self.ampdu_empty_delims &= !Self::AMPDU_PRE_STAGED_BIT;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ampdu_empty_delims(&self) -> u8 {
+        self.ampdu_empty_delims & !Self::AMPDU_PRE_STAGED_BIT
+    }
+
+    #[inline]
+    pub(crate) fn set_ampdu_empty_delims(&mut self, empty_delims: u8) {
+        let flag = self.ampdu_empty_delims & Self::AMPDU_PRE_STAGED_BIT;
+        self.ampdu_empty_delims = flag | empty_delims.min(127);
     }
 
     /// Returns `true` when the TX staging queue has a place for a frame.
@@ -1845,6 +1919,18 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             && has_ampdu_buf
             && self.sta.can_tx_ampdu(0)
             && tid == 0;
+        if stage_for_ampdu
+            && self.tx_pending_idle()
+            && !self.tx_slot.as_tx_slot().is_in_flight()
+            && self.ampdu_in_flight.is_none()
+            && self.ampdu_retry_next.is_none()
+            && self.wmm_tx_queue.is_empty()
+            && self
+                .try_stage_ampdu_writer(vif, frame.len(), |dst| dst.copy_from_slice(frame))
+                .is_ok()
+        {
+            return;
+        }
         if !stage_for_ampdu
             && self.tx_pending_idle()
             && !self.tx_slot.as_tx_slot().is_in_flight()
@@ -1869,30 +1955,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             }
             return;
         }
-        let ampdu_target = if self.ampdu_chain.is_some() {
-            let base = usize::from(self.ampdu_max_subframes.clamp(2, 8));
-            let est_rate = self.tx_adapt.best_rate(self.sta.current_data_rate());
-            if est_rate.is_ht() && (est_rate.hw_code() & 0x07) <= 5 {
-                base.min(6)
-            } else {
-                base
-            }
-        } else {
-            2
-        };
+        let ampdu_target = self.ampdu_target_subframes();
         let push_and_maybe_drain = |this: &mut Self, idx: usize| {
             this.wmm_tx_queue
                 .push_slice_with_vif_tid(idx, vif, tid, frame);
-            let can_progress_now = this.tx_pending_idle()
-                || this.ampdu_in_flight.is_some()
-                || this.ampdu_auto_disabled;
-            if can_progress_now
-                && (!stage_for_ampdu
-                    || this.wmm_tx_queue.len() >= ampdu_target
-                    || this.wmm_tx_queue.next_free_slot().is_none())
-            {
-                this.drain_wmm_tx_queue();
-            }
+            this.on_wmm_slot_pushed(vif, tid, ampdu_target);
         };
         if let Some(idx) = self.wmm_tx_queue.next_free_slot() {
             push_and_maybe_drain(self, idx);
@@ -1906,6 +1973,194 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
     }
 
+    #[inline]
+    fn ampdu_target_subframes(&self) -> usize {
+        if self.ampdu_chain.is_some() {
+            let base = usize::from(self.ampdu_max_subframes.clamp(2, 8));
+            let est_rate = self.tx_adapt.best_rate(self.sta.current_data_rate());
+            if est_rate.is_ht() && (est_rate.hw_code() & 0x07) <= 5 {
+                base.min(6)
+            } else {
+                base
+            }
+        } else {
+            2
+        }
+    }
+
+    fn on_wmm_slot_pushed(&mut self, vif: crate::lmac_mmio::VifId, tid: u8, ampdu_target: usize) {
+        let has_ampdu_buf = self.ampdu_chain.is_some() || self.ampdu_slot.is_some();
+        let stage_for_ampdu = vif == crate::lmac_mmio::VifId::Sta
+            && has_ampdu_buf
+            && self.sta.can_tx_ampdu(0)
+            && tid == 0;
+        let can_progress_now =
+            self.tx_pending_idle() || self.ampdu_in_flight.is_some() || self.ampdu_auto_disabled;
+        let staged_total = if self.ampdu_window_pre_staged() {
+            self.sta.tx_ba().pending_count() + self.wmm_tx_queue.len()
+        } else {
+            self.wmm_tx_queue.len()
+        };
+        if can_progress_now
+            && (!stage_for_ampdu
+                || staged_total >= ampdu_target
+                || self.wmm_tx_queue.next_free_slot().is_none())
+        {
+            self.drain_wmm_tx_queue();
+        }
+    }
+
+    fn try_stage_ampdu_writer<R, F: FnOnce(&mut [u8]) -> R>(
+        &mut self,
+        vif: crate::lmac_mmio::VifId,
+        len: usize,
+        f: F,
+    ) -> Result<R, F> {
+        let has_ampdu_buf = self.ampdu_chain.is_some() || self.ampdu_slot.is_some();
+        if !self.initialized
+            || vif != crate::lmac_mmio::VifId::Sta
+            || !has_ampdu_buf
+            || self.ampdu_auto_disabled
+            || !self.tx_pending_idle()
+            || self.tx_slot.as_tx_slot().is_in_flight()
+            || self.ampdu_in_flight.is_some()
+            || self.ampdu_retry_next.is_some()
+            || !self.wmm_tx_queue.is_empty()
+        {
+            return Err(f);
+        }
+        if self.sta.tx_ba().pending_count() == 0 {
+            self.set_ampdu_window_pre_staged(false);
+            let cur_seq = self.sta.current_tid_seq_num(0);
+            self.sta.tx_ba_mut().sync_window_start(cur_seq);
+            self.ampdu_tx_crypto = self.sta.data_tx_crypto();
+        }
+        if self.sta.data_tx_crypto() != self.ampdu_tx_crypto
+            || !self.sta.can_queue_eth_inplace_hw_ccmp(len, 0)
+        {
+            return Err(f);
+        }
+        let mut mismatch_tid = 0u8;
+        let mut mismatched = false;
+        let qres = {
+            let mut sink = DriverTxSink {
+                lmac: &mut self.lmac,
+                tx_slot: self.tx_slot.as_tx_slot_mut(),
+                tx_pending: None,
+                ampdu: Some(DriverAmpduSink {
+                    in_flight: &mut self.ampdu_in_flight,
+                    ampdu_slot: self.ampdu_slot.as_deref_mut(),
+                    ampdu_chain: self.ampdu_chain.as_deref_mut(),
+                    retry_next: &mut self.ampdu_retry_next,
+                    burst_retries: &mut self.ampdu_burst_retries,
+                    retry_from_failure: &mut self.ampdu_retry_from_failure,
+                    retry_started_ms: &mut self.ampdu_retry_started_ms,
+                }),
+            };
+            self.sta.queue_eth_writer_for_ampdu(
+                len,
+                0,
+                self.now_ms,
+                &mut sink,
+                f,
+                |eth, actual_tid| {
+                    mismatched = true;
+                    mismatch_tid = actual_tid;
+                    // Entry guard checks `self.wmm_tx_queue.is_empty()`, so slot 0 is free.
+                    debug_assert!(self.wmm_tx_queue.is_empty());
+                    self.wmm_tx_queue
+                        .push_slice_with_vif_tid(0, vif, actual_tid, eth);
+                },
+            )
+        };
+        let (user_ret, outcome) = qres?;
+        if mismatched {
+            let ampdu_target = self.ampdu_target_subframes();
+            self.on_wmm_slot_pushed(vif, mismatch_tid, ampdu_target);
+            return Ok(user_ret);
+        }
+        match outcome {
+            Some(Ok(())) => {
+                self.set_ampdu_window_pre_staged(true);
+                let ampdu_target = self.ampdu_target_subframes();
+                let next_seq = self.sta.current_tid_seq_num(0);
+                if self.sta.tx_ba().pending_count() >= ampdu_target
+                    || !self.sta.tx_ba().has_space_for(next_seq)
+                {
+                    let _ = self.try_flush_pre_staged_ampdu();
+                }
+            }
+            Some(Err(err)) => {
+                self.last_sta_error = Some(err);
+                self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
+            }
+            None => {}
+        }
+        Ok(user_ret)
+    }
+
+    fn try_flush_pre_staged_ampdu(&mut self) -> bool {
+        if !self.ampdu_window_pre_staged() {
+            return false;
+        }
+        let has_chain = self.ampdu_chain.as_ref().is_some_and(|s| !s.is_in_flight());
+        let has_pair = self.ampdu_slot.as_ref().is_some_and(|s| !s.is_in_flight());
+        if !self.tx_pending_idle()
+            || self.tx_slot.as_tx_slot().is_in_flight()
+            || self.ampdu_in_flight.is_some()
+            || self.ampdu_retry_next.is_some()
+            || !(has_chain || has_pair)
+        {
+            return false;
+        }
+        if self.sta.tx_ba().pending_count() == 0 {
+            self.set_ampdu_window_pre_staged(false);
+            return false;
+        }
+        if self.sta.data_tx_crypto() != self.ampdu_tx_crypto || !self.sta.can_tx_ampdu(0) {
+            let dropped = u32::try_from(self.sta.tx_ba().pending_count()).unwrap_or(u32::MAX);
+            self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(dropped);
+            self.set_ampdu_window_pre_staged(false);
+            self.sta.tx_ba_mut().clear_pending_and_advance();
+            return false;
+        }
+        let rate = self.sta.current_data_rate();
+        self.tx_adapt.set_ht_sgi_20(self.sta.ht_sgi_20());
+        self.tx_adapt.begin_window(self.sta.bssid());
+        let burst_rate = self
+            .tx_adapt
+            .select_rate(rate, self.sta.active_ht_mcs_mask());
+        let mut max_sub = if has_chain {
+            usize::from(self.ampdu_max_subframes.clamp(2, 8))
+        } else {
+            2
+        };
+        if burst_rate.is_ht() && (burst_rate.hw_code() & 0x07) <= 5 {
+            max_sub = max_sub.min(6);
+        }
+        let _ = self.top_up_ampdu_window_from_wmm(max_sub, self.ampdu_tx_crypto);
+        self.set_ampdu_window_pre_staged(false);
+        if self.tx_slot.as_tx_slot().is_in_flight() {
+            self.ampdu_retry_from_failure = false;
+            self.ampdu_retry_started_ms = 0;
+            self.retransmit_pending_ampdu_subframes_single(rate);
+            return true;
+        }
+        if self.sta.tx_ba().pending_count() < 2 {
+            self.ampdu_retry_from_failure = false;
+            self.ampdu_retry_started_ms = 0;
+            self.retransmit_pending_ampdu_subframes_single(rate);
+            return true;
+        }
+        self.ampdu_burst_retries = 0;
+        if !self.submit_pending_ampdu(burst_rate, false) {
+            self.ampdu_retry_from_failure = true;
+            self.ampdu_retry_started_ms = self.now_ms;
+            self.retransmit_pending_ampdu_subframes_single(rate);
+        }
+        true
+    }
+
     fn auto_disable_ampdu_tx(&mut self) {
         const AMPDU_AUTO_DISABLE_COOLDOWN_MS: u64 = 30_000;
         self.ampdu_consec_fail = 0;
@@ -1913,6 +2168,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         self.ampdu_retry_next = None;
         self.ampdu_retry_from_failure = false;
         self.ampdu_retry_started_ms = 0;
+        self.set_ampdu_window_pre_staged(false);
         self.ampdu_auto_disabled = true;
         self.ampdu_reenable_after_ms = self.now_ms.saturating_add(AMPDU_AUTO_DISABLE_COOLDOWN_MS);
         // Tear down the stalled TX BlockAck session so when the cooldown
@@ -1926,6 +2182,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         self.ampdu_retry_next = None;
         self.ampdu_retry_from_failure = false;
         self.ampdu_retry_started_ms = 0;
+        self.set_ampdu_window_pre_staged(false);
         self.ampdu_consec_fail = 0;
         self.ampdu_auto_disabled = false;
         self.ampdu_reenable_after_ms = 0;
@@ -1985,9 +2242,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             self.ampdu_tx_fail = self.ampdu_tx_fail.saturating_add(1);
             self.ampdu_consec_fail = self.ampdu_consec_fail.saturating_add(1);
             self.ampdu_burst_retries = 0;
-            self.ampdu_retry_next = None;
-            self.ampdu_retry_from_failure = false;
-            self.ampdu_retry_started_ms = 0;
+            self.clear_ampdu_retry_state();
             let dropped = u32::try_from(self.sta.tx_ba().pending_count()).unwrap_or(u32::MAX);
             self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(dropped);
             // DMA/LMAC drain stall is not an RF failure; do not feed rate control (P-1).
@@ -2003,7 +2258,14 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         // bitmap can show a lost frame as received, and then nobody sends it again.
         // The access point discards the copies that a repeated burst can cause.
         let (hw_ba, ba_acked) = if matches!(status, TxPollStatus::Completed) {
-            let hw_ba = self.lmac.read_tx_blockack(crate::regs::HwTxSlot::AcVo);
+            let mut hw_ba = self.lmac.read_tx_blockack(crate::regs::HwTxSlot::AcVo);
+            // Wave 13H-3 (fenced re-read only; `rem==1` merge reverted after
+            // 13H-3/13H-4 dropped sub_ack): catch a late hardware BlockAck latch
+            // update before incrementing `ampdu_hw_ba_miss`.
+            if hw_ba == self.ampdu_prev_hw_ba {
+                self.lmac.mem_barrier();
+                hw_ba = self.lmac.read_tx_blockack(crate::regs::HwTxSlot::AcVo);
+            }
             let (ba_tid, ba_ssn, bm_lo, bm_hi) = hw_ba;
             let ba_bitmap = u64::from(bm_lo) | (u64::from(bm_hi) << 32);
             let old_win_start = self.sta.tx_ba().win_start();
@@ -2173,6 +2435,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         self.ampdu_retry_next = Some(self.sta.tx_ba().win_start() & 0x0FFF);
     }
 
+    #[inline(never)]
     fn submit_pending_ampdu(&mut self, rate: WifiPhyRate, is_retry: bool) -> bool {
         let tx_crypto = self.sta.data_tx_crypto();
         if self.sta.tx_ba().pending_count() > 0 && tx_crypto != self.ampdu_tx_crypto {
@@ -2184,7 +2447,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         }
         let dur_us = response_duration_us(rate, true);
         self.sta.tx_ba_mut().set_pending_duration(dur_us);
-        let empty_delims = self.ampdu_empty_delims;
+        let empty_delims = self.ampdu_empty_delims();
         let chain_ready = self.ampdu_chain.as_ref().is_some_and(|s| !s.is_in_flight());
         let slot_ready = self.ampdu_slot.as_ref().is_some_and(|s| !s.is_in_flight());
         let (desc_addr, first_mpdu_len, total_ampdu_len, subframe_cnt, used_chain) = if chain_ready
@@ -2291,6 +2554,14 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             .ampdu_subframes_tx
             .saturating_add(u32::from(subframe_cnt));
         self.ampdu_in_flight = Some((subframe_cnt, self.now_ms));
+        if let Some(wait_us) = ht_ampdu_quiesce_wait_us(rate, subframe_cnt, airtime_us) {
+            if !self
+                .lmac
+                .quiesce_spi0_during_ht_burst(crate::regs::HwTxSlot::AcVo, wait_us, 240)
+            {
+                self.ampdu_quiesce_timeouts = self.ampdu_quiesce_timeouts.saturating_add(1);
+            }
+        }
         true
     }
 
@@ -2299,6 +2570,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         self.ampdu_retry_next = None;
         self.ampdu_retry_from_failure = false;
         self.ampdu_retry_started_ms = 0;
+        self.set_ampdu_window_pre_staged(false);
     }
 
     fn copy_next_ampdu_retry_into_slot(
@@ -2482,6 +2754,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         self.ampdu_tx_crypto = queue_crypto;
 
         let rate = self.sta.current_data_rate();
+        self.tx_adapt.set_ht_sgi_20(self.sta.ht_sgi_20());
         self.tx_adapt.begin_window(self.sta.bssid());
         let burst_rate = self
             .tx_adapt
@@ -2500,7 +2773,6 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             return false;
         }
         if self.tx_slot.as_tx_slot().is_in_flight() {
-            self.last_sta_error = Some(StaError::Hardware(LmacError::TxDrainFailed));
             self.ampdu_retry_from_failure = false;
             self.ampdu_retry_started_ms = 0;
             self.retransmit_pending_ampdu_subframes_single(rate);
@@ -2553,13 +2825,17 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 break;
             }
             if has_ampdu {
-                if self.ampdu_retry_next.is_none() && self.sta.tx_ba().pending_count() > 0 {
+                if !self.ampdu_window_pre_staged()
+                    && self.ampdu_retry_next.is_none()
+                    && self.sta.tx_ba().pending_count() > 0
+                {
                     self.ampdu_retry_next = Some(self.sta.tx_ba().win_start() & 0x0FFF);
                     if self.ampdu_retry_started_ms == 0 {
                         self.ampdu_retry_started_ms = self.now_ms;
                     }
                 }
-                let preempt_frame = self.ampdu_retry_next.is_some()
+                let preempt_frame = (self.ampdu_retry_next.is_some()
+                    || self.ampdu_window_pre_staged())
                     && self
                         .wmm_tx_queue
                         .peek_highest_meta()
@@ -2568,6 +2844,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                                 || matches!(ac, WmmAc::Vo | WmmAc::Vi)
                         });
                 if !preempt_frame {
+                    if self.try_flush_pre_staged_ampdu() {
+                        if self.ampdu_in_flight.is_some()
+                            || self.tx_slot.as_tx_slot().is_in_flight()
+                            || !self.tx_pending_idle()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     if self.try_step_ampdu_retry() {
                         break;
                     }
@@ -2888,6 +3173,16 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
         self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
     }
 
+    /// Records a non-RF hardware TX drain stall without feeding rate control
+    /// (`P-1`), leaving `tx_slot.in_flight = true` so subsequent TX cannot
+    /// overwrite a live DMA buffer.
+    #[inline]
+    fn record_sta_tx_drain_failed(&mut self) {
+        self.tx_pending = None;
+        self.last_sta_error = Some(StaError::Hardware(LmacError::TxDrainFailed));
+        self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
+    }
+
     #[inline]
     fn mark_tx_slot_completed(&mut self) {
         // JUSTIFICATION: LMAC confirmed TX finished or drained cleanly.
@@ -2958,13 +3253,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                     return;
                 }
                 TxPollStatus::Error(LmacError::TxDrainFailed) => {
-                    // Leave `tx_slot.in_flight = true` so subsequent TX cannot
-                    // overwrite a live hardware DMA buffer. Drain stalls are not
-                    // RF failures, so do not feed rate control (P-1).
                     let _ = used_fallback;
-                    self.tx_pending = None;
-                    self.last_sta_error = Some(StaError::Hardware(LmacError::TxDrainFailed));
-                    self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
+                    self.record_sta_tx_drain_failed();
                     return;
                 }
                 TxPollStatus::Timeout => LmacError::TxTimeout,
@@ -3011,10 +3301,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                 return;
             }
             TxPollStatus::Error(LmacError::TxDrainFailed) => {
-                self.finish_sta_tx_err(
-                    pending.used_fallback,
-                    StaError::Hardware(LmacError::TxDrainFailed),
-                );
+                let _ = pending.used_fallback;
+                self.record_sta_tx_drain_failed();
                 return;
             }
             TxPollStatus::Pending => {
@@ -3044,10 +3332,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
     fn poll_tx_timeout(&mut self, pending: PendingStaTx) {
         let err = self.lmac.abort_tx_timeout();
         if err == LmacError::TxDrainFailed {
-            self.finish_sta_tx_err(
-                pending.used_fallback,
-                StaError::Hardware(LmacError::TxDrainFailed),
-            );
+            let _ = pending.used_fallback;
+            self.record_sta_tx_drain_failed();
             return;
         }
         self.mark_tx_slot_completed();
@@ -3117,19 +3403,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                     return;
                 }
                 TxPollStatus::Error(LmacError::TxDrainFailed) => {
-                    self.finish_sta_tx_err(
-                        pending.used_fallback,
-                        StaError::Hardware(LmacError::TxDrainFailed),
-                    );
+                    let _ = pending.used_fallback;
+                    self.record_sta_tx_drain_failed();
                     return;
                 }
                 TxPollStatus::Pending => {
                     let err = self.lmac.abort_tx_timeout();
                     if err == LmacError::TxDrainFailed {
-                        self.finish_sta_tx_err(
-                            pending.used_fallback,
-                            StaError::Hardware(LmacError::TxDrainFailed),
-                        );
+                        let _ = pending.used_fallback;
+                        self.record_sta_tx_drain_failed();
                         return;
                     }
                     self.mark_tx_slot_completed();
@@ -3482,9 +3764,32 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> TxCell<C, B,
         result
     }
 
-    /// Runs caller closure `f` against an unborrowed local staging buffer before
-    /// acquiring `&mut DriverTxState`, preventing re-entrant aliasing UB when `f`
-    /// accesses a sibling split device.
+    fn try_with_mut_or<T, U, G>(&self, arg: T, g: G) -> Result<U, T>
+    where
+        G: FnOnce(&mut DriverTxState<C, B, D>, T) -> Result<U, T>,
+    {
+        if self.borrow_state.get() != 0 {
+            return Err(arg);
+        }
+        struct ReleaseMut<'a>(&'a core::cell::Cell<isize>);
+        impl Drop for ReleaseMut<'_> {
+            fn drop(&mut self) {
+                self.0.set(0);
+            }
+        }
+        self.borrow_state.set(-1);
+        let _guard = ReleaseMut(&self.borrow_state);
+        // JUSTIFICATION: `borrow_state == -1` enforces exclusive mutable access
+        // for the duration of `g` in both debug and release builds.
+        // SAFETY: No other shared or mutable borrow of `self.inner` is active.
+        g(unsafe { &mut *self.inner.get() }, arg)
+    }
+
+    /// Writes caller closure `f` directly into an active `TxBaSession` slot
+    /// at [`crate::frames_80211::HW_CCMP_ETH_PRE_OFFSET`] (`28`) for inline
+    /// hardware-CCMP TID-0 A-MPDU TX, or directly into a free `WmmTxQueue` slot
+    /// when BA is inactive or full. Falls back to an unborrowed local staging
+    /// buffer if `try_with_mut_or` is contended or `WmmTxQueue` is full.
     pub(crate) fn consume_tx_token_for_vif<R, F: FnOnce(&mut [u8]) -> R>(
         &self,
         vif: crate::lmac_mmio::VifId,
@@ -3506,8 +3811,36 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> TxCell<C, B,
             });
             return result;
         }
+        let fallback_cb = match self.try_with_mut_or(f, |tx, writer| {
+            let has_ampdu_buf = tx.ampdu_chain.is_some() || tx.ampdu_slot.is_some();
+            if has_ampdu_buf {
+                tx.reclaim_ampdu_if_drained();
+            }
+            if tx.tx_pending_idle() {
+                reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
+            }
+            if !tx.initialized {
+                return Err(writer);
+            }
+            let unqueued_writer = match tx.try_stage_ampdu_writer(vif, len, writer) {
+                Ok(res) => return Ok(res),
+                Err(returned_writer) => returned_writer,
+            };
+            let Some(idx) = tx.wmm_tx_queue.next_free_slot() else {
+                return Err(unqueued_writer);
+            };
+            let (res, tid) = tx
+                .wmm_tx_queue
+                .push_with_vif(idx, vif, len, unqueued_writer);
+            let ampdu_target = tx.ampdu_target_subframes();
+            tx.on_wmm_slot_pushed(vif, tid, ampdu_target);
+            Ok(res)
+        }) {
+            Ok(res) => return res,
+            Err(returned_cb) => returned_cb,
+        };
         let mut staging = [0u8; TX_ETH_STAGING_MAX];
-        let result = f(&mut staging[..len]);
+        let result = fallback_cb(&mut staging[..len]);
         let _ = self.try_with_mut(|tx| {
             tx.submit_staged_eth_for_vif(vif, &staging[..len]);
         });
@@ -8595,17 +8928,21 @@ mod tests {
 
             let mut eth = [0u8; 200];
             eth[12] = 0x08;
-            // First 7 frames stage into `wmm_tx_queue` without firing a single MPDU.
+            // First 7 HW-CCMP frames stage directly into `tx_ba` (zero WmmTxQueue
+            // bounce) without firing a single MPDU.
             for _ in 0..7 {
                 tx.submit_staged_eth_for_vif(crate::lmac_mmio::VifId::Sta, &eth);
                 assert!(tx.ampdu_in_flight.is_none());
                 assert!(!tx.tx_slot.as_tx_slot().is_in_flight());
             }
-            assert_eq!(tx.wmm_tx_queue.len(), 7);
+            assert_eq!(tx.wmm_tx_queue.len(), 0);
+            assert_eq!(tx.sta.tx_ba().pending_count(), 7);
+            assert!(tx.ampdu_window_pre_staged());
             // Frame 8 reaches `ampdu_max_subframes` and launches a full 8-frame A-MPDU.
             tx.submit_staged_eth_for_vif(crate::lmac_mmio::VifId::Sta, &eth);
             assert_eq!(tx.ampdu_in_flight.map(|(cnt, _)| cnt), Some(8));
             assert_eq!(tx.wmm_tx_queue.len(), 0);
+            assert!(!tx.ampdu_window_pre_staged());
 
             // Clear burst, re-activate TX BA, stage 1 solo frame, and verify `flush_tx_burst` sends it.
             tx.lmac.bus_mut().auto_tx_done = true;
@@ -8613,14 +8950,130 @@ mod tests {
             let seq2 = tx.sta.current_tid_seq_num(0);
             tx.sta.tx_ba_mut().activate(0, seq2, 8);
             tx.submit_staged_eth_for_vif(crate::lmac_mmio::VifId::Sta, &eth);
-            assert_eq!(tx.wmm_tx_queue.len(), 1);
+            assert_eq!(tx.wmm_tx_queue.len(), 0);
+            assert_eq!(tx.sta.tx_ba().pending_count(), 1);
+            assert!(tx.ampdu_window_pre_staged());
             assert_eq!(tx.eth_tx_ok, 0);
         }
         drv_mut.flush_tx_burst();
         {
             let tx = drv_mut.controller.tx_mut();
             assert_eq!(tx.wmm_tx_queue.len(), 0);
+            assert_eq!(tx.sta.tx_ba().pending_count(), 0);
+            assert!(!tx.ampdu_window_pre_staged());
             assert_eq!(tx.eth_tx_ok, 1);
+            tx.ampdu_chain = None;
+        }
+        // JUSTIFICATION: The test takes back the box that `into_raw` released.
+        // SAFETY: `chain` comes from `Box::into_raw`, and nothing refers to it now.
+        drop(unsafe { std::boxed::Box::from_raw(chain) });
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        drv_mut.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn test_consume_tx_token_for_vif_zero_bounce_parity_and_tid_mismatch() {
+        use crate::regs::HwTxSlot::AcVo;
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0x91]))
+            .expect("init_pinned");
+        // JUSTIFICATION: The test must change fields of the pinned driver.
+        // SAFETY: Test stays pinned inside `drv` and does not move it.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        let chain = std::boxed::Box::into_raw(std::boxed::Box::new(
+            crate::dma_ring::AmpduChainPool::<8>::new(),
+        ));
+        let bssid = [0x02, 0, 0, 0, 0, 0x92];
+        let sta_mac = [0x02, 0, 0, 0, 0, 0x91];
+        let mut eth = [0u8; 200];
+        eth[0..6].copy_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        eth[6..12].copy_from_slice(&sta_mac);
+        eth[12..14].copy_from_slice(&[0x08, 0x00]);
+        for (i, b) in eth[14..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(5).wrapping_add(1);
+        }
+        let seq0 = {
+            let tx = drv_mut.controller.tx_mut();
+            tx.lmac.bus_mut().auto_tx_done = false;
+            tx.sta.force_open_connected_for_test(bssid);
+            // JUSTIFICATION: The driver field needs a `&'static mut` chain.
+            // SAFETY: `chain` comes from `Box::into_raw` and is freed only after clearing.
+            tx.ampdu_chain = Some(unsafe { &mut *chain });
+            tx.sta.set_selected_ht_capable_for_test(true);
+            tx.sta.set_ampdu_tx_enabled(true);
+            tx.tx_adapt.begin_window(tx.sta.bssid());
+            let _ = tx.tx_adapt.select_rate(WifiPhyRate::Mcs7Lgi, 0xFF);
+            let seq = tx.sta.current_tid_seq_num(0);
+            tx.sta.tx_ba_mut().activate(0, seq, 8);
+            seq
+        };
+
+        // TID-0 frame writes directly into `tx_ba` with byte parity against
+        // `eth_to_80211_data_hw_ccmp_tid` and zero `wmm_tx_queue` occupancy.
+        let ret = drv_mut.controller.tx_cell().consume_tx_token_for_vif(
+            crate::lmac_mmio::VifId::Sta,
+            eth.len(),
+            |buf| {
+                buf.copy_from_slice(&eth);
+                42usize
+            },
+        );
+        assert_eq!(ret, 42usize);
+        {
+            let tx = drv_mut.controller.tx_mut();
+            assert_eq!(tx.wmm_tx_queue.len(), 0);
+            assert_eq!(tx.sta.tx_ba().pending_count(), 1);
+            let mut slices = [&[][..]; 2];
+            assert_eq!(tx.sta.tx_ba().pending_slices_into(&mut slices), 1);
+            let mut expected = [0u8; crate::ampdu_tx::TX_BA_MAX_MPDU];
+            let expected_len = crate::frames_80211::eth_to_80211_data_hw_ccmp_tid(
+                &mut expected,
+                &eth,
+                &bssid,
+                &sta_mac,
+                seq0,
+                0,
+                0,
+                1,
+            )
+            .expect("eth_to_80211_data_hw_ccmp_tid");
+            assert_eq!(slices[0], &expected[..expected_len]);
+        }
+
+        // Non-TID-0 (IPv4 DSCP EF 0xB8 -> TID 6) written at pre-offset bounces
+        // cleanly via `on_tid_mismatch` without consuming a BA slot or sequence number.
+        let mut vo = [0u8; 64];
+        vo[12..14].copy_from_slice(&[0x08, 0x00]);
+        vo[14] = 0x45;
+        vo[15] = 0xB8;
+        assert_eq!(classify_eth_wmm_tid(&vo), 6);
+        drv_mut.controller.tx_cell().consume_tx_token_for_vif(
+            crate::lmac_mmio::VifId::Sta,
+            vo.len(),
+            |buf| {
+                buf.copy_from_slice(&vo);
+            },
+        );
+        {
+            let tx = drv_mut.controller.tx_mut();
+            assert_eq!(tx.sta.tx_ba().pending_count(), 1);
+            assert!(tx.ampdu_window_pre_staged());
+            assert_eq!(tx.sta.current_tid_seq_num(0), (seq0 + 1) & 0x0FFF);
+            assert_eq!(tx.wmm_tx_queue.len(), 0);
+            assert!(tx.tx_slot.as_tx_slot().is_in_flight() || !tx.tx_pending_idle());
+            tx.cancel_pending_tx();
             tx.ampdu_chain = None;
         }
         // JUSTIFICATION: The test takes back the box that `into_raw` released.
@@ -8820,5 +9273,384 @@ mod tests {
         drv_mut.controller.tx_mut().cancel_pending_tx();
         drv_mut.shutdown();
         crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn ampdu_drain_fail_and_crypto_change_clear_prestaged_and_count_drops() {
+        use crate::lmac_mmio::TxCrypto;
+        use crate::regs::HwTxSlot::AcVo;
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0x93]))
+            .expect("init_pinned");
+        // JUSTIFICATION: The test mutates fields of the pinned driver directly.
+        // SAFETY: `drv` stays pinned on the heap and is not moved.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        let chain = std::boxed::Box::into_raw(std::boxed::Box::new(
+            crate::dma_ring::AmpduChainPool::<8>::new(),
+        ));
+        {
+            let tx = drv_mut.controller.tx_mut();
+            tx.lmac.bus_mut().auto_tx_done = false;
+            tx.sta
+                .force_open_connected_for_test([0x02, 0, 0, 0, 0, 0x94]);
+            // JUSTIFICATION: The driver field requires a `&'static mut` chain pool.
+            // SAFETY: `chain` comes from `Box::into_raw` and is freed only after clearing.
+            tx.ampdu_chain = Some(unsafe { &mut *chain });
+            tx.sta.set_selected_ht_capable_for_test(true);
+            tx.sta.set_ampdu_tx_enabled(true);
+            tx.tx_adapt.begin_window(tx.sta.bssid());
+            let _ = tx.tx_adapt.select_rate(WifiPhyRate::Mcs7Lgi, 0xFF);
+            let seq = tx.sta.current_tid_seq_num(0);
+            tx.sta.tx_ba_mut().activate(0, seq, 8);
+
+            let mut eth = [0u8; 200];
+            eth[12] = 0x08;
+            for _ in 0..2 {
+                tx.submit_staged_eth_for_vif(crate::lmac_mmio::VifId::Sta, &eth);
+            }
+            assert!(tx.ampdu_window_pre_staged());
+            assert_eq!(tx.sta.tx_ba().pending_count(), 2);
+
+            let fail_before = tx.pending_eth_tx_failures;
+            tx.ampdu_tx_crypto = if tx.ampdu_tx_crypto == TxCrypto::SoftwareBypass {
+                TxCrypto::None
+            } else {
+                TxCrypto::SoftwareBypass
+            };
+            assert!(!tx.try_flush_pre_staged_ampdu());
+            assert!(!tx.ampdu_window_pre_staged());
+            assert_eq!(tx.sta.tx_ba().pending_count(), 0);
+            assert_eq!(tx.pending_eth_tx_failures, fail_before + 2);
+
+            let seq2 = tx.sta.current_tid_seq_num(0);
+            tx.sta.tx_ba_mut().activate(0, seq2, 8);
+            for _ in 0..2 {
+                tx.submit_staged_eth_for_vif(crate::lmac_mmio::VifId::Sta, &eth);
+            }
+            assert!(tx.ampdu_window_pre_staged());
+            assert_eq!(tx.sta.tx_ba().pending_count(), 2);
+
+            let drain_fail_before = tx.pending_eth_tx_failures;
+            let drain_cnt_before = tx.ampdu_drain_fail;
+            tx.lmac.bus_mut().set_reg(
+                crate::regs::MAC_CLK_RST_REG,
+                crate::regs::MAC_CLK_RST_BIT_TX_ACTIVE,
+            );
+            tx.ampdu_in_flight = Some((2, tx.now_ms));
+            tx.now_ms = tx.now_ms.saturating_add(tx.ampdu_timeout_ms);
+            tx.poll_ampdu_in_flight();
+
+            assert!(!tx.ampdu_window_pre_staged());
+            assert_eq!(tx.ampdu_drain_fail, drain_cnt_before + 1);
+            assert_eq!(tx.sta.tx_ba().pending_count(), 0);
+            assert_eq!(tx.pending_eth_tx_failures, drain_fail_before + 2);
+
+            tx.lmac.bus_mut().set_reg(crate::regs::MAC_CLK_RST_REG, 0);
+            tx.lmac.bus_mut().auto_tx_done = true;
+            tx.cancel_pending_tx();
+            tx.ampdu_chain = None;
+        }
+        // JUSTIFICATION: Reclaim the heap allocation released by `Box::into_raw`.
+        // SAFETY: `chain` originated from `Box::into_raw`, and nothing references it now.
+        drop(unsafe { std::boxed::Box::from_raw(chain) });
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        drv_mut.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn prestaged_flush_with_busy_tx_slot_does_not_record_tx_drain_failed() {
+        use crate::regs::HwTxSlot::AcVo;
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0x95]))
+            .expect("init_pinned");
+        // JUSTIFICATION: The test mutates fields of the pinned driver directly.
+        // SAFETY: `drv` stays pinned on the heap and is not moved.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        let chain = std::boxed::Box::into_raw(std::boxed::Box::new(
+            crate::dma_ring::AmpduChainPool::<8>::new(),
+        ));
+        {
+            let tx = drv_mut.controller.tx_mut();
+            tx.lmac.bus_mut().auto_tx_done = false;
+            tx.sta
+                .force_open_connected_for_test([0x02, 0, 0, 0, 0, 0x96]);
+            // JUSTIFICATION: The driver field requires a `&'static mut` chain pool.
+            // SAFETY: `chain` comes from `Box::into_raw` and is freed only after clearing.
+            tx.ampdu_chain = Some(unsafe { &mut *chain });
+            tx.sta.set_selected_ht_capable_for_test(true);
+            tx.sta.set_ampdu_tx_enabled(true);
+            tx.tx_adapt.begin_window(tx.sta.bssid());
+            let _ = tx.tx_adapt.select_rate(WifiPhyRate::Mcs7Lgi, 0xFF);
+            let seq = tx.sta.current_tid_seq_num(0);
+            tx.sta.tx_ba_mut().activate(0, seq, 8);
+
+            let mut eth = [0u8; 200];
+            eth[12] = 0x08;
+            for _ in 0..2 {
+                tx.submit_staged_eth_for_vif(crate::lmac_mmio::VifId::Sta, &eth);
+            }
+            assert!(tx.ampdu_window_pre_staged());
+            assert_eq!(tx.sta.tx_ba().pending_count(), 2);
+
+            // JUSTIFICATION: Mark `tx_slot` in flight to simulate an active PM0 keepalive.
+            // SAFETY: `drv` remains pinned on the heap and no DMA runs in host tests.
+            let _ = unsafe { tx.tx_slot.as_tx_slot_mut().tx_prepare(&[0xAAu8; 24]) }
+                .expect("tx_prepare");
+            assert!(tx.tx_slot.as_tx_slot().is_in_flight());
+            tx.last_sta_error = None;
+
+            assert!(!tx.try_flush_pre_staged_ampdu());
+            assert_ne!(
+                tx.last_sta_error,
+                Some(StaError::Hardware(LmacError::TxDrainFailed))
+            );
+            assert!(tx.ampdu_window_pre_staged());
+            assert_eq!(tx.sta.tx_ba().pending_count(), 2);
+
+            // JUSTIFICATION: Release the simulated in-flight slot before shutdown.
+            // SAFETY: No hardware DMA owns `tx_slot` in host tests.
+            unsafe {
+                tx.tx_slot.as_tx_slot_mut().mark_completed();
+            }
+            tx.lmac.bus_mut().auto_tx_done = true;
+            tx.cancel_pending_tx();
+            tx.ampdu_chain = None;
+        }
+        // JUSTIFICATION: Reclaim the heap allocation released by `Box::into_raw`.
+        // SAFETY: `chain` originated from `Box::into_raw`, and nothing references it now.
+        drop(unsafe { std::boxed::Box::from_raw(chain) });
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        drv_mut.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn quiesce_spi0_during_ht_burst_returns_immediately_when_tx_done_and_counts_timeout() {
+        use crate::hal::{ChipLmacHal, Esp32Chip};
+        use crate::regs::HwTxSlot::AcVo;
+
+        const BASELINE_DRIVER_TX_STATE_SIZE: usize = 234_880;
+        assert_eq!(
+            core::mem::size_of::<DriverTxState<Esp32Chip, MockWifiMmioBus, DynamicWifiDma>>(),
+            BASELINE_DRIVER_TX_STATE_SIZE,
+            "ampdu_quiesce_timeouts must pack into an existing alignment hole with 0 B growth"
+        );
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some([0x02, 0, 0, 0, 0, 0xA1]))
+            .expect("init_pinned");
+        // JUSTIFICATION: The test mutates fields of the pinned driver directly.
+        // SAFETY: `drv` stays pinned on the heap and is not moved.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        let chain = std::boxed::Box::into_raw(std::boxed::Box::new(
+            crate::dma_ring::AmpduChainPool::<8>::new(),
+        ));
+        {
+            let tx = drv_mut.controller.tx_mut();
+            tx.lmac.bus_mut().auto_tx_done = false;
+            tx.lmac
+                .bus_mut()
+                .set_reg(crate::regs::TX_DONE_STATUS_REG, 0);
+            tx.lmac.bus_mut().set_reg(crate::regs::TX_ERR_STATUS_REG, 0);
+            assert_eq!(tx.ampdu_quiesce_timeouts, 0);
+
+            // Direct quiesce probe on TX_DONE, TX_ERR timeout/collision, IRQ latch, and timeout.
+            assert!(!tx.lmac.quiesce_spi0_during_ht_burst(AcVo, 2_350, 240));
+
+            tx.lmac.bus_mut().set_reg(
+                crate::regs::TX_DONE_STATUS_REG,
+                crate::regs::tx_done_slot_mask(AcVo),
+            );
+            assert!(tx.lmac.quiesce_spi0_during_ht_burst(AcVo, 2_350, 240));
+            tx.lmac
+                .bus_mut()
+                .set_reg(crate::regs::TX_DONE_STATUS_REG, 0);
+
+            tx.lmac.bus_mut().set_reg(
+                crate::regs::TX_ERR_STATUS_REG,
+                crate::regs::tx_timeout_slot_mask(AcVo),
+            );
+            assert!(tx.lmac.quiesce_spi0_during_ht_burst(AcVo, 2_350, 240));
+
+            tx.lmac.bus_mut().set_reg(
+                crate::regs::TX_ERR_STATUS_REG,
+                crate::regs::tx_coll_slot_mask(AcVo),
+            );
+            assert!(tx.lmac.quiesce_spi0_during_ht_burst(AcVo, 2_350, 240));
+            tx.lmac.bus_mut().set_reg(crate::regs::TX_ERR_STATUS_REG, 0);
+
+            crate::irq::WIFI_IRQ_NOTIFY.latch_tx_slot_done(AcVo, 0);
+            assert!(tx.lmac.quiesce_spi0_during_ht_burst(AcVo, 2_350, 240));
+            let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+
+            tx.sta
+                .force_open_connected_for_test([0x02, 0, 0, 0, 0, 0xA2]);
+            // JUSTIFICATION: The driver field requires a `&'static mut` chain pool.
+            // SAFETY: `chain` comes from `Box::into_raw` and is freed only after clearing.
+            tx.ampdu_chain = Some(unsafe { &mut *chain });
+            tx.ampdu_tx_crypto = tx.sta.data_tx_crypto();
+            tx.sta.tx_ba_mut().activate(0, 20, 8);
+            for seq in 20..22 {
+                let mut mpdu = [0x88u8; 256];
+                mpdu[1] = 0x01;
+                tx.sta.tx_ba_mut().queue_frame(seq, &mpdu).expect("queue");
+            }
+            tx.now_ms = 200;
+
+            // Legacy (!rate.is_ht()) never increments ampdu_quiesce_timeouts.
+            assert!(!tx.submit_pending_ampdu(WifiPhyRate::Rate54m, false));
+            assert_eq!(tx.ampdu_quiesce_timeouts, 0);
+
+            // Completed HT burst (auto_tx_done sets TX_DONE_STATUS_REG) stays at 0.
+            tx.lmac.bus_mut().auto_tx_done = true;
+            assert!(tx.submit_pending_ampdu(WifiPhyRate::Mcs7Lgi, false));
+            assert_eq!(tx.ampdu_quiesce_timeouts, 0);
+
+            // Reset TX slot + chain for an uncompleted HT burst.
+            let _ = tx.lmac.poll_tx_slot_once(AcVo);
+            tx.lmac
+                .bus_mut()
+                .set_reg(Esp32Chip::REG_MAP.tx_plcp0_trig_slots[AcVo.index()], 0);
+            tx.lmac
+                .bus_mut()
+                .set_reg(crate::regs::TX_DONE_STATUS_REG, 0);
+            tx.lmac.bus_mut().set_reg(crate::regs::TX_ERR_STATUS_REG, 0);
+            tx.lmac.bus_mut().auto_tx_done = false;
+            tx.ampdu_in_flight = None;
+            if let Some(ampdu_chain) = tx.ampdu_chain.as_mut() {
+                // JUSTIFICATION: Clear host-test in-flight marker before next burst.
+                // SAFETY: No hardware DMA owns `ampdu_chain` in host tests.
+                unsafe {
+                    ampdu_chain.mark_completed();
+                }
+            }
+
+            // Uncompleted 2-subframe HT burst (< 3 subframes) skips quiesce.
+            assert!(tx.submit_pending_ampdu(WifiPhyRate::Mcs7Lgi, false));
+            assert_eq!(tx.ampdu_quiesce_timeouts, 0);
+
+            // Reset TX slot + chain and add a 3rd subframe for MCS4 vs MCS7 checks.
+            let mut mpdu = [0x88u8; 256];
+            mpdu[1] = 0x01;
+            tx.sta.tx_ba_mut().queue_frame(22, &mpdu).expect("queue");
+            for (rate, expected_timeouts) in [(WifiPhyRate::Mcs4Lgi, 0), (WifiPhyRate::Mcs7Lgi, 1)]
+            {
+                let _ = tx.lmac.poll_tx_slot_once(AcVo);
+                tx.lmac
+                    .bus_mut()
+                    .set_reg(Esp32Chip::REG_MAP.tx_plcp0_trig_slots[AcVo.index()], 0);
+                tx.lmac
+                    .bus_mut()
+                    .set_reg(crate::regs::TX_DONE_STATUS_REG, 0);
+                tx.lmac.bus_mut().set_reg(crate::regs::TX_ERR_STATUS_REG, 0);
+                tx.lmac.bus_mut().auto_tx_done = false;
+                tx.ampdu_in_flight = None;
+                if let Some(ampdu_chain) = tx.ampdu_chain.as_mut() {
+                    // JUSTIFICATION: Clear host-test in-flight marker before next burst.
+                    // SAFETY: No hardware DMA owns `ampdu_chain` in host tests.
+                    unsafe {
+                        ampdu_chain.mark_completed();
+                    }
+                }
+                assert!(tx.submit_pending_ampdu(rate, false));
+                assert_eq!(tx.ampdu_quiesce_timeouts, expected_timeouts);
+            }
+
+            tx.lmac.bus_mut().auto_tx_done = true;
+            tx.cancel_pending_tx();
+            tx.ampdu_chain = None;
+        }
+        // JUSTIFICATION: Reclaim the heap allocation released by `Box::into_raw`.
+        // SAFETY: `chain` originated from `Box::into_raw`, and nothing references it now.
+        drop(unsafe { std::boxed::Box::from_raw(chain) });
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
+        drv_mut.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn ht_ampdu_quiesce_wait_us_gates_mcs5_subframes_and_margin() {
+        let non_ht = [
+            WifiPhyRate::Rate1mL,
+            WifiPhyRate::Rate11mS,
+            WifiPhyRate::Rate6m,
+            WifiPhyRate::Rate54m,
+        ];
+        for rate in non_ht {
+            assert_eq!(ht_ampdu_quiesce_wait_us(rate, 4, 1_530), None);
+        }
+
+        let low_ht = [
+            WifiPhyRate::Mcs0Lgi,
+            WifiPhyRate::Mcs1Lgi,
+            WifiPhyRate::Mcs2Lgi,
+            WifiPhyRate::Mcs3Lgi,
+            WifiPhyRate::Mcs4Lgi,
+            WifiPhyRate::Mcs0Sgi,
+            WifiPhyRate::Mcs1Sgi,
+            WifiPhyRate::Mcs2Sgi,
+            WifiPhyRate::Mcs3Sgi,
+            WifiPhyRate::Mcs4Sgi,
+        ];
+        for rate in low_ht {
+            for cnt in [0u8, 2, 3, 8] {
+                assert_eq!(ht_ampdu_quiesce_wait_us(rate, cnt, 1_530), None);
+            }
+        }
+
+        let high_ht = [
+            WifiPhyRate::Mcs5Lgi,
+            WifiPhyRate::Mcs6Lgi,
+            WifiPhyRate::Mcs7Lgi,
+            WifiPhyRate::Mcs5Sgi,
+            WifiPhyRate::Mcs6Sgi,
+            WifiPhyRate::Mcs7Sgi,
+        ];
+        for rate in high_ht {
+            for cnt in [0u8, 1, 2] {
+                assert_eq!(ht_ampdu_quiesce_wait_us(rate, cnt, 1_530), None);
+            }
+            for cnt in [3u8, 4, 8] {
+                assert_eq!(ht_ampdu_quiesce_wait_us(rate, cnt, 0), Some(450));
+                assert_eq!(ht_ampdu_quiesce_wait_us(rate, cnt, 1_530), Some(1_980));
+                assert_eq!(ht_ampdu_quiesce_wait_us(rate, cnt, 1_900), Some(2_350));
+                assert_eq!(ht_ampdu_quiesce_wait_us(rate, cnt, 2_500), Some(2_350));
+            }
+        }
     }
 }

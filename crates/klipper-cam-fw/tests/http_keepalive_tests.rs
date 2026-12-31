@@ -395,7 +395,7 @@ fn ineligible_routes_errors_ota_port81_and_reboot_force_connection_close() {
     let err_reply = err_server
         .handle_raw_request_with_keep_alive(
             ServerPort::Control,
-            b"POST /control?var=quality&val=14&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\nX-Requested-With: fetch\r\n\r\n",
+            b"POST /control?var=quality&val=14&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\nOrigin: http://172.22.1.52\r\nX-OTA-Token: keepalive-test-ota-token-2026-xyz\r\nX-Requested-With: fetch\r\n\r\n",
             &mut err_conn,
             default_ctx(1, 200),
             &mut resp_buf,

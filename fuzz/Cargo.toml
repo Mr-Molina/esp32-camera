@@ -10,7 +10,14 @@ cargo-fuzz = true
 
 [dependencies]
 esp32-cam-conversions = { path = "../crates/esp32-cam-conversions" }
+esp32-cam-ll = { path = "../crates/esp32-cam-ll" }
+esp32-cam-wifi-mac = { path = "../crates/esp32-cam-wifi-mac", default-features = false }
+esp32-cam-wpa2 = { path = "../crates/esp32-cam-wpa2" }
+klipper-cam-fw = { path = "../crates/klipper-cam-fw" }
 libfuzzer-sys = "0.4"
+
+[patch.crates-io]
+smoltcp = { path = "../crates/smoltcp-seam" }
 
 [[bin]]
 name = "parse_jpeg_dimensions"
@@ -43,6 +50,34 @@ bench = false
 [[bin]]
 name = "encode_frame_to_jpeg_cb"
 path = "fuzz_targets/encode_frame_to_jpeg_cb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ll_jpeg_drain_boundaries"
+path = "fuzz_targets/ll_jpeg_drain_boundaries.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wifi_mac_parse_80211"
+path = "fuzz_targets/wifi_mac_parse_80211.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wpa2_ie_eapol_ccmp"
+path = "fuzz_targets/wpa2_ie_eapol_ccmp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fw_http_kcfg_dns_dhcp"
+path = "fuzz_targets/fw_http_kcfg_dns_dhcp.rs"
 test = false
 doc = false
 bench = false

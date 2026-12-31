@@ -413,6 +413,90 @@ impl<const WIN: usize> TxBaSession<WIN> {
         Ok(())
     }
 
+    /// Writes an MPDU directly into the `TxBaSession` slot for 12-bit `seq`
+    /// via `build`, avoiding intermediate staging buffers.
+    ///
+    /// Leaves the slot unoccupied and `next_seq` unchanged if `build` returns
+    /// an error or produces a length outside `2..=TX_BA_MAX_MPDU`.
+    #[inline]
+    pub fn queue_frame_with<F>(&mut self, seq: u16, build: F) -> Result<usize, AmpduTxError>
+    where
+        F: FnOnce(&mut [u8; TX_BA_MAX_MPDU]) -> Result<usize, crate::frames_80211::FrameError>,
+    {
+        match self.queue_frame_with_ret(seq, build, |buf, cb| (cb(buf), ())) {
+            Ok((res, ())) => res,
+            Err((err, _)) => Err(err),
+        }
+    }
+
+    /// Variant of [`Self::queue_frame_with`] that passes `arg` into `build` and
+    /// returns `R` linearly even when `build` fails validation, returning
+    /// `Err((err, arg))` only when the slot itself is ineligible (inactive, out
+    /// of window, or occupied).
+    #[inline]
+    pub(crate) fn queue_frame_with_ret<A, R, F>(
+        &mut self,
+        seq: u16,
+        arg: A,
+        build: F,
+    ) -> Result<(Result<usize, AmpduTxError>, R), (AmpduTxError, A)>
+    where
+        F: FnOnce(
+            &mut [u8; TX_BA_MAX_MPDU],
+            A,
+        ) -> (Result<usize, crate::frames_80211::FrameError>, R),
+    {
+        let () = Self::ASSERT_VALID_WIN;
+        if !self.active {
+            return Err((AmpduTxError::SessionInactive, arg));
+        }
+        let seq12 = seq & 0x0FFF;
+        let offset = (seq12.wrapping_sub(self.win_start)) & 0x0FFF;
+        if offset >= u16::from(self.win_size) {
+            return Err((AmpduTxError::WindowFull, arg));
+        }
+        let slot_idx = (seq12 as usize) % WIN;
+        let slot = &mut self.slots[slot_idx];
+        if slot.occupied {
+            return Err((AmpduTxError::WindowFull, arg));
+        }
+        let (res, ret) = build(&mut slot.data, arg);
+        let len = match res {
+            Ok(l) => l,
+            Err(crate::frames_80211::FrameError::BufferTooSmall) => {
+                return Ok((Err(AmpduTxError::BufferTooSmall), ret));
+            }
+            // AmpduTxError has no dedicated payload/frame-format variant (kept non-breaking
+            // to preserve exhaustive matches); reserve BufferTooSmall for capacity errors.
+            Err(
+                crate::frames_80211::FrameError::InvalidPayload
+                | crate::frames_80211::FrameError::MalformedHeader
+                | crate::frames_80211::FrameError::InvalidCrcOrMic
+                | crate::frames_80211::FrameError::UnsupportedSubtype
+                | crate::frames_80211::FrameError::CryptoError
+                | crate::frames_80211::FrameError::MissingKey
+                | crate::frames_80211::FrameError::UnencryptedPayloadRejected
+                | crate::frames_80211::FrameError::InvalidPacketNumber
+                | crate::frames_80211::FrameError::KeyIdMismatch,
+            ) => return Ok((Err(AmpduTxError::MpduTooLarge), ret)),
+        };
+        if !(2..=TX_BA_MAX_MPDU).contains(&len) {
+            return Ok((Err(AmpduTxError::MpduTooLarge), ret));
+        }
+        slot.occupied = true;
+        self.occupied_mask |= 1u64 << slot_idx;
+        slot.seq = seq12;
+        slot.len = len as u16;
+
+        let end_seq = (seq12.wrapping_add(1)) & 0x0FFF;
+        let new_span = end_seq.wrapping_sub(self.win_start) & 0x0FFF;
+        let cur_span = self.next_seq.wrapping_sub(self.win_start) & 0x0FFF;
+        if new_span > cur_span {
+            self.next_seq = end_seq;
+        }
+        Ok((Ok(len), ret))
+    }
+
     /// Assembles all currently queued MPDUs into an A-MPDU in `out`.
     ///
     /// Returns `(total_bytes, subframe_count)`.
@@ -608,6 +692,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// retransmission. For a delayed overlapping `start_seq` behind
     /// `win_start`, only explicit bitmap acknowledgements apply and `FC Retry`
     /// is left unchanged. Returns the number of newly acknowledged frames.
+    #[inline]
     pub fn process_block_ack(&mut self, start_seq: u16, bitmap: u64) -> usize {
         let () = Self::ASSERT_VALID_WIN;
         if !self.active {
@@ -712,6 +797,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
 
     /// Writes the 802.11 Duration/ID field (bytes 2 and 3) of all currently
     /// occupied unacknowledged subframes. The CCMP AAD does not contain it.
+    #[inline]
     pub fn set_pending_duration(&mut self, dur_us: u16) {
         let () = Self::ASSERT_VALID_WIN;
         if !self.active || self.occupied_mask == 0 {
@@ -820,6 +906,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// Copies up to `M` occupied subframe slices starting at `win_start` into `out`.
     ///
     /// Returns the number of populated slices.
+    #[inline]
     #[must_use]
     pub fn pending_slices_into<'a, const M: usize>(&'a self, out: &mut [&'a [u8]; M]) -> usize {
         let () = Self::ASSERT_VALID_WIN;
@@ -867,6 +954,85 @@ impl<const WIN: usize> TxBaSession<WIN> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_queue_frame_with_matches_hw_ccmp_tid_and_preserves_slot_on_err() {
+        let mut session = TxBaSession::<8>::new();
+        session.activate(0, 10, 8);
+
+        // Failing builder leaves slot unoccupied and next_seq unchanged.
+        let err = session.queue_frame_with(10, |buf| {
+            buf[0] = 0xAA;
+            Err(crate::frames_80211::FrameError::InvalidPayload)
+        });
+        assert_eq!(err, Err(AmpduTxError::MpduTooLarge));
+        assert_eq!(session.pending_count(), 0);
+        assert!(session.has_space_for(10));
+        assert_eq!(session.next_seq, 10);
+
+        let cap_err = session.queue_frame_with_ret(10, 7u8, |buf, tag| {
+            buf[0] = 0xBB;
+            (Err(crate::frames_80211::FrameError::BufferTooSmall), tag)
+        });
+        assert_eq!(cap_err, Ok((Err(AmpduTxError::BufferTooSmall), 7u8)));
+        assert_eq!(session.pending_count(), 0);
+        assert!(session.has_space_for(10));
+        assert_eq!(session.next_seq, 10);
+
+        // Length outside 2..=TX_BA_MAX_MPDU also leaves the slot unoccupied.
+        let too_short = session.queue_frame_with(10, |_| Ok(1));
+        assert_eq!(too_short, Err(AmpduTxError::MpduTooLarge));
+        assert_eq!(session.pending_count(), 0);
+        assert_eq!(session.next_seq, 10);
+
+        let bssid = [0x02, 0xEC, 0xDA, 0xB7, 0xC8, 0xB4];
+        let sta_mac = [0x24, 0x6F, 0x28, 0x11, 0x22, 0x33];
+        let mut eth = [0u8; 180];
+        eth[0..6].copy_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        eth[6..12].copy_from_slice(&sta_mac);
+        eth[12..14].copy_from_slice(&[0x08, 0x00]);
+        for (i, b) in eth[14..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let pn = 0x0102_0304_0506u64;
+        let pre = crate::frames_80211::HW_CCMP_ETH_PRE_OFFSET;
+        assert_eq!(pre, 28);
+
+        let queued_len = session
+            .queue_frame_with(10, |mpdu| {
+                mpdu[pre..pre + eth.len()].copy_from_slice(&eth);
+                crate::frames_80211::finalize_hw_ccmp_qos_mpdu_inplace(
+                    mpdu,
+                    eth.len(),
+                    crate::frames_80211::HwCcmpQosParams {
+                        bssid,
+                        sta_mac,
+                        seq: 10,
+                        tid: 0,
+                        key_id: 0,
+                        pn,
+                    },
+                )
+            })
+            .expect("queue_frame_with");
+
+        let mut expected = [0u8; TX_BA_MAX_MPDU];
+        let expected_len = crate::frames_80211::eth_to_80211_data_hw_ccmp_tid(
+            &mut expected,
+            &eth,
+            &bssid,
+            &sta_mac,
+            10,
+            0,
+            0,
+            pn,
+        )
+        .expect("eth_to_80211_data_hw_ccmp_tid");
+        assert_eq!(queued_len, expected_len);
+        let mut slices = [&[][..]; 2];
+        assert_eq!(session.pending_slices_into(&mut slices), 1);
+        assert_eq!(slices[0], &expected[..expected_len]);
+    }
 
     fn make_qos_data_mpdu(seq: u16, payload_byte: u8) -> [u8; 32] {
         let mut mpdu = [0u8; 32];

@@ -865,9 +865,13 @@ pub mod checksum {
         }
     }
 
-    /// Compute an RFC 1071 compliant checksum (without the final complement).
-    #[cfg(not(target_pointer_width = "64"))]
-    pub fn data(mut data: &[u8]) -> u16 {
+    /// Compute an RFC 1071 compliant checksum using 32-bit `8 x u32` (`32 B`,
+    /// one ESP32 DCache line) unrolled one's-complement accumulation.
+    ///
+    /// Preserves exact big- and little-endian carry folding parity without
+    /// 64-bit carry chains or split 16-bit lane masking on 32-bit targets.
+    #[cfg(any(not(target_pointer_width = "64"), test))]
+    pub(crate) fn data_u32_32b(mut data: &[u8]) -> u16 {
         if data.is_empty() {
             return 0;
         }
@@ -884,45 +888,28 @@ pub mod checksum {
             data = &data[2..];
         }
 
-        // Process <= 8 KiB blocks so split 16-bit lane accumulators never
-        // overflow `u32` (at most 2048 * 65535 < 2^27 per lane), eliminating
-        // 64-bit carry chains on 32-bit targets such as Xtensa.
+        let mut acc0: u32 = 0;
+        let mut acc1: u32 = 0;
         let (chunks32, rem32) = data.as_chunks::<32>();
-        let mut idx = 0usize;
-        while idx < chunks32.len() {
-            let end = (idx + 256).min(chunks32.len());
-            let mut lo: u32 = 0;
-            let mut hi: u32 = 0;
-            for chunk in &chunks32[idx..end] {
-                let w0 = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let w1 = u32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                let w2 = u32::from_ne_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-                let w3 = u32::from_ne_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-                let w4 = u32::from_ne_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
-                let w5 = u32::from_ne_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
-                let w6 = u32::from_ne_bytes([chunk[24], chunk[25], chunk[26], chunk[27]]);
-                let w7 = u32::from_ne_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]);
-                lo += (w0 & 0xffff)
-                    + (w1 & 0xffff)
-                    + (w2 & 0xffff)
-                    + (w3 & 0xffff)
-                    + (w4 & 0xffff)
-                    + (w5 & 0xffff)
-                    + (w6 & 0xffff)
-                    + (w7 & 0xffff);
-                hi += (w0 >> 16)
-                    + (w1 >> 16)
-                    + (w2 >> 16)
-                    + (w3 >> 16)
-                    + (w4 >> 16)
-                    + (w5 >> 16)
-                    + (w6 >> 16)
-                    + (w7 >> 16);
-            }
-            accum = adc_u32(accum, lo);
-            accum = adc_u32(accum, hi);
-            idx = end;
+        for chunk in chunks32 {
+            let w0 = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let w1 = u32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let w2 = u32::from_ne_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let w3 = u32::from_ne_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            let w4 = u32::from_ne_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            let w5 = u32::from_ne_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+            let w6 = u32::from_ne_bytes([chunk[24], chunk[25], chunk[26], chunk[27]]);
+            let w7 = u32::from_ne_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]);
+            acc0 = adc_u32(acc0, w0);
+            acc1 = adc_u32(acc1, w1);
+            acc0 = adc_u32(acc0, w2);
+            acc1 = adc_u32(acc1, w3);
+            acc0 = adc_u32(acc0, w4);
+            acc1 = adc_u32(acc1, w5);
+            acc0 = adc_u32(acc0, w6);
+            acc1 = adc_u32(acc1, w7);
         }
+        accum = adc_u32(accum, adc_u32(acc0, acc1));
 
         let (chunks4, mut rem) = rem32.as_chunks::<4>();
         for &chunk in chunks4 {
@@ -943,6 +930,12 @@ pub mod checksum {
         } else {
             u16::from_be_bytes(folded.to_ne_bytes())
         }
+    }
+
+    /// Compute an RFC 1071 compliant checksum (without the final complement).
+    #[cfg(not(target_pointer_width = "64"))]
+    pub fn data(data: &[u8]) -> u16 {
+        data_u32_32b(data)
     }
 
     /// Combine several RFC 1071 compliant checksums.
@@ -1506,5 +1499,70 @@ mod checksum_baseline_bench {
         let pseudo_ns_per_call = pseudo_elapsed.as_nanos() as f64 / PSEUDO_ITERS as f64;
         println!("METRIC checksum_1460b_ns_per_seg={checksum_ns_per_seg:.3}");
         println!("METRIC pseudo_hdr_v4_ns_per_call={pseudo_ns_per_call:.3}");
+    }
+
+    #[test]
+    fn checksum_u32_32b_matches_oracle_and_host_path() {
+        let mut prng_buf = AlignedBuf([0u8; 1508]);
+        let mut state: u32 = 0x2468_ace1;
+        for byte in &mut prng_buf.0 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        let ff_buf = AlignedBuf([0xff; 1508]);
+        let zero_buf = AlignedBuf([0x00; 1508]);
+
+        for offset in 0..4usize {
+            for len in 0..=1500usize {
+                let slice = &prng_buf.0[offset..offset + len];
+                let oracle = reference_rfc1071_data(slice);
+                assert_eq!(
+                    checksum::data_u32_32b(slice),
+                    oracle,
+                    "data_u32_32b mismatch (prng) offset={offset} len={len}"
+                );
+                assert_eq!(
+                    checksum::data_u32_32b(slice),
+                    checksum::data(slice),
+                    "data_u32_32b != checksum::data offset={offset} len={len}"
+                );
+            }
+            for &len in &[0usize, 1, 2, 3, 4, 7, 31, 32, 33, 63, 64, 1459, 1460, 1500] {
+                let ff_slice = &ff_buf.0[offset..offset + len];
+                assert_eq!(
+                    checksum::data_u32_32b(ff_slice),
+                    reference_rfc1071_data(ff_slice)
+                );
+                let zero_slice = &zero_buf.0[offset..offset + len];
+                assert_eq!(
+                    checksum::data_u32_32b(zero_slice),
+                    reference_rfc1071_data(zero_slice)
+                );
+            }
+        }
+
+        // Buffers up to 65,535 B prove end-around carry folding never overflows u32.
+        let mut large_ff = std::vec![0xffu8; 65_539];
+        for offset in 0..4usize {
+            for &len in &[8_192usize, 8_225, 16_384, 16_417, 65_534, 65_535] {
+                let slice = &large_ff[offset..offset + len];
+                assert_eq!(
+                    checksum::data_u32_32b(slice),
+                    reference_rfc1071_data(slice),
+                    "large 0xff mismatch offset={offset} len={len}"
+                );
+                assert_eq!(checksum::data_u32_32b(slice), checksum::data(slice));
+            }
+        }
+        for (i, byte) in large_ff.iter_mut().enumerate() {
+            *byte = ((i * 73 + 19) & 0xff) as u8;
+        }
+        for offset in 0..4usize {
+            for &len in &[16_417usize, 65_534, 65_535] {
+                let slice = &large_ff[offset..offset + len];
+                assert_eq!(checksum::data_u32_32b(slice), reference_rfc1071_data(slice));
+                assert_eq!(checksum::data_u32_32b(slice), checksum::data(slice));
+            }
+        }
     }
 }

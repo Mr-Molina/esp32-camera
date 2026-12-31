@@ -1730,6 +1730,72 @@ const fn build_llc_snap(ethertype: [u8; 2]) -> [u8; 8] {
     ]
 }
 
+/// Byte offset where a caller writes an Ethernet-II frame inside a TX MPDU
+/// buffer so its payload lands directly at offset 42 (`26B QoS + 8B CCMP IV +
+/// 8B LLC/SNAP`) with zero `memmove`.
+pub(crate) const HW_CCMP_ETH_PRE_OFFSET: usize = 26 + 8 + 8 - 14;
+
+/// Parameters describing a STA hardware-CCMP QoS Data MPDU finalized in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HwCcmpQosParams {
+    pub bssid: [u8; 6],
+    pub sta_mac: [u8; 6],
+    pub seq: u16,
+    pub tid: u8,
+    pub key_id: u8,
+    pub pn: u64,
+}
+
+/// Finalizes a STA hardware-CCMP QoS Data MPDU in place after the caller has
+/// written `eth_len` bytes of Ethernet-II frame into
+/// `out_mpdu[HW_CCMP_ETH_PRE_OFFSET..HW_CCMP_ETH_PRE_OFFSET + eth_len]`.
+#[inline]
+pub(crate) fn finalize_hw_ccmp_qos_mpdu_inplace(
+    out_mpdu: &mut [u8],
+    eth_len: usize,
+    params: HwCcmpQosParams,
+) -> Result<usize, FrameError> {
+    if eth_len < 14 {
+        return Err(FrameError::InvalidPayload);
+    }
+    validate_ccmp_tx_params(params.key_id, params.pn)?;
+    let mic_off = HW_CCMP_ETH_PRE_OFFSET
+        .checked_add(eth_len)
+        .ok_or(FrameError::BufferTooSmall)?;
+    let total_len = mic_off.checked_add(8).ok_or(FrameError::BufferTooSmall)?;
+    if out_mpdu.len() < total_len {
+        return Err(FrameError::BufferTooSmall);
+    }
+
+    let mut da = [0u8; 6];
+    da.copy_from_slice(&out_mpdu[HW_CCMP_ETH_PRE_OFFSET..HW_CCMP_ETH_PRE_OFFSET + 6]);
+    let ethertype = [
+        out_mpdu[HW_CCMP_ETH_PRE_OFFSET + 12],
+        out_mpdu[HW_CCMP_ETH_PRE_OFFSET + 13],
+    ];
+    let qos_header =
+        build_sta_qos_data_header_tid(params.bssid, params.sta_mac, da, params.seq, params.tid);
+    let llc_snap = build_llc_snap(ethertype);
+    let pn_bytes = params.pn.to_le_bytes();
+    let ccmp_iv: [u8; 8] = [
+        pn_bytes[0],
+        pn_bytes[1],
+        0x00,
+        0x20 | ((params.key_id & 0x03) << 6),
+        pn_bytes[2],
+        pn_bytes[3],
+        pn_bytes[4],
+        pn_bytes[5],
+    ];
+
+    out_mpdu[0..26].copy_from_slice(&qos_header);
+    out_mpdu[26..34].copy_from_slice(&ccmp_iv);
+    out_mpdu[34..42].copy_from_slice(&llc_snap);
+    // `out_mpdu[42..mic_off]` already holds the Ethernet payload in place.
+    out_mpdu[mic_off..total_len].fill(0);
+    Ok(total_len)
+}
+
 #[inline]
 fn parse_eth_tx_parts(eth_frame: &[u8]) -> Result<(EthTxHeader, &[u8]), FrameError> {
     if eth_frame.len() < 14 {

@@ -145,6 +145,12 @@ impl RtsPolicy {
     const LEARN_SAMPLES: u8 = 8;
     /// Bursts between two probes of the arm that is not selected.
     const PROBE_INTERVAL: u8 = 16;
+    /// Samples that each arm needs before widening the probe interval.
+    const WIDEN_MIN_SAMPLES: u8 = 8;
+    /// Advantage in percent required to widen the probe interval to `1 / 32`.
+    const WIDEN_MARGIN_PCT: u8 = 25;
+    /// Widened probe interval when the selected arm beats the other by `> 25%`.
+    const PROBE_INTERVAL_BACKOFF: u8 = 32;
     /// Probes use at most `1 / PROBE_AIRTIME_DIV` of the airtime, so an arm that
     /// stalls hardware for tens of milliseconds is probed much less often.
     const PROBE_AIRTIME_DIV: u32 = 15;
@@ -183,8 +189,26 @@ impl RtsPolicy {
             return self.protected.samples <= self.direct.samples;
         }
         let prefers_rts = self.prefers_rts();
+        let winner_leads = if prefers_rts {
+            self.protected.beats(
+                &self.direct,
+                Self::WIDEN_MIN_SAMPLES,
+                Self::WIDEN_MARGIN_PCT,
+            )
+        } else {
+            self.direct.beats(
+                &self.protected,
+                Self::WIDEN_MIN_SAMPLES,
+                Self::WIDEN_MARGIN_PCT,
+            )
+        };
+        let probe_interval = if winner_leads {
+            Self::PROBE_INTERVAL_BACKOFF
+        } else {
+            Self::PROBE_INTERVAL
+        };
         self.turn = self.turn.saturating_add(1);
-        if self.turn < Self::PROBE_INTERVAL {
+        if self.turn < probe_interval {
             return prefers_rts;
         }
         let other = if prefers_rts {
@@ -215,24 +239,35 @@ impl RtsPolicy {
     }
 }
 
-/// Selects the MCS of A-MPDU bursts from the measured goodput.
+/// Selects the MCS (and `MCS7 SGI` when `ht_sgi_20` is enabled) of A-MPDU
+/// bursts from the measured goodput.
 ///
 /// [`crate::rate_ctrl::RateController`] steps down on a loss percentage, which
 /// is correct for weak signal and wrong for collisions. Bursts therefore have
 /// their own selection, and the controller supplies only the start rate.
+///
+/// Stored as a struct-of-arrays (`88 B` vs `104 B` for Wave 11 `[ArmScore; 8]`)
+/// so adding `MCS7 SGI` frees PSRAM relative to the Wave 11 floor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BurstRatePolicy {
-    /// `useful_us` holds delivered bytes here.
-    arms: [ArmScore; 8],
+    /// Delivered bytes per arm (`0..=7` = `MCS0..=MCS7 LGI`, `8` = `MCS7 SGI`).
+    useful: [u32; 9],
+    spent: [u32; 9],
+    samples: [u8; 9],
     mcs: Option<u8>,
     turn: u8,
     probe_up: bool,
+    ht_sgi_20: bool,
     lost_in_row: u8,
     /// Consecutive successful probes above the selected rate.
     up_wins: u8,
 }
 
+const _: () = assert!(core::mem::size_of::<BurstRatePolicy>() == 88);
+
 impl BurstRatePolicy {
+    /// Virtual arm index above `MCS7 LGI` (`7`) representing `MCS7 SGI` (`72.2 Mbps`).
+    const MCS7_SGI_ARM: u8 = 8;
     /// Windows between two probes of a neighbor rate.
     const PROBE_INTERVAL: u8 = 12;
     /// Samples that both rates need before the policy compares them.
@@ -253,37 +288,141 @@ impl BurstRatePolicy {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            arms: [ArmScore::new(); 8],
+            useful: [0; 9],
+            spent: [0; 9],
+            samples: [0; 9],
             mcs: None,
             turn: 0,
             probe_up: false,
+            ht_sgi_20: false,
             lost_in_row: 0,
             up_wins: 0,
         }
     }
 
-    /// Returns the selected MCS, or `None` before the first burst.
+    #[inline]
+    fn arm(&self, idx: usize) -> ArmScore {
+        ArmScore {
+            useful_us: self.useful.get(idx).copied().unwrap_or(0),
+            spent_us: self.spent.get(idx).copied().unwrap_or(0),
+            samples: self.samples.get(idx).copied().unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    fn record_arm(&mut self, idx: usize, useful_us: u32, spent_us: u32) {
+        let mut score = self.arm(idx);
+        score.record(useful_us, spent_us);
+        if let Some(u) = self.useful.get_mut(idx) {
+            *u = score.useful_us;
+        }
+        if let Some(s) = self.spent.get_mut(idx) {
+            *s = score.spent_us;
+        }
+        if let Some(n) = self.samples.get_mut(idx) {
+            *n = score.samples;
+        }
+    }
+
+    #[inline]
+    fn clear_arm(&mut self, idx: usize) {
+        if let Some(u) = self.useful.get_mut(idx) {
+            *u = 0;
+        }
+        if let Some(s) = self.spent.get_mut(idx) {
+            *s = 0;
+        }
+        if let Some(n) = self.samples.get_mut(idx) {
+            *n = 0;
+        }
+    }
+
+    /// Enables or disables `MCS7 SGI` (`72.2 Mbps`) as the top burst goodput arm.
+    pub fn set_ht_sgi_20(&mut self, enabled: bool) {
+        self.ht_sgi_20 = enabled;
+        if !enabled && self.mcs == Some(Self::MCS7_SGI_ARM) {
+            self.switch(Some(7));
+        }
+    }
+
+    /// Returns `true` when `MCS7 SGI` (`72.2 Mbps`) burst selection is enabled.
+    #[must_use]
+    pub const fn ht_sgi_20(&self) -> bool {
+        self.ht_sgi_20
+    }
+
+    /// Returns the selected MCS (`0..=7`), or `None` before the first burst.
     #[must_use]
     pub const fn mcs(&self) -> Option<u8> {
+        match self.mcs {
+            Some(m) if m > 7 => Some(7),
+            other => other,
+        }
+    }
+
+    /// Returns the selected arm (`0..=7` for `MCS0..=MCS7 LGI`, `8` for `MCS7 SGI`),
+    /// or `None` before the first burst.
+    #[must_use]
+    pub const fn active_arm(&self) -> Option<u8> {
         self.mcs
     }
 
-    /// Returns the nearest MCS above (`up`) or below `mcs` that `mask` permits.
-    fn neighbor(mcs: u8, up: bool, mask: u8) -> Option<u8> {
-        let permitted = |m: &u8| mask & (1 << m) != 0;
-        if up {
-            (mcs + 1..8).find(permitted)
+    #[inline]
+    fn arm_to_rate(arm: u8) -> Option<WifiPhyRate> {
+        if arm == Self::MCS7_SGI_ARM {
+            Some(WifiPhyRate::Mcs7Sgi)
         } else {
-            (0..mcs).rev().find(permitted)
+            HT_MCS_RATES.get(usize::from(arm)).copied()
+        }
+    }
+
+    #[inline]
+    const fn rate_to_arm(rate: WifiPhyRate) -> u8 {
+        if matches!(rate, WifiPhyRate::Mcs7Sgi) {
+            Self::MCS7_SGI_ARM
+        } else {
+            rate.hw_code() & 0x07
+        }
+    }
+
+    #[inline]
+    const fn effective_mask(&self, mask: u8) -> u16 {
+        let base = mask as u16;
+        if self.ht_sgi_20 && (mask & (1 << 7)) != 0 {
+            base | (1 << Self::MCS7_SGI_ARM)
+        } else {
+            base
+        }
+    }
+
+    /// Returns the nearest arm above (`up`) or below `arm` that `eff_mask` permits.
+    fn neighbor(arm: u8, up: bool, eff_mask: u16) -> Option<u8> {
+        let permitted = |m: &u8| eff_mask & (1 << m) != 0;
+        if up {
+            (arm + 1..=Self::MCS7_SGI_ARM).find(permitted)
+        } else {
+            (0..arm).rev().find(permitted)
         }
     }
 
     /// Returns the selected rate without a probe, or `start` if there is none.
     #[must_use]
     pub fn best(&self, start: WifiPhyRate) -> WifiPhyRate {
+        let gated_start = if !self.ht_sgi_20 && matches!(start, WifiPhyRate::Mcs7Sgi) {
+            WifiPhyRate::Mcs7Lgi
+        } else {
+            start
+        };
         self.mcs
-            .and_then(|m| HT_MCS_RATES.get(usize::from(m)).copied())
-            .unwrap_or(start)
+            .and_then(|m| {
+                let bounded = if !self.ht_sgi_20 && m == Self::MCS7_SGI_ARM {
+                    7
+                } else {
+                    m
+                };
+                Self::arm_to_rate(bounded)
+            })
+            .unwrap_or(gated_start)
     }
 
     /// Selects the rate for the first burst of a window. `mask` holds the MCS
@@ -292,11 +431,17 @@ impl BurstRatePolicy {
         if !start.is_ht() || mask == 0 {
             return start;
         }
+        let eff_mask = self.effective_mask(mask);
         let cur = match self.mcs {
-            Some(m) if mask & (1 << m) != 0 => m,
+            Some(m) if eff_mask & (1 << m) != 0 => m,
             _ => {
-                let m = start.hw_code() & 0x07;
-                self.mcs = Some(m);
+                let raw_arm = Self::rate_to_arm(start);
+                let arm = if !self.ht_sgi_20 && raw_arm == Self::MCS7_SGI_ARM {
+                    7
+                } else {
+                    raw_arm
+                };
+                self.mcs = Some(arm);
                 return self.best(start);
             }
         };
@@ -305,18 +450,18 @@ impl BurstRatePolicy {
             self.turn = 0;
             self.probe_up = !self.probe_up;
             let probe = if self.probe_up {
-                // At the top rate (e.g. MCS7), once the lower neighbor already
-                // has >= 16 samples, skip the impossible upward probe so steady
-                // down-probes drop from 1/12 to 1/24 without small-sample noise.
-                let down = Self::neighbor(cur, false, mask);
-                let down_matured = down.is_some_and(|m| self.arms[usize::from(m)].samples >= 16);
-                Self::neighbor(cur, true, mask)
+                // At the top arm (MCS7 SGI when enabled, else MCS7 LGI), once
+                // the lower neighbor has >= 16 samples, skip impossible upward
+                // probes so steady down-probes drop from 1/12 to 1/24.
+                let down = Self::neighbor(cur, false, eff_mask);
+                let down_matured = down.is_some_and(|m| self.samples[usize::from(m)] >= 16);
+                Self::neighbor(cur, true, eff_mask)
                     .or_else(|| (!down_matured).then_some(down).flatten())
             } else {
-                Self::neighbor(cur, false, mask).or_else(|| Self::neighbor(cur, true, mask))
+                Self::neighbor(cur, false, eff_mask).or_else(|| Self::neighbor(cur, true, eff_mask))
             };
-            if let Some(rate) = probe.and_then(|m| HT_MCS_RATES.get(usize::from(m))) {
-                return *rate;
+            if let Some(rate) = probe.and_then(Self::arm_to_rate) {
+                return rate;
             }
         }
         self.best(start)
@@ -327,7 +472,11 @@ impl BurstRatePolicy {
         let (Some(cur), true) = (self.mcs, rate.is_ht()) else {
             return;
         };
-        let used = rate.hw_code() & 0x07;
+        let eff_mask = self.effective_mask(mask);
+        let used = Self::rate_to_arm(rate);
+        if used == Self::MCS7_SGI_ARM && !self.ht_sgi_20 {
+            return;
+        }
         if used > cur {
             self.up_wins = if delivered == 0 {
                 0
@@ -338,13 +487,13 @@ impl BurstRatePolicy {
                 self.up_wins.saturating_add(1)
             };
             if self.up_wins >= Self::WON_STEP_UP {
-                self.arms[usize::from(used)] = ArmScore::new();
-                self.arms[usize::from(used)].record(delivered, spent_us);
+                self.clear_arm(usize::from(used));
+                self.record_arm(usize::from(used), delivered, spent_us);
                 self.switch(Some(used));
                 return;
             }
         }
-        self.arms[usize::from(used)].record(delivered, spent_us);
+        self.record_arm(usize::from(used), delivered, spent_us);
         if used == cur {
             self.lost_in_row = if delivered == 0 {
                 self.lost_in_row.saturating_add(1)
@@ -352,18 +501,18 @@ impl BurstRatePolicy {
                 0
             };
         }
-        let down = Self::neighbor(cur, false, mask);
+        let down = Self::neighbor(cur, false, eff_mask);
         if self.lost_in_row >= Self::LOST_STEP_DOWN && down.is_some() {
             self.switch(down);
             return;
         }
-        let up = Self::neighbor(cur, true, mask);
+        let up = Self::neighbor(cur, true, eff_mask);
         let better = [(up, Self::UP_MARGIN), (down, Self::DOWN_MARGIN)]
             .into_iter()
             .find_map(|(mcs, margin)| {
                 mcs.filter(|&m| {
-                    self.arms[usize::from(m)].beats(
-                        &self.arms[usize::from(cur)],
+                    self.arm(usize::from(m)).beats(
+                        &self.arm(usize::from(cur)),
                         Self::MIN_SAMPLES,
                         margin,
                     )
@@ -511,6 +660,18 @@ impl TxAdapt {
             };
         }
         self.cts_retries = 0;
+    }
+
+    /// Configures HT20 Short Guard Interval (`72.2 Mbps` `MCS7 SGI`) support for
+    /// burst rate adaptation.
+    pub fn set_ht_sgi_20(&mut self, enabled: bool) {
+        self.rate.set_ht_sgi_20(enabled);
+    }
+
+    /// Returns `true` when `MCS7 SGI` (`72.2 Mbps`) burst selection is enabled.
+    #[must_use]
+    pub const fn ht_sgi_20(&self) -> bool {
+        self.rate.ht_sgi_20()
     }
 
     /// Selects the rate for the first burst of a window. `ht_mask` holds the MCS
@@ -985,5 +1146,141 @@ mod tests {
         let _ = a.begin_burst(BE, MCS7, LONG, AIRTIME, 8);
         a.finish_burst(BurstOutcome::Acked(2));
         assert_eq!(a.cw(&BE), 15);
+    }
+
+    #[test]
+    fn mcs7_sgi_selection_fallback_and_won_step_up_five() {
+        assert_eq!(BurstRatePolicy::WON_STEP_UP, 5);
+
+        // Disabled by default: MCS7 SGI start clamps to MCS7 LGI and never probes SGI.
+        let mut p_off = BurstRatePolicy::new();
+        assert!(!p_off.ht_sgi_20());
+        assert_eq!(
+            p_off.select(WifiPhyRate::Mcs7Sgi, 0xFF),
+            WifiPhyRate::Mcs7Lgi
+        );
+        for _ in 0..48 {
+            let r = p_off.select(WifiPhyRate::Mcs7Lgi, 0xFF);
+            assert_ne!(r, WifiPhyRate::Mcs7Sgi);
+            p_off.record(r, LONG as u32, AIRTIME as u32, 0xFF);
+        }
+
+        // Enabled: probes MCS7 SGI and promotes after exactly WON_STEP_UP (5) winning probes.
+        let mut p_on = BurstRatePolicy::new();
+        p_on.set_ht_sgi_20(true);
+        assert_eq!(
+            p_on.select(WifiPhyRate::Mcs7Lgi, 0xFF),
+            WifiPhyRate::Mcs7Lgi
+        );
+        p_on.record(WifiPhyRate::Mcs7Lgi, LONG as u32, 224, 0xFF);
+        // First upward probe occurs at PROBE_INTERVAL (12) turns.
+        let mut probed_sgi = false;
+        for _ in 0..24 {
+            let r = p_on.select(WifiPhyRate::Mcs7Lgi, 0xFF);
+            if r == WifiPhyRate::Mcs7Sgi {
+                probed_sgi = true;
+                break;
+            }
+            p_on.record(r, LONG as u32, 224, 0xFF);
+        }
+        assert!(probed_sgi, "must probe Mcs7Sgi when ht_sgi_20 is enabled");
+        // Wins 1..=4 stay at MCS7 LGI; Win 5 promotes to MCS7 SGI.
+        for _ in 0..4 {
+            p_on.record(WifiPhyRate::Mcs7Sgi, LONG as u32, 206, 0xFF);
+            assert_eq!(p_on.best(WifiPhyRate::Mcs7Lgi), WifiPhyRate::Mcs7Lgi);
+            assert_eq!(
+                p_on.select(WifiPhyRate::Mcs7Lgi, 0xFF),
+                WifiPhyRate::Mcs7Sgi
+            );
+        }
+        p_on.record(WifiPhyRate::Mcs7Sgi, LONG as u32, 206, 0xFF);
+        assert_eq!(p_on.best(WifiPhyRate::Mcs7Lgi), WifiPhyRate::Mcs7Sgi);
+        assert_eq!(p_on.mcs(), Some(7));
+        assert_eq!(p_on.active_arm(), Some(8));
+
+        // 16 consecutive losses at MCS7 SGI fall back to MCS7 LGI cleanly.
+        for _ in 0..16 {
+            p_on.record(WifiPhyRate::Mcs7Sgi, 0, 206, 0xFF);
+        }
+        assert_eq!(p_on.best(WifiPhyRate::Mcs7Lgi), WifiPhyRate::Mcs7Lgi);
+        assert_eq!(p_on.mcs(), Some(7));
+        assert_eq!(p_on.active_arm(), Some(7));
+
+        // Disabling ht_sgi_20 while on MCS7 SGI immediately clamps back to MCS7 LGI.
+        p_on.set_ht_sgi_20(true);
+        assert_eq!(
+            p_on.select(WifiPhyRate::Mcs7Sgi, 0xFF),
+            WifiPhyRate::Mcs7Lgi
+        );
+        for _ in 0..5 {
+            p_on.record(WifiPhyRate::Mcs7Sgi, LONG as u32, 206, 0xFF);
+        }
+        assert_eq!(p_on.best(WifiPhyRate::Mcs7Lgi), WifiPhyRate::Mcs7Sgi);
+        p_on.set_ht_sgi_20(false);
+        assert_eq!(p_on.best(WifiPhyRate::Mcs7Lgi), WifiPhyRate::Mcs7Lgi);
+    }
+
+    #[test]
+    fn rts_policy_widens_probe_interval_to_32_when_protected_beats_direct_by_25pct() {
+        let mut policy = RtsPolicy::new();
+        // Train both arms >= 8 samples with protected > 25% better than direct.
+        for _ in 0..10 {
+            policy.record(true, 1000, 1100);
+            policy.record(false, 500, 1100);
+        }
+        assert!(policy.prefers_rts());
+        assert!(policy.protected.beats(
+            &policy.direct,
+            RtsPolicy::WIDEN_MIN_SAMPLES,
+            RtsPolicy::WIDEN_MARGIN_PCT,
+        ));
+
+        let mut direct_probes = 0u32;
+        for _ in 0..32 {
+            let rts = policy.select(LONG);
+            if !rts {
+                direct_probes += 1;
+            }
+            policy.record(rts, if rts { 1000 } else { 500 }, 1100);
+        }
+        assert_eq!(direct_probes, 1, "expected 1/32 direct probe cadence");
+    }
+
+    #[test]
+    fn rts_policy_widens_probe_interval_symmetrically_when_direct_beats_protected() {
+        let mut policy = RtsPolicy::new();
+        // Train both arms >= WIDEN_MIN_SAMPLES with direct > WIDEN_MARGIN_PCT better.
+        for _ in 0..10 {
+            policy.record(false, 1000, 1100);
+            policy.record(true, 500, 1100);
+        }
+        assert!(!policy.prefers_rts());
+        assert!(policy.direct.beats(
+            &policy.protected,
+            RtsPolicy::WIDEN_MIN_SAMPLES,
+            RtsPolicy::WIDEN_MARGIN_PCT,
+        ));
+
+        let mut rts_probes = 0u32;
+        for _ in 0..32 {
+            let rts = policy.select(LONG);
+            if rts {
+                rts_probes += 1;
+            }
+            policy.record(rts, if rts { 500 } else { 1000 }, 1100);
+        }
+        assert_eq!(rts_probes, 1, "expected 1/32 RTS probe cadence");
+    }
+
+    #[test]
+    fn tx_adapt_wires_ht_sgi_20_and_reset_clears_it_on_bssid_change() {
+        let mut a = TxAdapt::new();
+        a.begin_window(Some([1; 6]));
+        a.set_ht_sgi_20(true);
+        assert!(a.ht_sgi_20());
+        a.begin_window(Some([1; 6]));
+        assert!(a.ht_sgi_20());
+        a.begin_window(Some([2; 6]));
+        assert!(!a.ht_sgi_20());
     }
 }

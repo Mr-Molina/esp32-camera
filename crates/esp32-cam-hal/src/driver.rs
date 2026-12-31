@@ -3128,4 +3128,56 @@ mod tests {
         assert!(!stopped.i2s_running());
         let _uninit = stopped.deinit().expect("deinit");
     }
+
+    #[test]
+    fn test_locate_jpeg_frame_len_bounded_tail_and_padded_fallback() {
+        // 1. Bounded tail window: forward (PSRAM) selects earliest EOI in tail,
+        //    backward (non-PSRAM) selects latest EOI in tail.
+        let mut tail_frame = [0x11u8; 16];
+        tail_frame[0..JPEG_SOI_MARKER.len()].copy_from_slice(&JPEG_SOI_MARKER);
+        tail_frame[8..10].copy_from_slice(&JPEG_EOI_MARKER);
+        tail_frame[12..14].copy_from_slice(&JPEG_EOI_MARKER);
+        assert_eq!(locate_jpeg_frame_len(&tail_frame, 8, true), Ok(10));
+        assert_eq!(locate_jpeg_frame_len(&tail_frame, 8, false), Ok(14));
+
+        // 2. EOI sitting at the exact start of the `last_half_len + 1` window.
+        let mut boundary_frame = [0x22u8; 16];
+        boundary_frame[0..JPEG_SOI_MARKER.len()].copy_from_slice(&JPEG_SOI_MARKER);
+        boundary_frame[7..9].copy_from_slice(&JPEG_EOI_MARKER);
+        assert_eq!(locate_jpeg_frame_len(&boundary_frame, 8, false), Ok(9));
+        assert_eq!(locate_jpeg_frame_len(&boundary_frame, 8, true), Ok(9));
+
+        // 3. Padded-tail fallback (OV3660-style): EOI precedes the bounded tail window,
+        //    so locate_jpeg_frame_len falls back to find_jpeg_eoi_with_fallback.
+        let mut padded_frame = [0x33u8; 24];
+        padded_frame[0..JPEG_SOI_MARKER.len()].copy_from_slice(&JPEG_SOI_MARKER);
+        padded_frame[6..8].copy_from_slice(&JPEG_EOI_MARKER);
+        assert_eq!(find_jpeg_eoi_with_fallback(&padded_frame, 4), Some(8));
+        assert_eq!(locate_jpeg_frame_len(&padded_frame, 4, true), Ok(8));
+        assert_eq!(locate_jpeg_frame_len(&padded_frame, 4, false), Ok(8));
+
+        // 4. Degenerate and missing-marker inputs fail closed with CorruptedFrame.
+        assert_eq!(
+            locate_jpeg_frame_len(&[], 4, false),
+            Err(CameraError::CorruptedFrame)
+        );
+        assert_eq!(
+            locate_jpeg_frame_len(&[0xFF], 4, false),
+            Err(CameraError::CorruptedFrame)
+        );
+        assert_eq!(
+            locate_jpeg_frame_len(&JPEG_SOI_MARKER, 4, false),
+            Err(CameraError::CorruptedFrame)
+        );
+        assert_eq!(
+            locate_jpeg_frame_len(&JPEG_EOI_MARKER, 4, false),
+            Err(CameraError::CorruptedFrame)
+        );
+        let no_eoi = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xAA, 0xBB];
+        assert_eq!(find_jpeg_eoi_with_fallback(&no_eoi, 4), None);
+        assert_eq!(
+            locate_jpeg_frame_len(&no_eoi, 4, true),
+            Err(CameraError::CorruptedFrame)
+        );
+    }
 }

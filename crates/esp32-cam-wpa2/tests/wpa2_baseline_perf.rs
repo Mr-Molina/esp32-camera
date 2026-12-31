@@ -17,6 +17,7 @@ fn fill_pattern(buf: &mut [u8], seed: u8) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn bench_aes128_key_expand_and_block() {
     // FIPS-197 Appendix B test vector.
     let key: [u8; 16] = [
@@ -79,6 +80,7 @@ fn bench_aes128_key_expand_and_block() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn bench_ccmp_1514b_encrypt_decrypt_with_key() {
     let tk: [u8; 16] = [
         0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce,
@@ -331,6 +333,7 @@ fn bench_ccmp_1514b_encrypt_decrypt_with_key() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn bench_ccmp_encrypt_frame_in_place() {
     let tk: [u8; 16] = [
         0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce,

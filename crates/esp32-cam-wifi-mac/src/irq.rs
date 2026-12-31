@@ -690,6 +690,16 @@ impl WifiIrqNotify {
         );
     }
 
+    /// Returns `true` if `slot` has a latched TX completion or global TX timeout
+    /// without clearing either latch.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn is_tx_slot_done_or_timeout(&self, slot: regs::HwTxSlot) -> bool {
+        (self.tx_slot_latches[slot.index()].load(Ordering::Acquire) & TX_SLOT_LATCH_DONE) != 0
+            || self.tx_timeout.load(Ordering::Acquire)
+    }
+
     /// Atomically consumes a latched completion and `TX_PMD_REG` status nibble for `slot`.
     #[inline]
     pub fn take_tx_slot_done(&self, slot: regs::HwTxSlot) -> Option<u32> {

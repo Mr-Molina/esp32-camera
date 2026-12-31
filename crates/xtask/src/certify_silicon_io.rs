@@ -4,10 +4,10 @@
 //! Uses only `std::net::TcpStream`, `std::process::Command`, and
 //! `crate::serial_passive` with zero external crates and zero `unsafe` blocks.
 
-use std::fs::File;
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -227,6 +227,8 @@ pub struct FlashTarget<'a> {
     /// Minimum symmetric post-boot uptime in ms enforced identically on both A
     /// and B legs before Phase 0 so OV2640 AEC converges before Phase 1.
     pub min_uptime_ms: u64,
+    /// Optional output directory for persisting `boot_<label>.log` on timeout.
+    pub boot_log_dir: Option<&'a Path>,
 }
 
 /// Outcome of flashing, AP locking, and post-boot uptime settling for one leg.
@@ -991,33 +993,39 @@ pub fn parse_boot_ap_log(text: &str) -> (Option<String>, Option<u32>) {
     (bssid, channel)
 }
 
-/// Captures ESP32 boot UART output for `window` seconds using safe `stty` +
-/// `File::read` (zero `unsafe`).
-///
-/// # Errors
-/// Returns an error if the serial port cannot be opened.
-pub fn capture_boot_ap_info(
+/// Captured ESP32 boot UART output and parsed AP lock metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootCapture {
+    /// Parsed AP BSSID in lowercase hex, if observed.
+    pub bssid: Option<String>,
+    /// Parsed AP RF channel, if observed.
+    pub channel: Option<u32>,
+    /// Raw UTF-8-lossy UART transcript retained for timeout forensics.
+    pub raw_log: String,
+}
+
+fn capture_boot_log_from<T: RomSerialTransport>(
+    serial: &mut T,
     serial_port: &str,
     window: Duration,
-) -> Result<(Option<String>, Option<u32>), String> {
-    ensure(!serial_port.is_empty(), "Serial port path is empty")?;
-    ensure(window <= Duration::from_secs(30), "Boot window exceeds 30s")?;
-    // Best-effort non-blocking raw UART configuration without HUPCL.
-    let _stty = Command::new("stty")
-        .arg("-F")
-        .arg(serial_port)
-        .arg("115200")
-        .arg("raw")
-        .arg("-echo")
-        .arg("-hupcl")
-        .arg("min")
-        .arg("0")
-        .arg("time")
-        .arg("2")
-        .output();
-
-    let mut file = File::open(serial_port)
-        .map_err(|e| format!("Failed to open serial port '{serial_port}': {e}"))?;
+    pulse_en_reset: bool,
+) -> BootCapture {
+    if let Err(err) = serial.set_dtr_rts(false, false) {
+        eprintln!("[WARN] Failed to clear DTR/RTS on {serial_port}: {err}");
+    }
+    if pulse_en_reset {
+        // Hold one open fd across the single EN reset pulse (`DTR=0, RTS=1`)
+        // so Linux `ch341` `tty_port_open()` cannot glitch `EN`/`IO0` mid-boot.
+        serial.sleep(Duration::from_millis(50));
+        let _ = serial.flush_rx();
+        if let Err(err) = serial.set_dtr_rts(false, true) {
+            eprintln!("[WARN] Failed to assert EN reset on {serial_port}: {err}");
+        }
+        serial.sleep(Duration::from_millis(100));
+        if let Err(err) = serial.set_dtr_rts(false, false) {
+            eprintln!("[WARN] Failed to release EN reset on {serial_port}: {err}");
+        }
+    }
     let mut buf = Vec::with_capacity(16_384);
     let mut chunk = [0u8; 4096];
     let t0 = Instant::now();
@@ -1025,21 +1033,97 @@ pub fn capture_boot_ap_info(
         if t0.elapsed() >= window || buf.len() >= 131_072 {
             break;
         }
-        match file.read(&mut chunk) {
-            Ok(0) => thread::sleep(Duration::from_millis(50)),
+        match serial.read_timeout(&mut chunk, Duration::from_millis(200)) {
+            Ok(0) => {}
             Ok(n) => {
                 if let Some(slice) = chunk.get(..n) {
                     buf.extend_from_slice(slice);
+                    if slice.contains(&b'\n') {
+                        let text = String::from_utf8_lossy(&buf);
+                        let (bssid, channel) = parse_boot_ap_log(&text);
+                        if bssid.is_some() && channel.is_some() {
+                            return BootCapture {
+                                bssid,
+                                channel,
+                                raw_log: text.into_owned(),
+                            };
+                        }
+                    }
                 }
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
+            Err(err) => {
+                eprintln!("[WARN] Boot UART read stopped on {serial_port}: {err}");
+                break;
             }
-            Err(_) => break,
         }
     }
-    let text = String::from_utf8_lossy(&buf);
-    Ok(parse_boot_ap_log(&text))
+    let raw_log = String::from_utf8_lossy(&buf).into_owned();
+    let (bssid, channel) = parse_boot_ap_log(&raw_log);
+    BootCapture {
+        bssid,
+        channel,
+        raw_log,
+    }
+}
+
+/// Captures ESP32 boot UART output for `window` over a single raw fd,
+/// optionally driving one clean `EN` reset pulse after `--after no-reset`.
+///
+/// # Errors
+/// Returns an error if the serial port cannot be opened or `window > 30s`.
+pub fn capture_boot_ap_with_reset(
+    serial_port: &str,
+    window: Duration,
+    pulse_en_reset: bool,
+) -> Result<BootCapture, String> {
+    ensure(!serial_port.is_empty(), "Serial port path is empty")?;
+    ensure(window <= Duration::from_secs(30), "Boot window exceeds 30s")?;
+    let mut serial = crate::serial_passive::RawSerial115200::open(serial_port)?;
+    Ok(capture_boot_log_from(
+        &mut serial,
+        serial_port,
+        window,
+        pulse_en_reset,
+    ))
+}
+
+/// Captures ESP32 boot UART output for `window` seconds without pulsing reset.
+///
+/// # Errors
+/// Returns an error if the serial port cannot be opened.
+pub fn capture_boot_ap_info(
+    serial_port: &str,
+    window: Duration,
+) -> Result<(Option<String>, Option<u32>), String> {
+    let cap = capture_boot_ap_with_reset(serial_port, window, false)?;
+    Ok((cap.bssid, cap.channel))
+}
+
+fn sanitize_boot_log_label(label: &str) -> String {
+    let mut safe = String::new();
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            safe.push(ch);
+        } else {
+            safe.push('_');
+        }
+    }
+    let trimmed = safe.trim_matches('_');
+    if trimmed.is_empty() {
+        "leg".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn persist_boot_log(dir: &Path, label: &str, raw_log: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create boot log dir {}: {e}", dir.display()))?;
+    let filename = format!("boot_{}.log", sanitize_boot_log_label(label));
+    let path = dir.join(filename);
+    fs::write(&path, raw_log.as_bytes())
+        .map_err(|e| format!("Failed to write boot log {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 fn ensure_serial_passive_no_http(serial_port: &str) -> Result<(), String> {
@@ -1444,6 +1528,69 @@ pub fn recover_psram_qpi_exit(serial_port: &str) -> Result<(), String> {
     recover_psram_qpi_exit_with_transport(&mut serial)
 }
 
+fn parse_recover_qpi_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut port = std::env::var("CAM_SERIAL_PORT")
+        .unwrap_or_else(|_| crate::serial_passive::DEFAULT_SERIAL_PORT.to_string());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => return Ok(None),
+            "--port" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("Missing value for --port".to_string());
+                };
+                if val.is_empty() {
+                    return Err("Value for --port must not be empty".to_string());
+                }
+                port = val.clone();
+            }
+            other => return Err(format!("Unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(Some(port))
+}
+
+/// CLI entrypoint for `cargo xtask recover-qpi`.
+///
+/// # Errors
+/// Returns an error on invalid arguments or if ROM QPI-exit recovery fails.
+pub fn run_recover_qpi(args: &[String]) -> Result<(), String> {
+    let Some(port) = parse_recover_qpi_args(args)? else {
+        println!(
+            "Usage: cargo xtask recover-qpi [--port <path>]\n\n\
+             Sends SPI1 0xF5 PSRAM QPI-exit twice via ROM bootloader and parks GPIO 16 HIGH.\n\
+             Defaults to CAM_SERIAL_PORT or {}.",
+            crate::serial_passive::DEFAULT_SERIAL_PORT
+        );
+        return Ok(());
+    };
+    recover_psram_qpi_exit(&port)?;
+    println!("[OK] Sent SPI1 0xF5 PSRAM QPI-exit and parked GPIO 16 HIGH on {port}");
+    Ok(())
+}
+
+fn espflash_write_args<'a>(
+    serial_port: &'a str,
+    flash_offset: &'a str,
+    bin_str: &'a str,
+) -> [&'a str; 9] {
+    [
+        "write-bin",
+        "--port",
+        serial_port,
+        "--before",
+        "default-reset",
+        // Leave the chip in ROM bootloader so boot capture opens the port once
+        // and drives one clean EN pulse without a Linux `ch341` mid-boot reopen.
+        "--after",
+        "no-reset",
+        flash_offset,
+        bin_str,
+    ]
+}
+
 fn run_espflash_write(
     serial_port: &str,
     flash_offset: &str,
@@ -1451,18 +1598,9 @@ fn run_espflash_write(
 ) -> Result<bool, String> {
     ensure(!serial_port.is_empty(), "Empty serial port")?;
     ensure(!bin_str.is_empty(), "Empty firmware path")?;
+    let args = espflash_write_args(serial_port, flash_offset, bin_str);
     let status = Command::new("espflash")
-        .args([
-            "write-bin",
-            "--port",
-            serial_port,
-            "--before",
-            "default-reset",
-            "--after",
-            "hard-reset",
-            flash_offset,
-            bin_str,
-        ])
+        .args(args)
         .status()
         .map_err(|e| format!("Failed to spawn espflash: {e}"))?;
     Ok(status.success())
@@ -1500,10 +1638,117 @@ where
     Ok(settled)
 }
 
-fn try_single_flash_and_lock(
+trait FlashOps {
+    fn ensure_passive(&mut self, serial_port: &str) -> Result<(), String>;
+    fn espflash_write(
+        &mut self,
+        serial_port: &str,
+        flash_offset: &str,
+        bin_str: &str,
+    ) -> Result<bool, String>;
+    fn recover_qpi_exit(&mut self, serial_port: &str) -> Result<(), String>;
+    fn capture_boot_ap(
+        &mut self,
+        serial_port: &str,
+        window: Duration,
+    ) -> Result<BootCapture, String>;
+    fn poll_online(
+        &mut self,
+        host: &str,
+        http_port: u16,
+        expected_sha: Option<&str>,
+    ) -> Option<DeviceStatus>;
+    fn settle_uptime(
+        &mut self,
+        label: &str,
+        min_uptime_ms: u64,
+        host: &str,
+        http_port: u16,
+    ) -> Result<DeviceStatus, String>;
+    fn sleep(&mut self, dur: Duration);
+}
+
+struct RealFlashOps;
+
+impl FlashOps for RealFlashOps {
+    fn ensure_passive(&mut self, serial_port: &str) -> Result<(), String> {
+        ensure_serial_passive_no_http(serial_port)
+    }
+
+    fn espflash_write(
+        &mut self,
+        serial_port: &str,
+        flash_offset: &str,
+        bin_str: &str,
+    ) -> Result<bool, String> {
+        run_espflash_write(serial_port, flash_offset, bin_str)
+    }
+
+    fn recover_qpi_exit(&mut self, serial_port: &str) -> Result<(), String> {
+        recover_psram_qpi_exit(serial_port)
+    }
+
+    fn capture_boot_ap(
+        &mut self,
+        serial_port: &str,
+        window: Duration,
+    ) -> Result<BootCapture, String> {
+        capture_boot_ap_with_reset(serial_port, window, true)
+    }
+
+    fn poll_online(
+        &mut self,
+        host: &str,
+        http_port: u16,
+        expected_sha: Option<&str>,
+    ) -> Option<DeviceStatus> {
+        poll_device_online(host, http_port, expected_sha)
+    }
+
+    fn settle_uptime(
+        &mut self,
+        label: &str,
+        min_uptime_ms: u64,
+        host: &str,
+        http_port: u16,
+    ) -> Result<DeviceStatus, String> {
+        wait_for_min_uptime_with(
+            label,
+            min_uptime_ms,
+            || fetch_status(host, http_port, Duration::from_secs(5)),
+            thread::sleep,
+        )
+    }
+
+    fn sleep(&mut self, dur: Duration) {
+        thread::sleep(dur);
+    }
+}
+
+fn format_boot_timeout_error(target: &FlashTarget<'_>, raw_log: &str) -> String {
+    let log_dir = target.boot_log_dir.or_else(|| target.bin_path.parent());
+    let suffix = match log_dir {
+        Some(dir) => match persist_boot_log(dir, target.label, raw_log) {
+            Ok(path) => format!(
+                " (boot log saved to {}, {} B)",
+                path.display(),
+                raw_log.len()
+            ),
+            Err(err) => format!(" (failed to save boot log: {err})"),
+        },
+        None => String::new(),
+    };
+    format!(
+        "[{}] Did not come online within 45s; preserving hung-boot state without DTR/RTS reset{suffix}",
+        target.label
+    )
+}
+
+fn try_single_flash_and_lock_with<O: FlashOps>(
     target: &FlashTarget<'_>,
     bin_str: &str,
     attempt: usize,
+    ops: &mut O,
 ) -> Result<Option<FlashLockOutcome>, String> {
     let t_flash = Instant::now();
     println!(
@@ -1511,36 +1756,44 @@ fn try_single_flash_and_lock(
         target.label,
         target.bin_path.display()
     );
-    if !run_espflash_write(target.serial_port, target.flash_offset, bin_str)? {
-        // Recover from FlashID=0x00 / FlashDeflData timeout by issuing ROM
-        // SPI1 0xF5 PSRAM QPI-exit and parking GPIO 16 HIGH before retrying.
+    // Keep serial passive before `espflash` takes over; never reopen
+    // `/dev/ttyUSB0` after `capture_boot_ap` so Linux `ch341` cannot pulse DTR/RTS.
+    if let Err(err) = ops.ensure_passive(target.serial_port) {
+        eprintln!("[WARN] Pre-flash serial passive check failed: {err}");
+    }
+    if !ops.espflash_write(target.serial_port, target.flash_offset, bin_str)? {
+        // Reactive recovery only on espflash failure (`FlashID=0x00` /
+        // `FlashDeflData` timeout); clearly mark as MASKED_RETRY.
         println!(
-            "[RECOVERY] espflash failed on {}; running SPI1 0xF5 PSRAM QPI-exit...",
+            "[MASKED_RETRY] espflash failed on {}; running reactive SPI1 0xF5 PSRAM QPI-exit...",
             target.serial_port
         );
-        match recover_psram_qpi_exit(target.serial_port) {
-            Ok(()) => println!("[RECOVERY] Sent 0xF5 QPI-exit via SPI1 and parked GPIO 16 HIGH."),
+        match ops.recover_qpi_exit(target.serial_port) {
+            Ok(()) => {
+                println!("[MASKED_RETRY] Sent 0xF5 QPI-exit via SPI1 and parked GPIO 16 HIGH.")
+            }
             Err(err) => println!("[WARN] SPI1 0xF5 PSRAM recovery failed: {err}"),
         }
-        // Leave serial port passive before retrying after a flash failure.
-        let _passive = ensure_serial_passive_no_http(target.serial_port);
-        thread::sleep(Duration::from_secs(3));
+        if let Err(err) = ops.ensure_passive(target.serial_port) {
+            eprintln!("[WARN] Post-recovery serial passive check failed: {err}");
+        }
+        ops.sleep(Duration::from_secs(3));
         return Ok(None);
     }
-    let (boot_bssid, boot_ch) =
-        capture_boot_ap_info(target.serial_port, Duration::from_secs(8)).unwrap_or((None, None));
-    ensure_serial_passive_no_http(target.serial_port)?;
-
-    let Some(online) = poll_device_online(target.host, target.http_port, target.expected_sha)
-    else {
-        println!(
-            "[{}] Did not come online within 45s; retrying...",
-            target.label
-        );
-        return Ok(None);
+    let capture = match ops.capture_boot_ap(target.serial_port, Duration::from_secs(16)) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("[WARN] capture_boot_ap_with_reset failed: {err}");
+            BootCapture::default()
+        }
     };
-    let bssid = boot_bssid.or_else(|| online.bssid.clone());
-    let ch = boot_ch.or(online.channel);
+
+    let Some(online) = ops.poll_online(target.host, target.http_port, target.expected_sha) else {
+        // Preserve hung-boot state without reopening `/dev/ttyUSB0`; save UART log.
+        return Err(format_boot_timeout_error(target, &capture.raw_log));
+    };
+    let bssid = capture.bssid.or_else(|| online.bssid.clone());
+    let ch = capture.channel.or(online.channel);
     if ap_lock_matches(
         target.required_bssid,
         target.required_channel,
@@ -1551,14 +1804,14 @@ fn try_single_flash_and_lock(
             let flash_s = t_flash.elapsed().as_secs_f64();
             let t_settle = Instant::now();
             if attempt > 1 {
-                thread::sleep(Duration::from_secs(20));
+                ops.sleep(Duration::from_secs(20));
             }
-            thread::sleep(Duration::from_secs(6));
-            let settled = wait_for_min_uptime_with(
+            ops.sleep(Duration::from_secs(6));
+            let settled = ops.settle_uptime(
                 target.label,
                 target.min_uptime_ms,
-                || fetch_status(target.host, target.http_port, Duration::from_secs(5)),
-                thread::sleep,
+                target.host,
+                target.http_port,
             )?;
             let settle_s = t_settle.elapsed().as_secs_f64();
             return Ok(Some(FlashLockOutcome {
@@ -1574,8 +1827,17 @@ fn try_single_flash_and_lock(
         "[{}] AP mismatch (got bssid={bssid:?} ch={ch:?}); retrying in 5s...",
         target.label
     );
-    thread::sleep(Duration::from_secs(5));
+    ops.sleep(Duration::from_secs(5));
     Ok(None)
+}
+
+fn try_single_flash_and_lock(
+    target: &FlashTarget<'_>,
+    bin_str: &str,
+    attempt: usize,
+) -> Result<Option<FlashLockOutcome>, String> {
+    let mut ops = RealFlashOps;
+    try_single_flash_and_lock_with(target, bin_str, attempt, &mut ops)
 }
 
 /// Flashes a firmware `.bin`, immediately enforces passive serial
@@ -1920,5 +2182,355 @@ Connected to AP (channel 6, RSSI -61 dBm)\n";
         assert_eq!(parse_proc_loadavg_1m("not_a_float 0.1 0.1"), None);
         assert_eq!(parse_proc_loadavg_1m("-1.5 0.1 0.1"), None);
         assert_eq!(parse_proc_loadavg_1m("NaN 0.1 0.1"), None);
+    }
+
+    struct MockFlashOps {
+        espflash_ok: bool,
+        boot_ap: (Option<String>, Option<u32>),
+        online: Option<DeviceStatus>,
+        passive_calls: usize,
+        espflash_calls: usize,
+        recover_calls: usize,
+        capture_calls: usize,
+        poll_calls: usize,
+        settle_calls: usize,
+        sleeps: Vec<Duration>,
+    }
+
+    impl FlashOps for MockFlashOps {
+        fn ensure_passive(&mut self, _serial_port: &str) -> Result<(), String> {
+            self.passive_calls += 1;
+            Ok(())
+        }
+
+        fn espflash_write(
+            &mut self,
+            _serial_port: &str,
+            _flash_offset: &str,
+            _bin_str: &str,
+        ) -> Result<bool, String> {
+            self.espflash_calls += 1;
+            Ok(self.espflash_ok)
+        }
+
+        fn recover_qpi_exit(&mut self, _serial_port: &str) -> Result<(), String> {
+            self.recover_calls += 1;
+            Ok(())
+        }
+
+        fn capture_boot_ap(
+            &mut self,
+            _serial_port: &str,
+            _window: Duration,
+        ) -> Result<BootCapture, String> {
+            self.capture_calls += 1;
+            Ok(BootCapture {
+                bssid: self.boot_ap.0.clone(),
+                channel: self.boot_ap.1,
+                raw_log: "Strongest AP selected ch=6 bssid=02:ec:da:b7:c8:b4\n[TEST] boot trace\n"
+                    .to_string(),
+            })
+        }
+
+        fn poll_online(
+            &mut self,
+            _host: &str,
+            _http_port: u16,
+            _expected_sha: Option<&str>,
+        ) -> Option<DeviceStatus> {
+            self.poll_calls += 1;
+            self.online.clone()
+        }
+
+        fn settle_uptime(
+            &mut self,
+            _label: &str,
+            _min_uptime_ms: u64,
+            _host: &str,
+            _http_port: u16,
+        ) -> Result<DeviceStatus, String> {
+            self.settle_calls += 1;
+            Ok(DeviceStatus {
+                uptime_ms: 15_000,
+                bssid: self.boot_ap.0.clone(),
+                channel: self.boot_ap.1,
+                ..DeviceStatus::default()
+            })
+        }
+
+        fn sleep(&mut self, dur: Duration) {
+            self.sleeps.push(dur);
+        }
+    }
+
+    #[test]
+    fn try_single_flash_never_calls_proactive_or_post_timeout_qpi_recovery() {
+        let log_dir = std::env::temp_dir().join(format!("xtask_boot_log_{}", std::process::id()));
+        let target = FlashTarget {
+            label: "A1",
+            bin_path: Path::new("/tmp/test-fw.bin"),
+            expected_sha: Some("abc123"),
+            serial_port: "/dev/ttyUSB0",
+            flash_offset: "0x20000",
+            host: "127.0.0.1",
+            http_port: 80,
+            required_bssid: Some("02:ec:da:b7:c8:b4"),
+            required_channel: Some(6),
+            min_uptime_ms: 15_000,
+            boot_log_dir: Some(&log_dir),
+        };
+
+        // (a) Clean espflash pass runs recover_psram_qpi_exit 0 times.
+        let mut clean_ops = MockFlashOps {
+            espflash_ok: true,
+            boot_ap: (Some("02:ec:da:b7:c8:b4".to_string()), Some(6)),
+            online: Some(DeviceStatus {
+                app_sha256: "abc123".to_string(),
+                bssid: Some("02:ec:da:b7:c8:b4".to_string()),
+                channel: Some(6),
+                ..DeviceStatus::default()
+            }),
+            passive_calls: 0,
+            espflash_calls: 0,
+            recover_calls: 0,
+            capture_calls: 0,
+            poll_calls: 0,
+            settle_calls: 0,
+            sleeps: Vec::new(),
+        };
+        let clean_res =
+            try_single_flash_and_lock_with(&target, "/tmp/test-fw.bin", 1, &mut clean_ops);
+        assert!(matches!(clean_res, Ok(Some(_))));
+        if let Ok(Some(outcome)) = clean_res {
+            assert_eq!(outcome.bssid, "02:ec:da:b7:c8:b4");
+            assert_eq!(outcome.channel, 6);
+        }
+        assert_eq!(clean_ops.recover_calls, 0);
+        assert_eq!(clean_ops.espflash_calls, 1);
+        assert_eq!(clean_ops.capture_calls, 1);
+        assert_eq!(clean_ops.poll_calls, 1);
+        assert_eq!(clean_ops.settle_calls, 1);
+        assert_eq!(
+            clean_ops.passive_calls, 1,
+            "post-flash boot must not reopen /dev/ttyUSB0 via ensure_passive"
+        );
+        assert_eq!(clean_ops.sleeps, vec![Duration::from_secs(6)]);
+
+        // (b) Failed espflash runs reactive recovery exactly 1 time (MASKED_RETRY).
+        let mut retry_ops = MockFlashOps {
+            espflash_ok: false,
+            boot_ap: (None, None),
+            online: None,
+            passive_calls: 0,
+            espflash_calls: 0,
+            recover_calls: 0,
+            capture_calls: 0,
+            poll_calls: 0,
+            settle_calls: 0,
+            sleeps: Vec::new(),
+        };
+        let retry_res =
+            try_single_flash_and_lock_with(&target, "/tmp/test-fw.bin", 1, &mut retry_ops);
+        assert!(matches!(retry_res, Ok(None)));
+        assert_eq!(retry_ops.recover_calls, 1);
+        assert_eq!(retry_ops.espflash_calls, 1);
+        assert_eq!(retry_ops.capture_calls, 0);
+        assert_eq!(retry_ops.poll_calls, 0);
+        assert_eq!(retry_ops.settle_calls, 0);
+        assert_eq!(retry_ops.passive_calls, 2);
+        assert_eq!(retry_ops.sleeps, vec![Duration::from_secs(3)]);
+
+        // (c) Post-flash 45s poll timeout preserves hung-boot state with 0 recovery calls.
+        let mut timeout_ops = MockFlashOps {
+            espflash_ok: true,
+            boot_ap: (Some("02:ec:da:b7:c8:b4".to_string()), Some(6)),
+            online: None,
+            passive_calls: 0,
+            espflash_calls: 0,
+            recover_calls: 0,
+            capture_calls: 0,
+            poll_calls: 0,
+            settle_calls: 0,
+            sleeps: Vec::new(),
+        };
+        let timeout_res =
+            try_single_flash_and_lock_with(&target, "/tmp/test-fw.bin", 1, &mut timeout_ops);
+        assert!(timeout_res.is_err());
+        let saved_log = log_dir.join("boot_A1.log");
+        if let Err(err) = timeout_res {
+            assert!(
+                err.contains("without DTR/RTS reset"),
+                "unexpected timeout error: {err}"
+            );
+            assert!(err.contains("45s"), "unexpected timeout error: {err}");
+            assert!(
+                err.contains("boot_A1.log"),
+                "timeout error must cite saved boot log: {err}"
+            );
+        }
+        let persisted = fs::read_to_string(&saved_log).expect("boot_A1.log persisted");
+        assert!(persisted.contains("[TEST] boot trace"));
+        let _ = fs::remove_dir_all(&log_dir);
+        assert_eq!(timeout_ops.recover_calls, 0);
+        assert_eq!(timeout_ops.espflash_calls, 1);
+        assert_eq!(timeout_ops.capture_calls, 1);
+        assert_eq!(timeout_ops.poll_calls, 1);
+        assert_eq!(timeout_ops.settle_calls, 0);
+        assert_eq!(
+            timeout_ops.passive_calls, 1,
+            "post-flash timeout must not reopen /dev/ttyUSB0 via ensure_passive"
+        );
+        assert!(timeout_ops.sleeps.is_empty());
+    }
+
+    #[test]
+    fn parse_boot_ap_log_handles_chunked_and_trailing_unterminated_lines() {
+        // Chunked UART fragments with CRLF followed by a trailing line lacking '\n'.
+        let chunks: [&[u8]; 4] = [
+            b"Candidate bssid=aa:bb:cc:dd:ee:01 ch=1 rssi=-72\r\n",
+            b"Strongest AP selected ch=",
+            b"6 bssid=02:EC:DA:B7:",
+            b"C8:B4 rssi=-61",
+        ];
+        let mut buf = Vec::new();
+        for chunk in chunks {
+            buf.extend_from_slice(chunk);
+            if chunk.contains(&b'\n') {
+                let text = String::from_utf8_lossy(&buf);
+                assert_eq!(parse_boot_ap_log(&text), (None, None));
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        assert_eq!(
+            parse_boot_ap_log(&text),
+            (Some("02:ec:da:b7:c8:b4".to_string()), Some(6))
+        );
+
+        // Trailing unterminated Connected line overrides channel while preserving BSSID.
+        let override_log = concat!(
+            "Strongest AP selected ch=1 bssid=AA:BB:CC:DD:EE:01 rssi=-70\n",
+            "Connected to AP (channel 11"
+        );
+        assert_eq!(
+            parse_boot_ap_log(override_log),
+            (Some("aa:bb:cc:dd:ee:01".to_string()), Some(11))
+        );
+
+        // Trailing unterminated truncated MAC retains channel and ignores partial BSSID.
+        assert_eq!(
+            parse_boot_ap_log("Strongest AP selected ch=6 bssid=02:EC:DA:B7"),
+            (None, Some(6))
+        );
+    }
+
+    #[test]
+    fn espflash_write_args_uses_no_reset_for_single_open_boot_capture() {
+        let args = espflash_write_args("/dev/ttyUSB0", "0x20000", "/tmp/fw.bin");
+        assert_eq!(
+            args,
+            [
+                "write-bin",
+                "--port",
+                "/dev/ttyUSB0",
+                "--before",
+                "default-reset",
+                "--after",
+                "no-reset",
+                "0x20000",
+                "/tmp/fw.bin",
+            ]
+        );
+    }
+
+    struct MockBootSerial {
+        dtr_rts_log: Vec<(bool, bool)>,
+        flushes: usize,
+        sleeps: std::cell::RefCell<Vec<Duration>>,
+        chunks: Vec<Vec<u8>>,
+        idx: usize,
+    }
+
+    impl RomSerialTransport for MockBootSerial {
+        fn set_dtr_rts(&mut self, dtr: bool, rts: bool) -> Result<(), String> {
+            self.dtr_rts_log.push((dtr, rts));
+            Ok(())
+        }
+
+        fn flush_rx(&mut self) -> Result<(), String> {
+            self.flushes += 1;
+            Ok(())
+        }
+
+        fn write_all(&mut self, _data: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn read_timeout(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize, String> {
+            let Some(chunk) = self.chunks.get(self.idx) else {
+                return Ok(0);
+            };
+            self.idx += 1;
+            let n = chunk.len().min(buf.len());
+            if let (Some(dst), Some(src)) = (buf.get_mut(..n), chunk.get(..n)) {
+                dst.copy_from_slice(src);
+            }
+            Ok(n)
+        }
+
+        fn sleep(&self, dur: Duration) {
+            self.sleeps.borrow_mut().push(dur);
+        }
+    }
+
+    #[test]
+    fn capture_boot_log_from_pulses_en_once_and_preserves_raw_log() {
+        let mut serial = MockBootSerial {
+            dtr_rts_log: Vec::new(),
+            flushes: 0,
+            sleeps: std::cell::RefCell::new(Vec::new()),
+            chunks: vec![
+                b"[BOOT] PSRAM ok\n".to_vec(),
+                b"Strongest AP selected ch=6 bssid=02:EC:DA:B7:C8:B4\n".to_vec(),
+            ],
+            idx: 0,
+        };
+        let cap = capture_boot_log_from(&mut serial, "/dev/ttyUSB0", Duration::from_secs(16), true);
+        assert_eq!(
+            serial.dtr_rts_log,
+            vec![(false, false), (false, true), (false, false)]
+        );
+        assert_eq!(serial.flushes, 1);
+        assert_eq!(
+            *serial.sleeps.borrow(),
+            vec![Duration::from_millis(50), Duration::from_millis(100)]
+        );
+        assert_eq!(cap.bssid.as_deref(), Some("02:ec:da:b7:c8:b4"));
+        assert_eq!(cap.channel, Some(6));
+        assert!(cap.raw_log.contains("[BOOT] PSRAM ok"));
+    }
+
+    #[test]
+    fn persist_boot_log_sanitizes_label_and_writes_bytes() {
+        let dir = std::env::temp_dir().join(format!("xtask_boot_sanitize_{}", std::process::id()));
+        let path = persist_boot_log(&dir, "../B2/evil", "uart line\n").expect("persist log");
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("boot_B2_evil.log")
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read log"), "uart line\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_recover_qpi_args_handles_help_port_and_errors() {
+        assert_eq!(parse_recover_qpi_args(&["--help".to_string()]), Ok(None));
+        assert_eq!(parse_recover_qpi_args(&["-h".to_string()]), Ok(None));
+        assert_eq!(
+            parse_recover_qpi_args(&["--port".to_string(), "/dev/ttyUSB0".to_string()]),
+            Ok(Some("/dev/ttyUSB0".to_string()))
+        );
+        assert!(parse_recover_qpi_args(&["--port".to_string()]).is_err());
+        assert!(parse_recover_qpi_args(&["--port".to_string(), String::new()]).is_err());
+        assert!(parse_recover_qpi_args(&["--unknown".to_string()]).is_err());
     }
 }

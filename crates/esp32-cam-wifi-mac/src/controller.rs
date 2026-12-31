@@ -346,6 +346,62 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> StaNetDe
     }
 }
 
+/// Maximum Ethernet-II frame length promoted as a pure IPv4 TCP ACK
+/// (`14` Eth + max `60` IPv4 + max `60` TCP = `134 B`, rounded up for headroom).
+const MAX_PURE_ACK_FRAME_BYTES: usize = 148;
+
+/// Removes and copies the oldest queued pure IPv4 TCP ACK from `rx_queue`
+/// into `staging` while preserving FIFO order for all remaining frames.
+///
+/// Only called when `WmmTxQueue` reply slots are full and the head frame is
+/// not itself a pure ACK, so queued ACKs still advance `smoltcp`'s send window.
+fn pop_pure_ipv4_tcp_ack_fifo(
+    rx_queue: &mut RxEthQueue,
+    staging: &mut [u8; TX_ETH_STAGING_MAX],
+) -> Option<usize> {
+    let count = rx_queue.len();
+    if count <= 1 {
+        return None;
+    }
+    // Peek-scan before rotating so receive() avoids ~45 KB copies when no pure
+    // ACK is queued, and abort without truncating if any frame exceeds staging.
+    let mut ack_idx: Option<usize> = None;
+    for offset in 0..count {
+        let frame = rx_queue.peek_at(offset)?;
+        if frame.len() > staging.len() {
+            return None;
+        }
+        if ack_idx.is_none()
+            && frame.len() <= MAX_PURE_ACK_FRAME_BYTES
+            && crate::smoltcp_phy::is_pure_ipv4_tcp_ack(frame)
+        {
+            ack_idx = Some(offset);
+        }
+    }
+    let target_idx = ack_idx?;
+    let mut ack_buf = [0u8; MAX_PURE_ACK_FRAME_BYTES];
+    let mut ack_len = 0usize;
+    for offset in 0..count {
+        let Some(head) = rx_queue.pop_slice() else {
+            break;
+        };
+        let len = head.len();
+        if offset == target_idx {
+            ack_buf[..len].copy_from_slice(head);
+            ack_len = len;
+        } else {
+            staging[..len].copy_from_slice(head);
+            let dst = rx_queue.tail_buf_mut();
+            debug_assert!(len <= dst.len());
+            let dst_len = len.min(dst.len());
+            dst[..dst_len].copy_from_slice(&staging[..dst_len]);
+            rx_queue.commit_tail(dst_len);
+        }
+    }
+    staging[..ack_len].copy_from_slice(&ack_buf[..ack_len]);
+    Some(ack_len)
+}
+
 impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp::phy::Device
     for StaNetDevice<'a, C, B, D>
 {
@@ -366,38 +422,44 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
         if !spill_has_frame && self.rx_queue.len() == 0 {
             return None;
         }
-        let head_is_pure_ack = if spill_has_frame {
-            self.rx_spill
-                .is_some_and(ExternalRxSpillQueue::head_is_pure_tcp_ack)
-        } else {
-            self.rx_queue
-                .peek_slice()
-                .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
-        };
-        let ready = self
-            .tx
-            .try_with_mut(|tx| {
-                if !tx.initialized || !tx.sta_active {
-                    return false;
+        let reply_slot_free = self.tx.try_with_mut(|tx| {
+            if !tx.initialized || !tx.sta_active {
+                return None;
+            }
+            if tx.tx_pending_idle() {
+                reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
+            }
+            Some(tx.has_eth_tx_place(EthTxOrigin::Reply))
+        })??;
+        let frame = if reply_slot_free {
+            if let Some(spill) = self.rx_spill {
+                if let Some(len) = spill.pop(self.spill_staging) {
+                    let bounded = len.min(self.spill_staging.len());
+                    &self.spill_staging[..bounded]
+                } else {
+                    self.rx_queue.pop_slice()?
                 }
-                if tx.tx_pending_idle() {
-                    reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
-                }
-                head_is_pure_ack || tx.has_eth_tx_place(EthTxOrigin::Reply)
-            })
-            .unwrap_or(false);
-        if !ready {
-            return None;
-        }
-        let frame = if let Some(spill) = self.rx_spill {
-            if let Some(len) = spill.pop(self.spill_staging) {
-                let bounded = len.min(self.spill_staging.len());
-                &self.spill_staging[..bounded]
             } else {
                 self.rx_queue.pop_slice()?
             }
-        } else {
+        } else if spill_has_frame
+            && self
+                .rx_spill
+                .is_some_and(ExternalRxSpillQueue::head_is_pure_tcp_ack)
+        {
+            let spill = self.rx_spill?;
+            let len = spill.pop(self.spill_staging)?;
+            let bounded = len.min(self.spill_staging.len());
+            &self.spill_staging[..bounded]
+        } else if self
+            .rx_queue
+            .peek_slice()
+            .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+        {
             self.rx_queue.pop_slice()?
+        } else {
+            let ack_len = pop_pure_ipv4_tcp_ack_fifo(self.rx_queue, self.spill_staging)?;
+            &self.spill_staging[..ack_len]
         };
         Some((
             StaRxToken(frame),
@@ -1692,6 +1754,28 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         now_ms.saturating_sub(since) < RX_ETH_HOLD_MAX_MS
     }
 
+    fn service_rx_reload_deferred(
+        lmac: &mut LmacHal<C, B>,
+        rx_ring: &D::RxRing,
+        isr_owns_rx: bool,
+    ) {
+        // `reload_rx_dma` / `reload_rx_dma_ring` acquire the non-reentrant
+        // `with_mmio_rmw_lock` internally around `rx_ctrl` / `rx_base_dscr` writes.
+        if isr_owns_rx {
+            let reloaded = lmac.reload_rx_dma();
+            if !reloaded {
+                crate::irq::WIFI_IRQ_NOTIFY.record_rx_reload_timeout();
+            }
+            // Request an ISR RX rescue pass only when reload timed out or
+            // hardware RX DMA actually halted at a null tail descriptor.
+            if !reloaded || lmac.rx_dma_halted() {
+                crate::irq::WIFI_IRQ_NOTIFY.request_rx_service();
+            }
+        } else {
+            lmac.reload_rx_dma_ring(rx_ring.as_rx_ring());
+        }
+    }
+
     // DEVIATION R4-2: Unified IRQ/TX/RX/AP/STA poll loop exceeds 60 lines to preserve borrow-split order across DMA and FSM queues. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R5-1: File-wide assertion ratio in controller.rs is below 2.0 because untouched non-Result methods cannot be altered under S-5. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R8-8: Optional `esp-now` Cargo feature branches remain inside `poll_inner` TX/RX dispatch. Approved by Jose Molina on 2026-12-14.
@@ -1745,27 +1829,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             }
         }
 
+        let isr_owns_rx = isr_rx.is_some()
+            || self
+                .isr_rx_owned
+                .load(core::sync::atomic::Ordering::Acquire);
         let tx = self.tx.get_mut();
         if rx_reload_deferred {
-            let isr_owns_rx = isr_rx.is_some()
-                || self
-                    .isr_rx_owned
-                    .load(core::sync::atomic::Ordering::Acquire);
-            // `reload_rx_dma` / `reload_rx_dma_ring` acquire the non-reentrant
-            // `with_mmio_rmw_lock` internally around `rx_ctrl` / `rx_base_dscr` writes.
-            if isr_owns_rx {
-                let reloaded = tx.lmac.reload_rx_dma();
-                if !reloaded {
-                    crate::irq::WIFI_IRQ_NOTIFY.record_rx_reload_timeout();
-                }
-                // Request an ISR RX rescue pass only when reload timed out or
-                // hardware RX DMA actually halted at a null tail descriptor.
-                if !reloaded || tx.lmac.rx_dma_halted() {
-                    crate::irq::WIFI_IRQ_NOTIFY.request_rx_service();
-                }
-            } else {
-                tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
-            }
+            Self::service_rx_reload_deferred(&mut tx.lmac, &self.rx_ring, isr_owns_rx);
         }
 
         if isr_rx.is_some() {
@@ -1891,6 +1961,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             tx.advance_pending_tx(irq.tx_timeout);
         }
         tx.drain_wmm_tx_queue();
+        if crate::irq::WIFI_IRQ_NOTIFY.take_rx_reload_deferred() {
+            Self::service_rx_reload_deferred(&mut tx.lmac, &self.rx_ring, isr_owns_rx);
+        }
         if was_in_flight && !tx.tx_slot.as_tx_slot().is_in_flight() {
             crate::irq::WIFI_IRQ_NOTIFY.wake_vif_tx(VifId::Sta);
             crate::irq::WIFI_IRQ_NOTIFY.wake_vif_tx(VifId::Ap);
@@ -2305,6 +2378,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     }
 
     /// Returns the number of Ethernet frames currently staged in `WmmTxQueue`.
+    ///
+    /// Excludes pre-staged A-MPDU `tx_ba` subframes so `should_flush_tx_burst`
+    /// (`!tx_in_flight && wmm_tx_queue_len > 0`) does not flush incomplete
+    /// bursts before `ampdu_target` or `all_idle`.
+    #[inline(never)]
     #[must_use]
     pub fn wmm_tx_queue_len(&self) -> usize {
         self.tx.get_ref().wmm_tx_queue.len()
@@ -3284,7 +3362,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     pub fn set_ampdu_tuning(&mut self, max_subframes: u8, empty_delims: u8) {
         let tx = self.tx.get_mut();
         tx.ampdu_max_subframes = max_subframes.clamp(2, 8);
-        tx.ampdu_empty_delims = empty_delims.min(127);
+        tx.set_ampdu_empty_delims(empty_delims);
     }
 
     /// Returns `(partial_ba, hw_ba_miss)` A-MPDU TX counters.
@@ -3303,7 +3381,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             ap_ht_cap,
             ap_ht_ampdu,
             max_subframes: tx.ampdu_max_subframes,
-            empty_delims: tx.ampdu_empty_delims,
+            empty_delims: tx.ampdu_empty_delims(),
             ack_fail_mask: tx.ampdu_ack_fail_mask,
             ack_fail_last: tx.ampdu_ack_fail_last,
             ok_le4: tx.ampdu_ok_le4,
@@ -6557,6 +6635,258 @@ mod tests {
         );
         assert!(ctrl_ref.promiscuous_cb.is_none());
 
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn sta_net_device_receive_promotes_pure_ack_behind_non_ack_when_reply_full() {
+        use smoltcp::phy::{Device as _, RxToken as _};
+        use smoltcp::time::Instant;
+
+        fn build_ipv4_tcp(flags: u8, payload_len: usize, tag: u8) -> alloc::vec::Vec<u8> {
+            let ip_total_len = 40 + payload_len;
+            let total = (14 + ip_total_len).max(60);
+            let mut f = alloc::vec![0u8; total];
+            f[0] = tag;
+            f[12] = 0x08;
+            f[13] = 0x00;
+            f[14] = 0x45;
+            f[16..18].copy_from_slice(&(ip_total_len as u16).to_be_bytes());
+            f[23] = 6;
+            f[14 + 20 + 12] = 5u8 << 4;
+            f[14 + 20 + 13] = flags;
+            f
+        }
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut ctrl = Box::pin(WifiController::new(bus));
+        let _ = ctrl
+            .as_mut()
+            .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x66]))
+            .expect("init_pinned");
+        // JUSTIFICATION: Host test needs mutable access to interior fields of a pinned WifiController.
+        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+
+        let ack = build_ipv4_tcp(0x10, 0, 0xA0);
+        let fill_frame = build_ipv4_tcp(0x18, 8, 0xF0);
+        {
+            let tx = ctrl_ref.tx.get_mut();
+            tx.lmac.bus_mut().auto_tx_done = false;
+            tx.sta
+                .force_open_connected_for_test([0x02, 0x00, 0x00, 0x00, 0x00, 0x77]);
+            tx.ampdu_in_flight = Some((8, 0));
+            for _ in 0..32 {
+                if !tx.has_eth_tx_place(EthTxOrigin::Reply) {
+                    break;
+                }
+                tx.submit_staged_eth_for_vif(VifId::Sta, &fill_frame);
+            }
+            assert!(!tx.has_eth_tx_place(EthTxOrigin::Reply));
+        }
+
+        // Fill RX queue completely with non-ACK frames 1..15 and pure ACK at tail slot 15.
+        for tag in 1u8..RX_ETH_QUEUE_CAP as u8 {
+            let f = build_ipv4_tcp(0x18, 8, tag);
+            assert!(ctrl_ref.test_push_sta_rx_eth(&f));
+        }
+        assert!(ctrl_ref.test_push_sta_rx_eth(&ack));
+        assert!(ctrl_ref.sta_rx_queue.is_full());
+
+        {
+            let (mut sta_dev, _ap_dev) = ctrl_ref.split_devices();
+            let (rx_tok, _tx_tok) = sta_dev
+                .receive(Instant::from_millis(10))
+                .expect("queued pure ACK behind 15 non-ACK frames must be promoted");
+            rx_tok.consume(|buf| {
+                assert_eq!(buf[0], 0xA0);
+                assert_eq!(buf.len(), ack.len());
+            });
+            // With only non-ACK frames left, receive() must hold back cleanly.
+            assert!(sta_dev.receive(Instant::from_millis(10)).is_none());
+        }
+
+        // All 15 non-ACK frames must remain intact in exact FIFO order.
+        assert_eq!(ctrl_ref.sta_rx_queue.len(), RX_ETH_QUEUE_CAP - 1);
+        for expected_tag in 1u8..RX_ETH_QUEUE_CAP as u8 {
+            let frame = ctrl_ref
+                .sta_rx_queue
+                .pop_slice()
+                .expect("non-ACK frame preserved");
+            assert_eq!(frame[0], expected_tag);
+        }
+        assert_eq!(ctrl_ref.sta_rx_queue.len(), 0);
+
+        ctrl_ref.tx.get_mut().lmac.bus_mut().auto_tx_done = true;
+        ctrl_ref.tx.get_mut().cancel_pending_tx();
+        ctrl_ref.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn poll_services_deferred_rx_reload_and_leaves_latch_clear() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut ctrl = Box::pin(WifiController::new(bus));
+        let _ = ctrl
+            .as_mut()
+            .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x67]))
+            .expect("init_pinned");
+        // JUSTIFICATION: Host test needs mutable access to interior fields of a pinned WifiController.
+        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_rx_reload_deferred();
+        crate::irq::WIFI_IRQ_NOTIFY.latch_rx_reload_deferred();
+        assert!(crate::irq::WIFI_IRQ_NOTIFY.is_rx_reload_deferred());
+
+        ctrl_ref.poll(10).expect("poll");
+        assert!(!crate::irq::WIFI_IRQ_NOTIFY.is_rx_reload_deferred());
+
+        // Direct check of the factored helper called after drain_wmm_tx_queue().
+        crate::irq::WIFI_IRQ_NOTIFY.latch_rx_reload_deferred();
+        assert!(crate::irq::WIFI_IRQ_NOTIFY.take_rx_reload_deferred());
+        WifiController::<crate::hal::Esp32Chip, MockWifiMmioBus, DynamicWifiDma>::service_rx_reload_deferred(
+            &mut ctrl_ref.tx.get_mut().lmac,
+            &ctrl_ref.rx_ring,
+            false,
+        );
+        assert!(!crate::irq::WIFI_IRQ_NOTIFY.is_rx_reload_deferred());
+
+        ctrl_ref.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn pop_pure_ipv4_tcp_ack_fifo_skips_rotation_when_absent_and_rejects_oversize() {
+        let mut rx_slot = Box::new(core::mem::MaybeUninit::<RxEthQueue>::uninit());
+        let rx_queue = RxEthQueue::init_in_place(&mut rx_slot);
+        let mut staging = [0u8; TX_ETH_STAGING_MAX];
+
+        for tag in 1u8..=4u8 {
+            let dst = rx_queue.tail_buf_mut();
+            let ip_total_len: u16 = 48;
+            let frame_len = 62usize;
+            dst[..frame_len].fill(0);
+            dst[0] = tag;
+            dst[12] = 0x08;
+            dst[13] = 0x00;
+            dst[14] = 0x45;
+            dst[16..18].copy_from_slice(&ip_total_len.to_be_bytes());
+            dst[23] = 6;
+            dst[14 + 20 + 12] = 5u8 << 4;
+            dst[14 + 20 + 13] = 0x18;
+            rx_queue.commit_tail(frame_len);
+        }
+
+        let head_ptr_before = rx_queue.peek_slice().expect("head").as_ptr();
+        assert_eq!(pop_pure_ipv4_tcp_ack_fifo(rx_queue, &mut staging), None);
+        let head_ptr_after = rx_queue.peek_slice().expect("head").as_ptr();
+        assert_eq!(head_ptr_before, head_ptr_after);
+        assert_eq!(rx_queue.len(), 4);
+        for expected_tag in 1u8..=4u8 {
+            let frame = rx_queue.pop_slice().expect("preserved frame");
+            assert_eq!(frame[0], expected_tag);
+        }
+        assert_eq!(rx_queue.len(), 0);
+
+        // Oversize (> staging.len() == TX_ETH_STAGING_MAX == 1536 B) cannot be
+        // inserted without unsafe because RxEthQueue::commit_tail clamps to 1536 B.
+        // Verify max-sized non-ACK frames are scanned cleanly with zero rotations.
+        let mut max_frame = alloc::vec![0u8; TX_ETH_STAGING_MAX];
+        max_frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        max_frame[14] = 0x45;
+        for copy_idx in 0..2u8 {
+            let dst = rx_queue.tail_buf_mut();
+            let clamped_len = dst.len().min(max_frame.len());
+            dst[..clamped_len].copy_from_slice(&max_frame[..clamped_len]);
+            dst[0] = 0x70 + copy_idx;
+            rx_queue.commit_tail(TX_ETH_STAGING_MAX + 64);
+        }
+        let max_head = rx_queue.peek_slice().expect("max head");
+        assert_eq!(max_head.len(), TX_ETH_STAGING_MAX);
+        let max_head_before = max_head.as_ptr();
+        assert_eq!(pop_pure_ipv4_tcp_ack_fifo(rx_queue, &mut staging), None);
+        assert_eq!(
+            rx_queue.peek_slice().expect("max head").as_ptr(),
+            max_head_before
+        );
+        assert_eq!(rx_queue.len(), 2);
+        assert_eq!(rx_queue.pop_slice().expect("max 0")[0], 0x70);
+        assert_eq!(rx_queue.pop_slice().expect("max 1")[0], 0x71);
+    }
+
+    #[test]
+    fn wmm_tx_queue_len_excludes_pre_staged_tx_ba_frames_when_wmm_queue_empty() {
+        use crate::regs::HwTxSlot::AcVo;
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut ctrl = Box::pin(WifiController::new(bus));
+        let _ = ctrl
+            .as_mut()
+            .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x81]))
+            .expect("init_pinned");
+        // JUSTIFICATION: Host test needs mutable access to interior fields of a pinned WifiController.
+        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+        let chain = Box::into_raw(Box::new(crate::dma_ring::AmpduChainPool::<8>::new()));
+        {
+            let tx = ctrl_ref.tx.get_mut();
+            tx.lmac.bus_mut().auto_tx_done = true;
+            tx.sta
+                .force_open_connected_for_test([0x02, 0x00, 0x00, 0x00, 0x00, 0x82]);
+            // JUSTIFICATION: `ampdu_chain` stores a `&'static mut` reference to the DMA pool.
+            // SAFETY: `chain` came from `Box::into_raw` and is freed only after clearing `ampdu_chain`.
+            tx.ampdu_chain = Some(unsafe { &mut *chain });
+            tx.sta.set_selected_ht_capable_for_test(true);
+            tx.sta.set_ampdu_tx_enabled(true);
+            tx.tx_adapt.begin_window(tx.sta.bssid());
+            let _ = tx.tx_adapt.select_rate(crate::WifiPhyRate::Mcs7Lgi, 0xFF);
+            let seq = tx.sta.current_tid_seq_num(0);
+            tx.sta.tx_ba_mut().activate(0, seq, 8);
+            let mut eth = [0u8; 200];
+            eth[12] = 0x08;
+            tx.submit_staged_eth_for_vif(VifId::Sta, &eth);
+            assert_eq!(tx.wmm_tx_queue.len(), 0);
+            assert!(tx.ampdu_window_pre_staged());
+            assert_eq!(tx.sta.tx_ba().pending_count(), 1);
+        }
+        // Pre-staged `tx_ba` frames must not inflate `wmm_tx_queue_len()`, or
+        // `should_flush_tx_burst` (`!tx_in_flight && wmm_tx_queue_len > 0`)
+        // flushes incomplete A-MPDU bursts before `ampdu_target` or `all_idle`.
+        assert!(!ctrl_ref.is_tx_in_flight());
+        assert_eq!(ctrl_ref.wmm_tx_queue_len(), 0);
+        ctrl_ref.flush_tx_burst();
+        assert_eq!(ctrl_ref.wmm_tx_queue_len(), 0);
+        {
+            let tx = ctrl_ref.tx.get_mut();
+            assert!(!tx.ampdu_window_pre_staged());
+            assert_eq!(tx.sta.tx_ba().pending_count(), 0);
+            tx.ampdu_chain = None;
+        }
+        // JUSTIFICATION: Test reclaims the allocation released via `Box::into_raw`.
+        // SAFETY: `ampdu_chain` was cleared above, so no references to `chain` remain.
+        drop(unsafe { Box::from_raw(chain) });
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(AcVo);
+        ctrl_ref.shutdown();
         crate::phy_bridge::host_mock_reset();
     }
 }

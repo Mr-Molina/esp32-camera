@@ -1,13 +1,13 @@
 //! Top-level CLI subcommand dispatcher for `xtask`.
 
 use crate::{
-    bootstrap_env, certify_silicon, elf_audit, elf_wrap, ota_deploy, pareto_check, pure_rust_audit,
-    serial_passive, verify_invariants,
+    bootstrap_env, certify_silicon, certify_silicon_io, elf_audit, elf_wrap, ota_deploy,
+    pareto_check, pure_rust_audit, serial_passive, verify_invariants,
 };
 
 const AVAILABLE_SUBCOMMANDS: &str = "verify-invariants, ota-deploy, ensure-serial-passive, \
     bootstrap-env, wrap-esp-image-elf, build-bootloader, verify-pure-rust, elf-audit, \
-    pareto-check, certify-silicon";
+    pareto-check, certify-silicon, recover-qpi";
 
 /// Dispatches CLI commands to their respective submodules after validating
 /// the command name and argument stream for control-byte injection.
@@ -59,6 +59,7 @@ pub fn run_with_exit_code(args: &[String]) -> Result<i32, String> {
         "elf-audit" => elf_audit::run_with_exit_code(rest),
         "pareto-check" => pareto_check::run_with_exit_code(rest),
         "certify-silicon" => certify_silicon::run_with_exit_code(rest),
+        "recover-qpi" => certify_silicon_io::run_recover_qpi(rest).map(|()| 0),
         other => Err(format!("Unknown subcommand '{other}'")),
     }
 }
@@ -116,5 +117,16 @@ mod tests {
         ])
         .expect("host pareto");
         assert_eq!(rc_host, 3);
+    }
+
+    #[test]
+    fn test_recover_qpi_cli_help_and_arg_validation() {
+        let rc = run_with_exit_code(&["recover-qpi".to_string(), "--help".to_string()])
+            .expect("recover-qpi --help succeeds");
+        assert_eq!(rc, 0);
+        assert!(run_with_exit_code(&["recover-qpi".to_string(), "--port".to_string()]).is_err());
+        assert!(
+            run_with_exit_code(&["recover-qpi".to_string(), "--bad-flag".to_string()]).is_err()
+        );
     }
 }

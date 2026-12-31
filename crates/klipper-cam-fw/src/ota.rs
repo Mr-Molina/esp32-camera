@@ -1836,41 +1836,70 @@ impl OtaDataManager {
                             return Err(OtaError::ReadbackMismatch);
                         }
                     }
-                } else if !other_bootable {
+                } else {
                     let backup_sec = active_sec.opposite();
-                    if updated_entry.ota_seq <= u32::MAX - 3 {
-                        // M-037: Atomically write `(ota_seq + 2, Valid)` (same
-                        // slot parity, strictly higher seq) into `backup_sec`
-                        // without erasing the sole bootable `active_sec`.
-                        let next_seq = updated_entry.ota_seq + 2;
-                        let advanced = OtaDataSelect::try_new(next_seq, OtaImgState::Valid)
-                            .ok_or(OtaError::SequenceOverflow)?;
-                        Self::write_entry_to_sector_with_verify(flash, backup_sec, &advanced)?;
-                        match active_sec {
-                            OtaDataSector::Sector0 => {
-                                staged.sector_0 = orig_entry;
-                                staged.sector_1 = advanced;
+                    let backup_confirmed_on_flash = if other_bootable && flash.supports_readback() {
+                        let mut backup_buf = AlignedOtaBuf::default();
+                        flash.read_aligned(backup_sec.offset(), &mut backup_buf.0)?;
+                        let backup_entry = OtaDataSelect::from_bytes(&backup_buf.0);
+                        if backup_entry.is_crc_valid()
+                            && is_seq_greater(backup_entry.ota_seq, orig_entry.ota_seq)
+                        {
+                            return Err(OtaError::RollbackStateInvalid);
+                        }
+                        backup_entry.is_crc_valid()
+                            && matches!(
+                                backup_entry.state(),
+                                OtaImgState::Valid | OtaImgState::Undefined | OtaImgState::New
+                            )
+                    } else {
+                        false
+                    };
+                    if !backup_confirmed_on_flash {
+                        if updated_entry.ota_seq <= u32::MAX - 3 {
+                            // M-037: Atomically write `(ota_seq + 2, Valid)` (same
+                            // slot parity, strictly higher seq) into `backup_sec`
+                            // without erasing the active sector.
+                            let next_seq = updated_entry.ota_seq + 2;
+                            let advanced = OtaDataSelect::try_new(next_seq, OtaImgState::Valid)
+                                .ok_or(OtaError::SequenceOverflow)?;
+                            Self::write_entry_to_sector_with_verify(flash, backup_sec, &advanced)?;
+                            match active_sec {
+                                OtaDataSector::Sector0 => {
+                                    staged.sector_0 = orig_entry;
+                                    staged.sector_1 = advanced;
+                                }
+                                OtaDataSector::Sector1 => {
+                                    staged.sector_1 = orig_entry;
+                                    staged.sector_0 = advanced;
+                                }
                             }
-                            OtaDataSector::Sector1 => {
-                                staged.sector_1 = orig_entry;
-                                staged.sector_0 = advanced;
-                            }
+                        } else {
+                            // Sequence near u32::MAX: stage backup copy before
+                            // rewriting active sector; equal `(ota_seq, Valid)`
+                            // recovery is permitted in `resync_from_flash_for_ota`.
+                            Self::write_entry_to_sector_with_verify(
+                                flash,
+                                backup_sec,
+                                &updated_entry,
+                            )?;
+                            Self::write_entry_to_sector_with_verify(
+                                flash,
+                                active_sec,
+                                &updated_entry,
+                            )?;
+                            flash.erase_range(
+                                backup_sec.offset(),
+                                backup_sec.offset() + FLASH_SECTOR_SIZE,
+                            )?;
                         }
                     } else {
-                        // Sequence near u32::MAX: stage backup copy before
-                        // rewriting active sector; equal `(ota_seq, Valid)`
-                        // recovery is permitted in `resync_from_flash_for_ota`.
-                        Self::write_entry_to_sector_with_verify(flash, backup_sec, &updated_entry)?;
+                        // Opposite sector is verified on flash with a valid CRC
+                        // and non-aborting bootable state (`Valid`, `Undefined`,
+                        // or `New`); keep it untouched while two-stage rewriting
+                        // the active sector.
                         Self::write_entry_to_sector_with_verify(flash, active_sec, &updated_entry)?;
-                        flash.erase_range(
-                            backup_sec.offset(),
-                            backup_sec.offset() + FLASH_SECTOR_SIZE,
-                        )?;
                     }
-                } else {
-                    // Opposite sector is a valid bootable fallback; safe to
-                    // erase and two-stage rewrite the active sector.
-                    Self::write_entry_to_sector_with_verify(flash, active_sec, &updated_entry)?;
                 }
             }
             *self = staged;
@@ -4429,6 +4458,76 @@ mod tests {
         assert_eq!(next_slot, OtaSlot::Ota1);
         assert_eq!(eq_mgr.active_slot(), OtaSlot::Ota1);
         assert_eq!(eq_mgr.running_slot(), OtaSlot::Ota0);
+    }
+
+    #[test]
+    fn test_13c_cancel_rollback_verifies_backup_sector_on_flash() {
+        let s0_valid = OtaDataSelect::new(1, OtaImgState::Valid);
+        let s1_pv = OtaDataSelect::new(2, OtaImgState::PendingVerify);
+
+        // 1. RAM thinks s0 is Valid, but flash s0 is erased: must NOT erase
+        // active s1; must write (4, Valid) to s0 while leaving s1 intact.
+        let mut desync_flash: MockNorFlash<8192> = MockNorFlash::new();
+        desync_flash.otadata_s1[..32].copy_from_slice(&s1_pv.to_bytes());
+        let mut desync_mgr = OtaDataManager::from_sectors(s0_valid, s1_pv);
+        let erases_before = desync_flash.erase_count;
+        assert_eq!(
+            desync_mgr.cancel_rollback_in_flash(&mut desync_flash),
+            Ok(true)
+        );
+        assert_eq!(desync_flash.erase_count, erases_before + 1);
+        assert_eq!(desync_flash.otadata_s1[..32], s1_pv.to_bytes());
+        assert_eq!(
+            desync_flash.otadata_s0[..32],
+            OtaDataSelect::new(4, OtaImgState::Valid).to_bytes()
+        );
+        assert_eq!(desync_mgr.active_slot(), OtaSlot::Ota1);
+        assert!(!desync_mgr.has_pending_rollback());
+
+        // 2. Opposite sector holds PendingVerify (not Valid/Undefined/New):
+        // must NOT erase active s1; must write (4, Valid) to s0 first.
+        let s0_pv = OtaDataSelect::new(1, OtaImgState::PendingVerify);
+        let mut pv_flash: MockNorFlash<8192> = MockNorFlash::new();
+        pv_flash.otadata_s0[..32].copy_from_slice(&s0_pv.to_bytes());
+        pv_flash.otadata_s1[..32].copy_from_slice(&s1_pv.to_bytes());
+        let mut pv_mgr = OtaDataManager::from_sectors(s0_pv, s1_pv);
+        let erases_before = pv_flash.erase_count;
+        assert_eq!(pv_mgr.cancel_rollback_in_flash(&mut pv_flash), Ok(true));
+        assert_eq!(pv_flash.erase_count, erases_before + 1);
+        assert_eq!(pv_flash.otadata_s1[..32], s1_pv.to_bytes());
+        assert_eq!(
+            pv_flash.otadata_s0[..32],
+            OtaDataSelect::new(4, OtaImgState::Valid).to_bytes()
+        );
+
+        // 3. Opposite sector on flash holds a newer valid record than active:
+        // must reject without erasing either sector.
+        let s0_newer = OtaDataSelect::new(5, OtaImgState::Valid);
+        let mut newer_flash: MockNorFlash<8192> = MockNorFlash::new();
+        newer_flash.otadata_s0[..32].copy_from_slice(&s0_newer.to_bytes());
+        newer_flash.otadata_s1[..32].copy_from_slice(&s1_pv.to_bytes());
+        let mut newer_mgr = OtaDataManager::from_sectors(s0_valid, s1_pv);
+        let erases_before = newer_flash.erase_count;
+        assert_eq!(
+            newer_mgr.cancel_rollback_in_flash(&mut newer_flash),
+            Err(OtaError::RollbackStateInvalid)
+        );
+        assert_eq!(newer_flash.erase_count, erases_before);
+        assert_eq!(newer_flash.otadata_s0[..32], s0_newer.to_bytes());
+        assert_eq!(newer_flash.otadata_s1[..32], s1_pv.to_bytes());
+
+        // 4. Opposite sector verified Valid on flash: leaves s0 untouched and
+        // updates s1 to (2, Valid).
+        let mut ok_flash: MockNorFlash<8192> = MockNorFlash::new();
+        ok_flash.otadata_s0[..32].copy_from_slice(&s0_valid.to_bytes());
+        ok_flash.otadata_s1[..32].copy_from_slice(&s1_pv.to_bytes());
+        let mut ok_mgr = OtaDataManager::from_sectors(s0_valid, s1_pv);
+        assert_eq!(ok_mgr.cancel_rollback_in_flash(&mut ok_flash), Ok(true));
+        assert_eq!(ok_flash.otadata_s0[..32], s0_valid.to_bytes());
+        assert_eq!(
+            ok_flash.otadata_s1[..32],
+            OtaDataSelect::new(2, OtaImgState::Valid).to_bytes()
+        );
     }
 
     #[test]

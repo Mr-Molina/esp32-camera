@@ -538,7 +538,15 @@ fn write_otadata_entry<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
     } else {
         flash.write(offset, &bytes)
     };
-    write_res.map_err(OtaSelectError::WriteFailed)
+    write_res.map_err(OtaSelectError::WriteFailed)?;
+    let readback = read_entry(flash, offset).map_err(|err| match err {
+        OtaSelectError::Flash(ferr) => OtaSelectError::WriteFailed(ferr),
+        other => other,
+    })?;
+    if readback != *entry {
+        return Err(OtaSelectError::WriteFailed(FlashError::WriteFailed));
+    }
+    Ok(())
 }
 
 fn write_otadata_sector<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
@@ -755,15 +763,39 @@ fn handle_pending_verify_active<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
 ) -> Result<[Option<BootCandidate>; MAX_BOOT_CANDIDATES], OtaSelectError> {
     let mut aborted_entry = ctx.active_entry;
     aborted_entry.ota_state = OtaImgState::Aborted as u32;
-    let abort_persisted = note_write(
-        write_otadata_sector::<F, ALLOW_ENCRYPTED>(
-            flash,
-            ctx.active_offset,
-            &aborted_entry,
-            ctx.write_mode,
-        ),
-        &mut state.write_error,
-    );
+    let abort_persisted = if !ctx.alt_entry.is_valid() {
+        // Alternate sector is blank or corrupt: persist and verify `Aborted`
+        // there before erasing the active `PendingVerify` sector so a power
+        // cut cannot leave both sectors invalid.
+        let staged = note_write(
+            write_otadata_sector::<F, ALLOW_ENCRYPTED>(
+                flash,
+                ctx.alt_offset,
+                &aborted_entry,
+                ctx.write_mode,
+            ),
+            &mut state.write_error,
+        );
+        if staged {
+            let _ = note_write(
+                flash
+                    .erase_sector(ctx.active_offset / FLASH_SECTOR_SIZE_U32)
+                    .map_err(OtaSelectError::WriteFailed),
+                &mut state.write_error,
+            );
+        }
+        staged
+    } else {
+        note_write(
+            write_otadata_sector::<F, ALLOW_ENCRYPTED>(
+                flash,
+                ctx.active_offset,
+                &aborted_entry,
+                ctx.write_mode,
+            ),
+            &mut state.write_error,
+        )
+    };
     state.excluded_mask |= 1u16 << ctx.active_slot;
     if !is_copy_selectable(&ctx.alt_entry, layout.ota_count, state.excluded_mask) {
         return build_fallback_candidates(layout, state.excluded_mask)
@@ -1034,13 +1066,21 @@ fn commit_pending_verify_inner<F: FlashIo, const ALLOW_ENCRYPTED: bool>(
         Ok(()) => Ok(()),
         Err(err) => {
             if commit.original.is_valid() {
-                // Best-effort restore so an erased sector does not lose the New record.
-                let _ = write_otadata_entry::<F, ALLOW_ENCRYPTED>(
-                    flash,
-                    commit.sector_offset,
-                    &commit.original,
-                    write_mode,
-                );
+                // Skip erase only if the 32-byte slot is still raw `0xFF`;
+                // otherwise erase torn 0-bits before restoring and verifying.
+                let mut bounce = AlignedBounce64::new();
+                let erased = bounce.bytes.get_mut(..32).is_some_and(|buf| {
+                    flash.read_raw_ciphertext(commit.sector_offset, buf).is_ok()
+                        && buf.iter().all(|&b| b == 0xFF)
+                });
+                if erased || flash.erase_sector(sec_idx).is_ok() {
+                    let _ = write_otadata_entry::<F, ALLOW_ENCRYPTED>(
+                        flash,
+                        commit.sector_offset,
+                        &commit.original,
+                        write_mode,
+                    );
+                }
             }
             Err(err)
         }
@@ -2254,5 +2294,153 @@ mod tests {
             ),
             Ok((0x50_0000, 0x50_1000))
         );
+    }
+
+    /// Flash wrapper that simulates silent write corruption or a one-shot
+    /// torn write leaving cleared `0`-bits before returning `WriteFailed`.
+    struct TornFlash<const SLOTS: usize> {
+        inner: MockFlash<SLOTS>,
+        corrupt_write_sector: Option<u32>,
+        tear_once_sector: Option<u32>,
+        fail_write_sector: Option<u32>,
+        ops: [(bool, u32); 8],
+        op_count: usize,
+    }
+
+    impl<const SLOTS: usize> TornFlash<SLOTS> {
+        const fn new() -> Self {
+            Self {
+                inner: MockFlash::new(),
+                corrupt_write_sector: None,
+                tear_once_sector: None,
+                fail_write_sector: None,
+                ops: [(false, u32::MAX); 8],
+                op_count: 0,
+            }
+        }
+
+        fn seed(&mut self, e0: &OtaSelectEntry, e1: &OtaSelectEntry) {
+            self.inner
+                .write_raw(TEST_OTADATA_OFFSET, &e0.to_bytes())
+                .expect("seed e0");
+            self.inner
+                .write_raw(TEST_SEC1_OFFSET, &e1.to_bytes())
+                .expect("seed e1");
+        }
+
+        fn entry_at(&mut self, offset: u32) -> OtaSelectEntry {
+            let mut raw = [0u8; 32];
+            self.inner.read(offset, &mut raw).expect("read entry");
+            OtaSelectEntry::from_bytes(raw)
+        }
+    }
+
+    impl<const SLOTS: usize> FlashIo for TornFlash<SLOTS> {
+        fn capacity_bytes(&self) -> u32 {
+            self.inner.capacity_bytes()
+        }
+
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+            self.inner.read(offset, buf)
+        }
+
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+            let sec = offset / 0x1000;
+            if self.op_count < self.ops.len() {
+                self.ops[self.op_count] = (false, sec);
+                self.op_count += 1;
+            }
+            if self.fail_write_sector == Some(sec) {
+                return Err(FlashError::WriteFailed);
+            }
+            if self.tear_once_sector == Some(sec) {
+                self.tear_once_sector = None;
+                // Simulate torn NOR 0-bits in `ota_seq` and `seq_label`.
+                let torn = [0x00u8; 8];
+                self.inner.write(offset, &torn)?;
+                return Err(FlashError::WriteFailed);
+            }
+            if self.corrupt_write_sector == Some(sec) {
+                let mut bad = [0u8; 32];
+                let len = data.len().min(32);
+                bad[..len].copy_from_slice(&data[..len]);
+                bad[4] ^= 0xFF;
+                return self.inner.write(offset, &bad[..len]);
+            }
+            self.inner.write(offset, data)
+        }
+
+        fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+            if self.op_count < self.ops.len() {
+                self.ops[self.op_count] = (true, sector);
+                self.op_count += 1;
+            }
+            self.inner.erase_sector(sector)
+        }
+    }
+
+    #[test]
+    fn write_otadata_sector_verifies_readback_before_touching_alt() {
+        let mut flash = TornFlash::<12>::new();
+        flash.seed(
+            &OtaSelectEntry::new(2, OtaImgState::PendingVerify),
+            &OtaSelectEntry::new(1, OtaImgState::New),
+        );
+        flash.corrupt_write_sector = Some(TEST_SEC0_INDEX);
+        let sel = select_otadata(&mut flash, &test_layout(None)).expect("boot proceeds");
+        assert!(sel.write_error.is_some());
+        assert_eq!(sel.pending_verify, None);
+        assert_eq!(flash.entry_at(TEST_SEC1_OFFSET).state(), OtaImgState::New);
+    }
+
+    #[test]
+    fn commit_pending_verify_erases_torn_bits_before_restoring_original() {
+        let mut flash = TornFlash::<12>::new();
+        let orig = OtaSelectEntry::new(1, OtaImgState::New);
+        let pv = OtaSelectEntry::new(1, OtaImgState::PendingVerify);
+        flash.seed(
+            &orig,
+            &OtaSelectEntry::new(u32::MAX, OtaImgState::Undefined),
+        );
+        flash.tear_once_sector = Some(TEST_SEC0_INDEX);
+        let commit = PendingVerifyCommit {
+            slot_index: 0,
+            sector_offset: TEST_OTADATA_OFFSET,
+            entry: pv,
+            original: orig,
+        };
+        assert_eq!(
+            commit_pending_verify(&mut flash, &commit),
+            Err(OtaSelectError::WriteFailed(FlashError::WriteFailed))
+        );
+        assert_eq!(flash.entry_at(TEST_OTADATA_OFFSET), orig);
+    }
+
+    #[test]
+    fn pending_verify_abort_with_blank_alt_stages_alt_before_erasing_active() {
+        // Success path: writes verified Aborted into blank sector 1 before
+        // erasing sector 0.
+        let mut flash = TornFlash::<12>::new();
+        let pv = OtaSelectEntry::new(2, OtaImgState::PendingVerify);
+        flash.seed(&pv, &OtaSelectEntry::new(u32::MAX, OtaImgState::Undefined));
+        let sel = select_otadata(&mut flash, &test_layout(None)).expect("fallback to slot 0");
+        assert_eq!(sel.write_error, None);
+        assert_eq!(sel.candidates[0].map(|c| c.slot_index), Some(0));
+        assert_eq!(
+            flash.entry_at(TEST_SEC1_OFFSET),
+            OtaSelectEntry::new(2, OtaImgState::Aborted)
+        );
+        assert_eq!(flash.entry_at(TEST_OTADATA_OFFSET).ota_seq, u32::MAX);
+        assert_eq!(flash.ops[0], (true, TEST_SEC1_INDEX));
+        assert_eq!(flash.ops[1], (false, TEST_SEC1_INDEX));
+        assert_eq!(flash.ops[2], (true, TEST_SEC0_INDEX));
+
+        // Failure path: if writing alt fails, active PendingVerify stays intact.
+        let mut flash2 = TornFlash::<12>::new();
+        flash2.seed(&pv, &OtaSelectEntry::new(u32::MAX, OtaImgState::Undefined));
+        flash2.fail_write_sector = Some(TEST_SEC1_INDEX);
+        let sel2 = select_otadata(&mut flash2, &test_layout(None)).expect("fallback to slot 0");
+        assert!(sel2.write_error.is_some());
+        assert_eq!(flash2.entry_at(TEST_OTADATA_OFFSET), pv);
     }
 }

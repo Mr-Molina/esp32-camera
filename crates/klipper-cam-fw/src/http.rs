@@ -495,7 +495,7 @@ pub fn query_has_pair(query: &str, pair: &str) -> bool {
 
 /// Parses an ASCII signed integer (`isize`) from a trimmed header value.
 fn parse_isize_ascii(s: &str) -> Option<isize> {
-    let trimmed = s.trim();
+    let trimmed = s.trim_ascii();
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -1697,7 +1697,7 @@ fn write_status_json_to<S: JsonSink>(
     })?;
     sink.put_bytes(b",\"camera_enabled\":")?;
     sink.put_bytes(if CAMERA_ENABLED { b"true" } else { b"false" })?;
-    let raw_reset = if telemetry.reset_reason.trim().is_empty() {
+    let raw_reset = if telemetry.reset_reason.trim_ascii().is_empty() {
         "unknown"
     } else {
         telemetry.reset_reason
@@ -3452,14 +3452,18 @@ impl<'a> KlipperCamServer<'a> {
                 && self.check_ota_auth(req.ota_token.unwrap_or(b"")).is_ok();
         }
         if req.method == HttpMethod::Post && req.path == "/control/reset" {
-            return true;
+            return self.check_control_flash_auth(req).is_ok();
         }
         if req.path == "/control" && matches!(req.method, HttpMethod::Post | HttpMethod::Get) {
-            let query_save = req.query.is_some_and(|q| query_has_pair(q, "save=1"));
-            let body_save = core::str::from_utf8(req.body)
-                .ok()
-                .is_some_and(|b| query_has_pair(b, "save=1"));
-            return query_save || body_save;
+            if req.method == HttpMethod::Get && !req.x_requested_with {
+                return false;
+            }
+            let query_save = req.query.is_some_and(control_params_request_save);
+            let body_save = req.method == HttpMethod::Post
+                && core::str::from_utf8(req.body)
+                    .ok()
+                    .is_some_and(control_params_request_save);
+            return (query_save || body_save) && self.check_control_flash_auth(req).is_ok();
         }
         false
     }
@@ -3717,6 +3721,33 @@ impl<'a> KlipperCamServer<'a> {
         )
     }
 
+    /// Validates `Host`, mandatory same-origin `Origin`, and `X-OTA-Token`
+    /// constraints on flash-writing `/control` endpoints (`save=1` and
+    /// `/control/reset`).
+    fn check_control_flash_auth(&self, req: &HttpRequest<'_>) -> Result<(), HttpRejection> {
+        ensure_rej(
+            self.is_allowed_host(req.host),
+            HttpRejection {
+                status: 403,
+                reason: "Forbidden",
+                body: "Host header not allowed for /control\n",
+            },
+        )?;
+        let same_origin_ok = match req.origin {
+            Some(origin) => is_same_origin(origin, req.host),
+            None => false,
+        };
+        ensure_rej(
+            same_origin_ok,
+            HttpRejection {
+                status: 403,
+                reason: "Forbidden",
+                body: "Same-origin Origin header required for /control flash persistence\n",
+            },
+        )?;
+        self.check_ota_auth(req.ota_token.unwrap_or(b""))
+    }
+
     fn apply_control_bool_var(&mut self, var_name: &str, val: isize) -> Result<(), &'static str> {
         ensure_ctrl(val == 0 || val == 1, "Boolean parameter must be 0 or 1\n")?;
         let flag = val != 0;
@@ -3867,10 +3898,15 @@ impl<'a> KlipperCamServer<'a> {
 
     fn apply_control_params_and_save<F: OtaFlashStorage>(
         &mut self,
+        req: &HttpRequest<'_>,
         q: &str,
         flash: &mut F,
     ) -> Result<(), (u16, &'static str, &'static str)> {
         let parsed = parse_control_query_params(q).map_err(|msg| (400, "Bad Request", msg))?;
+        if parsed.save {
+            self.check_control_flash_auth(req)
+                .map_err(|rej| (rej.status, rej.reason, rej.body))?;
+        }
         if let (Some(var_name), Some(val)) = (parsed.var, parsed.val) {
             self.apply_control_var(var_name, val)
                 .map_err(|msg| (400, "Bad Request", msg))?;
@@ -3906,7 +3942,7 @@ impl<'a> KlipperCamServer<'a> {
     ) -> Result<&'b [u8], HttpError> {
         ensure_http(req.method == HttpMethod::Post, HttpError::MalformedRequest)?;
         ensure_http(!out_buf.is_empty(), HttpError::BufferTooSmall)?;
-        if let Err(rej) = self.check_control_mutation_auth(req, true, true) {
+        if let Err(rej) = self.check_control_flash_auth(req) {
             return write_http_error(out_buf, rej.status, rej.reason, rej.body, false);
         }
         if ProvStore::save_camera_role_and_settings(
@@ -3957,7 +3993,7 @@ impl<'a> KlipperCamServer<'a> {
         }
         let cors = params.is_none() && !is_post;
         if let Some(q) = params {
-            if let Err((status, reason, msg)) = self.apply_control_params_and_save(q, flash) {
+            if let Err((status, reason, msg)) = self.apply_control_params_and_save(req, q, flash) {
                 return write_http_error(out_buf, status, reason, msg, false);
             }
         }
@@ -4389,6 +4425,24 @@ struct ControlQueryParams<'a> {
     save: bool,
 }
 
+/// Returns `true` when raw `/control` query or form-body text contains a
+/// `save=1` key-value pair after trimming outer and per-pair whitespace/CRLF.
+#[cold]
+#[inline(never)]
+fn control_params_request_save(raw: &str) -> bool {
+    let bytes = raw.as_bytes().trim_ascii();
+    let q = bytes.strip_prefix(b"?").unwrap_or(bytes);
+    for pair in q.split(|&b| b == b'&') {
+        let Some(eq) = pair.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        if pair[..eq].trim_ascii() == b"save" && pair[eq + 1..].trim_ascii() == b"1" {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_control_params<'a>(
     req: &HttpRequest<'a>,
     is_post: bool,
@@ -4398,7 +4452,7 @@ fn extract_control_params<'a>(
         ensure_ctrl(body_utf8.is_ok(), "Invalid UTF-8 in /control body\n")?;
         match body_utf8 {
             Ok(s) => {
-                let trimmed = s.trim();
+                let trimmed = s.trim_ascii();
                 if trimmed.is_empty() {
                     None
                 } else {
@@ -4918,7 +4972,7 @@ fn is_form_urlencoded_content_type(content_type: Option<&str>) -> bool {
     let Some(ct) = content_type else {
         return false;
     };
-    let media = ct.split(';').next().unwrap_or("").trim();
+    let media = ct.split(';').next().unwrap_or("").trim_ascii();
     media.eq_ignore_ascii_case("application/x-www-form-urlencoded")
 }
 
@@ -9509,7 +9563,8 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
 
         // Update quality + persist to KCFG flash with save=1.
         let save_req = b"POST /control?var=quality&val=10&save=1 HTTP/1.1\r\n\
-            Host: 172.22.1.52\r\n\r\n";
+            Host: 172.22.1.52\r\nOrigin: http://172.22.1.52\r\n\
+            X-OTA-Token: wp09-test-ota-token\r\n\r\n";
         let resp = server
             .handle_raw_request_with_flash(ServerPort::Control, save_req, &mut resp_buf, &mut flash)
             .expect("POST /control?...&save=1");
@@ -9529,7 +9584,8 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         assert_eq!(saved_cam.status.framesize, FrameSize::Hd);
 
         // POST /control/reset restores defaults and clears FLAG_CAMERA_SETTINGS_VALID.
-        let reset_req = b"POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n";
+        let reset_req = b"POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+            Origin: http://172.22.1.52\r\nX-OTA-Token: wp09-test-ota-token\r\n\r\n";
         let reset_resp = server
             .handle_raw_request_with_flash(
                 ServerPort::Control,
@@ -9575,30 +9631,44 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         .expect("parse bad /setup");
         assert!(!server.request_needs_core1_flash_pause(&setup_bad));
 
-        // POST /control/reset writes KCFG flash and requires pause.
-        let reset_req =
-            parse_http_request(b"POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n")
-                .expect("parse /control/reset");
+        // Authorized POST /control/reset writes KCFG flash and requires pause.
+        let reset_req = parse_http_request(
+            b"POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+              Origin: http://172.22.1.52\r\nX-OTA-Token: wp09-test-ota-token\r\n\r\n",
+        )
+        .expect("parse /control/reset");
         assert!(server.request_needs_core1_flash_pause(&reset_req));
 
-        // POST /control?...&save=1 and form body save=1 require pause.
+        // Authorized POST /control?...&save=1 and form body save=1 require pause.
         let save_query = parse_http_request(
-            b"POST /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+            b"POST /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+              Origin: http://172.22.1.52\r\nX-OTA-Token: wp09-test-ota-token\r\n\r\n",
         )
         .expect("parse /control save query");
         assert!(server.request_needs_core1_flash_pause(&save_query));
 
         let save_body = parse_http_request(
-            b"POST /control HTTP/1.1\r\nHost: 172.22.1.52\r\nContent-Length: 25\r\n\r\nvar=quality&val=10&save=1",
+            b"POST /control HTTP/1.1\r\nHost: 172.22.1.52\r\nOrigin: http://172.22.1.52\r\n\
+              X-OTA-Token: wp09-test-ota-token\r\nContent-Length: 25\r\n\r\n\
+              var=quality&val=10&save=1",
         )
         .expect("parse /control save body");
         assert!(server.request_needs_core1_flash_pause(&save_body));
 
         let get_save = parse_http_request(
-            b"GET /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\nX-Requested-With: fetch\r\n\r\n",
+            b"GET /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+              Origin: http://172.22.1.52\r\nX-OTA-Token: wp09-test-ota-token\r\n\
+              X-Requested-With: fetch\r\n\r\n",
         )
         .expect("parse GET /control save");
         assert!(server.request_needs_core1_flash_pause(&get_save));
+
+        let get_save_no_xrw = parse_http_request(
+            b"GET /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+              Origin: http://172.22.1.52\r\nX-OTA-Token: wp09-test-ota-token\r\n\r\n",
+        )
+        .expect("parse GET /control save without xrw");
+        assert!(!server.request_needs_core1_flash_pause(&get_save_no_xrw));
 
         // Non-saving /control mutation and disallowed Host do not acquire flash pause.
         let no_save = parse_http_request(
@@ -9607,10 +9677,201 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         .expect("parse /control no save");
         assert!(!server.request_needs_core1_flash_pause(&no_save));
 
-        let evil_host =
-            parse_http_request(b"POST /control/reset HTTP/1.1\r\nHost: evil.example\r\n\r\n")
-                .expect("parse evil host");
+        let evil_host = parse_http_request(
+            b"POST /control/reset HTTP/1.1\r\nHost: evil.example\r\n\
+              Origin: http://evil.example\r\nX-OTA-Token: wp09-test-ota-token\r\n\r\n",
+        )
+        .expect("parse evil host");
         assert!(!server.request_needs_core1_flash_pause(&evil_host));
+    }
+
+    #[test]
+    fn test_control_flash_endpoints_require_same_origin_and_ota_token() {
+        use alloc::format;
+        use alloc::string::ToString;
+
+        let mut server = test_server();
+        let mut resp_buf = [0u8; 1024];
+        let mut flash = MockSetupFlash::new();
+        let prov =
+            ProvisionedConfig::new_dhcp("Workshop-2.4G", "SuperSecretPass42!", TEST_OTA_TOKEN)
+                .expect("valid prov config");
+        assert_eq!(ProvStore::save(&mut flash, &prov), Ok(1));
+
+        let initial_quality = server.control_state.quality;
+
+        // Trailing CRLF / whitespace in POST /control body must still request flash pause.
+        let save_crlf_body = format!(
+            "POST /control HTTP/1.1\r\nHost: 172.22.1.52\r\nOrigin: http://172.22.1.52\r\n\
+             X-OTA-Token: {TEST_OTA_TOKEN}\r\nContent-Length: 27\r\n\r\n\
+             var=quality&val=10&save=1\r\n"
+        );
+        let save_crlf_req = parse_http_request(save_crlf_body.as_bytes()).expect("parse crlf save");
+        assert!(server.request_needs_core1_flash_pause(&save_crlf_req));
+
+        let save_ws_body = format!(
+            "POST /control HTTP/1.1\r\nHost: 172.22.1.52\r\nOrigin: http://172.22.1.52\r\n\
+             X-OTA-Token: {TEST_OTA_TOKEN}\r\nContent-Length: 31\r\n\r\n  \
+             var=quality&val=10&save=1  \r\n"
+        );
+        let save_ws_req = parse_http_request(save_ws_body.as_bytes()).expect("parse ws save");
+        assert!(server.request_needs_core1_flash_pause(&save_ws_req));
+
+        // Origin: None, cross-origin, and missing/wrong token must be rejected without mutation.
+        let rejected_cases = [
+            (
+                format!(
+                    "POST /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                     X-OTA-Token: {TEST_OTA_TOKEN}\r\n\r\n"
+                ),
+                403u16,
+            ),
+            (
+                format!(
+                    "POST /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                     Origin: http://evil.example\r\nX-OTA-Token: {TEST_OTA_TOKEN}\r\n\r\n"
+                ),
+                403u16,
+            ),
+            (
+                "POST /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                 Origin: http://172.22.1.52\r\n\r\n"
+                    .to_string(),
+                401u16,
+            ),
+            (
+                "POST /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                 Origin: http://172.22.1.52\r\nX-OTA-Token: wrong-token\r\n\r\n"
+                    .to_string(),
+                401u16,
+            ),
+            (
+                format!(
+                    "POST /control HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                     X-OTA-Token: {TEST_OTA_TOKEN}\r\nContent-Length: 27\r\n\r\n\
+                     var=quality&val=10&save=1\r\n"
+                ),
+                403u16,
+            ),
+            (
+                format!(
+                    "POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                     X-OTA-Token: {TEST_OTA_TOKEN}\r\n\r\n"
+                ),
+                403u16,
+            ),
+            (
+                format!(
+                    "POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                     Origin: http://evil.example\r\nX-OTA-Token: {TEST_OTA_TOKEN}\r\n\r\n"
+                ),
+                403u16,
+            ),
+            (
+                "POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                 Origin: http://172.22.1.52\r\n\r\n"
+                    .to_string(),
+                401u16,
+            ),
+            (
+                "POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                 Origin: http://172.22.1.52\r\nX-OTA-Token: wrong-token\r\n\r\n"
+                    .to_string(),
+                401u16,
+            ),
+        ];
+        for (raw, expected_status) in &rejected_cases {
+            let parsed = parse_http_request(raw.as_bytes()).expect("parse rejected case");
+            assert!(
+                !server.request_needs_core1_flash_pause(&parsed),
+                "unexpected pause for {raw:?}"
+            );
+            let resp = server
+                .handle_raw_request_with_flash(
+                    ServerPort::Control,
+                    raw.as_bytes(),
+                    &mut resp_buf,
+                    &mut flash,
+                )
+                .expect("reject response written");
+            let view = HttpResponseView::parse(resp).expect("parse rejection");
+            assert_eq!(view.status_code, *expected_status, "raw={raw:?}");
+            assert_eq!(server.control_state.quality, initial_quality);
+            assert!(!server.has_pending_control_update());
+            let loaded = ProvStore::load(&mut flash)
+                .expect("load flash")
+                .expect("record exists");
+            assert_eq!(loaded.camera_settings(), None);
+        }
+
+        // Default OTA token refuses flash-writing /control requests with 403 Forbidden.
+        let mut default_server = test_server();
+        default_server.config.ota_token = DEFAULT_OTA_TOKEN;
+        for raw in [
+            format!(
+                "POST /control?var=quality&val=10&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                 Origin: http://172.22.1.52\r\nX-OTA-Token: {DEFAULT_OTA_TOKEN}\r\n\r\n"
+            ),
+            format!(
+                "POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                 Origin: http://172.22.1.52\r\nX-OTA-Token: {DEFAULT_OTA_TOKEN}\r\n\r\n"
+            ),
+        ] {
+            let resp = default_server
+                .handle_raw_request_with_flash(
+                    ServerPort::Control,
+                    raw.as_bytes(),
+                    &mut resp_buf,
+                    &mut flash,
+                )
+                .expect("403 default token");
+            let view = HttpResponseView::parse(resp).expect("parse 403");
+            assert_eq!(view.status_code, 403);
+        }
+
+        // Authorized CRLF save=1 persists; non-saving runtime /control still works without Origin/token.
+        let ok_save = server
+            .handle_raw_request_with_flash(
+                ServerPort::Control,
+                save_crlf_body.as_bytes(),
+                &mut resp_buf,
+                &mut flash,
+            )
+            .expect("authorized CRLF save");
+        assert_eq!(
+            HttpResponseView::parse(ok_save)
+                .expect("parse 200")
+                .status_code,
+            200
+        );
+        let saved = ProvStore::load(&mut flash)
+            .expect("load flash")
+            .expect("record exists")
+            .camera_settings()
+            .expect("settings persisted");
+        assert_eq!(saved.status.quality, 10);
+
+        for runtime_req in [
+            b"POST /control?var=quality&val=12 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n".as_slice(),
+            b"POST /control?var=quality&val=13&save=0 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n"
+                .as_slice(),
+        ] {
+            let resp = server
+                .handle_raw_request_with_flash(
+                    ServerPort::Control,
+                    runtime_req,
+                    &mut resp_buf,
+                    &mut flash,
+                )
+                .expect("non-saving /control succeeds");
+            assert_eq!(
+                HttpResponseView::parse(resp)
+                    .expect("parse 200")
+                    .status_code,
+                200
+            );
+        }
+        assert_eq!(server.control_state.quality, 13);
     }
 
     #[test]
@@ -9724,7 +9985,8 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         let r1 = server
             .handle_raw_request_with_flash(
                 ServerPort::Control,
-                b"POST /control?var=role&val=2&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                b"POST /control?var=role&val=2&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                  Origin: http://172.22.1.52\r\nX-OTA-Token: wp09-test-ota-token\r\n\r\n",
                 &mut out,
                 &mut flash,
             )
@@ -9736,7 +9998,8 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         let r2 = server
             .handle_raw_request_with_flash(
                 ServerPort::Control,
-                b"POST /control?var=aec_value&val=500&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                b"POST /control?var=aec_value&val=500&save=1 HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                  Origin: http://172.22.1.52\r\nX-OTA-Token: wp09-test-ota-token\r\n\r\n",
                 &mut out,
                 &mut flash,
             )
@@ -9757,7 +10020,8 @@ Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
         let r_reset = server
             .handle_raw_request_with_flash(
                 ServerPort::Control,
-                b"POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\r\n",
+                b"POST /control/reset HTTP/1.1\r\nHost: 172.22.1.52\r\n\
+                  Origin: http://172.22.1.52\r\nX-OTA-Token: wp09-test-ota-token\r\n\r\n",
                 &mut out,
                 &mut flash,
             )

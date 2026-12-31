@@ -631,4 +631,222 @@ mod tests {
             Err(KdfError)
         );
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_pbkdf2_ieee_80211_annex_j4_1_vectors() {
+        // Published IEEE 802.11-2016 Annex J.4 / IEEE 802.11i-2004 Annex F.1
+        // 4096-iteration WPA2-PSK PBKDF2-HMAC-SHA1 test vectors.
+        // Uses literal `4096` (never `WPA2_PBKDF2_ITERS`) so full-round KDF
+        // parity is always verified on host builds while Miri skips via ignore.
+        let vectors: [(&[u8], &[u8], [u8; 32]); 3] = [
+            (
+                b"password",
+                b"IEEE",
+                [
+                    0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef, 0x9e, 0xbb, 0x4b, 0x90, 0xb3,
+                    0x8a, 0x5f, 0x90, 0x2e, 0x83, 0xfe, 0x1b, 0x13, 0x5a, 0x70, 0xe2, 0x3a, 0xed,
+                    0x76, 0x2e, 0x97, 0x10, 0xa1, 0x2e,
+                ],
+            ),
+            (
+                b"ThisIsAPassword",
+                b"ThisIsASSID",
+                [
+                    0x0d, 0xc0, 0xd6, 0xeb, 0x90, 0x55, 0x5e, 0xd6, 0x41, 0x97, 0x56, 0xb9, 0xa1,
+                    0x5e, 0xc3, 0xe3, 0x20, 0x9b, 0x63, 0xdf, 0x70, 0x7d, 0xd5, 0x08, 0xd1, 0x45,
+                    0x81, 0xf8, 0x98, 0x27, 0x21, 0xaf,
+                ],
+            ),
+            (
+                b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                b"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+                [
+                    0xbe, 0xcb, 0x93, 0x86, 0x6b, 0xb8, 0xc3, 0x83, 0x2c, 0xb7, 0x77, 0xc2, 0xf5,
+                    0x59, 0x80, 0x7c, 0x8c, 0x59, 0xaf, 0xcb, 0x6e, 0xae, 0x73, 0x48, 0x85, 0x00,
+                    0x13, 0x00, 0xa9, 0x81, 0xcc, 0x62,
+                ],
+            ),
+        ];
+
+        for (passphrase, ssid, expected) in vectors {
+            let mut pmk = [0u8; 32];
+            pbkdf2_hmac_sha1(passphrase, ssid, 4096, &mut pmk)
+                .expect("PBKDF2-HMAC-SHA1 Annex J.4.1 derivation failed");
+            assert_eq!(pmk, expected);
+        }
+    }
+
+    #[test]
+    fn test_prf_ptk_ieee_80211_annex_j_vectors() {
+        struct Prf512Vector<'a> {
+            key: &'a [u8],
+            label: &'a [u8],
+            data: &'a [u8],
+            expected: [u8; 64],
+        }
+
+        // Published IEEE 802.11-2016 Annex J.6.5 / IEEE 802.11-2012 Annex M.4.2 /
+        // IEEE 802.11i-2004 Annex F.2 PRF-512 test cases 1, 2, and 3.
+        let key1 = [0x0bu8; 20];
+        let key3 = [0xaau8; 20];
+        let data3 = [0xddu8; 50];
+        let prf512_vectors = [
+            Prf512Vector {
+                key: &key1,
+                label: b"prefix",
+                data: b"Hi There",
+                expected: [
+                    0xbc, 0xd4, 0xc6, 0x50, 0xb3, 0x0b, 0x96, 0x84, 0x95, 0x18, 0x29, 0xe0, 0xd7,
+                    0x5f, 0x9d, 0x54, 0xb8, 0x62, 0x17, 0x5e, 0xd9, 0xf0, 0x06, 0x06, 0xe1, 0x7d,
+                    0x8d, 0xa3, 0x54, 0x02, 0xff, 0xee, 0x75, 0xdf, 0x78, 0xc3, 0xd3, 0x1e, 0x0f,
+                    0x88, 0x9f, 0x01, 0x21, 0x20, 0xc0, 0x86, 0x2b, 0xeb, 0x67, 0x75, 0x3e, 0x74,
+                    0x39, 0xae, 0x24, 0x2e, 0xdb, 0x83, 0x73, 0x69, 0x83, 0x56, 0xcf, 0x5a,
+                ],
+            },
+            Prf512Vector {
+                key: b"Jefe",
+                label: b"prefix",
+                data: b"what do ya want for nothing?",
+                expected: [
+                    0x51, 0xf4, 0xde, 0x5b, 0x33, 0xf2, 0x49, 0xad, 0xf8, 0x1a, 0xeb, 0x71, 0x3a,
+                    0x3c, 0x20, 0xf4, 0xfe, 0x63, 0x14, 0x46, 0xfa, 0xbd, 0xfa, 0x58, 0x24, 0x47,
+                    0x59, 0xae, 0x58, 0xef, 0x90, 0x09, 0xa9, 0x9a, 0xbf, 0x4e, 0xac, 0x2c, 0xa5,
+                    0xfa, 0x87, 0xe6, 0x92, 0xc4, 0x40, 0xeb, 0x40, 0x02, 0x3e, 0x7b, 0xab, 0xb2,
+                    0x06, 0xd6, 0x1d, 0xe7, 0xb9, 0x2f, 0x41, 0x52, 0x90, 0x92, 0xb8, 0xfc,
+                ],
+            },
+            Prf512Vector {
+                key: &key3,
+                label: b"prefix",
+                data: &data3,
+                expected: [
+                    0xe1, 0xac, 0x54, 0x6e, 0xc4, 0xcb, 0x63, 0x6f, 0x99, 0x76, 0x48, 0x7b, 0xe5,
+                    0xc8, 0x6b, 0xe1, 0x7a, 0x02, 0x52, 0xca, 0x5d, 0x8d, 0x8d, 0xf1, 0x2c, 0xfb,
+                    0x04, 0x73, 0x52, 0x52, 0x49, 0xce, 0x9d, 0xd8, 0xd1, 0x77, 0xea, 0xd7, 0x10,
+                    0xbc, 0x9b, 0x59, 0x05, 0x47, 0x23, 0x91, 0x07, 0xae, 0xf7, 0xb4, 0xab, 0xd4,
+                    0x3d, 0x87, 0xf0, 0xa6, 0x8f, 0x1c, 0xbd, 0x9e, 0x2b, 0x6f, 0x76, 0x07,
+                ],
+            },
+        ];
+
+        for v in prf512_vectors {
+            let mut prf512 = [0u8; 64];
+            sha1_prf(v.key, v.label, v.data, &mut prf512).expect("Annex J PRF-512 failed");
+            assert_eq!(prf512, v.expected);
+
+            // Per IEEE 802.11i Annex F.2, PRF-128/192/256/384 are exact prefixes of PRF-512.
+            for len in [16usize, 24, 32, 48] {
+                let mut truncated = [0u8; 48];
+                sha1_prf(v.key, v.label, v.data, &mut truncated[..len])
+                    .expect("Annex J truncated PRF failed");
+                assert_eq!(&truncated[..len], &v.expected[..len]);
+            }
+        }
+
+        // Pin underlying HMAC-SHA-256 against RFC 4231 Test Cases 1 and 2, then
+        // verify IEEE 802.11-2016 Clause 12.7.1.2 KDF-SHA-256 block framing.
+        let expected_hmac_sha256_tc1 = [
+            0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+            0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+            0x2e, 0x32, 0xcf, 0xf7,
+        ];
+        assert_eq!(
+            hmac_sha256_vector(&key1, &[b"Hi There"]),
+            expected_hmac_sha256_tc1
+        );
+
+        let expected_hmac_sha256_tc2 = [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+            0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+            0x64, 0xec, 0x38, 0x43,
+        ];
+        assert_eq!(
+            hmac_sha256_vector(b"Jefe", &[b"what do ya want for nothing?"]),
+            expected_hmac_sha256_tc2
+        );
+
+        // Verify `wpa_pmk_to_ptk` (SHA-1 PRF-512 and SHA-256 KDF-384) using the
+        // published Annex J.4 PMK ("password" / "IEEE") and lexicographic sorting.
+        let pmk = [
+            0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef, 0x9e, 0xbb, 0x4b, 0x90, 0xb3, 0x8a,
+            0x5f, 0x90, 0x2e, 0x83, 0xfe, 0x1b, 0x13, 0x5a, 0x70, 0xe2, 0x3a, 0xed, 0x76, 0x2e,
+            0x97, 0x10, 0xa1, 0x2e,
+        ];
+        let aa = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let spa = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05];
+        let anonce = [0xaa; 32];
+        let snonce = [0x11; 32];
+
+        let mut context = [0u8; 76];
+        context[0..6].copy_from_slice(&spa);
+        context[6..12].copy_from_slice(&aa);
+        context[12..44].copy_from_slice(&snonce);
+        context[44..76].copy_from_slice(&anonce);
+
+        let mut expected_ptk_sha1 = [0u8; 64];
+        sha1_prf(
+            &pmk,
+            b"Pairwise key expansion",
+            &context,
+            &mut expected_ptk_sha1,
+        )
+        .expect("PTK PRF-512");
+        let ptk_sha1 = wpa_pmk_to_ptk(
+            &pmk,
+            b"Pairwise key expansion",
+            &aa,
+            &spa,
+            &anonce,
+            &snonce,
+            false,
+        );
+        assert_eq!(ptk_sha1.kck, expected_ptk_sha1[0..16]);
+        assert_eq!(ptk_sha1.kek, expected_ptk_sha1[16..32]);
+        assert_eq!(ptk_sha1.tk, expected_ptk_sha1[32..48]);
+        assert_eq!(ptk_sha1.tx_mic, expected_ptk_sha1[48..56]);
+        assert_eq!(ptk_sha1.rx_mic, expected_ptk_sha1[56..64]);
+
+        let mut expected_ptk_sha256 = [0u8; 48];
+        let len384 = 384u16.to_le_bytes();
+        let b1 = hmac_sha256_vector(
+            &pmk,
+            &[
+                &1u16.to_le_bytes(),
+                b"Pairwise key expansion",
+                &context,
+                &len384,
+            ],
+        );
+        let b2 = hmac_sha256_vector(
+            &pmk,
+            &[
+                &2u16.to_le_bytes(),
+                b"Pairwise key expansion",
+                &context,
+                &len384,
+            ],
+        );
+        expected_ptk_sha256[0..32].copy_from_slice(&b1);
+        expected_ptk_sha256[32..48].copy_from_slice(&b2[..16]);
+
+        let mut kdf384 = [0u8; 48];
+        sha256_prf(&pmk, b"Pairwise key expansion", &context, &mut kdf384).expect("KDF-384");
+        assert_eq!(kdf384, expected_ptk_sha256);
+
+        let ptk_sha256 = wpa_pmk_to_ptk(
+            &pmk,
+            b"Pairwise key expansion",
+            &aa,
+            &spa,
+            &anonce,
+            &snonce,
+            true,
+        );
+        assert_eq!(ptk_sha256.kck, expected_ptk_sha256[0..16]);
+        assert_eq!(ptk_sha256.kek, expected_ptk_sha256[16..32]);
+        assert_eq!(ptk_sha256.tk, expected_ptk_sha256[32..48]);
+        assert_eq!(ptk_sha256.tx_mic, [0u8; 8]);
+        assert_eq!(ptk_sha256.rx_mic, [0u8; 8]);
+    }
 }

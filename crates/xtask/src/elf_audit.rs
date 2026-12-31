@@ -502,7 +502,7 @@ pub fn inspect_elf_bytes(
         + section_size(&sections, ".rwtext.checked")
         + section_size(&sections, ".rwtext")
         + section_size(&sections, ".rwtext.wifi");
-    let flash_text_bytes = section_size(&sections, ".text");
+    let flash_text_bytes = section_size(&sections, ".text") + section_size(&sections, ".text.app");
     let flash_rodata_bytes = section_size(&sections, ".rodata");
     let appdesc_bytes = sections.get(".flash.appdesc").copied().unwrap_or(256);
     let flash_drom_bytes = appdesc_bytes + flash_rodata_bytes;

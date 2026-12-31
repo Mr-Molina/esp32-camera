@@ -433,7 +433,15 @@ fn esp32_linkall_guards_ccmp_and_libphy_cache_phase() {
             "general text zone must exclude libphy from .literal.* and .text.*"
         );
         let hot_pos = script
-            .find("*(.hot.text.literal .hot.text .hot.text.literal.* .hot.text.*)")
+            .find(concat!(
+                "*(.hot.text.literal .hot.text.literal.*)\n",
+                "    *(.hot.text.loop)\n",
+                "    *(.hot.text)\n",
+                "    *(.hot.text.pnd)\n",
+                "    *(.hot.text.diag)\n",
+                "    *(.hot.text.tail)\n",
+                "    *(.hot.text.*)"
+            ))
             .expect("missing .hot.text zone");
         let cold_pos = script
             .find("*(.cold.text.literal .cold.text .cold.text.literal.* .cold.text.*)")
@@ -458,19 +466,81 @@ fn esp32_linkall_guards_ccmp_and_libphy_cache_phase() {
         let phy_pos = script
             .find("_phy_text_start = ABSOLUTE(.);")
             .expect("missing contiguous tail libphy zone");
-        let reg_phy = concat!(
-            "*libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(\n",
-            "      .literal.register_chipv7_phy .text.register_chipv7_phy\n    )"
-        );
         let phy_v7 = "*libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(.literal.* .text .text.*)";
         let phy_cal = "*libesp_wifi_sys_esp32*.rlib:phy_chip_v7_cal.o(.literal.* .text .text.*)";
         let phy_rest = "*libesp_wifi_sys_esp32*.rlib:(.literal.* .text .text.*)";
+        if allow_provisioning_ap {
+            let reg_phy = concat!(
+                "*libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(\n",
+                "      .literal.register_chipv7_phy .text.register_chipv7_phy\n    )"
+            );
+            assert!(
+                !script.contains(".text.app : ALIGN(32)"),
+                "provisioning-ap device build must keep monolithic Wave 12AC .text layout"
+            );
+            assert!(
+                script.contains(reg_phy)
+                    && script.contains(phy_v7)
+                    && script.contains(phy_cal)
+                    && script.contains(phy_rest),
+                "libphy tail zone must keep libphy archive members intact"
+            );
+        } else {
+            let reg_phy = concat!(
+                "*libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(.literal.register_chipv7_phy)\n",
+                "    . = ALIGN(32) + 12;\n",
+                "    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(.text.register_chipv7_phy)"
+            );
+            let app_core_pin = concat!(
+                "*(.literal.esp_hal_start_app_core)\n",
+                "    . = ALIGN(32) + 20;\n",
+                "    *(.text.esp_hal_start_app_core)"
+            );
+            let enable_phy_pin = concat!(
+                "*(.literal.*7esp_phy10enable_phy*)\n",
+                "    . = ALIGN(32) + 24;\n",
+                "    *(.text.*7esp_phy10enable_phy*)"
+            );
+            assert!(
+                script.contains(".text.app : ALIGN(32)")
+                    && script.contains("    . = ALIGN(32);\n  } > ROTEXT")
+                    && script.contains(app_core_pin)
+                    && script.contains(enable_phy_pin),
+                "CI build must isolate Zones 5+6 in contiguous .text.app and pin app-core/enable_phy phases"
+            );
+            assert!(
+                script.contains(reg_phy)
+                    && script.contains(phy_v7)
+                    && script.contains(phy_cal)
+                    && script.contains(phy_rest),
+                "libphy tail zone must keep libphy archive members intact"
+            );
+        }
+        let aes_encrypt_pin = concat!(
+            "*(.literal.*11Aes128Key2x14encrypt_rounds*)\n",
+            "    . = ALIGN(32) + 8;\n",
+            "    *(.text.*11Aes128Key2x14encrypt_rounds*)"
+        );
+        let boot_cold_lit = "*(.literal.boot_cold .literal.boot_cold.*)";
+        let boot_cold_pin = concat!(
+            "*(.text.boot_cold.literal .text.boot_cold ",
+            ".text.boot_cold.literal.* .text.boot_cold.*)"
+        );
+        let rfcal_pin = concat!(
+            "*libesp_wifi_sys_esp32*.rlib:phy_chip_v7_cal.o(.literal.ram_rfcal_pwrctrl)\n",
+            "    . = ALIGN(32) + 28;\n",
+            "    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7_cal.o(.text.ram_rfcal_pwrctrl)"
+        );
         assert!(
-            script.contains(reg_phy)
-                && script.contains(phy_v7)
-                && script.contains(phy_cal)
-                && script.contains(phy_rest),
-            "libphy tail zone must keep libphy archive members intact"
+            script.contains(aes_encrypt_pin)
+                && script.contains(boot_cold_lit)
+                && script.contains(boot_cold_pin)
+                && script.contains(rfcal_pin),
+            "Zone 5/6 must pin Aes128Key2x/ram_rfcal_pwrctrl phases and collect .literal.boot_cold"
+        );
+        assert!(
+            script.find(boot_cold_lit) < script.find(boot_cold_pin),
+            ".literal.boot_cold must precede .text.boot_cold for Xtensa l32r reach"
         );
         assert!(
             hot_pos < cold_pos
@@ -479,6 +549,110 @@ fn esp32_linkall_guards_ccmp_and_libphy_cache_phase() {
                 && mac_hot_pos < app_pos
                 && app_pos < phy_pos,
             "Flash zones must stay ordered: hot < cold < app_pre < wifi_mac_hot < app < libphy"
+        );
+    }
+}
+
+#[test]
+fn esp32_linkall_zone3_anchor_cold_guard_and_zone5_single_catchall() {
+    let device_script = build_script::render_esp32_linkall_x(true);
+    assert!(
+        device_script.contains(". = MAX(., 0x400ead40 - 0x400D0020);")
+            && device_script.contains("_app_pre_start == 0x400ead40"),
+        "provisioning-ap device build must anchor Zone 3 at 0x400ead40"
+    );
+    assert!(
+        device_script.contains("ASSERT(\n  _cold_text_end <= _app_pre_start,"),
+        "provisioning-ap device build must guard against Zone 2 overflowing into Zone 3"
+    );
+
+    let zone1_rule = concat!(
+        "*(.hot.text.literal .hot.text.literal.*)\n",
+        "    *(.hot.text.loop)\n",
+        "    *(.hot.text)\n",
+        "    *(.hot.text.pnd)\n",
+        "    *(.hot.text.diag)\n",
+        "    *(.hot.text.tail)\n",
+        "    *(.hot.text.*)"
+    );
+    let zone3_required_order = [
+        "*24program_ov2640_over_sccb*",
+        "*14WifiController*7connectCs*",
+        "_RNvCs*22init_psram_and_run_hil",
+        "_RNvCs*23configure_camera_inputs",
+        "*37merge_existing_kcfg_role_and_settings*",
+        "*9HalfDrain18drain_ready_halves*",
+        "*9HalfDrain7observe*",
+        "*25core1_write_chunk_to_slot*",
+        "*10StaMacCore26queue_eth_writer_for_ampdu*",
+        "*15ExternalWifiDmaE26try_flush_pre_staged_ampdu*",
+        "*15ExternalWifiDmaE28top_up_ampdu_window_from_wmm*",
+        "*15ExternalWifiDmaE31retry_or_fallback_ampdu_pending*",
+        "*15ExternalWifiDmaE25submit_staged_eth_for_vifCs*",
+        "*37start_p80_zero_copy_snapshot_deferred*",
+        "*9ApMacCore16handle_assoc_req*",
+        "*15ExternalWifiDmaE18drain_wmm_tx_queue*",
+        "*(.literal.*14klipper_cam_fw* .text.*14klipper_cam_fw*)",
+        ". = ALIGN(32) + 12;",
+        "*(.literal.*7smoltcp* .text.*7smoltcp*)",
+        "*(.literal.*18hmac_sha256_vector* .text.*18hmac_sha256_vector*)",
+    ];
+    let zone5_ba_pin = concat!(
+        "*(.literal.*26parse_compressed_block_ack* .text.*26parse_compressed_block_ack* ",
+        ".literal.*17process_block_ack* .text.*17process_block_ack*)"
+    );
+
+    // Zone 5 catch-all must stay inside a single `*(...)` statement so GNU `ld`
+    // interleaves `.literal.*` and `.text.*` per object file (prevents -256 KB
+    // Xtensa `l32r` out-of-range relocations).
+    let single_catchall = concat!(
+        "    *(\n",
+        "      EXCLUDE_FILE(\n",
+        "        *libphy.a *libesp_wifi_sys_esp32*.rlib *phy.o *phy_chip_v7*.o *phy_fpga_v7*.o\n",
+        "      ) .literal.*\n",
+        "      EXCLUDE_FILE(\n",
+        "        *libphy.a *libesp_wifi_sys_esp32*.rlib *phy.o *phy_chip_v7*.o *phy_fpga_v7*.o\n",
+        "      ) .text\n",
+        "      EXCLUDE_FILE(\n",
+        "        *libphy.a *libesp_wifi_sys_esp32*.rlib *phy.o *phy_chip_v7*.o *phy_fpga_v7*.o\n",
+        "      ) .text.*\n",
+        "    )"
+    );
+    for allow_provisioning_ap in [false, true] {
+        let script = build_script::render_esp32_linkall_x(allow_provisioning_ap);
+        assert!(
+            script.contains(zone1_rule),
+            "Zone 1 must order loop < pnd < diag < tail (allow_provisioning_ap={allow_provisioning_ap})"
+        );
+        let z3_start = script
+            .find("_app_pre_start = ABSOLUTE(.);")
+            .expect("z3 start");
+        let z3_end = script.find("_app_pre_end = ABSOLUTE(.);").expect("z3 end");
+        let z3_slice = &script[z3_start..z3_end];
+        let mut cursor = 0;
+        for pat in zone3_required_order {
+            let rel = z3_slice[cursor..].find(pat).unwrap_or_else(|| {
+                panic!("Zone 3 missing `{pat}` in order (allow_provisioning_ap={allow_provisioning_ap})")
+            });
+            cursor += rel + pat.len();
+        }
+        let aes_pos = script
+            .find("*(.text.*11Aes128Key2x14encrypt_rounds*)")
+            .expect("aes");
+        let ba_pos = script.find(zone5_ba_pin).expect("zone5 ba pin");
+        let boot_cold_pos = script
+            .find("*(.literal.boot_cold .literal.boot_cold.*)")
+            .expect("boot_cold");
+        assert!(
+            aes_pos < ba_pos && ba_pos < boot_cold_pos,
+            "Zone 5 BA pin must sit between Aes128Key2x::encrypt_rounds and boot_cold \
+             (allow_provisioning_ap={allow_provisioning_ap})"
+        );
+        assert_eq!(
+            script.matches(single_catchall).count(),
+            1,
+            "Zone 5 catch-all must keep .literal.*/.text/.text.* in one statement \
+             (allow_provisioning_ap={allow_provisioning_ap})"
         );
     }
 }

@@ -364,9 +364,18 @@ fn test_corrupt_bootloader_fails_verification() {
         .iter()
         .any(|e| e.contains("Invalid ESP32 bootloader header or size")));
 
-    // Case B: Correct magic and size, but missing MMIO register and 0x2B00 sequence
-    let mut valid_header_empty_body = vec![0u8; 16384];
-    valid_header_empty_body[0] = 0xE9;
+    // Case B: Valid segment layout and size, but missing MMIO register and 0x2B00 sequence
+    let empty_seg = vec![0u8; 4096];
+    let mut valid_header_empty_body = vec![0xE9, 1, 0x02, 0x20];
+    valid_header_empty_body.extend_from_slice(&0x4007_8000u32.to_le_bytes());
+    valid_header_empty_body.extend_from_slice(&[0u8; 15]);
+    valid_header_empty_body.push(0); // hash_appended = 0
+    valid_header_empty_body.extend_from_slice(&0x4007_8000u32.to_le_bytes());
+    valid_header_empty_body.extend_from_slice(&(empty_seg.len() as u32).to_le_bytes());
+    valid_header_empty_body.extend_from_slice(&empty_seg);
+    let pad_end_b = (valid_header_empty_body.len() + 1 + 15) & !15;
+    valid_header_empty_body.resize(pad_end_b, 0);
+    valid_header_empty_body[pad_end_b - 1] = 0xEF;
     fs::write(&corrupt_bin, &valid_header_empty_body).expect("write");
     let (errors_b, _) = verify_bootloader_bin(&corrupt_bin, false);
     assert!(errors_b
@@ -401,8 +410,7 @@ fn test_verify_bootloader_bin_accepts_synthetic_and_built_images() {
     let tmp = TestTempDir::new("valid_bl");
     let synthetic_bin = tmp.path().join("synthetic_bootloader.bin");
 
-    let mut image = vec![0u8; 2_048];
-    image[0] = 0xE9;
+    let mut iram = vec![0u8; 1_968];
     let words: [u32; 7] = [
         0x3FF4_904C, // IO_MUX_GPIO16_REG
         0x0000_2B00, // GPIO16 pull-up config
@@ -413,17 +421,34 @@ fn test_verify_bootloader_bin_accepts_synthetic_and_built_images() {
         0x3FF4_4024, // GPIO_ENABLE_W1TS_REG
     ];
     for (idx, word) in words.iter().enumerate() {
-        let start = 32 + idx * 4;
-        image[start..start + 4].copy_from_slice(&word.to_le_bytes());
+        let start = 8 + idx * 4;
+        iram[start..start + 4].copy_from_slice(&word.to_le_bytes());
     }
+    let mut image = vec![0xE9, 1, 0x02, 0x20];
+    image.extend_from_slice(&0x4007_8000u32.to_le_bytes());
+    image.extend_from_slice(&[0u8; 15]);
+    image.push(1); // hash_appended = 1
+    image.extend_from_slice(&0x4007_8000u32.to_le_bytes());
+    image.extend_from_slice(&(iram.len() as u32).to_le_bytes());
+    image.extend_from_slice(&iram);
+    let mut ck = 0xEFu8;
+    for &b in &iram {
+        ck ^= b;
+    }
+    let pad_end = (image.len() + 1 + 15) & !15;
+    image.resize(pad_end, 0);
+    image[pad_end - 1] = ck;
+    let digest = xtask::sha256::Sha256::try_digest(&image[..pad_end]).expect("sha256");
+    image.extend_from_slice(&digest);
+    let expected_size = image.len();
     fs::write(&synthetic_bin, &image).expect("write synthetic bootloader");
 
     let (syn_errors, syn_size) = verify_bootloader_bin(&synthetic_bin, false);
     assert!(
         syn_errors.is_empty(),
-        "Synthetic 2048-byte bootloader should pass, got: {syn_errors:?}"
+        "Synthetic bootloader should pass, got: {syn_errors:?}"
     );
-    assert_eq!(syn_size, Some(2_048));
+    assert_eq!(syn_size, Some(expected_size));
 
     let built_bin = xtask::ota_deploy::repo_root()
         .join("target")

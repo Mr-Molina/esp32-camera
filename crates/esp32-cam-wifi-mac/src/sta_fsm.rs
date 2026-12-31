@@ -1375,6 +1375,13 @@ impl StaMacCore {
         }
     }
 
+    /// Returns `true` when HT20 Short GI (`72.2 Mbps` MCS7 SGI) is enabled in
+    /// the active rate controller.
+    #[must_use]
+    pub const fn ht_sgi_20(&self) -> bool {
+        self.rate_ctrl.ht_sgi_20()
+    }
+
     /// Returns `true` when this station uses HT with `cand`.
     fn uses_ht(&self, cand: &ScanCandidate) -> bool {
         cand.ht_capable
@@ -2542,6 +2549,142 @@ impl StaMacCore {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    /// Returns `true` when `eth_len` bytes of a TID `tid` Ethernet-II frame can
+    /// be written directly into `self.tx_ba` at [`HW_CCMP_ETH_PRE_OFFSET`] (`28`)
+    /// using inline hardware AES-CCMP with zero staging copies.
+    #[inline]
+    pub(crate) fn can_queue_eth_inplace_hw_ccmp(&self, eth_len: usize, tid: u8) -> bool {
+        if !self.can_tx_ampdu(tid)
+            || !self.use_hw_ccmp_tx
+            || self.active_key_mgmt == WPA_KEY_MGMT_NONE
+            || self.ptk_gcmp256.is_some()
+            || self.ptk.is_none()
+            || self.ptk_tx_pn >= MAX_CCMP_PN
+            || self.selected_candidate.is_none()
+        {
+            return false;
+        }
+        #[cfg(feature = "wapi")]
+        if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
+            return false;
+        }
+        if eth_len < 14
+            || crate::frames_80211::HW_CCMP_ETH_PRE_OFFSET
+                .saturating_add(eth_len)
+                .saturating_add(8)
+                > crate::ampdu_tx::TX_BA_MAX_MPDU
+        {
+            return false;
+        }
+        let next_seq = self.tid_seq_num[usize::from(tid & 0x07)];
+        self.tx_ba.has_space_for(next_seq)
+    }
+
+    /// Writes an Ethernet-II frame directly into the active TX BlockAck slot at
+    /// [`HW_CCMP_ETH_PRE_OFFSET`] (`28`) and finalizes the STA hardware-CCMP
+    /// QoS Data header, CCMP IV, LLC/SNAP header, and trailing zero MIC in
+    /// place without touching `self.tx_buf`.
+    ///
+    /// Returns `Err((writer, None))` without calling `writer` if ineligible.
+    /// If the classified WMM TID of the written bytes differs from `tid`,
+    /// invokes `on_tid_mismatch(eth_bytes, actual_tid)` and leaves the BA slot,
+    /// CCMP PN, and sequence number unchanged, returning `Ok((ret, None))`.
+    pub(crate) fn queue_eth_writer_for_ampdu<R, F, M>(
+        &mut self,
+        eth_len: usize,
+        tid: u8,
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+        writer: F,
+        on_tid_mismatch: M,
+    ) -> Result<(R, Option<Result<(), StaError>>), F>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+        M: FnOnce(&[u8], u8),
+    {
+        if !self.can_queue_eth_inplace_hw_ccmp(eth_len, tid) {
+            return Err(writer);
+        }
+        let Some(bssid) = self.bssid() else {
+            return Err(writer);
+        };
+        let sta_mac = self.sta_mac;
+        let next_pn = self.ptk_tx_pn + 1;
+        let tid_idx = usize::from(tid & 0x07);
+        let next_seq = self.tid_seq_num[tid_idx];
+        let pre_off = crate::frames_80211::HW_CCMP_ETH_PRE_OFFSET;
+        let Some(end) = pre_off.checked_add(eth_len).filter(|v| {
+            v.checked_add(8)
+                .is_some_and(|t| t <= crate::ampdu_tx::TX_BA_MAX_MPDU)
+        }) else {
+            return Err(writer);
+        };
+        let mut tid_mismatched = false;
+        let mut mismatch_cb = Some(on_tid_mismatch);
+        let qres = self
+            .tx_ba
+            .queue_frame_with_ret(next_seq, writer, |mpdu, write_eth| {
+                let ret = write_eth(&mut mpdu[pre_off..end]);
+                let actual_tid = classify_eth_wmm_tid(&mpdu[pre_off..end]);
+                if actual_tid != tid {
+                    tid_mismatched = true;
+                    if let Some(cb) = mismatch_cb.take() {
+                        cb(&mpdu[pre_off..end], actual_tid);
+                    }
+                    return (Err(FrameError::InvalidPayload), ret);
+                }
+                let fin = crate::frames_80211::finalize_hw_ccmp_qos_mpdu_inplace(
+                    mpdu,
+                    eth_len,
+                    crate::frames_80211::HwCcmpQosParams {
+                        bssid,
+                        sta_mac,
+                        seq: next_seq,
+                        tid,
+                        key_id: 0,
+                        pn: next_pn,
+                    },
+                );
+                (fin, ret)
+            });
+        match qres {
+            Err((_, writer_back)) => Err(writer_back),
+            Ok((_res, ret)) if tid_mismatched => Ok((ret, None)),
+            Ok((Ok(_), ret)) => {
+                self.ptk_tx_pn = next_pn;
+                self.tid_seq_num[tid_idx] = (next_seq.wrapping_add(1)) & 0x0FFF;
+                let (wake_phy, send_pm0) = self.ps.on_tx_wakeup(now_ms);
+                if wake_phy {
+                    sink.on_phy_rx_enable(true);
+                }
+                if send_pm0 {
+                    let mgmt_seq = self.next_seq();
+                    let mut null_buf = [0u8; 32];
+                    if let Ok(nlen) = build_null_data_keepalive(
+                        &mut null_buf,
+                        bssid,
+                        self.sta_mac,
+                        mgmt_seq,
+                        false,
+                    ) {
+                        // Keepalive failure must not discard the queued data MPDU,
+                        // so re-latch `pending_pm0_exit` for retry on the next TX.
+                        if sink
+                            .send_mpdu(&null_buf[..nlen], self.rate_ctrl.mgmt_rate(), true, now_ms)
+                            .is_err()
+                        {
+                            self.ps.restore_pending_pm0_exit();
+                        }
+                    } else {
+                        self.ps.restore_pending_pm0_exit();
+                    }
+                }
+                Ok((ret, Some(Ok(()))))
+            }
+            Ok((Err(_), ret)) => Ok((ret, Some(Err(StaError::BufferTooSmall)))),
         }
     }
 
@@ -4298,9 +4441,9 @@ impl StaMacCore {
                                 // Rate and EWMA history belong to the previous AP.
                                 self.rate_ctrl.reset();
                                 self.rate_ctrl.set_ht_capable(ht_enabled, cand.ht_mcs_mask);
-                                // `build_assoc_req_ht` advertises HT20-only (`HT_CAPABILITIES_IE` bit 1 = 0)
-                                // and LMAC transmits CBW20 (`ht40_enabled == false`). Keep SGI off until
-                                // `TX_HTSIG1_SHORT_GI` (`regs.rs:722-726`) is verified on silicon.
+                                // Keep HT20 Short GI (72.2 Mbps) disabled by default until
+                                // paired A -> B -> A silicon runs certify `TX_HTSIG1_SHORT_GI` (P-1/P-2).
+                                let _ = cand.ht_sgi_20;
                                 self.rate_ctrl.set_ht_options(false, false, false);
                                 set_bandwidth(WifiBandwidth::Ht20);
                                 sink.on_associated_bssid(cand.bssid)?;
@@ -11987,5 +12130,190 @@ mod tests {
         let (d_tid, d_init, d_reason) =
             parse_delba_body(&sink.last_mpdu[24..sink.last_len]).expect("parse outgoing DELBA");
         assert_eq!((d_tid, d_init, d_reason), (0, true, 37));
+    }
+
+    #[test]
+    fn queue_eth_writer_oversize_returns_writer_uncalled_and_retries_pm0_on_keepalive_err() {
+        struct FailOnceNullSink {
+            fail_next: bool,
+            send_calls: usize,
+            last_fc0: u8,
+            last_pm_bit: bool,
+        }
+        impl StaTxSink for FailOnceNullSink {
+            fn send_mpdu(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                self.send_calls += 1;
+                self.last_fc0 = mpdu.first().copied().unwrap_or(0);
+                self.last_pm_bit = (mpdu.get(1).copied().unwrap_or(0) & 0x10) != 0;
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err(StaError::BufferTooSmall);
+                }
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _ch: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x55AA_AA55)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.force_open_connected_for_test(bssid);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_PSK;
+        fsm.use_hw_ccmp_tx = true;
+        if let Some(ref mut cand) = fsm.selected_candidate {
+            cand.ht_capable = true;
+            cand.supported_rates_mask = 0x0FFF;
+        }
+        fsm.rate_ctrl.set_ht_capable(true, 0xFF);
+        fsm.set_ampdu_tx_enabled(true);
+        fsm.tid_seq_num[0] = 10;
+        fsm.tx_ba_mut().activate(0, 10, 8);
+
+        let mut eth = [0u8; 64];
+        eth[0..6].copy_from_slice(&bssid);
+        eth[6..12].copy_from_slice(&sta_mac);
+        eth[12..14].copy_from_slice(&[0x08, 0x00]);
+        assert!(fsm.can_queue_eth_inplace_hw_ccmp(eth.len(), 0));
+
+        let mut sink = FailOnceNullSink {
+            fail_next: true,
+            send_calls: 0,
+            last_fc0: 0,
+            last_pm_bit: true,
+        };
+        let mut called = false;
+        let oversize_res = fsm.queue_eth_writer_for_ampdu(
+            crate::ampdu_tx::TX_BA_MAX_MPDU,
+            0,
+            100,
+            &mut sink,
+            |dst| {
+                called = true;
+                dst.copy_from_slice(&eth);
+            },
+            |_, _| {},
+        );
+        assert!(oversize_res.is_err());
+        assert!(!called);
+        assert_eq!(fsm.tx_ba().pending_count(), 0);
+
+        fsm.ps.restore_pending_pm0_exit();
+        let mut mismatched = false;
+        let q1 = fsm.queue_eth_writer_for_ampdu(
+            eth.len(),
+            0,
+            110,
+            &mut sink,
+            |dst| dst.copy_from_slice(&eth),
+            |_, _| mismatched = true,
+        );
+        assert!(!mismatched);
+        assert!(matches!(q1, Ok(((), Some(Ok(()))))));
+        assert_eq!(sink.send_calls, 1);
+        assert_eq!(sink.last_fc0, 0x48);
+        assert!(!sink.last_pm_bit);
+        assert_eq!(fsm.tx_ba().pending_count(), 1);
+
+        let q2 = fsm.queue_eth_writer_for_ampdu(
+            eth.len(),
+            0,
+            120,
+            &mut sink,
+            |dst| dst.copy_from_slice(&eth),
+            |_, _| mismatched = true,
+        );
+        assert!(!mismatched);
+        assert!(matches!(q2, Ok(((), Some(Ok(()))))));
+        assert_eq!(sink.send_calls, 2);
+        assert_eq!(sink.last_fc0, 0x48);
+        assert!(!sink.last_pm_bit);
+        assert_eq!(fsm.tx_ba().pending_count(), 2);
+
+        let q3 = fsm.queue_eth_writer_for_ampdu(
+            eth.len(),
+            0,
+            130,
+            &mut sink,
+            |dst| dst.copy_from_slice(&eth),
+            |_, _| mismatched = true,
+        );
+        assert!(!mismatched);
+        assert!(matches!(q3, Ok(((), Some(Ok(()))))));
+        assert_eq!(sink.send_calls, 2);
+        assert_eq!(fsm.tx_ba().pending_count(), 3);
+    }
+
+    #[test]
+    fn assoc_response_with_ap_sgi20_keeps_sta_ht_sgi20_disabled_by_default() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::phy_bridge::phy_switch_channel_20mhz(1);
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xEC, 0xDA, 0xB7, 0xC8, 0xB4];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+
+        fsm.config = StaConnectConfig {
+            ssid: {
+                let mut s = [0u8; 32];
+                s[..3].copy_from_slice(b"iot");
+                s
+            },
+            ssid_len: 3,
+            passphrase: [0u8; 64],
+            passphrase_len: 0,
+            target_bssid: None,
+            min_rssi: -128,
+            pmf: PmfConfig::Disabled,
+            auth_threshold: StaAuthThreshold::Open,
+        };
+        fsm.active_key_mgmt = WPA_KEY_MGMT_NONE;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 1,
+            rssi: -45,
+            score: 100,
+            supported_rates_mask: 0x03FF,
+            ht_capable: true,
+            ht_mcs_mask: 0xFF,
+            ht_sgi_20: true,
+            ..EMPTY_CANDIDATE
+        });
+        fsm.state = StaState::AssocWait;
+
+        let mut assoc_resp = [0u8; 30];
+        assoc_resp[0..2].copy_from_slice(&[0x10, 0x00]); // AssocResp
+        assoc_resp[4..10].copy_from_slice(&sta_mac);
+        assoc_resp[10..16].copy_from_slice(&bssid);
+        assoc_resp[16..22].copy_from_slice(&bssid);
+        assoc_resp[24..26].copy_from_slice(&0x0401u16.to_le_bytes());
+        assoc_resp[26..28].copy_from_slice(&0u16.to_le_bytes()); // status = 0
+        assoc_resp[28..30].copy_from_slice(&0xC001u16.to_le_bytes()); // AID = 1
+
+        fsm.handle_rx_mpdu(&assoc_resp, -45, 1_000, &mut sink, |_| {})
+            .expect("AssocResp succeeds");
+        assert_eq!(fsm.state(), StaState::Connected);
+        assert!(!fsm.ht_sgi_20());
+        assert!(!fsm.rate_ctrl.ht_sgi_20());
+        crate::phy_bridge::host_mock_reset();
     }
 }

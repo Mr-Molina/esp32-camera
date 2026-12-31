@@ -634,6 +634,36 @@ pub(crate) const HT_MCS_RATES: [WifiPhyRate; 8] = [
     WifiPhyRate::Mcs7Lgi,
 ];
 
+/// Computes the minimum empty A-MPDU delimiters needed to satisfy the AP's
+/// HT A-MPDU Parameters IE (`ap_ht_ampdu`, bits `[4:2]` minimum MPDU start
+/// spacing) at `MCS7 SGI` (`72.222 Mbps` = `325 / 36 B/us`).
+///
+/// For `ap_ht_ampdu = 0x1B` (`8 us` spacing), frames of `73 B` or more
+/// (including `1,500 B` data MPDUs) return `0`, while sub-`73 B` frames pad
+/// with 4-byte empty delimiters.
+#[inline]
+#[must_use]
+pub const fn min_ampdu_empty_delims(mpdu_len: usize, ap_ht_ampdu: u8) -> u8 {
+    let spacing_us: usize = match (ap_ht_ampdu >> 2) & 0x07 {
+        0..=2 => 0,
+        3 => 1,
+        4 => 2,
+        5 => 4,
+        6 => 8,
+        _ => 16,
+    };
+    let min_bytes = spacing_us.saturating_mul(325).div_ceil(36);
+    if mpdu_len >= min_bytes {
+        return 0;
+    }
+    let delims = (min_bytes - mpdu_len).div_ceil(4);
+    if delims > u8::MAX as usize {
+        u8::MAX
+    } else {
+        delims as u8
+    }
+}
+
 /// Ordered 802.11n HT MCS0..=MCS7 SGI rates.
 const HT_MCS_SGI_RATES: [WifiPhyRate; 8] = [
     WifiPhyRate::Mcs0Sgi,
@@ -739,6 +769,13 @@ impl RateController {
         self.ht_sgi_20 = sgi_20;
         self.ht_sgi_40 = sgi_40;
         self.ht_40mhz = ht_40mhz;
+    }
+
+    /// Returns `true` when HT20 Short Guard Interval (`72.2 Mbps` MCS7 SGI) is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn ht_sgi_20(&self) -> bool {
+        self.ht_sgi_20
     }
 
     /// Maps a [`WifiPhyRate`] + HT40 flag to its Minstrel-HT EWMA slot index.
@@ -1415,5 +1452,26 @@ mod tests {
             "expected recovery to >= Mcs4Lgi, got {:?}",
             rc.current_data_rate_clamped(0x03FF)
         );
+    }
+
+    #[test]
+    fn test_mcs7_sgi_duration_option_and_ampdu_spacing_0x1b() {
+        let mut rc = RateController::new();
+        assert!(!rc.ht_sgi_20());
+        rc.set_ht_capable(true, 0xFF);
+        rc.set_ht_options(true, false, false);
+        assert!(rc.ht_sgi_20());
+        assert_eq!(rc.max_data_rate_clamped(0x03FF), WifiPhyRate::Mcs7Sgi);
+        assert_eq!(WifiPhyRate::Mcs7Sgi.to_plcp().mbps_x2, 144);
+        assert_eq!(estimate_tx_duration_us(1500, WifiPhyRate::Mcs7Sgi), 206);
+        assert_eq!(estimate_tx_duration_us(1500, WifiPhyRate::Mcs7Lgi), 224);
+
+        // `ap_ht_ampdu = 0x1B` encodes 8 us minimum MPDU start spacing (`ceil(8*325/36) = 73 B`).
+        assert_eq!(min_ampdu_empty_delims(1500, 0x1B), 0);
+        assert_eq!(min_ampdu_empty_delims(73, 0x1B), 0);
+        assert_eq!(min_ampdu_empty_delims(72, 0x1B), 1);
+        assert_eq!(min_ampdu_empty_delims(60, 0x1B), 4);
+        assert_eq!(min_ampdu_empty_delims(40, 0x1B), 9);
+        assert_eq!(min_ampdu_empty_delims(40, 0x03), 0);
     }
 }

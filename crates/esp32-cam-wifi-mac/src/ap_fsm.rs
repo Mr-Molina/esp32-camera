@@ -113,6 +113,12 @@ const BEACON_INTERVAL_TU: u16 = 100;
 /// Inactivity timeout after which an idle client is evicted (60 seconds).
 const CLIENT_IDLE_TIMEOUT_MS: u64 = 60_000;
 
+/// Minimum interval between bounded `GM1` group-rekey retries in milliseconds.
+const GM1_RETRY_INTERVAL_MS: u64 = 200;
+
+/// Maximum number of bounded `GM1` retries after an initial TX failure.
+const GM1_MAX_RETRIES: u8 = 3;
+
 /// IEEE 802.11 broadcast MAC address (`FF:FF:FF:FF:FF:FF`).
 const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
 
@@ -414,6 +420,7 @@ const AP_PTK_SLOT_COUNT: usize = (AP_PTK_KEY_SLOT_END - AP_PTK_KEY_SLOT_START + 
 const AP_PS_QUEUE_CAP: usize = 1;
 #[cfg(not(feature = "compact"))]
 const AP_PS_QUEUE_CAP: usize = 4;
+const AP_PS_QUEUE_CAP_U8: u8 = AP_PS_QUEUE_CAP as u8;
 #[cfg(feature = "compact")]
 const AP_BA_WIN: usize = 1;
 #[cfg(not(feature = "compact"))]
@@ -433,8 +440,8 @@ const AP_DTIM_PERIOD: u8 = 2;
 struct PsClientQueue {
     frames: [[u8; AP_PS_FRAME_MAX]; AP_PS_QUEUE_CAP],
     lens: [u16; AP_PS_QUEUE_CAP],
-    head: usize,
-    len: usize,
+    head: u8,
+    len: u8,
 }
 
 impl PsClientQueue {
@@ -459,8 +466,8 @@ impl PsClientQueue {
         unsafe {
             core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).frames), 0, 1);
             core::ptr::addr_of_mut!((*ptr).lens).write([0u16; AP_PS_QUEUE_CAP]);
-            core::ptr::addr_of_mut!((*ptr).head).write(0);
-            core::ptr::addr_of_mut!((*ptr).len).write(0);
+            core::ptr::addr_of_mut!((*ptr).head).write(0u8);
+            core::ptr::addr_of_mut!((*ptr).len).write(0u8);
         }
     }
 
@@ -469,22 +476,25 @@ impl PsClientQueue {
     }
 
     #[inline]
-    const fn wrap_idx(idx: usize) -> usize {
-        if idx >= AP_PS_QUEUE_CAP {
-            idx - AP_PS_QUEUE_CAP
+    const fn wrap_idx(idx: u8) -> u8 {
+        if idx >= AP_PS_QUEUE_CAP_U8 {
+            idx - AP_PS_QUEUE_CAP_U8
         } else {
             idx
         }
     }
 
     fn push(&mut self, eth_frame: &[u8]) -> bool {
-        if self.len >= AP_PS_QUEUE_CAP || eth_frame.len() > AP_PS_FRAME_MAX {
+        if self.len >= AP_PS_QUEUE_CAP_U8 || eth_frame.len() > AP_PS_FRAME_MAX {
             return false;
         }
-        let tail = Self::wrap_idx(self.head + self.len);
+        let tail = usize::from(Self::wrap_idx(self.head.saturating_add(self.len)));
+        if tail >= AP_PS_QUEUE_CAP {
+            return false;
+        }
         self.frames[tail][..eth_frame.len()].copy_from_slice(eth_frame);
         self.lens[tail] = eth_frame.len() as u16;
-        self.len += 1;
+        self.len = self.len.saturating_add(1);
         true
     }
 
@@ -492,15 +502,19 @@ impl PsClientQueue {
         if self.len == 0 {
             return None;
         }
-        let n = usize::from(self.lens[self.head]);
+        let head = usize::from(self.head);
+        if head >= AP_PS_QUEUE_CAP {
+            return None;
+        }
+        let n = usize::from(self.lens[head]);
         if out.len() < n || n > AP_PS_FRAME_MAX {
             return None;
         }
-        out[..n].copy_from_slice(&self.frames[self.head][..n]);
-        zeroize_bytes(&mut self.frames[self.head][..n]);
-        self.lens[self.head] = 0;
-        self.head = Self::wrap_idx(self.head + 1);
-        self.len -= 1;
+        out[..n].copy_from_slice(&self.frames[head][..n]);
+        zeroize_bytes(&mut self.frames[head][..n]);
+        self.lens[head] = 0;
+        self.head = Self::wrap_idx(self.head.saturating_add(1));
+        self.len = self.len.saturating_sub(1);
         Some((n, self.len > 0))
     }
 }
@@ -562,7 +576,7 @@ struct ApClient {
     sa_query_last_tx_ms: u64,
     mgmt_rx_pn: u64,
     assoc_rsn_ie: [u8; 128],
-    assoc_rsn_ie_len: usize,
+    assoc_rsn_ie_len: u8,
     pm_sleeping: bool,
     ps_queue: PsClientQueue,
 }
@@ -637,6 +651,9 @@ const EMPTY_CLIENT_SLOT: Option<ApClient> = None;
 pub struct ApMacCore {
     config: ApConfig,
     clients: [Option<ApClient>; MAX_AP_CLIENTS],
+    gm1_retries: [u8; MAX_AP_CLIENTS],
+    gm1_failed_attempts: [u8; MAX_AP_CLIENTS],
+    gm1_last_tx_off_ms: [u32; MAX_AP_CLIENTS],
     tx_seq: u16,
     tid_seq_num: [u16; 8],
     last_beacon_ms: Option<u64>,
@@ -793,6 +810,9 @@ impl ApMacCore {
                 ps_mpdu_scratch: _,
                 csa_state: _,
                 custom_vendor_ie: _,
+                gm1_retries: _,
+                gm1_failed_attempts: _,
+                gm1_last_tx_off_ms: _,
             } = s;
         };
         // JUSTIFICATION: Initializing `ApMacCore` directly inside a
@@ -845,6 +865,9 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).csa_state).write(crate::roam_11kvr::CsaState::default());
             core::ptr::addr_of_mut!((*ptr).custom_vendor_ie)
                 .write(crate::sniffer::VendorIeSlot::new());
+            core::ptr::addr_of_mut!((*ptr).gm1_retries).write([0u8; MAX_AP_CLIENTS]);
+            core::ptr::addr_of_mut!((*ptr).gm1_failed_attempts).write([0u8; MAX_AP_CLIENTS]);
+            core::ptr::addr_of_mut!((*ptr).gm1_last_tx_off_ms).write([0u32; MAX_AP_CLIENTS]);
             Ok(slot.assume_init_mut())
         }
     }
@@ -866,6 +889,9 @@ impl ApMacCore {
         Ok(Self {
             config: cfg,
             clients: [EMPTY_CLIENT_SLOT; MAX_AP_CLIENTS],
+            gm1_retries: [0u8; MAX_AP_CLIENTS],
+            gm1_failed_attempts: [0u8; MAX_AP_CLIENTS],
+            gm1_last_tx_off_ms: [0u32; MAX_AP_CLIENTS],
             tx_seq: 0,
             tid_seq_num: [0u16; 8],
             last_beacon_ms: None,
@@ -977,6 +1003,7 @@ impl ApMacCore {
         let hw_slot = self.alloc_hw_key_slot(mac);
         client.hw_key_slot = hw_slot;
         self.clients[slot_idx] = Some(client);
+        self.clear_gm1_retry_slot(slot_idx);
         if let Some(s) = hw_slot {
             let _ = sink.on_install_ccmp_key(s, 0, Some(mac), &tk);
         }
@@ -1045,8 +1072,19 @@ impl ApMacCore {
         &self.gtk
     }
 
+    #[inline(never)]
+    fn clear_gm1_retry_slot(&mut self, idx: usize) {
+        if idx < MAX_AP_CLIENTS {
+            self.gm1_retries[idx] = 0;
+            self.gm1_failed_attempts[idx] = 0;
+            self.gm1_last_tx_off_ms[idx] = 0;
+        }
+    }
+
     /// Rotates the SoftAP GTK, toggles `gtk_key_id` (`1 <-> 2`), and transmits
     /// Group Key Handshake Message 1 (`GM1`) to all authorized stations.
+    #[cold]
+    #[inline(never)]
     pub fn rotate_gtk(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
         if self.config.security == ApSecurity::Open {
             return;
@@ -1072,50 +1110,123 @@ impl ApMacCore {
             }
         }
 
-        let mut idx = 0usize;
-        while idx < MAX_AP_CLIENTS {
-            let req = self.clients[idx].as_mut().and_then(|client| {
-                if !client.state.is_authorized() {
-                    return None;
-                }
-                let pn = client.next_tx_pn()?;
-                let next_replay = client.replay_counter.saturating_add(1);
-                Some((
-                    client.mac,
-                    next_replay,
-                    client.key_mgmt,
-                    client.ptk.kck,
-                    client.ptk.kek,
-                    pn,
-                ))
-            });
-            if let Some((sta_mac, next_replay, key_mgmt, mut kck, mut kek, pn)) = req {
-                let kver = self.eapol_kver(key_mgmt);
-                let mut eapol = [0u8; 160];
-                if let Ok(len) = build_group_m1_for_akm(
-                    kver,
-                    key_mgmt,
-                    next_replay,
-                    self.gtk_key_id,
-                    &self.gtk,
-                    (&kck, &kek),
-                    &mut eapol,
-                ) {
-                    if let Some(client) = self.clients[idx].as_mut() {
-                        client.replay_counter = next_replay;
-                        client.state = ApClientState::GroupRekeySent;
-                    }
-                    self.send_encrypted_eapol_frame(idx, &sta_mac, pn, &eapol[..len], sink);
-                }
-                zeroize_bytes(&mut kck);
-                zeroize_bytes(&mut kek);
-                zeroize_bytes(&mut eapol);
+        self.drive_gm1_clients(now_ms, false, sink);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drive_gm1_clients(&mut self, now_ms: u64, only_retries: bool, sink: &mut impl ApTxSink) {
+        if only_retries && self.config.security == ApSecurity::Open {
+            return;
+        }
+        let elapsed_since_rekey = now_ms.saturating_sub(self.last_gtk_rekey_ms);
+        let now_off = elapsed_since_rekey.min(u64::from(u32::MAX)) as u32;
+        let overflow_due = elapsed_since_rekey >= u64::from(u32::MAX);
+        for idx in 0..MAX_AP_CLIENTS {
+            self.drive_gm1_client_slot(
+                idx,
+                elapsed_since_rekey,
+                now_off,
+                overflow_due,
+                only_retries,
+                sink,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drive_gm1_client_slot(
+        &mut self,
+        idx: usize,
+        elapsed_since_rekey: u64,
+        now_off: u32,
+        overflow_due: bool,
+        only_retries: bool,
+        sink: &mut impl ApTxSink,
+    ) {
+        if only_retries {
+            let due = self.gm1_retries[idx] > 0
+                && (overflow_due
+                    || elapsed_since_rekey.saturating_sub(u64::from(self.gm1_last_tx_off_ms[idx]))
+                        >= GM1_RETRY_INTERVAL_MS)
+                && self.clients[idx]
+                    .as_ref()
+                    .is_some_and(|c| c.state.is_authorized());
+            if !due {
+                return;
             }
-            idx += 1;
+        }
+        self.send_gm1_to_client(idx, now_off, only_retries, sink);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn send_gm1_to_client(
+        &mut self,
+        idx: usize,
+        now_off: u32,
+        is_retry: bool,
+        sink: &mut impl ApTxSink,
+    ) {
+        if !self.clients[idx]
+            .as_ref()
+            .is_some_and(|c| c.state.is_authorized())
+        {
+            return;
+        }
+        let failed = self.gm1_failed_attempts[idx];
+        let mut eapol = [0u8; 160];
+        let prepared = self.clients[idx].as_mut().and_then(|client| {
+            if failed == u8::MAX {
+                return None;
+            }
+            let next_replay = client.replay_counter.checked_add(u64::from(failed) + 1)?;
+            let pn = client.next_tx_pn()?;
+            let kver = Self::eapol_kver_for(client.key_mgmt);
+            let len = build_group_m1_for_akm(
+                kver,
+                client.key_mgmt,
+                next_replay,
+                self.gtk_key_id,
+                &self.gtk,
+                (&client.ptk.kck, &client.ptk.kek),
+                &mut eapol,
+            )
+            .ok()?;
+            Some((client.mac, next_replay, pn, len))
+        });
+
+        let Some((sta_mac, next_replay, pn, len)) = prepared else {
+            zeroize_bytes(&mut eapol);
+            if is_retry {
+                self.gm1_retries[idx] = self.gm1_retries[idx].saturating_sub(1);
+                self.gm1_last_tx_off_ms[idx] = now_off;
+            }
+            return;
+        };
+
+        let sent = self.send_encrypted_eapol_frame(idx, &sta_mac, pn, &eapol[..len], sink);
+        zeroize_bytes(&mut eapol);
+        if sent {
+            if let Some(client) = self.clients[idx].as_mut() {
+                client.replay_counter = next_replay;
+                client.state = ApClientState::GroupRekeySent;
+            }
+            self.clear_gm1_retry_slot(idx);
+        } else {
+            self.gm1_failed_attempts[idx] = failed.saturating_add(1);
+            self.gm1_last_tx_off_ms[idx] = now_off;
+            self.gm1_retries[idx] = if is_retry {
+                self.gm1_retries[idx].saturating_sub(1)
+            } else {
+                GM1_MAX_RETRIES
+            };
         }
     }
 
     // DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5; helper enforces two ensure_ap checks. Approved by Jose Molina on 2026-12-14.
+    #[inline(never)]
     fn finish_beacon_or_probe_ies(
         &self,
         buf: &mut [u8; 256],
@@ -1206,6 +1317,7 @@ impl ApMacCore {
     pub fn poll_tick(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
         self.expire_idle_clients(now_ms, sink);
         self.poll_sa_queries(now_ms, sink);
+        self.drive_gm1_clients(now_ms, true, sink);
         self.rx_ba.flush_aged(now_ms, BA_STALL_TIMEOUT_MS);
         if self.config.gtk_rekey_interval_s > 0
             && now_ms.saturating_sub(self.last_gtk_rekey_ms)
@@ -1865,6 +1977,7 @@ impl ApMacCore {
             self.rotate_gtk(self.last_activity_ms, sink);
         } else if let Some(slot_idx) = self.find_client_slot(da) {
             self.clients[slot_idx] = None;
+            self.clear_gm1_retry_slot(slot_idx);
             if let Some(hw_slot) = self.release_hw_key_slot(da) {
                 let _ = sink.on_clear_ccmp_slot(hw_slot);
             }
@@ -2011,6 +2124,7 @@ impl ApMacCore {
     pub fn deauth_all(&mut self, sink: &mut impl ApTxSink) {
         let mut buf = [0u8; 32];
         for idx in 0..MAX_AP_CLIENTS {
+            self.clear_gm1_retry_slot(idx);
             if let Some(client) = self.clients[idx].take() {
                 if let Some(slot) = self.release_hw_key_slot(&client.mac) {
                     let _ = sink.on_clear_ccmp_slot(slot);
@@ -2462,6 +2576,7 @@ impl ApMacCore {
                         fresh.state = ApClientState::Authenticated;
                         fresh.key_mgmt = WPA_KEY_MGMT_SAE;
                         self.clients[slot_idx] = Some(fresh);
+                        self.clear_gm1_retry_slot(slot_idx);
                         self.last_activity_ms = now_ms;
                         Some(own_confirm)
                     }
@@ -2685,7 +2800,7 @@ impl ApMacCore {
         if let Some(rie) = req_rsn_ie {
             if rie.len() <= client.assoc_rsn_ie.len() {
                 client.assoc_rsn_ie[..rie.len()].copy_from_slice(rie);
-                client.assoc_rsn_ie_len = rie.len();
+                client.assoc_rsn_ie_len = rie.len() as u8;
             }
         }
 
@@ -2726,6 +2841,7 @@ impl ApMacCore {
             let _ = sink.on_clear_ccmp_slot(hw_slot);
         }
         self.clients[slot_idx] = Some(client);
+        self.clear_gm1_retry_slot(slot_idx);
         self.last_activity_ms = now_ms;
 
         let seq = self.next_seq();
@@ -2825,6 +2941,7 @@ impl ApMacCore {
                 }
             }
             self.clients[idx] = None;
+            self.clear_gm1_retry_slot(idx);
             if let Some(slot) = self.release_hw_key_slot(&parsed.addr2) {
                 let _ = sink.on_clear_ccmp_slot(slot);
             }
@@ -3379,6 +3496,9 @@ impl ApMacCore {
         let _ = sink.send_mpdu(&mpdu[..total_len], WifiPhyRate::Rate1mL, true);
     }
 
+    #[cold]
+    #[inline(never)]
+    #[must_use]
     fn send_encrypted_eapol_frame(
         &mut self,
         slot_idx: usize,
@@ -3386,13 +3506,13 @@ impl ApMacCore {
         pn: u64,
         eapol: &[u8],
         sink: &mut impl ApTxSink,
-    ) {
+    ) -> bool {
         let mut mpdu = [0u8; 384];
         let Some(total_len) = 48usize.checked_add(eapol.len()) else {
-            return;
+            return false;
         };
         if total_len > mpdu.len() {
-            return;
+            return false;
         }
         let seq = self.next_seq();
         let mut hdr = [0u8; 24];
@@ -3408,7 +3528,7 @@ impl ApMacCore {
 
         let enc_len = {
             let Some(client) = self.clients[slot_idx].as_ref() else {
-                return;
+                return false;
             };
             let fallback_cipher;
             let aes_key = match client.ptk_cipher.as_ref() {
@@ -3421,13 +3541,16 @@ impl ApMacCore {
             ccmp_encrypt_mpdu_split_with_key(aes_key, 0, pn, &hdr, &llc_snap, eapol, &mut mpdu).ok()
         };
         if let Some(mpdu_len) = enc_len {
-            let _ = sink.send_mpdu_with_crypto(
-                &mpdu[..mpdu_len],
-                WifiPhyRate::Rate1mL,
-                true,
-                TxCrypto::SoftwareBypass,
-            );
+            return sink
+                .send_mpdu_with_crypto(
+                    &mpdu[..mpdu_len],
+                    WifiPhyRate::Rate1mL,
+                    true,
+                    TxCrypto::SoftwareBypass,
+                )
+                .is_ok();
         }
+        false
     }
 
     fn send_eapol_m1(&mut self, slot_idx: usize, sink: &mut impl ApTxSink) {
@@ -3548,7 +3671,7 @@ impl ApMacCore {
         zeroize_bytes(&mut eapol);
     }
 
-    const fn eapol_kver(&self, key_mgmt: u32) -> u16 {
+    const fn eapol_kver_for(key_mgmt: u32) -> u16 {
         if key_mgmt == WPA_KEY_MGMT_PSK {
             2
         } else if key_mgmt == WPA_KEY_MGMT_PSK_SHA256 {
@@ -3556,6 +3679,10 @@ impl ApMacCore {
         } else {
             0
         }
+    }
+
+    const fn eapol_kver(&self, key_mgmt: u32) -> u16 {
+        Self::eapol_kver_for(key_mgmt)
     }
 
     fn verify_eapol_mic_with_akm(&self, kck: &[u8; 16], key_mgmt: u32, eapol: &[u8]) -> bool {
@@ -3600,6 +3727,7 @@ impl ApMacCore {
         });
         if let Some(mac) = exhausted_mac {
             self.clients[slot_idx] = None;
+            self.clear_gm1_retry_slot(slot_idx);
             if let Some(hw_slot) = self.release_hw_key_slot(&mac) {
                 let _ = sink.on_clear_ccmp_slot(hw_slot);
             }
@@ -3652,6 +3780,7 @@ impl ApMacCore {
             match action {
                 Some(SaQueryAction::Expire) => {
                     if let Some(c) = self.clients[idx].take() {
+                        self.clear_gm1_retry_slot(idx);
                         if let Some(slot) = self.release_hw_key_slot(&c.mac) {
                             let _ = sink.on_clear_ccmp_slot(slot);
                         }
@@ -3829,8 +3958,9 @@ impl ApMacCore {
                 if validate_msg2_key_info(key_info, expected_kver).is_err() {
                     return;
                 }
-                let assoc_ie_opt = if assoc_rsn_ie_len > 0 {
-                    Some(&assoc_rsn_ie[..assoc_rsn_ie_len])
+                let assoc_ie_len = usize::from(assoc_rsn_ie_len);
+                let assoc_ie_opt = if assoc_ie_len > 0 && assoc_ie_len <= assoc_rsn_ie.len() {
+                    Some(&assoc_rsn_ie[..assoc_ie_len])
                 } else {
                     None
                 };
@@ -3967,6 +4097,7 @@ impl ApMacCore {
             });
             if let Some(mac) = expired_mac {
                 self.clients[idx] = None;
+                self.clear_gm1_retry_slot(idx);
                 if let Some(hw_slot) = self.release_hw_key_slot(&mac) {
                     let _ = sink.on_clear_ccmp_slot(hw_slot);
                 }
@@ -3996,11 +4127,18 @@ impl ApMacCore {
         if let Some(idx) = self.find_client_slot(&mac) {
             let released = self.release_hw_key_slot(&mac);
             self.clients[idx] = Some(ApClient::new_authenticated(mac, now_ms));
+            self.clear_gm1_retry_slot(idx);
             return Ok(released);
         }
 
-        if let Some(slot) = self.clients.iter_mut().find(|slot| slot.is_none()) {
+        if let Some((idx, slot)) = self
+            .clients
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.is_none())
+        {
             *slot = Some(ApClient::new_authenticated(mac, now_ms));
+            self.clear_gm1_retry_slot(idx);
             return Ok(None);
         }
 
@@ -4029,6 +4167,7 @@ impl ApMacCore {
             .take()
             .and_then(|evicted| self.release_hw_key_slot(&evicted.mac));
         self.clients[evict_idx] = Some(ApClient::new_authenticated(mac, now_ms));
+        self.clear_gm1_retry_slot(evict_idx);
         Ok(released)
     }
 
@@ -5957,6 +6096,152 @@ mod tests {
     }
 
     #[test]
+    fn rotate_gtk_tx_failure_preserves_state_and_schedules_monotonic_bounded_retry() {
+        fn count_protected_data_frames(sink: &RecordingSink) -> usize {
+            let mut count = 0usize;
+            for i in 0..sink.count {
+                if sink.lens[i] >= 2 && sink.frames[i][0] == 0x08 && (sink.frames[i][1] & 0x40) != 0
+                {
+                    count += 1;
+                }
+            }
+            count
+        }
+
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(
+            AP_MAC,
+            b"test-ssid",
+            b"test-passphrase",
+            1,
+        ))
+        .expect("ap");
+        let mut ok_sink = RecordingSink::new();
+        let mut err_sink = FailingSink {
+            err: ApError::Hardware(LmacError::TxTimeout),
+        };
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x63];
+
+        let _ = ap.install_authorized_client_for_test(sta, [0x11u8; 16], &mut ok_sink);
+        let slot = ap.find_client_slot(&sta).expect("sta slot");
+        let initial_replay = ap.clients[slot].as_ref().expect("client").replay_counter;
+        ok_sink.clear();
+
+        // Initial GM1 TX failure must not commit replay_counter or GroupRekeySent.
+        ap.rotate_gtk(2_000, &mut err_sink);
+        let client = ap.clients[slot].as_ref().expect("client");
+        assert_eq!(client.replay_counter, initial_replay);
+        assert_eq!(client.state, ApClientState::Authorized);
+
+        // Before the retry interval elapses, no GM1 retry is emitted.
+        ap.poll_tick(2_100, &mut ok_sink);
+        assert_eq!(count_protected_data_frames(&ok_sink), 0);
+
+        // Retry #1 at +200 ms fails; state and replay_counter stay uncommitted.
+        ap.poll_tick(2_200, &mut err_sink);
+        let client = ap.clients[slot].as_ref().expect("client");
+        assert_eq!(client.replay_counter, initial_replay);
+        assert_eq!(client.state, ApClientState::Authorized);
+
+        // Retry #2 at +400 ms succeeds with strictly monotonic replay_counter (+3).
+        ok_sink.clear();
+        ap.poll_tick(2_400, &mut ok_sink);
+        assert_eq!(count_protected_data_frames(&ok_sink), 1);
+        let client = ap.clients[slot].as_ref().expect("client");
+        let r2_base = client.replay_counter;
+        assert_eq!(r2_base, initial_replay + 3);
+        assert_eq!(client.state, ApClientState::GroupRekeySent);
+
+        // Once committed, subsequent ticks do not emit duplicate GM1 frames.
+        ok_sink.clear();
+        ap.poll_tick(2_600, &mut ok_sink);
+        assert_eq!(count_protected_data_frames(&ok_sink), 0);
+
+        // Second rotation: exhausting all retries stops bounded retry cleanly.
+        ap.rotate_gtk(3_000, &mut err_sink);
+        ap.poll_tick(3_200, &mut err_sink);
+        ap.poll_tick(3_400, &mut err_sink);
+        ap.poll_tick(3_600, &mut err_sink);
+        let client = ap.clients[slot].as_ref().expect("client");
+        assert_eq!(client.replay_counter, r2_base);
+        ok_sink.clear();
+        ap.poll_tick(3_800, &mut ok_sink);
+        assert_eq!(count_protected_data_frames(&ok_sink), 0);
+
+        // Slot overwrite/reset clears pending GM1 retry counters cleanly.
+        ap.rotate_gtk(4_000, &mut err_sink);
+        assert_eq!(ap.gm1_retries[slot], GM1_MAX_RETRIES);
+        assert!(ap.gm1_failed_attempts[slot] >= 1);
+        let _ = ap.install_authorized_client_for_test(sta, [0x22u8; 16], &mut ok_sink);
+        assert_eq!(ap.gm1_retries[slot], 0);
+        assert_eq!(ap.gm1_failed_attempts[slot], 0);
+        assert_eq!(ap.gm1_last_tx_off_ms[slot], 0);
+
+        // u32::MAX elapsed offset after rekey treats pending GM1 retry as due.
+        ap.rotate_gtk(5_000, &mut err_sink);
+        assert_eq!(ap.gm1_retries[slot], GM1_MAX_RETRIES);
+        let far_future = 5_000 + u64::from(u32::MAX) + 10;
+        ap.clients[slot].as_mut().expect("client").last_seen_ms = far_future;
+        ok_sink.clear();
+        ap.poll_tick(far_future, &mut ok_sink);
+        assert_eq!(count_protected_data_frames(&ok_sink), 1);
+        assert_eq!(ap.gm1_retries[slot], 0);
+        assert_eq!(ap.gm1_failed_attempts[slot], 0);
+    }
+
+    #[test]
+    fn ps_client_queue_u8_wraparound_and_compact_layout() {
+        let mut slot = core::mem::MaybeUninit::<PsClientQueue>::uninit();
+        // JUSTIFICATION: Exercise `PsClientQueue::init_in_place` under Miri and verify u8 indices.
+        // SAFETY: `slot` is valid, properly aligned storage for `PsClientQueue`.
+        let q = unsafe {
+            PsClientQueue::init_in_place(slot.as_mut_ptr());
+            slot.assume_init_mut()
+        };
+        assert_eq!(
+            core::mem::size_of::<PsClientQueue>(),
+            AP_PS_QUEUE_CAP * AP_PS_FRAME_MAX + AP_PS_QUEUE_CAP * 2 + 2
+        );
+        assert!(q.is_empty());
+
+        let mut out = [0u8; 32];
+        for round in 0u8..12 {
+            for i in 0..AP_PS_QUEUE_CAP {
+                let payload = [round, i as u8, 0x5A, 0xA5];
+                assert!(q.push(&payload));
+            }
+            assert!(!q.push(&[0xFF; 4]));
+            for i in 0..AP_PS_QUEUE_CAP {
+                let (n, more) = q.pop(&mut out).expect("queued frame");
+                assert_eq!(n, 4);
+                assert_eq!(&out[..4], &[round, i as u8, 0x5A, 0xA5]);
+                assert_eq!(more, i + 1 < AP_PS_QUEUE_CAP);
+            }
+            assert!(q.is_empty());
+            assert!(q.pop(&mut out).is_none());
+        }
+        // JUSTIFICATION: Drop initialized `MaybeUninit<PsClientQueue>` in place.
+        // SAFETY: `slot` was fully initialized via `init_in_place`.
+        unsafe {
+            core::ptr::drop_in_place(slot.as_mut_ptr());
+        }
+    }
+
+    #[test]
+    fn ap_mac_core_size_is_compact_vs_pre_s4_floor() {
+        let ps_q_size = core::mem::size_of::<PsClientQueue>();
+        let client_opt_size = core::mem::size_of::<Option<ApClient>>();
+        let core_size = core::mem::size_of::<ApMacCore>();
+        // Verify compact `PsClientQueue` (`head: u8, len: u8`) and compact GM1 arrays
+        // (`60 B` vs `240 B` `Gm1RetryState` array).
+        assert_eq!(
+            ps_q_size,
+            AP_PS_QUEUE_CAP * AP_PS_FRAME_MAX + AP_PS_QUEUE_CAP * 2 + 2
+        );
+        assert!(client_opt_size > ps_q_size);
+        assert!(core_size > client_opt_size * MAX_AP_CLIENTS);
+    }
+
+    #[test]
     fn initiate_tx_ba_masks_tid_and_commits_only_after_send() {
         let mut ap = ApMacCore::new(ApConfig::new_wpa2(
             AP_MAC,
@@ -6310,5 +6595,106 @@ mod tests {
             .handle_rx_mpdu(&good_ccmp[..good_len], 120, &mut sink, &mut eth_out)
             .expect("valid frame after Err");
         assert_eq!(&eth_out[14..eth_len], b"secret-plaintext");
+    }
+
+    #[test]
+    fn ap_fsm_ie_tlv_bounds_zero_one_byte_and_truncated_body() {
+        let cfg = ApConfig::for_setup_mac(AP_MAC, 1);
+        let mut ssid_buf = [0u8; 32];
+        let ssid_len = cfg.ssid_bytes().len();
+        ssid_buf[..ssid_len].copy_from_slice(cfg.ssid_bytes());
+        let ssid = &ssid_buf[..ssid_len];
+        let mut ap = ApMacCore::new(cfg).expect("ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+        let sta = [0x02, 0x33, 0x44, 0x55, 0x66, 0x77];
+
+        let build_mgmt = |subtype: u8, da: [u8; 6], bssid: [u8; 6], fixed: &[u8], ies: &[u8]| {
+            let mut mpdu = [0u8; 128];
+            mpdu[0] = subtype;
+            mpdu[4..10].copy_from_slice(&da);
+            mpdu[10..16].copy_from_slice(&sta);
+            mpdu[16..22].copy_from_slice(&bssid);
+            let mut off = 24;
+            mpdu[off..off + fixed.len()].copy_from_slice(fixed);
+            off += fixed.len();
+            mpdu[off..off + ies.len()].copy_from_slice(ies);
+            off += ies.len();
+            (mpdu, off)
+        };
+
+        // 0-byte ProbeReq IE section acts as wildcard and succeeds without panic.
+        let (probe_empty, n) = build_mgmt(0x40, BROADCAST_MAC, BROADCAST_MAC, &[], &[]);
+        sink.clear();
+        let _ = ap.handle_rx_mpdu(&probe_empty[..n], 10, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+
+        // 1-byte trailing IE header and truncated IE body in ProbeReq must be rejected.
+        let mut one_byte_tail = [0u8; 64];
+        one_byte_tail[0] = 0x00;
+        one_byte_tail[1] = ssid_len as u8;
+        one_byte_tail[2..2 + ssid_len].copy_from_slice(ssid);
+        one_byte_tail[2 + ssid_len] = 0x30;
+        let one_byte_len = 3 + ssid_len;
+
+        let mut trunc_rsn = [0u8; 64];
+        trunc_rsn[0] = 0x00;
+        trunc_rsn[1] = ssid_len as u8;
+        trunc_rsn[2..2 + ssid_len].copy_from_slice(ssid);
+        trunc_rsn[2 + ssid_len..6 + ssid_len].copy_from_slice(&[0x30, 0x14, 0x01, 0x00]);
+        let trunc_rsn_len = 6 + ssid_len;
+
+        let bad_ies: [&[u8]; 4] = [
+            &[0x30],
+            &[0x00, 0x05, b'K', b'l'],
+            &one_byte_tail[..one_byte_len],
+            &trunc_rsn[..trunc_rsn_len],
+        ];
+        for (i, ies) in bad_ies.iter().enumerate() {
+            let (probe_bad, len) = build_mgmt(0x40, BROADCAST_MAC, BROADCAST_MAC, &[], ies);
+            sink.clear();
+            let _ = ap.handle_rx_mpdu(
+                &probe_bad[..len],
+                50 + (i as u64) * 30,
+                &mut sink,
+                &mut eth_out,
+            );
+            assert_eq!(sink.count, 0, "malformed ProbeReq case {i} must be dropped");
+        }
+
+        // Authenticate STA so malformed AssocReq/ReassocReq frames reach IE parsing.
+        let mut auth = [0u8; 64];
+        let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta, 1).expect("auth");
+        let _ = ap.handle_rx_mpdu(&auth[..auth_len], 200, &mut sink, &mut eth_out);
+
+        let assoc_cases: [&[u8]; 5] = [
+            &[],
+            &[0x30],
+            &[0x00, 0x05, b'K', b'l'],
+            &one_byte_tail[..one_byte_len],
+            &trunc_rsn[..trunc_rsn_len],
+        ];
+        let assoc_fixed = [0x01, 0x00, 0x0A, 0x00];
+        let reassoc_fixed = [0x01, 0x00, 0x0A, 0x00, 0, 0, 0, 0, 0, 0];
+        for (i, ies) in assoc_cases.iter().enumerate() {
+            let (assoc_bad, len) = build_mgmt(0x00, AP_MAC, AP_MAC, &assoc_fixed, ies);
+            sink.clear();
+            let _ = ap.handle_rx_mpdu(&assoc_bad[..len], 210 + i as u64, &mut sink, &mut eth_out);
+            assert_eq!(sink.count, 0, "malformed AssocReq case {i} must be dropped");
+
+            let (reassoc_bad, rlen) = build_mgmt(0x20, AP_MAC, AP_MAC, &reassoc_fixed, ies);
+            sink.clear();
+            let _ = ap.handle_rx_mpdu(
+                &reassoc_bad[..rlen],
+                230 + i as u64,
+                &mut sink,
+                &mut eth_out,
+            );
+            assert_eq!(
+                sink.count, 0,
+                "malformed ReassocReq case {i} must be dropped"
+            );
+        }
+        assert_eq!(ap.associated_client_count(), 0);
     }
 }

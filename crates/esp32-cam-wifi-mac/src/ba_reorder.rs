@@ -613,7 +613,8 @@ mod tests {
         assert_eq!(ba.win_start(), 103);
 
         // 4. BAR(ssn = 104) advances window past gap 103 and flushes 104 if buffered;
-        //    then 100 ms stall flushes aged gap 105 cleanly.
+        //    then 100 ms stall flushes aged gap 105 cleanly without flushing early.
+        assert_eq!(BA_STALL_TIMEOUT_MS, 100);
         let f105 = [0x69u8; 32];
         assert_eq!(
             ba.insert_or_deliver(0, 105, &f105, 50),
@@ -623,7 +624,9 @@ mod tests {
         assert_eq!(ba.pop_ready(&mut out), None);
         assert_eq!(ba.win_start(), 104);
 
-        ba.flush_aged(150, BA_STALL_TIMEOUT_MS);
+        ba.flush_aged(50 + BA_STALL_TIMEOUT_MS - 1, BA_STALL_TIMEOUT_MS);
+        assert_eq!(ba.pop_ready(&mut out), None);
+        ba.flush_aged(50 + BA_STALL_TIMEOUT_MS, BA_STALL_TIMEOUT_MS);
         let len = ba.pop_ready(&mut out).expect("100 ms stall flushes 105");
         assert_eq!(len, 32);
         assert_eq!(out[0], 0x69);

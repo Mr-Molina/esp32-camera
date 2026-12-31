@@ -645,6 +645,23 @@ fn ccmp_pn_from_iv(iv: &[u8]) -> u64 {
         | (u64::from(iv[7]) << 40)
 }
 
+/// Constructs an 8-byte CCMP IV header (`[PN0, PN1, 0x00, ExtIV|KeyID, PN2..PN5]`)
+/// per IEEE 802.11-2016 Clause 12.5.3.2.
+#[inline]
+const fn ccmp_build_iv(pn: u64, key_id: u8) -> [u8; 8] {
+    let b = pn.to_le_bytes();
+    [
+        b[0],
+        b[1],
+        0x00,
+        0x20 | ((key_id & 0x03) << 6),
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+    ]
+}
+
 /// Computes deterministic 802.11 MAC header length and frame flags for
 /// CCMP Data and Management MPDUs (accounting for 4-address, QoS, and `+HTC`).
 fn parse_hdr_meta(header: &[u8], allow_addr4_data: bool) -> Result<FrameHdrMeta, CcmpMpduError> {
@@ -765,36 +782,16 @@ fn build_ccmp_frame_aad_nonce(
     pn: &[u8; 6],
     keyid: u8,
 ) -> Result<CcmpFrameParams, CcmError> {
-    let iv = [
-        pn[5],
-        pn[4],
-        0x00,
-        0x20 | (keyid << 6),
-        pn[3],
-        pn[2],
-        pn[1],
-        pn[0],
-    ];
+    if keyid > 3 {
+        return Err(CcmError::InvalidKeyId);
+    }
     let meta = parse_hdr_meta(hdr, true).map_err(map_mpdu_to_ccm_error)?;
     if meta.hdr_len != hdr.len() {
         return Err(CcmError::InvalidHeader);
     }
-    let mut aad = [0u8; 30];
-    let aad_len = build_aad_from_meta(hdr, meta, &mut aad);
-    if aad_len > MAX_CCM_AAD_LEN {
-        return Err(CcmError::InvalidInputLength);
-    }
-    let priority = if meta.is_qos {
-        hdr[meta.qc_offset] & 0x0F
-    } else if meta.frame_type == 0 {
-        0x10
-    } else {
-        0
-    };
-    let nonce = [
-        priority, hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], pn[0], pn[1], pn[2], pn[3],
-        pn[4], pn[5],
-    ];
+    let pn_val = u64::from_be_bytes([0, 0, pn[0], pn[1], pn[2], pn[3], pn[4], pn[5]]);
+    let iv = ccmp_build_iv(pn_val, keyid);
+    let (aad, aad_len, nonce) = build_aad_and_nonce_from_meta(hdr, meta, pn_val);
     Ok(CcmpFrameParams {
         iv,
         aad,
@@ -1112,15 +1109,8 @@ fn ccmp_encrypt_mpdu_parts_with_key(
     out_mpdu[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
     out_mpdu[1] |= 0x40;
 
-    let ccmp_hdr_start = hdr_len;
-    out_mpdu[ccmp_hdr_start] = pn as u8;
-    out_mpdu[ccmp_hdr_start + 1] = (pn >> 8) as u8;
-    out_mpdu[ccmp_hdr_start + 2] = 0x00;
-    out_mpdu[ccmp_hdr_start + 3] = 0x20 | (key_id << 6);
-    out_mpdu[ccmp_hdr_start + 4] = (pn >> 16) as u8;
-    out_mpdu[ccmp_hdr_start + 5] = (pn >> 24) as u8;
-    out_mpdu[ccmp_hdr_start + 6] = (pn >> 32) as u8;
-    out_mpdu[ccmp_hdr_start + 7] = (pn >> 40) as u8;
+    let iv = ccmp_build_iv(pn, key_id);
+    out_mpdu[hdr_len..hdr_len + 8].copy_from_slice(&iv);
 
     let (aad, aad_len, nonce) = build_aad_and_nonce_from_meta(&out_mpdu[..hdr_len], meta, pn);
 
@@ -2110,6 +2100,94 @@ mod tests {
         assert_eq!(rx_key_id, key_id);
         assert_eq!(rx_pn, pn);
         assert_eq!(dec_plain, plaintext);
+    }
+
+    #[test]
+    fn test_ccmp_mpdu_ieee_80211_annex_j6_vector() {
+        // Published IEEE 802.11-2016 Annex J.6.4 / IEEE 802.11i-2004 Annex H.3.2
+        // CCMP-128 MPDU test vector (must run under Miri).
+        let tk: [u8; 16] = [
+            0xc9, 0x7c, 0x1f, 0x67, 0xce, 0x37, 0x11, 0x85, 0x51, 0x4a, 0x8a, 0x19, 0xf2, 0xbd,
+            0xd5, 0x2f,
+        ];
+        let pn: u64 = 0xb503_9776_e70c;
+        let pn_be: [u8; 6] = [0xb5, 0x03, 0x97, 0x76, 0xe7, 0x0c];
+        let key_id: u8 = 0;
+
+        let expected_mac_hdr: [u8; 24] = [
+            0x08, 0x48, 0xc3, 0x2c, 0x0f, 0xd2, 0xe1, 0x28, 0xa5, 0x7c, 0x50, 0x30, 0xf1, 0x84,
+            0x44, 0x08, 0xab, 0xae, 0xa5, 0xb8, 0xfc, 0xba, 0x80, 0x33,
+        ];
+        let expected_ccmp_iv: [u8; 8] = [0x0c, 0xe7, 0x00, 0x20, 0x76, 0x97, 0x03, 0xb5];
+        let expected_aad: [u8; 22] = [
+            0x08, 0x40, 0x0f, 0xd2, 0xe1, 0x28, 0xa5, 0x7c, 0x50, 0x30, 0xf1, 0x84, 0x44, 0x08,
+            0xab, 0xae, 0xa5, 0xb8, 0xfc, 0xba, 0x00, 0x00,
+        ];
+        let expected_nonce: [u8; 13] = [
+            0x00, 0x50, 0x30, 0xf1, 0x84, 0x44, 0x08, 0xb5, 0x03, 0x97, 0x76, 0xe7, 0x0c,
+        ];
+        let plaintext: [u8; 20] = [
+            0xf8, 0xba, 0x1a, 0x55, 0xd0, 0x2f, 0x85, 0xae, 0x96, 0x7b, 0xb6, 0x2f, 0xb6, 0xcd,
+            0xa8, 0xeb, 0x7e, 0x78, 0xa0, 0x50,
+        ];
+        let expected_ciphertext: [u8; 20] = [
+            0xf3, 0xd0, 0xa2, 0xfe, 0x9a, 0x3d, 0xbf, 0x23, 0x42, 0xa6, 0x43, 0xe4, 0x32, 0x46,
+            0xe8, 0x0c, 0x3c, 0x04, 0xd0, 0x19,
+        ];
+        let expected_mic: [u8; 8] = [0x78, 0x45, 0xce, 0x0b, 0x16, 0xf9, 0x76, 0x23];
+
+        // Canonical AAD/Nonce/IV helpers must agree byte-for-byte with Annex J.6.
+        assert_eq!(ccmp_build_iv(pn, key_id), expected_ccmp_iv);
+        let (aad, aad_len, nonce) =
+            ccmp_aad_nonce(&expected_mac_hdr, &expected_ccmp_iv).expect("annex J.6 aad_nonce");
+        assert_eq!(aad_len, expected_aad.len());
+        assert_eq!(&aad[..aad_len], &expected_aad);
+        assert_eq!(nonce, expected_nonce);
+
+        // Encrypt from an unprotected input MAC header (Protected bit cleared)
+        // via `ccmp_encrypt_mpdu` and verify every segment byte-for-byte.
+        let mut unprot_hdr = expected_mac_hdr;
+        unprot_hdr[1] &= !0x40;
+        let mut out_mpdu = [0u8; 60];
+        let enc_len = ccmp_encrypt_mpdu(&tk, key_id, pn, &unprot_hdr, &plaintext, &mut out_mpdu)
+            .expect("annex J.6 ccmp_encrypt_mpdu");
+        assert_eq!(enc_len, 60);
+        assert_eq!(&out_mpdu[0..24], &expected_mac_hdr);
+        assert_eq!(&out_mpdu[24..32], &expected_ccmp_iv);
+        assert_eq!(&out_mpdu[32..52], &expected_ciphertext);
+        assert_eq!(&out_mpdu[52..60], &expected_mic);
+
+        // Verify in-place `ccmp_encrypt_frame` produces the exact same 60-byte MPDU.
+        let mut in_place = [0u8; 60];
+        in_place[0..24].copy_from_slice(&unprot_hdr);
+        in_place[24..44].copy_from_slice(&plaintext);
+        let frame_enc_len = ccmp_encrypt_frame(&tk, &mut in_place, 44, 24, &pn_be, key_id)
+            .expect("annex J.6 ccmp_encrypt_frame");
+        assert_eq!(frame_enc_len, 60);
+        assert_eq!(in_place, out_mpdu);
+
+        // Verify `ccmp_decrypt_mpdu` recovers exact plaintext, Key ID, and PN.
+        let mut dec_mpdu = [0u8; 20];
+        let (dec_len, rx_key_id, rx_pn) =
+            ccmp_decrypt_mpdu(&tk, &out_mpdu, &mut dec_mpdu).expect("annex J.6 ccmp_decrypt_mpdu");
+        assert_eq!(dec_len, plaintext.len());
+        assert_eq!(rx_key_id, key_id);
+        assert_eq!(rx_pn, pn);
+        assert_eq!(dec_mpdu, plaintext);
+
+        // Verify `ccmp_decrypt_frame` recovers the exact same plaintext from
+        // split MAC header + `[CCMP IV | ciphertext | MIC]`.
+        let mut dec_frame = [0u8; 20];
+        let frame_dec_len = ccmp_decrypt_frame(
+            &tk,
+            &out_mpdu[0..24],
+            &out_mpdu[24..60],
+            &mut dec_frame,
+            false,
+        )
+        .expect("annex J.6 ccmp_decrypt_frame");
+        assert_eq!(frame_dec_len, plaintext.len());
+        assert_eq!(dec_frame, plaintext);
     }
 
     #[test]

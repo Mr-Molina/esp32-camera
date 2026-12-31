@@ -157,7 +157,13 @@ SECTIONS
     /* Zone 1: Unified hot Core 0 fast-path server and net-poll routines. */
     . = ALIGN(32);
     _hot_text_start = ABSOLUTE(.);
-    *(.hot.text.literal .hot.text .hot.text.literal.* .hot.text.*)
+    *(.hot.text.literal .hot.text.literal.*)
+    *(.hot.text.loop)
+    *(.hot.text)
+    *(.hot.text.pnd)
+    *(.hot.text.diag)
+    *(.hot.text.tail)
+    *(.hot.text.*)
     _hot_text_end = ABSOLUTE(.);
 
     /* Zone 2: Cold error, OTA, roam, boot-breadcrumb, and fallback paths.
@@ -171,24 +177,56 @@ SECTIONS
     _cold_text_end = ABSOLUTE(.);
 
     /* Zone 3: General application prefix (`klipper-cam-fw`, `smoltcp`, camera
-     * crates, `hmac_sha256_vector`, `rust_vsnprintf_abi`, `rf_clock`) ahead of
-     * `StaMacCore` so `handle_tx_done_action` reaches its exact Wave 11 floor
-     * address (`0x40155930`) with natural 32-byte alignment (`0x400ead40`).
+     * crates, `hmac_sha256_vector`) ahead of `StaMacCore` so
+     * `handle_tx_done_action` reaches its exact Wave 11 floor address
+     * (`0x40155930`) anchored at `0x400ead40` with zero `MAX(...)` padding.
      */
     . = ALIGN(32);
     . = MAX(., 0x400ead40 - 0x400D0020);
     _app_pre_start = ABSOLUTE(.);
+    *(
+      .literal.*24program_ov2640_over_sccb*
+      .literal.*14WifiController*7connectCs*
+      .literal._RNvCs*22init_psram_and_run_hil
+      .literal._RNvCs*23configure_camera_inputs
+      .literal.*37merge_existing_kcfg_role_and_settings*
+      .literal.*9HalfDrain18drain_ready_halves*
+      .literal.*9HalfDrain7observe*
+      .literal.*25core1_write_chunk_to_slot*
+      .literal.*10StaMacCore26queue_eth_writer_for_ampdu*
+      .literal.*15ExternalWifiDmaE26try_flush_pre_staged_ampdu*
+      .literal.*15ExternalWifiDmaE28top_up_ampdu_window_from_wmm*
+      .literal.*15ExternalWifiDmaE31retry_or_fallback_ampdu_pending*
+      .literal.*15ExternalWifiDmaE25submit_staged_eth_for_vifCs*
+      .literal.*37start_p80_zero_copy_snapshot_deferred*
+      .literal.*9ApMacCore16handle_assoc_req*
+      .literal.*15ExternalWifiDmaE18drain_wmm_tx_queue*
+    )
+    *(.text.*24program_ov2640_over_sccb*)
+    *(.text.*14WifiController*7connectCs*)
+    *(.text._RNvCs*22init_psram_and_run_hil)
+    *(.text._RNvCs*23configure_camera_inputs)
+    *(.text.*37merge_existing_kcfg_role_and_settings*)
+    *(.text.*9HalfDrain18drain_ready_halves*)
+    *(.text.*9HalfDrain7observe*)
+    *(.text.*25core1_write_chunk_to_slot*)
+    *(.text.*10StaMacCore26queue_eth_writer_for_ampdu*)
+    *(.text.*15ExternalWifiDmaE26try_flush_pre_staged_ampdu*)
+    *(.text.*15ExternalWifiDmaE28top_up_ampdu_window_from_wmm*)
+    *(.text.*15ExternalWifiDmaE31retry_or_fallback_ampdu_pending*)
+    *(.text.*15ExternalWifiDmaE25submit_staged_eth_for_vifCs*)
+    *(.text.*37start_p80_zero_copy_snapshot_deferred*)
+    *(.text.*9ApMacCore16handle_assoc_req*)
+    *(.text.*15ExternalWifiDmaE18drain_wmm_tx_queue*)
     *(.literal.*14klipper_cam_fw* .text.*14klipper_cam_fw*)
-    . = ALIGN(32) + 172;
+    . = ALIGN(32) + 12;
     *(.literal.*7smoltcp* .text.*7smoltcp*)
     *(.literal.*21esp32_cam_conversions* .text.*21esp32_cam_conversions*)
     *(.literal.*12esp32_cam_ll* .text.*12esp32_cam_ll*)
+    *(.literal.*13esp32_cam_hal* .text.*13esp32_cam_hal*)
     *(.literal.*17esp32_cam_sensors* .text.*17esp32_cam_sensors*)
     *(.literal.*14esp32_cam_sccb* .text.*14esp32_cam_sccb*)
-    *(.literal.*13esp32_cam_hal* .text.*13esp32_cam_hal*)
     *(.literal.*18hmac_sha256_vector* .text.*18hmac_sha256_vector*)
-    *(.literal.rust_vsnprintf_abi .text.rust_vsnprintf_abi)
-    *(.literal.*18esp32_cam_rf_clock* .text.*18esp32_cam_rf_clock*)
     _app_pre_end = ABSOLUTE(.);
 
     /* Zone 4: Deterministic `StaMacCore` hot TX/RX handlers anchored onto
@@ -213,7 +251,6 @@ SECTIONS
     *(.text.*StaMacCore9poll_tick*)
     _sta_poll_tick_end = ABSOLUTE(.);
     _wifi_mac_hot_end = ABSOLUTE(.);
-
     /* Zone 5: Remaining application, Wi-Fi MAC, WPA2, `esp-hal`, and `esp-phy`
      * Flash text (excluding precompiled `libphy` objects).
      */
@@ -222,6 +259,19 @@ SECTIONS
     *(.literal)
     *(.text.__post_init)
     *(.text.__pre_init)
+    *(.literal.esp_hal_start_app_core)
+    . = ALIGN(32) + 20;
+    *(.text.esp_hal_start_app_core)
+    *(.literal.*7esp_phy10enable_phy*)
+    . = ALIGN(32) + 24;
+    *(.text.*7esp_phy10enable_phy*)
+    *(.literal.*11Aes128Key2x14encrypt_rounds*)
+    . = ALIGN(32) + 8;
+    *(.text.*11Aes128Key2x14encrypt_rounds*)
+    *(.literal.*9ApMacCore31try_upsert_* .text.*9ApMacCore31try_upsert_* .literal.*9ApMacCore19release_hw_* .text.*9ApMacCore19release_hw_* .literal.*9ApMacCore16buffer_eth_* .text.*9ApMacCore16buffer_eth_*)
+    *(.literal.*26parse_compressed_block_ack* .text.*26parse_compressed_block_ack* .literal.*17process_block_ack* .text.*17process_block_ack*)
+    *(.literal.boot_cold .literal.boot_cold.*)
+    *(.text.boot_cold.literal .text.boot_cold .text.boot_cold.literal.* .text.boot_cold.*)
     *(
       EXCLUDE_FILE(
         *libphy.a *libesp_wifi_sys_esp32*.rlib *phy.o *phy_chip_v7*.o *phy_fpga_v7*.o
@@ -239,9 +289,9 @@ SECTIONS
      * in Wave 11's `0x401c` address band (within Xtensa +/-512 KB CALL reach of
      * `esp_phy::enable_phy`). Locks Wave 11's exact calibration phases and sizes
      * (`bb_init` 0x0b8 @ mod 32 == 4, `register_chipv7_phy` 0x28f @ mod 32 == 12,
-     * `ram_rfcal_pwrctrl` 0x21e @ mod 32 == 0).
+     * `ram_rfcal_pwrctrl` 0x21e @ mod 32 in {0, 12}).
      */
-    . = ALIGN(32) + 16;
+    . = ALIGN(32) + 12;
     _phy_text_start = ABSOLUTE(.);
     INCLUDE "esp_hal_text_radio.x"
     *libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(
@@ -251,6 +301,9 @@ SECTIONS
     *libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(.literal.* .text .text.*)
     *libesp_wifi_sys_esp32*.rlib:phy.o(.literal.* .text .text.*)
     *libesp_wifi_sys_esp32*.rlib:phy_fpga_v7_cal.o(.literal.* .text .text.*)
+    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7_cal.o(.literal.ram_rfcal_pwrctrl)
+    . = ALIGN(32) + 28;
+    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7_cal.o(.text.ram_rfcal_pwrctrl)
     . = ALIGN(32) + 8;
     *libesp_wifi_sys_esp32*.rlib:phy_chip_v7_cal.o(.literal.* .text .text.*)
     *libesp_wifi_sys_esp32*.rlib:(.literal.* .text .text.*)
@@ -492,12 +545,47 @@ pub fn check_release_secrets_with_mode(
     Ok(())
 }
 
+/// Replaces `needle` with `replacement` in `haystack`, panicking if `needle`
+/// does not occur exactly once so linker-template drift cannot silently no-op.
+fn replace_once(haystack: &str, needle: &str, replacement: &str, label: &str) -> String {
+    let count = haystack.matches(needle).count();
+    assert_eq!(
+        count, 1,
+        "ESP32 linkall.x template drift for {label}: expected 1 match, found {count}"
+    );
+    haystack.replacen(needle, replacement, 1)
+}
+
 /// Renders the Xtensa ESP32 linker script with deterministic Flash cache-line
 /// zones and unconditional SPI0 cache-line `ASSERT` guards on `libphy.a`
 /// calibration routines (`bb_init`, `register_chipv7_phy`,
 /// `ram_rfcal_pwrctrl`) and `esp_hal_start_app_core`.
 pub fn render_esp32_linkall_x(allow_provisioning_ap: bool) -> String {
-    let mut script = String::from(ESP32_LINKALL_X);
+    let mut script = if allow_provisioning_ap {
+        // Keep device (`provisioning-ap`) builds on the monolithic `.text`
+        // layout anchored to `Wave 12AC` (`01bec7d`: `7.9%` `ampdu_partial_ba`,
+        // `wifi_rx_rescues=0`). Splitting Zone 5 into `.text.app` shifted 562
+        // Zone 5 symbols and caused `30–38%` `ampdu_partial_ba` on `15/15` legs.
+        String::from(ESP32_LINKALL_X)
+    } else {
+        // CI placeholder builds (without `provisioning-ap`) isolate Zones 5+6
+        // in contiguous `.text.app` so GNU `ld --relax` cannot coalesce literals
+        // >256 KiB away back into Zone 3 (`ota`) or Zone 4 (`StaMacCore`).
+        // Note: this diverges from the monolithic `provisioning-ap` silicon layout;
+        // always audit real device ELFs built with `--features provisioning-ap`.
+        let with_text_app = replace_once(
+            ESP32_LINKALL_X,
+            "    /* Zone 5: Remaining application, Wi-Fi MAC, WPA2, `esp-hal`, and `esp-phy`\n     * Flash text (excluding precompiled `libphy` objects).\n     */\n    . = ALIGN(32) + 32;\n    _app_text_start = ABSOLUTE(.);\n    *(.literal)\n    *(.text.__post_init)\n    *(.text.__pre_init)",
+            "    . = ALIGN(32);\n  } > ROTEXT\n\n  .text.app : ALIGN(32)\n  {\n    . = ALIGN(32) + 32;\n    _app_text_start = ABSOLUTE(.);\n    *(.literal)\n    *(.text.__post_init)\n    *(.text.__pre_init)",
+            "zone5_text_app_split",
+        );
+        replace_once(
+            &with_text_app,
+            "    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(\n      .literal.register_chipv7_phy .text.register_chipv7_phy\n    )",
+            "    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(.literal.register_chipv7_phy)\n    . = ALIGN(32) + 12;\n    *libesp_wifi_sys_esp32*.rlib:phy_chip_v7.o(.text.register_chipv7_phy)",
+            "register_chipv7_phy_phase",
+        )
+    };
     script.push_str(concat!(
         "\nASSERT(\n",
         "  !DEFINED(bb_init)\n",
@@ -546,20 +634,26 @@ pub fn render_esp32_linkall_x(allow_provisioning_ap: bool) -> String {
         ")\n",
     ));
     if allow_provisioning_ap {
+        // Upper bound `0x400dc800` allows up to 1,447 B growth past the Wave 12U
+        // end (`0x400dc259`); `xtask elf-audit` checks exact hot-symbol shifts.
         script.push_str(concat!(
             "ASSERT(\n",
             "  (_hot_text_end == _hot_text_start)\n",
-            "    || ((_hot_text_start == 0x400d0020) && (_hot_text_end == 0x400dc259)),\n",
-            "  \"Wave 12U guard: hot text must span 0x400d0020..0x400dc259 ",
-            "(poll_net_burst 0x400d8104, poll_net_device 0x400d8974)\"\n",
+            "    || ((_hot_text_start == 0x400d0020) && (_hot_text_end <= 0x400dc800)),\n",
+            "  \"Wave 13E guard: hot text must stay within 0x400d0020..=0x400dc800\"\n",
+            ")\n",
+        ));
+        script.push_str(concat!(
+            "ASSERT(\n",
+            "  _cold_text_end <= _app_pre_start,\n",
+            "  \"Zone 2 cold text overflowed into Zone 3\"\n",
             ")\n",
         ));
         script.push_str(concat!(
             "ASSERT(\n",
             "  (_app_pre_end == _app_pre_start)\n",
             "    || (_app_pre_start == 0x400ead40),\n",
-            "  \"Wave 12U guard: Zone 3 must anchor at 0x400ead40 ",
-            "(LmacHal::reload_rx_dma_ring 0x400ef3f4)\"\n",
+            "  \"Wave 13 guard: Zone 3 must anchor at 0x400ead40\"\n",
             ")\n",
         ));
     }

@@ -483,7 +483,8 @@ fn parse_dhcp_options(opts: &[u8]) -> Option<ParsedDhcpOptions> {
 /// Handles a single UDP DNS query for the SoftAP captive portal.
 ///
 /// Validates the 12-byte DNS header (`QR == 0`, standard opcode `0`,
-/// `QDCOUNT >= 1`) and parses the first question's QNAME with strict bounds
+/// `QDCOUNT == 1` per RFC 9619 so the echoed `QDCOUNT = 1` never mismatches the
+/// request) and parses the single question's QNAME with strict bounds
 /// (`<= 255` wire bytes, rejecting compression pointers or reserved label flags
 /// in queries so pointer loops like `0xC0 0x0C` can never loop or panic).
 ///
@@ -504,7 +505,7 @@ pub fn handle_captive_dns_query(req: &[u8], ap_ip: [u8; 4], out: &mut [u8]) -> O
         return None;
     }
     let qdcount = u16::from_be_bytes([req[4], req[5]]);
-    if qdcount == 0 {
+    if qdcount != 1 {
         return None;
     }
 
@@ -959,5 +960,25 @@ mod tests {
         let valid = build_dns_query(0x5555, &[b"example", b"com"], DNS_TYPE_A, DNS_CLASS_IN);
         let mut tiny_out = [0u8; 16];
         assert!(handle_captive_dns_query(&valid, AP_IP, &mut tiny_out).is_none());
+    }
+
+    #[test]
+    fn captive_dns_rejects_qdcount_not_equal_to_one() {
+        let mut out = [0u8; 512];
+
+        let mut qd_zero = build_dns_query(0x6600, &[b"example", b"com"], DNS_TYPE_A, DNS_CLASS_IN);
+        qd_zero[4..6].copy_from_slice(&0u16.to_be_bytes());
+        assert!(
+            handle_captive_dns_query(&qd_zero, AP_IP, &mut out).is_none(),
+            "QDCOUNT=0 must be rejected"
+        );
+
+        // RFC 9619: reject QDCOUNT != 1 so echoed QDCOUNT=1 never mismatches request.
+        let mut qd_two = build_dns_query(0x6602, &[b"example", b"com"], DNS_TYPE_A, DNS_CLASS_IN);
+        qd_two[4..6].copy_from_slice(&2u16.to_be_bytes());
+        assert!(
+            handle_captive_dns_query(&qd_two, AP_IP, &mut out).is_none(),
+            "QDCOUNT=2 must be rejected"
+        );
     }
 }
