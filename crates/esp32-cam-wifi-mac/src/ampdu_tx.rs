@@ -429,6 +429,44 @@ impl<const WIN: usize> TxBaSession<WIN> {
         }
     }
 
+    /// Encodes `eth_frame` as an inline hardware-CCMP STA QoS Data MPDU directly
+    /// into the `TxBaSession` slot for `ccmp.0` (`(seq, tid, key_id, pn)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AmpduTxError`] if the session is inactive, the window slot is
+    /// full, or the Ethernet frame exceeds [`TX_BA_MAX_MPDU`] / fails header validation.
+    #[inline]
+    pub fn queue_hw_ccmp_eth_frame(
+        &mut self,
+        eth_frame: &[u8],
+        addrs: ([u8; 6], [u8; 6]),
+        ccmp: (u16, u8, u8, u64),
+    ) -> Result<usize, AmpduTxError> {
+        let pre = crate::frames_80211::HW_CCMP_ETH_PRE_OFFSET;
+        let end = pre
+            .checked_add(eth_frame.len())
+            .ok_or(AmpduTxError::BufferTooSmall)?;
+        self.queue_frame_with(ccmp.0, |mpdu| {
+            let dst = mpdu
+                .get_mut(pre..end)
+                .ok_or(crate::frames_80211::FrameError::BufferTooSmall)?;
+            dst.copy_from_slice(eth_frame);
+            crate::frames_80211::finalize_hw_ccmp_qos_mpdu_inplace(
+                mpdu,
+                eth_frame.len(),
+                crate::frames_80211::HwCcmpQosParams {
+                    bssid: addrs.0,
+                    sta_mac: addrs.1,
+                    seq: ccmp.0,
+                    tid: ccmp.1,
+                    key_id: ccmp.2,
+                    pn: ccmp.3,
+                },
+            )
+        })
+    }
+
     /// Variant of [`Self::queue_frame_with`] that passes `arg` into `build` and
     /// returns `R` linearly even when `build` fails validation, returning
     /// `Err((err, arg))` only when the slot itself is ineligible (inactive, out
@@ -692,7 +730,6 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// retransmission. For a delayed overlapping `start_seq` behind
     /// `win_start`, only explicit bitmap acknowledgements apply and `FC Retry`
     /// is left unchanged. Returns the number of newly acknowledged frames.
-    #[inline]
     pub fn process_block_ack(&mut self, start_seq: u16, bitmap: u64) -> usize {
         let () = Self::ASSERT_VALID_WIN;
         if !self.active {
@@ -797,7 +834,6 @@ impl<const WIN: usize> TxBaSession<WIN> {
 
     /// Writes the 802.11 Duration/ID field (bytes 2 and 3) of all currently
     /// occupied unacknowledged subframes. The CCMP AAD does not contain it.
-    #[inline]
     pub fn set_pending_duration(&mut self, dur_us: u16) {
         let () = Self::ASSERT_VALID_WIN;
         if !self.active || self.occupied_mask == 0 {
@@ -906,7 +942,6 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// Copies up to `M` occupied subframe slices starting at `win_start` into `out`.
     ///
     /// Returns the number of populated slices.
-    #[inline]
     #[must_use]
     pub fn pending_slices_into<'a, const M: usize>(&'a self, out: &mut [&'a [u8]; M]) -> usize {
         let () = Self::ASSERT_VALID_WIN;

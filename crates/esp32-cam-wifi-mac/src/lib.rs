@@ -115,6 +115,7 @@ pub use crate::csi_ftm::{
     FtmRole, FtmSession, FtmState, FtmStatus,
 };
 
+pub use crate::lmac_mmio::is_ht_burst_spi0_quiesced;
 pub use crate::lmac_mmio::HardwareWifiMmioBus;
 pub use crate::lmac_mmio::LmacError;
 pub use crate::lmac_mmio::LmacHal;

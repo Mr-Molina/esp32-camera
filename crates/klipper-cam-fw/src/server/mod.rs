@@ -17,13 +17,16 @@ pub use frame_source::{
     FrameSourceError, ZeroCopyPoolPin, ZeroCopyPoolSource, SYNTHETIC_STREAM_INTERVAL_MS,
 };
 pub use net_poll::{
-    classify_net_burst_step, is_tx_backpressured, plan_hdr_payload_step,
-    plan_hdr_payload_step_with_inflight, plan_tcp_window_chunk, select_p80_snapshot_pacing,
-    should_flush_tx_burst, should_yield_sporadic_p80_to_p81, NetBurstSample, NetBurstStep,
-    NetPollError, TcpSliceRange, ZeroCopySegment, P80_SPORADIC_SNAP_IDLE_MS,
-    P80_SPORADIC_SNAP_INFLIGHT_BYTES, P80_SPORADIC_YIELD_MAX_MS, P81_PIPELINE_LOW_WATER_BYTES,
-    POLL_NET_BURST_MAX_ITERS, TCP_BATCH_SEGMENTS, TCP_ENQUEUE_CHUNK_BYTES, TCP_MAX_INFLIGHT_BYTES,
-    TCP_MSS_BYTES, WMM_TX_BACKPRESSURE_DEPTH, ZERO_COPY_ENQUEUE_MAX_STEPS,
+    classify_net_burst_step, is_p80_snapshot_sporadic, is_tx_backpressured,
+    p80_sporadic_snapshot_is_yielding, plan_hdr_payload_step, plan_hdr_payload_step_with_inflight,
+    plan_tcp_window_chunk, select_fair_p80_p81_burst, select_p80_snapshot_pacing,
+    should_flush_tx_burst, should_yield_sporadic_p80_to_p81, superloop_tick_has_burst_budget,
+    superloop_tick_is_fresh_for_housekeeping, BurstTurn, FairBurstPlan, NetBurstSample,
+    NetBurstStep, NetPollError, TcpSliceRange, ZeroCopySegment, P80_P81_FAIR_BURST_BYTES,
+    P80_SPORADIC_SNAP_IDLE_MS, P80_SPORADIC_SNAP_INFLIGHT_BYTES, P80_SPORADIC_YIELD_MAX_MS,
+    P81_PIPELINE_LOW_WATER_BYTES, POLL_NET_BURST_MAX_ITERS, SUPERLOOP_BURST_BUDGET_CYCLES,
+    SUPERLOOP_FRESH_HOUSEKEEPING_CYCLES, TCP_BATCH_SEGMENTS, TCP_ENQUEUE_CHUNK_BYTES,
+    TCP_MAX_INFLIGHT_BYTES, TCP_MSS_BYTES, WMM_TX_BACKPRESSURE_DEPTH, ZERO_COPY_ENQUEUE_MAX_STEPS,
 };
 pub use port80::{
     compact_pipelined_rx, evaluate_p80_closing, evaluate_p80_keep_alive_idle,

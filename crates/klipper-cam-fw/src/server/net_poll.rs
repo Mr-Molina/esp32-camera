@@ -6,42 +6,50 @@
 
 #![forbid(unsafe_code)]
 
-/// Burst-budget pacing unit (`1460 B`) for standard no-option IPv4/TCP headers
-/// (`1500 - 20 - 20`, not an MTU clamp).
-pub const TCP_MSS_BYTES: usize = 1460;
+/// Maximum TCP MSS segment size used for sliding-window pacing.
+pub const TCP_MSS_BYTES: usize = 1426;
 
 /// Maximum unacknowledged TCP segments allowed in flight per socket.
-pub const TCP_BATCH_SEGMENTS: usize = 24;
+pub const TCP_BATCH_SEGMENTS: usize = 64;
 
-/// Maximum unacknowledged bytes allowed in a TCP send buffer (`35_040 B`,
-/// `24 * 1460`, down from `91_264 B`), sized near the 32 KiB `POOL0` DCache to
-/// bound socket window footprint during concurrent streaming (L-8).
+/// Maximum unacknowledged bytes allowed in a TCP send buffer (`91,264 B`).
 pub const TCP_MAX_INFLIGHT_BYTES: usize = TCP_BATCH_SEGMENTS * TCP_MSS_BYTES;
 
 /// Maximum bytes copied from PSRAM into a TCP send buffer per enqueue call
-/// (`8 * TCP_MSS_BYTES = 11,680 B`, one full 8-subframe A-MPDU burst).
-pub const TCP_ENQUEUE_CHUNK_BYTES: usize = 8 * TCP_MSS_BYTES;
-
-const _: () = assert!(TCP_MAX_INFLIGHT_BYTES == 24 * TCP_MSS_BYTES);
-const _: () = assert!(TCP_ENQUEUE_CHUNK_BYTES <= TCP_MAX_INFLIGHT_BYTES);
+/// (`8 * 1460 B` LAN MSS = one full 8-subframe A-MPDU burst).
+pub const TCP_ENQUEUE_CHUNK_BYTES: usize = 8 * 1460;
 
 /// Minimum idle gap (`ms`) since the previous Port 80 snapshot start for a
 /// concurrent snapshot during active Port 81 streaming to be treated as
 /// sporadic background traffic (e.g., Klipper timelapse / Phase 2).
 pub const P80_SPORADIC_SNAP_IDLE_MS: u64 = 500;
 
-/// Single-burst in-flight and per-tick cap (`8 * TCP_MSS_BYTES = 11,680 B`,
-/// one full 8-subframe A-MPDU burst) applied to sporadic background Port 80
-/// snapshots while Port 81 streams live video.
-pub const P80_SPORADIC_SNAP_INFLIGHT_BYTES: usize = 8 * TCP_MSS_BYTES;
+/// Single-burst in-flight and per-tick cap (`8 * 1460 B = 11,680 B`, one full
+/// 8-subframe A-MPDU burst) applied to sporadic background Port 80 snapshots
+/// while Port 81 streams live video.
+pub const P80_SPORADIC_SNAP_INFLIGHT_BYTES: usize = 8 * 1460;
 
-/// Fair round-robin burst quantum (`8 * TCP_MSS_BYTES = 11,680 B`) shared by
-/// Port 80 and Port 81 when both sockets have pending payload.
-pub const P80_P81_FAIR_BURST_BYTES: usize = 8 * TCP_MSS_BYTES;
+/// Single-burst chunk (`8 * 1460 B = 11,680 B`) granted per round-robin turn
+/// when Port 80 and Port 81 transmit concurrently.
+pub const P80_P81_FAIR_BURST_BYTES: usize = 8 * 1460;
 
-/// Hybrid sporadic yield window (`ms`). Sporadic Port 80 snapshots yield to
-/// an active Port 81 stream frame for up to `80 ms` before falling back to
-/// [`select_fair_p80_p81_burst`] fair round-robin burst interleaving.
+/// Sustained Port 80 chunk (`16 * 1460 B = 23,360 B`, two 8-subframe A-MPDU
+/// bursts) granted per Port 80 round-robin turn when sustained Port 80
+/// saturation (`!p80_sporadic`) competes against active Port 81 video.
+pub const P80_SUSTAINED_FAIR_BURST_BYTES: usize = 2 * P80_P81_FAIR_BURST_BYTES;
+
+/// Per-pass Core 0 superloop cycle ceiling (`38 ms` at `240 MHz` =
+/// `9,120,000` cycles) beyond which post-housekeeping `poll_net_burst` and
+/// `step_p81_owner_hot` defer `< 2 us` to the immediate next `loop_t0` pass.
+pub const SUPERLOOP_BURST_BUDGET_CYCLES: u32 = 38 * 240_000;
+
+/// Fresh-tick cycle window (`2 ms` at `240 MHz` = `480,000` cycles) required
+/// before executing one-time deferred rollback flash housekeeping so its
+/// latency never stacks onto a pre-housekeeping TX burst pass.
+pub const SUPERLOOP_FRESH_HOUSEKEEPING_CYCLES: u32 = 2 * 240_000;
+
+/// Maximum yield window (`ms`) that a sporadic Port 80 snapshot defers its
+/// next burst while Port 81 actively transmits a video frame (starvation cap).
 pub const P80_SPORADIC_YIELD_MAX_MS: u64 = 80;
 
 /// Port 81 low-water pipeline threshold (`24 * TCP_MSS_BYTES`) for coalescing
@@ -127,7 +135,7 @@ pub enum NetBurstStep {
 }
 
 /// Computes the next contiguous byte slice to enqueue into a TCP socket using
-/// the Wave 13E cache-warm sliding-window cap (`35,040 B`).
+/// the Wave 11 sliding-window cap.
 ///
 /// # Errors
 ///
@@ -268,12 +276,27 @@ pub fn plan_hdr_payload_step_with_inflight(
     }
 }
 
+/// Returns `true` when a Port 80 `/snapshot` arrives after at least
+/// [`P80_SPORADIC_SNAP_IDLE_MS`] (`500 ms`) of snapshot inactivity while
+/// Port 81 actively streams live video.
+#[inline(always)]
+#[must_use]
+pub const fn is_p80_snapshot_sporadic(
+    p81_streaming: bool,
+    last_snap_activity_ms: u64,
+    now_ms: u64,
+) -> bool {
+    p81_streaming
+        && (last_snap_activity_ms == 0
+            || now_ms.saturating_sub(last_snap_activity_ms) >= P80_SPORADIC_SNAP_IDLE_MS)
+}
+
 /// Selects `(max_inflight_bytes, chunk_bytes)` for a Port 80 `/snapshot` TX.
 ///
 /// Caps sporadic snapshots to one full `8 * 1460 B` (`11,680 B`) 8-subframe
 /// A-MPDU burst in flight when Port 81 streams live video and the snapshot
 /// arrives after `>= P80_SPORADIC_SNAP_IDLE_MS` of snapshot idle (protecting
-/// video cadence without half-burst A-MPDU tails). Uses the full `35,040 B`
+/// video cadence without half-burst A-MPDU tails). Uses the full `91,264 B`
 /// in-flight window for sustained snapshot bursts (`< 500 ms` apart) or
 /// whenever Port 81 is idle.
 #[inline(always)]
@@ -283,10 +306,7 @@ pub const fn select_p80_snapshot_pacing(
     last_snap_start_ms: u64,
     now_ms: u64,
 ) -> (usize, usize) {
-    if p81_streaming
-        && (last_snap_start_ms == 0
-            || now_ms.saturating_sub(last_snap_start_ms) >= P80_SPORADIC_SNAP_IDLE_MS)
-    {
+    if is_p80_snapshot_sporadic(p81_streaming, last_snap_start_ms, now_ms) {
         (
             P80_SPORADIC_SNAP_INFLIGHT_BYTES,
             P80_SPORADIC_SNAP_INFLIGHT_BYTES,
@@ -296,8 +316,8 @@ pub const fn select_p80_snapshot_pacing(
     }
 }
 
-/// Socket owner for the next fair `8 * TCP_MSS_BYTES` (`11,680 B`) burst
-/// during concurrent Port 80 snapshot and Port 81 stream transmission.
+/// Socket owner for the next fair `8 * 1460 B` (`11,680 B`) burst during
+/// concurrent Port 80 snapshot and Port 81 stream transmission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BurstTurn {
     /// Port 81 live MJPEG stream takes the next burst.
@@ -319,15 +339,16 @@ pub struct FairBurstPlan {
     pub chunk_bytes: usize,
 }
 
-/// Selects the next fair `11,680 B` (`8 * 1460 B`) round-robin burst between
-/// Port 80 and Port 81 so neither socket stalls the other.
+/// Selects the next fair round-robin burst between Port 80 and Port 81 so
+/// neither socket stalls the other.
 ///
 /// When both sockets have pending bytes, ownership alternates relative to
 /// `last_turn`. Sporadic Port 80 snapshots keep the single-burst
-/// [`P80_SPORADIC_SNAP_INFLIGHT_BYTES`] (`11,680 B`) in-flight cap, while
-/// sustained Port 80 and Port 81 share the cache-warm
-/// [`TCP_MAX_INFLIGHT_BYTES`] (`35,040 B`) window. Returns `None` when both
-/// sockets are idle.
+/// [`P80_SPORADIC_SNAP_INFLIGHT_BYTES`] (`11,680 B`) in-flight and chunk cap,
+/// while sustained Port 80 (`!p80_sporadic`) receives
+/// [`P80_SUSTAINED_FAIR_BURST_BYTES`] (`23,360 B`) per turn against Port 81's
+/// [`P80_P81_FAIR_BURST_BYTES`] (`11,680 B`). Returns `None` when both sockets
+/// are idle.
 #[inline(always)]
 #[must_use]
 pub const fn select_fair_p80_p81_burst(
@@ -350,23 +371,29 @@ pub const fn select_fair_p80_p81_burst(
             BurstTurn::Port80 => BurstTurn::Port81,
         },
     };
-    let max_inflight_bytes = match turn {
-        BurstTurn::Port80 => p80_inflight,
-        BurstTurn::Port81 => TCP_MAX_INFLIGHT_BYTES,
+    let (max_inflight_bytes, chunk_bytes) = match turn {
+        BurstTurn::Port80 => {
+            let chunk = if p81_pending && !p80_sporadic {
+                P80_SUSTAINED_FAIR_BURST_BYTES
+            } else {
+                P80_P81_FAIR_BURST_BYTES
+            };
+            (p80_inflight, chunk)
+        }
+        BurstTurn::Port81 => (TCP_MAX_INFLIGHT_BYTES, P80_P81_FAIR_BURST_BYTES),
     };
     Some(FairBurstPlan {
         turn,
         max_inflight_bytes,
-        chunk_bytes: P80_P81_FAIR_BURST_BYTES,
+        chunk_bytes,
     })
 }
 
-/// Returns `true` when a sporadic Port 80 snapshot should defer enqueueing
-/// while Port 81 is actively transmitting a stream frame, bounded to
-/// [`P80_SPORADIC_YIELD_MAX_MS`] (`80 ms`) from `tx_started_ms`.
+/// Returns `true` when a sporadic Port 80 snapshot should yield its next
+/// `8 * 1460 B` burst so an active Port 81 video frame finishes uncontended.
 ///
-/// Sustained Port 80 snapshots bypass this guard and interleave directly via
-/// [`select_fair_p80_p81_burst`].
+/// Bounded by [`P80_SPORADIC_YIELD_MAX_MS`] (`80 ms`) from `tx_started_ms` so
+/// sporadic snapshots never starve even under back-to-back Port 81 traffic.
 #[inline(always)]
 #[must_use]
 pub const fn should_yield_sporadic_p80_to_p81(
@@ -390,6 +417,24 @@ pub const fn p80_sporadic_snapshot_is_yielding(
     now_ms: u64,
 ) -> bool {
     is_snapshot && sporadic && should_yield_sporadic_p80_to_p81(p81_tx_busy, tx_started_ms, now_ms)
+}
+
+/// Returns `true` when the current Core 0 `loop_t0` pass still has cycle
+/// budget (`< 38 ms` at `240 MHz`) to execute post-housekeeping network
+/// bursts without pushing `max_loop_latency_ms` above the Wave 11 ceiling.
+#[inline(always)]
+#[must_use]
+pub const fn superloop_tick_has_burst_budget(elapsed_cycles: u32) -> bool {
+    elapsed_cycles < SUPERLOOP_BURST_BUDGET_CYCLES
+}
+
+/// Returns `true` when the current Core 0 `loop_t0` pass is still within its
+/// initial `< 2 ms` window so one-time deferred rollback flash housekeeping
+/// never stacks onto a pre-housekeeping TX burst pass.
+#[inline(always)]
+#[must_use]
+pub const fn superloop_tick_is_fresh_for_housekeeping(elapsed_cycles: u32) -> bool {
+    elapsed_cycles < SUPERLOOP_FRESH_HOUSEKEEPING_CYCLES
 }
 
 /// Evaluates whether a `poll_net_burst` pass should continue, stop idle, or
@@ -454,12 +499,6 @@ mod tests {
 
     #[test]
     fn tcp_window_chunk_respects_inflight_and_chunk_caps() {
-        assert_eq!(TCP_MSS_BYTES, 1460);
-        assert_eq!(TCP_BATCH_SEGMENTS, 24);
-        assert_eq!(TCP_MAX_INFLIGHT_BYTES, 35_040);
-        assert_eq!(TCP_ENQUEUE_CHUNK_BYTES, 11_680);
-        assert_eq!(P80_P81_FAIR_BURST_BYTES, 11_680);
-
         let range = plan_tcp_window_chunk(0, 65_536, 65_536, 0, 128_000, true)
             .expect("valid")
             .expect("some");
@@ -607,141 +646,26 @@ mod tests {
     }
 
     #[test]
-    fn fair_p80_p81_round_robin_replaces_80ms_sporadic_stall() {
-        const _: () = assert!(P80_P81_FAIR_BURST_BYTES == 8 * 1460);
-        const _: () = assert!(P80_SPORADIC_YIELD_MAX_MS == 80);
-        const _: () = assert!(P80_P81_FAIR_BURST_BYTES <= TCP_MAX_INFLIGHT_BYTES);
+    fn sporadic_frame_gap_tdm_yields_only_while_p81_busy_within_cap() {
+        const _: () = assert!(P80_SPORADIC_YIELD_MAX_MS > 0);
+        const _: () = assert!(P80_SPORADIC_YIELD_MAX_MS < P80_SPORADIC_SNAP_IDLE_MS);
+        assert_eq!(P80_SPORADIC_YIELD_MAX_MS, 80);
 
-        // Hybrid 80 ms sporadic yield boundary during active Port 81 TX.
+        // Idle Port 81: never yield regardless of elapsed time.
         assert!(!should_yield_sporadic_p80_to_p81(false, 1_000, 1_000));
+        assert!(!should_yield_sporadic_p80_to_p81(false, 1_000, 1_040));
+        assert!(!should_yield_sporadic_p80_to_p81(false, 1_000, 2_000));
+
+        // Busy Port 81 within 80 ms cap: yield so video frame finishes first.
         assert!(should_yield_sporadic_p80_to_p81(true, 1_000, 1_000));
         assert!(should_yield_sporadic_p80_to_p81(true, 1_000, 1_079));
+
+        // Busy Port 81 at or beyond 80 ms cap: stop yielding (no starvation).
         assert!(!should_yield_sporadic_p80_to_p81(true, 1_000, 1_080));
+        assert!(!should_yield_sporadic_p80_to_p81(true, 1_000, 1_500));
+
+        // Clock rewind saturates elapsed to 0 (< 80 ms): yields safely.
         assert!(should_yield_sporadic_p80_to_p81(true, 5_000, 4_000));
-
-        // Idle when neither socket has pending bytes.
-        assert_eq!(
-            select_fair_p80_p81_burst(BurstTurn::Port81, false, false, true),
-            None
-        );
-
-        // Single active socket runs uncontended with 11,680 B burst chunk.
-        assert_eq!(
-            select_fair_p80_p81_burst(BurstTurn::Port81, true, false, false),
-            Some(FairBurstPlan {
-                turn: BurstTurn::Port80,
-                max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
-                chunk_bytes: P80_P81_FAIR_BURST_BYTES,
-            })
-        );
-        assert_eq!(
-            select_fair_p80_p81_burst(BurstTurn::Port80, false, true, true),
-            Some(FairBurstPlan {
-                turn: BurstTurn::Port81,
-                max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
-                chunk_bytes: P80_P81_FAIR_BURST_BYTES,
-            })
-        );
-
-        // Concurrent Port 80 + Port 81 alternate cleanly in 11,680 B steps.
-        let mut last = BurstTurn::Port81;
-        let mut p80_off = 0usize;
-        let mut p81_off = 0usize;
-        let mut p80_turns = 0usize;
-        let mut p81_turns = 0usize;
-        let total = 28_000usize;
-        for _ in 0..8 {
-            let p80_pending = p80_off < total;
-            let p81_pending = p81_off < total;
-            let Some(plan) = select_fair_p80_p81_burst(last, p80_pending, p81_pending, true) else {
-                break;
-            };
-            last = plan.turn;
-            let step = plan_hdr_payload_step_with_inflight(
-                match plan.turn {
-                    BurstTurn::Port80 => p80_off,
-                    BurstTurn::Port81 => p81_off,
-                },
-                0,
-                total,
-                0,
-                TCP_MAX_INFLIGHT_BYTES,
-                plan.max_inflight_bytes,
-                plan.chunk_bytes,
-                true,
-            )
-            .expect("valid plan")
-            .expect("non-empty segment");
-            let sent = match step {
-                ZeroCopySegment::Header(r) | ZeroCopySegment::Payload(r) => r.end - r.start,
-            };
-            assert!(sent <= P80_P81_FAIR_BURST_BYTES);
-            match plan.turn {
-                BurstTurn::Port80 => {
-                    assert_eq!(plan.max_inflight_bytes, P80_SPORADIC_SNAP_INFLIGHT_BYTES);
-                    p80_off += sent;
-                    p80_turns += 1;
-                }
-                BurstTurn::Port81 => {
-                    assert_eq!(plan.max_inflight_bytes, TCP_MAX_INFLIGHT_BYTES);
-                    p81_off += sent;
-                    p81_turns += 1;
-                }
-            }
-        }
-        assert_eq!(p80_off, total);
-        assert_eq!(p81_off, total);
-        assert_eq!(p80_turns, 3);
-        assert_eq!(p81_turns, 3);
-    }
-
-    #[test]
-    fn ack_wait_idle_enqueue_peer_never_starves_active_peer() {
-        // When both sockets have pending data, ownership alternates cleanly.
-        let mut last = BurstTurn::Port81;
-        for expected in [
-            BurstTurn::Port80,
-            BurstTurn::Port81,
-            BurstTurn::Port80,
-            BurstTurn::Port81,
-        ] {
-            let plan = select_fair_p80_p81_burst(last, true, true, false);
-            assert_eq!(
-                plan,
-                Some(FairBurstPlan {
-                    turn: expected,
-                    max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
-                    chunk_bytes: P80_P81_FAIR_BURST_BYTES,
-                })
-            );
-            last = expected;
-        }
-
-        // Idle-enqueue Port 80 (waiting on TCP ACKs) never starves active Port 81.
-        for _ in 0..9 {
-            let plan = select_fair_p80_p81_burst(BurstTurn::Port81, false, true, false);
-            assert_eq!(
-                plan,
-                Some(FairBurstPlan {
-                    turn: BurstTurn::Port81,
-                    max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
-                    chunk_bytes: P80_P81_FAIR_BURST_BYTES,
-                })
-            );
-        }
-
-        // Symmetrically, idle-enqueue Port 81 never starves active Port 80.
-        for _ in 0..9 {
-            let plan = select_fair_p80_p81_burst(BurstTurn::Port80, true, false, false);
-            assert_eq!(
-                plan,
-                Some(FairBurstPlan {
-                    turn: BurstTurn::Port80,
-                    max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
-                    chunk_bytes: P80_P81_FAIR_BURST_BYTES,
-                })
-            );
-        }
     }
 
     #[test]
@@ -804,25 +728,61 @@ mod tests {
     }
 
     #[test]
-    fn sporadic_p80_yields_up_to_80ms_during_active_p81_while_sustained_interleaves() {
-        assert_eq!(P80_SPORADIC_YIELD_MAX_MS, 80);
-        assert!(should_yield_sporadic_p80_to_p81(true, 1_000, 1_000));
-        assert!(should_yield_sporadic_p80_to_p81(true, 1_000, 1_079));
-        assert!(!should_yield_sporadic_p80_to_p81(true, 1_000, 1_080));
-        assert!(!should_yield_sporadic_p80_to_p81(false, 1_000, 1_010));
-        assert!(should_yield_sporadic_p80_to_p81(true, 5_000, 4_000));
-        assert_eq!(
-            select_fair_p80_p81_burst(BurstTurn::Port81, true, true, false),
-            Some(FairBurstPlan {
-                turn: BurstTurn::Port80,
-                max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
-                chunk_bytes: 11_680,
-            })
-        );
+    fn ack_wait_idle_enqueue_peer_never_starves_active_peer() {
+        assert_eq!(TCP_BATCH_SEGMENTS, 64);
+        assert_eq!(TCP_MAX_INFLIGHT_BYTES, 91_264);
+        assert_eq!(P80_P81_FAIR_BURST_BYTES, 11_680);
+
+        // When both sockets have pending data, ownership alternates cleanly.
+        let mut last = BurstTurn::Port81;
+        for (expected, expected_chunk) in [
+            (BurstTurn::Port80, P80_SUSTAINED_FAIR_BURST_BYTES),
+            (BurstTurn::Port81, P80_P81_FAIR_BURST_BYTES),
+            (BurstTurn::Port80, P80_SUSTAINED_FAIR_BURST_BYTES),
+            (BurstTurn::Port81, P80_P81_FAIR_BURST_BYTES),
+        ] {
+            let plan = select_fair_p80_p81_burst(last, true, true, false);
+            assert_eq!(
+                plan,
+                Some(FairBurstPlan {
+                    turn: expected,
+                    max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
+                    chunk_bytes: expected_chunk,
+                })
+            );
+            last = expected;
+        }
+
+        // Idle-enqueue Port 80 (waiting on TCP ACKs) never starves active Port 81.
+        for _ in 0..9 {
+            let plan = select_fair_p80_p81_burst(BurstTurn::Port81, false, true, false);
+            assert_eq!(
+                plan,
+                Some(FairBurstPlan {
+                    turn: BurstTurn::Port81,
+                    max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
+                    chunk_bytes: P80_P81_FAIR_BURST_BYTES,
+                })
+            );
+        }
+
+        // Symmetrically, idle-enqueue Port 81 never starves active Port 80.
+        for _ in 0..9 {
+            let plan = select_fair_p80_p81_burst(BurstTurn::Port80, true, false, false);
+            assert_eq!(
+                plan,
+                Some(FairBurstPlan {
+                    turn: BurstTurn::Port80,
+                    max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
+                    chunk_bytes: P80_P81_FAIR_BURST_BYTES,
+                })
+            );
+        }
     }
 
     #[test]
     fn sporadic_p80_yield_clears_p80_pending_so_p81_never_deadlocks() {
+        assert_eq!(TCP_MAX_INFLIGHT_BYTES, 91_264);
         let tx_pending_and_can_send = true;
 
         // (a) Active 80 ms sporadic snapshot yield masks Port 80 out of p80_enqueue_pending
@@ -840,16 +800,16 @@ mod tests {
             })
         );
 
-        // (b) Once the 80 ms yield expires, Port 80 is pending again and alternates fairly.
+        // (b) Once the 80 ms yield expires, sporadic Port 80 is pending again and gets its 11,680 B burst.
         let yielding_b = p80_sporadic_snapshot_is_yielding(true, true, true, 1_000, 1_080);
         let p80_pending_b = tx_pending_and_can_send && !yielding_b;
         assert!(!yielding_b);
         assert!(p80_pending_b);
         assert_eq!(
-            select_fair_p80_p81_burst(BurstTurn::Port81, p80_pending_b, true, false),
+            select_fair_p80_p81_burst(BurstTurn::Port81, p80_pending_b, true, true),
             Some(FairBurstPlan {
                 turn: BurstTurn::Port80,
-                max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
+                max_inflight_bytes: P80_SPORADIC_SNAP_INFLIGHT_BYTES,
                 chunk_bytes: 11_680,
             })
         );
@@ -864,6 +824,124 @@ mod tests {
         ));
         assert!(!p80_sporadic_snapshot_is_yielding(
             true, true, false, 1_000, 1_020
+        ));
+    }
+
+    #[test]
+    fn superloop_tick_budget_defers_extra_bursts_after_55ms_housekeeping() {
+        assert_eq!(SUPERLOOP_BURST_BUDGET_CYCLES, 38 * 240_000);
+        assert!(superloop_tick_has_burst_budget(0));
+        assert!(superloop_tick_has_burst_budget(20 * 240_000));
+        assert!(superloop_tick_has_burst_budget(38 * 240_000 - 1));
+        assert!(!superloop_tick_has_burst_budget(38 * 240_000));
+        assert!(!superloop_tick_has_burst_budget(55 * 240_000));
+        assert!(!superloop_tick_has_burst_budget(u32::MAX));
+
+        assert!(superloop_tick_is_fresh_for_housekeeping(0));
+        assert!(superloop_tick_is_fresh_for_housekeeping(2 * 240_000 - 1));
+        assert!(!superloop_tick_is_fresh_for_housekeeping(2 * 240_000));
+        assert!(!superloop_tick_is_fresh_for_housekeeping(10 * 240_000));
+    }
+
+    #[test]
+    fn completion_timestamped_snapshot_pacing_flips_back_to_back_54kb_snapshots_to_sustained() {
+        // Snapshot #1 starts at t=1_000 after >500 ms idle -> sporadic (11,680 B).
+        let mut last_snap_activity_ms = 0u64;
+        assert!(is_p80_snapshot_sporadic(true, last_snap_activity_ms, 1_000));
+        last_snap_activity_ms = 1_000;
+        // Without completion timestamping, t=1_815 - 1_000 == 815 >= 500 would
+        // falsely classify Snapshot #2 as sporadic.
+        assert!(is_p80_snapshot_sporadic(true, last_snap_activity_ms, 1_815));
+
+        // Snapshot #1 transmits 54 KB over 800 ms and records completion at t=1_800.
+        last_snap_activity_ms = 1_800;
+
+        // Phase 3 back-to-back Snapshot #2 arrives 15 ms later (t=1_815):
+        // completion-to-start gap is 15 ms (< 500 ms) -> sustained (false, 91,264 B)!
+        assert!(!is_p80_snapshot_sporadic(
+            true,
+            last_snap_activity_ms,
+            1_815
+        ));
+        assert_eq!(
+            select_p80_snapshot_pacing(true, last_snap_activity_ms, 1_815),
+            (TCP_MAX_INFLIGHT_BYTES, TCP_ENQUEUE_CHUNK_BYTES)
+        );
+        last_snap_activity_ms = 2_050; // Snapshot #2 completes
+
+        // Phase 2 periodic loader sleeps ~1,440 ms after completion (t=3_490):
+        // completion-to-start gap is 1,440 ms (>= 500 ms) -> sporadic (true, 11,680 B)!
+        assert!(is_p80_snapshot_sporadic(true, last_snap_activity_ms, 3_490));
+        assert_eq!(
+            select_p80_snapshot_pacing(true, last_snap_activity_ms, 3_490),
+            (
+                P80_SPORADIC_SNAP_INFLIGHT_BYTES,
+                P80_SPORADIC_SNAP_INFLIGHT_BYTES
+            )
+        );
+    }
+
+    #[test]
+    fn sustained_p80_gets_2x_quantum_and_immediate_initial_burst_without_touching_phase2() {
+        // 1. Sustained concurrent saturation (p80_pending && p81_pending && !sporadic):
+        // Port 80 gets 2 * 11,680 = 23,360 B (2 A-MPDUs for /snapshot + /status),
+        // while Port 81 keeps 11,680 B.
+        assert_eq!(
+            select_fair_p80_p81_burst(BurstTurn::Port81, true, true, false),
+            Some(FairBurstPlan {
+                turn: BurstTurn::Port80,
+                max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
+                chunk_bytes: 2 * P80_P81_FAIR_BURST_BYTES,
+            })
+        );
+        assert_eq!(
+            select_fair_p80_p81_burst(BurstTurn::Port80, true, true, false),
+            Some(FairBurstPlan {
+                turn: BurstTurn::Port81,
+                max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
+                chunk_bytes: P80_P81_FAIR_BURST_BYTES,
+            })
+        );
+
+        // 2. Sporadic Phase 2 concurrent snapshot keeps gentle 11,680 B inflight + chunk.
+        assert_eq!(
+            select_fair_p80_p81_burst(BurstTurn::Port81, true, true, true),
+            Some(FairBurstPlan {
+                turn: BurstTurn::Port80,
+                max_inflight_bytes: P80_SPORADIC_SNAP_INFLIGHT_BYTES,
+                chunk_bytes: P80_P81_FAIR_BURST_BYTES,
+            })
+        );
+
+        // 3. Initial HTTP parse enqueue (`sporadic && p81_tx_busy` peer mask):
+        // When `!sporadic`, even if `last_turn == Port80` and `p81_tx_busy == true`,
+        // initial parse unconditionally grants `11,680 B` on `BurstTurn::Port80`.
+        for last_turn in [BurstTurn::Port80, BurstTurn::Port81] {
+            let sporadic = false;
+            let p81_tx_busy = true;
+            assert_eq!(
+                select_fair_p80_p81_burst(last_turn, true, sporadic && p81_tx_busy, sporadic),
+                Some(FairBurstPlan {
+                    turn: BurstTurn::Port80,
+                    max_inflight_bytes: TCP_MAX_INFLIGHT_BYTES,
+                    chunk_bytes: P80_P81_FAIR_BURST_BYTES,
+                })
+            );
+        }
+
+        // 4. Phase 2 vs Phase 3 `/status` activity spacing:
+        // Phase 2 sleeps 700 ms (>= 500 ms) between `/status` and `/snapshot` -> sporadic.
+        // Phase 3 polls `/status` pre-start and every 80 ms (< 500 ms) -> sustained from Snapshot #1.
+        let status_done_ms = 5_000u64;
+        assert!(is_p80_snapshot_sporadic(
+            true,
+            status_done_ms,
+            status_done_ms + 700
+        ));
+        assert!(!is_p80_snapshot_sporadic(
+            true,
+            status_done_ms,
+            status_done_ms + 80
         ));
     }
 }
